@@ -463,10 +463,12 @@ __global__ void ernie_markov_logits(float *out, const float *base, const float *
 __global__ void ernie_first(int *ids, int first) { *ids = first; }
 extern "C" int ds4_gpu_ernie55_propose(ds4_ernie55_graph *g, const ernie_device_model *w, uint32_t pos,
                                        int first, int *tokens, uint32_t n) {
-    constexpr int block = 7, vocab = 201216;
-    if (!g->draft || n < 2 || n > 8 || g->row_cap < block || g->ctx_cap - pos < block) {
+    constexpr int vocab = 201216;
+    // Anchor-as-first DSpark has one query row per proposal, including the anchor.
+    if (!g->draft || n < 2 || n > 8 || n > g->row_cap || pos > g->ctx_cap || n > g->ctx_cap - pos) {
         return 0;
     }
+    const int block = (int)n - 1;
     ernie_work s = ernie_workspace(g);
     auto stream = ds4_current_stream();
     if (!cublas_ok(cublasSetStream(g_cublas, stream), "ERNIE draft stream")) {
@@ -479,9 +481,9 @@ extern "C" int ds4_gpu_ernie55_propose(ds4_ernie55_graph *g, const ernie_device_
         }
     }
     float *base = (float *)g->logits->ptr, *step = base + 7 * vocab;
-    if (!ernie_mix(s, s.hidden, n - 1, w->draft_head_mix, w->draft_head_bias, w->draft_head_scale, nullptr,
+    if (!ernie_mix(s, s.hidden, block, w->draft_head_mix, w->draft_head_bias, w->draft_head_scale, nullptr,
                    nullptr, w->draft_norm) ||
-        !ernie_q8(base, w->lm, s.input, vocab, n - 1, 4096, false)) {
+        !ernie_q8(base, w->lm, s.input, vocab, block, 4096, false)) {
         return 0;
     }
     auto *ids = (int *)s.selected;

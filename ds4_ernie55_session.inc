@@ -103,7 +103,7 @@ int ds4_session_ernie_trial(ds4_session *s, int first, int max_tokens, int *toke
         return -1;
     }
     ds4_ernie55_graph *g = &s->ernie;
-    if (!g->draft || max_tokens < 2 || !g->position || g->ctx_cap - g->position < 7 || g->row_cap < 7) {
+    if (!g->draft || max_tokens < 2 || !g->position || g->position >= g->ctx_cap) {
         return 0;
     }
     if (g->failed || !g->ready || g->trial_n || !s->checkpoint_valid ||
@@ -132,7 +132,7 @@ int ds4_session_ernie_trial(ds4_session *s, int first, int max_tokens, int *toke
     }
     const int block[7] = {first, 1024, 1024, 1024, 1024, 1024, 1024};
     ds4_weights *w = &s->engine->weights;
-    bool ok = ernie_embed(g, &s->engine->model, w, block, 7) &&
+    bool ok = ernie_embed(g, &s->engine->model, w, block, (uint32_t)n - 1) &&
               ds4_gpu_ernie55_propose(g, w->ernie->device, g->position, first, tokens, (uint32_t)n) &&
               ernie_forward(g, &s->engine->model, w, tokens, (uint32_t)n, (uint32_t)n);
     if (ok && spec_sampling(&s->spec)) {
