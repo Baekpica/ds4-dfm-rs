@@ -324,5 +324,6 @@ tests/naive_banks
 /tests/gemma4_mtp_gate
 /tests/gemma4_ring
 /tests/gemma4_hvq_stats
+/tests/gemma4_drafter_knob
 /tests/test_inkling2_res
 /tests/test_inkling2_attn

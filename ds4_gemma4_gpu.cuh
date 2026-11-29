@@ -1818,5 +1818,6 @@ uint64_t ds4_gpu_g4_moe_workspace(uint32_t chunk) {
  * the grouped prefill name its two entry points. The shared ds4_cuda.cu is
  * untouched. */
 #include "ds4_gemma4_hvq_stats.cuh"
+#include "ds4_gemma4_hvq.cuh"
 
 #endif

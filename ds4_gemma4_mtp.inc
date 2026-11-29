@@ -46,6 +46,8 @@
  * checked by the model that defines the output stream, and only the longest
  * matching prefix is committed (ds4_session_eval_speculative_argmax). */
 
+#include "ds4_gemma4_hvq.h"
+
 typedef struct {
     uint32_t norm[4], q, q_norm, o, gate, up, down, layer_scalar;
 } ds4_gemma4_mtp_index;
@@ -53,6 +55,7 @@ typedef struct {
 typedef struct ds4_gemma4_mtp_runtime {
     ds4_gemma4_graph *g;         /* the trunk graph: its KV and its hidden row */
     ds4_gvq_model *model;        /* the part's pointer plan */
+    ds4_gpu_tensor *weights;     /* device copy of the part; the plan's sources point into it */
     ds4_gvq_ctx *gvq;            /* its own linear context (one-row shapes) */
     uint32_t drafts;             /* requested draft steps, clamped to G4_MTP_DRAFTS */
     uint32_t embed, norm, pre, post;
@@ -100,6 +103,7 @@ static void gemma4_mtp_runtime_free(ds4_gemma4_mtp_runtime *r) {
     if (!r) { return; }
     if (r->gvq) { ds4_gpu_gvq_free(r->gvq); }
     if (r->model) { ds4_gpu_gvq_unbind(r->model); }
+    ds4_gpu_tensor_free(r->weights);
     ds4_gpu_tensor_free(r->hidden);
     ds4_gpu_tensor_free(r->emb);
     ds4_gpu_tensor_free(r->cat);
@@ -175,6 +179,19 @@ static ds4_gemma4_mtp_runtime *gemma4_mtp_create(ds4_gemma4_graph *g,
     }
     r->model = ds4_gpu_gvq_bind(m->map, m->size, records, count);
     free(records);
+    /* Opt-in: on a discrete card every drafter projection otherwise reads the
+     * support part's host map over PCIe. 52 linear launches at ~22 ms each
+     * were 56% of a draft-2 MTP run (nsys, 4070 SUPER, 2026-11-29); GB10 is
+     * unified-memory, so the switch stays off until it is measured there. */
+    if (r->model && ds4_gemma4_knob_drafter_device()) {
+        r->weights = ds4_gpu_tensor_alloc(m->size);
+        if (!r->weights || !ds4_gpu_tensor_write(r->weights, 0, m->map, m->size) ||
+            !ds4_gemma4_hvq_promote_linear(r->model, r->weights, m->size)) {
+            fprintf(stderr, "ds4: Gemma-4 drafter device promotion failed\n");
+            gemma4_mtp_runtime_free(r);
+            return NULL;
+        }
+    }
     if (!r->model ||
         !(r->gvq = ds4_gpu_gvq_create_linear(r->model,
             ds4_gpu_gvq_workspace_linear(1u), 1u))) {

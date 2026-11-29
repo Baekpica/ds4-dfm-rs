@@ -309,6 +309,7 @@ Values and opt-ins:
 | `DS4_GEMMA4_DEBUG=1`, `DS4_GEMMA4_HASH_LAYER=N`, `DS4_GEMMA4_HASH_LAYERS=all` | stage probes and row hashes (each a host readback) |
 | `DS4_GEMMA4_HVQ_STATS=DIR` | write the hVQ calibration capture (`x`, `a`, `routes`) under DIR; off by default |
 | `DS4_GEMMA4_HVQ_STATS_LAYERS=0,1,2` | capture those layers; unset means all |
+| `DS4_GEMMA4_DRAFTER_DEVICE=1` | copy the drafter to device memory at MTP create; off by default, measured on the 4070 SUPER, not yet on GB10 |
 
 Set diagnostic switches before starting a fresh process.
 
