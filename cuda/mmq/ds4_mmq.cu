@@ -670,6 +670,8 @@ int ds4_mmq_dense_many(
             /*stride_sample_x=*/0, /*stride_sample_y=*/s13, /*stride_sample_dst=*/0,
             /*use_stream_k=*/use_stream_k,
             /*ncols_max=*/ne11,
+            /*x_soa=*/nullptr, /*soa_blocks=*/0,
+            /*bf16_dst=*/epilogue == DS4_MMQ_BF16,
         };
 
         mul_mat_q_case<type>(*ctx, args, stream);
@@ -679,11 +681,8 @@ int ds4_mmq_dense_many(
             fprintf(stderr, "%s: mul_mat_q_case launch failed: %s\n", tag, cudaGetErrorString(err));
             return -3;
         }
-        const uint64_t n = (uint64_t)M * (uint64_t)N;
-        if (epilogue == DS4_MMQ_BF16) {
-            ds4_mmq_sanitize_bf16_kernel<<<(unsigned)((n + 255u) / 256u), 256, 0, stream>>>(out_f32, n);
-        } else if (epilogue == DS4_MMQ_F32) {
-            ds4_mmq_sanitize_f32(out_f32, n, stream);
+        if (epilogue == DS4_MMQ_F32) {
+            ds4_mmq_sanitize_f32(out_f32, (uint64_t)M * (uint64_t)N, stream);
         }
     }
     return 0;
