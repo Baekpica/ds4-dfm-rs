@@ -118,3 +118,44 @@ impl Drop for MappedFile {
         }
     }
 }
+
+/// Stream the part without competing with resident GPU weights for page cache.
+#[cfg(target_os = "linux")]
+pub(crate) fn direct_digest(
+    path: &std::path::Path,
+    mut inspect: impl FnMut(u64, &[u8]) -> Result<(), crate::TensorError>,
+) -> Result<Option<Vec<u8>>, crate::TensorError> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    const DIRECT_ALIGN: usize = 4096;
+    const DIRECT_CHUNK: usize = 16 << 20;
+    let Ok(mut file) = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECT)
+        .open(path)
+    else {
+        return Ok(None);
+    };
+    let mut raw = vec![0u8; DIRECT_CHUNK + DIRECT_ALIGN];
+    let start = raw.as_ptr().align_offset(DIRECT_ALIGN);
+    let buf = &mut raw[start..start + DIRECT_CHUNK];
+    let mut hasher = Sha256::new();
+    let mut pos = 0u64;
+    loop {
+        match file.read(buf) {
+            Ok(0) => return Ok(Some(hasher.finalize().to_vec())),
+            Ok(n) => {
+                hasher.update(&buf[..n]);
+                inspect(pos, &buf[..n])?;
+                pos += n as u64;
+                // A final partial direct read leaves the file offset unaligned.
+                if n < buf.len() && file.metadata().map_err(crate::GgufError::Io)?.len() == pos {
+                    return Ok(Some(hasher.finalize().to_vec()));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return Ok(None),
+        }
+    }
+}

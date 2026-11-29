@@ -399,7 +399,7 @@ fn verify_part(root: &Path, part: &Part) -> Result<(PathBuf, u64, TensorInventor
 /// Q8_0 scales `Scan` covers.
 fn part_digest(path: &Path, mapped: &[u8], mut scan: Scan) -> Result<Vec<u8>> {
     #[cfg(target_os = "linux")]
-    if let Some(digest) = direct_digest(path, &mut scan)? {
+    if let Some(digest) = crate::mapped::direct_digest(path, |pos, bytes| scan.feed(pos, bytes))? {
         return Ok(digest);
     }
     scan.feed(0, mapped)?;
@@ -448,37 +448,6 @@ impl<'a> Scan<'a> {
         }
         self.tail = last;
         Ok(())
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn direct_digest(path: &Path, scan: &mut Scan) -> Result<Option<Vec<u8>>> {
-    use std::os::unix::fs::OpenOptionsExt;
-    const DIRECT_ALIGN: usize = 4096;
-    const DIRECT_CHUNK: usize = 16 << 20;
-    let Ok(mut file) = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECT)
-        .open(path)
-    else {
-        return Ok(None);
-    };
-    let mut raw = vec![0u8; DIRECT_CHUNK + DIRECT_ALIGN];
-    let start = raw.as_ptr().align_offset(DIRECT_ALIGN);
-    let buf = &mut raw[start..start + DIRECT_CHUNK];
-    let mut hasher = Sha256::new();
-    let mut pos = 0u64;
-    loop {
-        match file.read(buf) {
-            Ok(0) => return Ok(Some(hasher.finalize().to_vec())),
-            Ok(n) => {
-                hasher.update(&buf[..n]);
-                scan.feed(pos, &buf[..n])?;
-                pos += n as u64;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(_) => return Ok(None),
-        }
     }
 }
 

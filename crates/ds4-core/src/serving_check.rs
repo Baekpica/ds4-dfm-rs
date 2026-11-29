@@ -116,7 +116,7 @@ impl Item {
     }
 
     fn mtp(family: ModelFamily) -> Self {
-        if family == ModelFamily::Hy4 {
+        if matches!(family, ModelFamily::Hy4 | ModelFamily::Ernie55Vq) {
             Self::MtpTargetRows
         } else {
             Self::Mtp
@@ -957,8 +957,10 @@ pub fn serving_check(model: &Model, prompt: &[i32], ctx: i32) -> Result<Checklis
     // The MTP row runs only when the drafter is bound: a model served
     // without its sidecar keeps the unchecked placeholder, and a bound one
     // must prove the stream, not just the declaration.
-    if matches!(model.family(), ModelFamily::Gemma4Vq | ModelFamily::Hy4)
-        && model.drafter_path().is_some()
+    if (matches!(model.family(), ModelFamily::Gemma4Vq | ModelFamily::Hy4)
+        && model.drafter_path().is_some())
+        || (model.family() == ModelFamily::Ernie55Vq
+            && crate::ernie55_vq::drafting(model.mtp_draft_tokens()))
     {
         list.mtp_bound = true;
         let measured = match gemma4_mtp::sidecar_gate(model, prompt, ctx, DECODE_TOKENS) {
@@ -1222,6 +1224,7 @@ mod tests {
                 | Variant::Gemma4A4bVq
                 | Variant::Inkling2SmallVq
                 | Variant::Hy4FlashMxq
+                | Variant::Ernie55FlashPreviewVq
                 | Variant::K2HorizonVq => {}
             }
         }

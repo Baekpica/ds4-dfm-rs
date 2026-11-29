@@ -676,6 +676,7 @@ pub fn native_ctx_default(caps: ServingCaps) -> Option<u32> {
         | ModelFamily::Gemma4Vq
         | ModelFamily::Hy4
         | ModelFamily::Inkling2Vq
+        | ModelFamily::Ernie55Vq
         | ModelFamily::K2hVq => caps.ctx_max,
         ModelFamily::Mimo2 if caps.variant == Variant::Mimo26FlashVq => caps.ctx_max,
         _ => None,
@@ -1001,9 +1002,27 @@ pub fn serving_caps(family: ModelFamily, variant: Variant) -> ServingCaps {
             qualified_prompt: None,
             media_serial: false,
         },
-        // Every layer is full GQA attention over NVFP4 K/V pages; rows are
-        // position-indexed, so any prefix of a bank is exact and partial
-        // reuse forks without checkpoint slots. The release ships no drafter.
+        ModelFamily::Ernie55Vq => ServingCaps {
+            family,
+            variant,
+            banks: BankLane::OptIn,
+            bank_support: Support::Present,
+            reuse: ReuseKind::Partial,
+            reuse_support: Support::Present,
+            disk: Support::Present,
+            snapshot: Support::Present,
+            mtp: MtpKind::Embedded,
+            mtp_support: Support::Present,
+            spec_lane: SpecLane::Serial,
+            spec_draft_min: 2,
+            host: HostNeed::Cuda,
+            ctx_max: Some(1_048_576),
+            qualified_ctx: None,
+            qualified_banks: None,
+            qualified_prompt: None,
+            media_serial: false,
+        },
+        // K2-Horizon keeps position-indexed full GQA pages in every layer.
         ModelFamily::K2hVq => ServingCaps {
             family,
             variant,
@@ -1286,6 +1305,7 @@ pub(crate) fn bank_opt_in_env(family: ModelFamily) -> Option<&'static str> {
         ModelFamily::Step37 => Some("DS4_STEP37_BATCH"),
         ModelFamily::Qwen4Exp => Some("DS4_QWEN_BATCH"),
         ModelFamily::Inkling2Vq => Some("DS4_INKLING2_BATCH"),
+        ModelFamily::Ernie55Vq => Some("DS4_ERNIE55_BATCH"),
         _ => None,
     }
 }
@@ -1762,6 +1782,7 @@ impl ServingCaps {
             Variant::Ling31FlashVq => "ling31_vq",
             Variant::BeamVq => "beam_vq",
             Variant::MinimaxVq => "minimax_m3_vq",
+            Variant::Ernie55FlashPreviewVq => "ernie55_vq",
             Variant::Axk2Vq => "axk2_vq",
             Variant::Gemma4A4bVq => "gemma4_vq",
             Variant::Inkling2SmallVq => "inkling2_vq",
@@ -1854,7 +1875,10 @@ impl ResolvedPlan {
             .filter(|f| {
                 matches!(
                     f,
-                    ModelFamily::Step37 | ModelFamily::Dots3Note | ModelFamily::Inkling2Vq
+                    ModelFamily::Step37
+                        | ModelFamily::Dots3Note
+                        | ModelFamily::Inkling2Vq
+                        | ModelFamily::Ernie55Vq
                 )
             })
             .and_then(bank_opt_in_env)
@@ -1974,6 +1998,7 @@ impl ResolvedPlan {
             Some(ModelFamily::Axk2Vq) => Some("DS4_AXK2_PREFILL_CHUNK"),
             Some(ModelFamily::Gemma4Vq) => Some("DS4_GEMMA4_PREFILL_CHUNK"),
             Some(ModelFamily::Inkling2Vq) => Some("DS4_INKLING2_PREFILL_CHUNK"),
+            Some(ModelFamily::Ernie55Vq) => Some("DS4_ERNIE55_PREFILL_CHUNK"),
             Some(ModelFamily::K2hVq) => Some("DS4_K2H_PREFILL_CHUNK"),
             _ => None,
         }

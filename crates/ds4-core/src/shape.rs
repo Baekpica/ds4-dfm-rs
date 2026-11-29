@@ -41,6 +41,7 @@ pub enum ModelFamily {
     Inkling2Vq = 20,
     Hy4 = 21,
     K2hVq = 22,
+    Ernie55Vq = 23,
 }
 
 impl ModelFamily {
@@ -69,6 +70,7 @@ impl ModelFamily {
             "hy_v4_flash" => Some(Self::Hy4),
             "inkling2_vq" => Some(Self::Inkling2Vq),
             "k2_horizon_vq" => Some(Self::K2hVq),
+            "ernie55_vq" => Some(Self::Ernie55Vq),
             _ => None,
         }
     }
@@ -98,6 +100,7 @@ impl ModelFamily {
             Self::Hy4 => "hy_v4_flash",
             Self::Inkling2Vq => "inkling2_vq",
             Self::K2hVq => "k2_horizon_vq",
+            Self::Ernie55Vq => "ernie55_vq",
         }
     }
 }
@@ -132,6 +135,7 @@ pub enum Variant {
     Inkling2SmallVq = 24,
     Hy4FlashMxq = 25,
     K2HorizonVq = 26,
+    Ernie55FlashPreviewVq = 27,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -397,6 +401,7 @@ pub fn route_architecture(arch: Option<&[u8]>) -> ArchRoute {
         Some(b"hy_v4_flash") => ArchRoute::Fixed(Variant::Hy4FlashMxq),
         Some(b"inkling2_vq") => ArchRoute::Fixed(Variant::Inkling2SmallVq),
         Some(b"k2_horizon_vq") => ArchRoute::Fixed(Variant::K2HorizonVq),
+        Some(b"ernie55_vq") => ArchRoute::Fixed(Variant::Ernie55FlashPreviewVq),
         Some(_) => ArchRoute::Unsupported,
     }
 }
@@ -430,6 +435,7 @@ pub fn shape_for_variant(v: Variant) -> Shape {
         Variant::Hy4FlashMxq => SHAPE_HY4,
         Variant::Inkling2SmallVq => SHAPE_INKLING2_VQ,
         Variant::K2HorizonVq => SHAPE_K2H_VQ,
+        Variant::Ernie55FlashPreviewVq => SHAPE_ERNIE55_VQ,
     }
 }
 
@@ -1549,6 +1555,40 @@ pub(crate) const SHAPE_AXK2_VQ: Shape = Shape {
     rope_scale_factor: 2.0,
     rope_orig_ctx: 131_072,
     ..SHAPE_K2_HORIZON_375B
+};
+
+// ERNIE's 37 C128 HCA layers and six MLA/DSA layers share four mHC streams.
+pub(crate) const SHAPE_ERNIE55_VQ: Shape = Shape {
+    name: "ERNIE-5.5-Flash-Preview-VQ",
+    family: ModelFamily::Ernie55Vq,
+    variant: Variant::Ernie55FlashPreviewVq,
+    n_layer: 43,
+    n_embd: 4096,
+    n_vocab: 201_216,
+    n_head_dim: 512,
+    n_value_dim: 512,
+    n_out_group: 8,
+    n_lora_q: 1024,
+    n_lora_o: 1024,
+    n_expert: 512,
+    n_expert_used: 10,
+    n_ff_dense: 14336,
+    n_swa: 128,
+    n_hc: 4,
+    n_hc_sinkhorn_iter: 20,
+    n_full_attn_count: 6,
+    n_key_mla: 256,
+    n_value_mla: 256,
+    use_rope: true,
+    use_qk_norm: true,
+    rms_eps: 1.0e-6,
+    hc_eps: 1.0e-6,
+    expert_weight_scale: 3.0,
+    rope_freq_base: 8_000_000.0,
+    rope_scale_factor: 16.0,
+    rope_orig_ctx: 65_536,
+    compress_rope_freq_base: 160_000.0,
+    ..SHAPE_AXK2_VQ
 };
 
 // K2-Horizon's VQ release (k2h_vq/layout.rs): the same graph as the GGUF

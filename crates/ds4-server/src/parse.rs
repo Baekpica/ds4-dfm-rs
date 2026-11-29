@@ -139,6 +139,8 @@ pub struct ParseEnv {
     /// The family takes any number of images (Inkling-2's per-image reuse
     /// and staged rows): no four-image limit.
     pub images_unbounded: bool,
+    /// The input template can omit its parallel tool instruction on request.
+    pub single_tool_mode: bool,
 }
 
 impl Default for ParseEnv {
@@ -152,6 +154,7 @@ impl Default for ParseEnv {
             engine_defaults: false,
             think_on_request: false,
             images_unbounded: false,
+            single_tool_mode: false,
         }
     }
 }
@@ -192,6 +195,7 @@ pub struct ParsedRequest {
     pub effort: RequestedEffort,
     pub eos_policy: EosPolicy,
     pub has_tools: bool,
+    pub parallel_tool_calls: bool,
     pub has_tool_results: bool,
     pub tool_choice: ToolChoice,
     /// The function name of the named tool_choice form.  The OpenAI wire
@@ -247,6 +251,7 @@ impl ParsedRequest {
             effort: RequestedEffort::named(ThinkMode::Low),
             eos_policy: EosPolicy::Default,
             has_tools: false,
+            parallel_tool_calls: true,
             has_tool_results: false,
             tool_choice: ToolChoice::Auto,
             forced_tool: None,
@@ -796,10 +801,18 @@ fn parse_stream_options(p: &mut Json<'_>) -> Option<bool> {
     Some(include)
 }
 
-fn parse_parallel_tool_calls(p: &mut Json<'_>, err: &mut String) -> bool {
+fn parse_parallel_tool_calls(
+    p: &mut Json<'_>,
+    single_tool_mode: bool,
+    parallel: &mut bool,
+    err: &mut String,
+) -> bool {
     match json_bool(p) {
-        Some(true) => true,
-        Some(false) => {
+        Some(value) if value || single_tool_mode => {
+            *parallel = value;
+            true
+        }
+        Some(_) => {
             *err = "parallel_tool_calls=false is not supported".into();
             false
         }
@@ -3262,7 +3275,12 @@ pub fn parse_chat_request(env: &ParseEnv, body: &str) -> Result<ParsedRequest, S
                 None => false,
             }
         } else if key == "parallel_tool_calls" {
-            parse_parallel_tool_calls(&mut p, &mut err)
+            parse_parallel_tool_calls(
+                &mut p,
+                env.single_tool_mode,
+                &mut r.parallel_tool_calls,
+                &mut err,
+            )
         } else if key == "model" {
             match json_string(&mut p) {
                 Some(m) => {
@@ -3926,7 +3944,12 @@ pub fn parse_responses_request(env: &ParseEnv, body: &str) -> Result<ParsedReque
                 None => false,
             }
         } else if key == "parallel_tool_calls" {
-            parse_parallel_tool_calls(&mut p, &mut err)
+            parse_parallel_tool_calls(
+                &mut p,
+                env.single_tool_mode,
+                &mut r.parallel_tool_calls,
+                &mut err,
+            )
         } else if key == "model" {
             match json_string(&mut p) {
                 Some(m) => {

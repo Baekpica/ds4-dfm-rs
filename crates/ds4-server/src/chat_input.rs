@@ -9,12 +9,34 @@ use crate::generate::GenerateError;
 use crate::parse::{ChatMsg, ChatPart, ParsedRequest};
 use crate::route::{Api, ReqKind, ThinkMode};
 
+pub(crate) fn renders_history(model_id: i32, template: Option<&Template>) -> bool {
+    template.is_some() || model_id == Variant::Ernie55FlashPreviewVq as i32
+}
+
+fn ernie_prompt(parsed: &ParsedRequest) -> Result<ds4_core::ernie_chat::Prompt, GenerateError> {
+    let effort = if parsed.think_mode == ThinkMode::None {
+        None
+    } else {
+        Some(parsed.effort.name.unwrap_or("high"))
+    };
+    ds4_core::ernie_chat::render(
+        &messages(parsed)?,
+        &tools(parsed)?,
+        effort,
+        parsed.parallel_tool_calls,
+    )
+    .map_err(input_error)
+}
+
 pub(crate) fn render_model(
     template: Option<&Template>,
     model_id: i32,
     parsed: &ParsedRequest,
     system_token: &str,
 ) -> Result<Vec<u8>, GenerateError> {
+    if model_id == Variant::Ernie55FlashPreviewVq as i32 && parsed.kind == ReqKind::Chat {
+        return Ok(ernie_prompt(parsed)?.text.into_bytes());
+    }
     if let Some(template) = template {
         return render(template, model_id, parsed);
     }
@@ -57,7 +79,21 @@ pub fn render(
         }
     }
     prepare_image_text(model_id, &mut messages);
-    let tools = serde_json::Deserializer::from_str(&parsed.tool_schemas)
+    let tools = tools(parsed)?;
+    let mode = match parsed.think_mode {
+        ThinkMode::None => ChatThinkMode::None,
+        ThinkMode::Low => ChatThinkMode::Low,
+        ThinkMode::High => ChatThinkMode::High,
+        ThinkMode::Max => ChatThinkMode::Max,
+    };
+    template
+        .render_chat(&messages, &tools, ChatOptions::new(model_id, mode))
+        .map(String::into_bytes)
+        .map_err(input_error)
+}
+
+fn tools(parsed: &ParsedRequest) -> Result<Vec<Value>, GenerateError> {
+    serde_json::Deserializer::from_str(&parsed.tool_schemas)
         .into_iter::<Value>()
         .map(|value| {
             value.map(|function| {
@@ -86,17 +122,34 @@ pub fn render(
             })
         })
         .collect::<Result<Vec<_>, _>>()
-        .map_err(input_error)?;
-    let mode = match parsed.think_mode {
-        ThinkMode::None => ChatThinkMode::None,
-        ThinkMode::Low => ChatThinkMode::Low,
-        ThinkMode::High => ChatThinkMode::High,
-        ThinkMode::Max => ChatThinkMode::Max,
-    };
-    template
-        .render_chat(&messages, &tools, ChatOptions::new(model_id, mode))
-        .map(String::into_bytes)
         .map_err(input_error)
+}
+
+// The text view feeds logging and prefix hints. The token view preserves
+// renderer-owned control IDs even when the same bytes occur in user content.
+pub(crate) fn encode_request(
+    model_id: i32,
+    parsed: &ParsedRequest,
+    render: impl FnOnce() -> Result<Vec<u8>, GenerateError>,
+    mut ordinary: impl FnMut(&str) -> Result<Vec<i32>, GenerateError>,
+    rendered: impl FnOnce(&[u8]) -> Result<Vec<i32>, GenerateError>,
+) -> Result<(Vec<u8>, Vec<i32>), GenerateError> {
+    if model_id == Variant::Ernie55FlashPreviewVq as i32 && parsed.kind == ReqKind::Chat {
+        let p = ernie_prompt(parsed)?;
+        let ids = p.encode(ordinary)?;
+        return Ok((p.text.into_bytes(), ids));
+    }
+    let prompt = render()?;
+    let ids = if parsed.kind == ReqKind::Completion {
+        let mut ids = ordinary(std::str::from_utf8(&prompt).unwrap_or(""))?;
+        if model_id == Variant::Ernie55FlashPreviewVq as i32 {
+            ids.insert(0, 2);
+        }
+        ids
+    } else {
+        rendered(&prompt)?
+    };
+    Ok((prompt, ids))
 }
 
 fn prepare_image_text(model_id: i32, messages: &mut [Value]) {

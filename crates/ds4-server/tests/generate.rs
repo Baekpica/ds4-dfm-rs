@@ -36,6 +36,7 @@ fn env() -> ParseEnv {
         engine_defaults: false,
         think_on_request: false,
         images_unbounded: false,
+        single_tool_mode: false,
     }
 }
 

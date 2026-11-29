@@ -1361,6 +1361,7 @@ pub fn chat_format_for_syntax(syntax: ModelSyntax) -> ChatFormat {
         ModelSyntax::K2Horizon => ChatFormat::K2Horizon,
         ModelSyntax::Inkling => ChatFormat::Inkling,
         ModelSyntax::IQuestQ1 => ChatFormat::IQuestQ1,
+        ModelSyntax::Ernie => ChatFormat::Ernie,
         ModelSyntax::Hy4 => ChatFormat::Hy4,
         ModelSyntax::BeamVq => ChatFormat::Beam,
         ModelSyntax::MinimaxVq => ChatFormat::Minimax,
@@ -1485,6 +1486,7 @@ pub(crate) fn thinking_visible_key(
             | ModelSyntax::Ling3Vl
             | ModelSyntax::IQuestQ1
             | ModelSyntax::Hy4
+            | ModelSyntax::Ernie
             | ModelSyntax::BeamVq
             | ModelSyntax::Axk2Vq
     ) {
@@ -1784,7 +1786,7 @@ fn retry_chat(
     acc: &SemAccum,
     detail: &str,
 ) -> Result<(), GenerateError> {
-    if engine.template().is_none() {
+    if !crate::chat_input::renders_history(engine.model_id(), engine.template()) {
         let syntax = syntax_for_model_id(engine.model_id());
         let format = chat_format_for_syntax(syntax);
         return append_recovery_suffix(
@@ -1810,8 +1812,13 @@ fn retry_chat(
             ..Default::default()
         });
     }
-    let rendered = engine.render_request(&retry)?;
-    let tokens = engine.tokenize_rendered_chat(&rendered)?;
+    let (rendered, tokens) = crate::chat_input::encode_request(
+        engine.model_id(),
+        &retry,
+        || engine.render_request(&retry),
+        |text| engine.tokenize_text(text),
+        |bytes| engine.tokenize_rendered_chat(bytes),
+    )?;
     let media =
         if syntax_for_model_id(engine.model_id()) == ModelSyntax::MinimaxVq && !vision.is_empty() {
             expand_minimax(engine, &retry, tokens, vision.to_vec())?
@@ -2698,15 +2705,13 @@ pub(crate) fn prepare_serial_prompt(
     let (prompt, tokens) = if let Some(rows) = &parsed.prompt_embeds {
         (Vec::new(), vec![-1; rows.len() / 4096])
     } else {
-        let prompt = engine.render_request(&parsed)?;
-        let tokens = match parsed.kind {
-            ReqKind::Completion => {
-                let text = std::str::from_utf8(&prompt).unwrap_or("");
-                engine.tokenize_text(text)?
-            }
-            ReqKind::Chat => engine.tokenize_rendered_chat(&prompt)?,
-        };
-        (prompt, tokens)
+        crate::chat_input::encode_request(
+            engine.model_id(),
+            &parsed,
+            || engine.render_request(&parsed),
+            |s| engine.tokenize_text(s),
+            |b| engine.tokenize_rendered_chat(b),
+        )?
     };
     let MediaPrompt {
         tokens,
@@ -4392,7 +4397,8 @@ fn serial_mtp_ready(family: ds4_core::ModelFamily, sidecar: bool, dots3: bool, d
         ds4_core::ModelFamily::Mimo2
         | ds4_core::ModelFamily::BeamVq
         | ds4_core::ModelFamily::MinimaxVq
-        | ds4_core::ModelFamily::Inkling2Vq => draft > 1,
+        | ds4_core::ModelFamily::Inkling2Vq
+        | ds4_core::ModelFamily::Ernie55Vq => draft > 1,
         _ => false,
     }
 }
@@ -4601,7 +4607,7 @@ impl<'a> NativeDecode<'a> {
                 false,
                 PromptReuse::Off,
             )
-        } else if self.model.chat_template().is_some() {
+        } else if crate::chat_input::renders_history(self.model_id(), self.model.chat_template()) {
             disk_sync_template(
                 &mut io,
                 store.as_deref_mut(),
@@ -4774,7 +4780,9 @@ impl DecodeIo for NativeDecode<'_> {
     }
 
     fn restore_chat(&self, parsed: &mut ParsedRequest) -> Result<(), GenerateError> {
-        if self.model.chat_template().is_some() && !parsed.live_call_ids.is_empty() {
+        if crate::chat_input::renders_history(self.model_id(), self.model.chat_template())
+            && !parsed.live_call_ids.is_empty()
+        {
             if let Some(history) = &self.chat_history {
                 history.restore(parsed)?;
             } else if parsed.responses_requires_live_tool_state
@@ -4789,7 +4797,7 @@ impl DecodeIo for NativeDecode<'_> {
     }
 
     fn remember_chat(&mut self, parsed: &ParsedRequest, generated: &crate::tools::ParsedGenerated) {
-        if self.model.chat_template().is_some() {
+        if crate::chat_input::renders_history(self.model_id(), self.model.chat_template()) {
             self.chat_history = (!generated.calls.is_empty())
                 .then(|| crate::chat_input::History::capture(parsed.clone(), generated));
         }
@@ -7362,6 +7370,7 @@ mod disk_sync_tests {
             engine_defaults: false,
             think_on_request: false,
             images_unbounded: false,
+            single_tool_mode: false,
         };
         let ordinary = parse_request(
             WireSurface::OpenaiChat,

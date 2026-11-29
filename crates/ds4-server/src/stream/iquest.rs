@@ -6,7 +6,7 @@ use crate::render::{IQUEST_TOOL_CALL_END, IQUEST_TOOL_CALL_START};
 use crate::tools::iquest::call_body;
 
 use super::{utf8_stream_safe_len, ChatFormat};
-use crate::tools::hy4;
+use crate::tools::{ernie, hy4};
 use std::collections::VecDeque;
 
 #[derive(Debug)]
@@ -17,7 +17,7 @@ pub(super) enum Fragment {
 
 #[derive(Debug, Default)]
 pub(super) struct Channels {
-    hy4: bool,
+    format: Option<ChatFormat>,
     pending: VecDeque<ToolCall>,
     pub(super) pos: usize,
     pub(super) calls: i32,
@@ -26,8 +26,13 @@ pub(super) struct Channels {
 
 impl Channels {
     pub(super) fn for_tools(format: ChatFormat, enabled: bool) -> Option<Self> {
-        (enabled && matches!(format, ChatFormat::IQuestQ1 | ChatFormat::Hy4)).then(|| Self {
-            hy4: format == ChatFormat::Hy4,
+        (enabled
+            && matches!(
+                format,
+                ChatFormat::IQuestQ1 | ChatFormat::Hy4 | ChatFormat::Ernie
+            ))
+        .then(|| Self {
+            format: Some(format),
             ..Default::default()
         })
     }
@@ -51,10 +56,10 @@ impl Channels {
         if self.pos >= raw.len() {
             return None;
         }
-        let (start, end) = if self.hy4 {
-            (hy4::START, hy4::END)
-        } else {
-            (IQUEST_TOOL_CALL_START, IQUEST_TOOL_CALL_END)
+        let (start, end) = match self.format {
+            Some(ChatFormat::Hy4) => (hy4::START, hy4::END),
+            Some(ChatFormat::Ernie) => (ernie::START, ernie::END),
+            _ => (IQUEST_TOOL_CALL_START, IQUEST_TOOL_CALL_END),
         };
         let (start, end) = (start.as_bytes(), end.as_bytes());
         let tail = &raw[self.pos..];
@@ -66,12 +71,14 @@ impl Channels {
                     let close = first + rel;
                     let next = close + end.len();
                     let body = &raw[first..close];
-                    if self.hy4 {
-                        if let Some(calls) = hy4::group(body, orders) {
-                            self.pending.extend(calls);
-                        }
-                    } else if let Some(call) = call_body(body, orders) {
-                        self.pending.push_back(call);
+                    match self.format {
+                        Some(ChatFormat::Hy4) => self
+                            .pending
+                            .extend(hy4::group(body, orders).into_iter().flatten()),
+                        Some(ChatFormat::Ernie) => self
+                            .pending
+                            .extend(ernie::group(body, orders).into_iter().flatten()),
+                        _ => self.pending.extend(call_body(body, orders)),
                     }
                     if let Some(call) = self.next_call() {
                         self.pos = next;

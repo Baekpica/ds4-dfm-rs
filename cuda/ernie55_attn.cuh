@@ -1,0 +1,278 @@
+/* Interleaved RoPE for attention, NeoX for the DSA index. The HCA YaRN
+ * correction range is floor/ceil(correction_dim(32/1)) = 15..25. */
+__device__ __forceinline__ void ernie_angle(int pair, int pos, bool yarn, float &s, float &c) {
+    float freq = powf(yarn ? 160000.f : 8000000.f, -float(pair) / 32.f);
+    if (yarn) {
+        freq *= 1.f - .9375f * fminf(1.f, fmaxf(0.f, float(pair - 15) * .1f));
+    }
+    sincosf(float(pos) * freq, &s, &c);
+}
+__global__ void ernie_rope(float *x, int width, int heads, int pos, bool yarn, bool inverse) {
+    const int head = blockIdx.x, row = blockIdx.y, pair = threadIdx.x;
+    x += ((size_t)row * heads + head) * width + width - 64 + pair * 2;
+    float s, c;
+    ernie_angle(pair, pos + row, yarn, s, c);
+    if (inverse) {
+        s = -s;
+    }
+    float a = x[0], b = x[1];
+    x[0] = glmvq_round(a * c - b * s);
+    x[1] = glmvq_round(a * s + b * c);
+}
+__global__ void ernie_hca_write(ernie_bf *raw, float *partial, const float *kv, const float *keys,
+                                const float *scores, const float *ape, int pos, int ring) {
+    int t = blockIdx.x, d = blockIdx.y * blockDim.x + threadIdx.x;
+    int at = (pos + t) % ring;
+    raw[at * 512 + d] = __float2bfloat16_rn(kv[t * 512 + d]);
+    if (partial) {
+        partial[at * 1024 + d] = keys[t * 512 + d];
+        partial[at * 1024 + 512 + d] = scores[t * 512 + d] + ape[((pos + t) % 128) * 512 + d];
+    }
+}
+__global__ void ernie_compress(ernie_bf *cache, const float *partial, const ernie_bf *norm, int first,
+                               int ring) {
+    int block = first + blockIdx.x, pos = block * 128;
+    __shared__ float value[512];
+    float ss = 0.f;
+    for (int d = threadIdx.x; d < 512; d += blockDim.x) {
+        float high = -INFINITY;
+        for (int i = 0; i < 128; i++) {
+            high = fmaxf(high, partial[((pos + i) % ring) * 1024 + 512 + d]);
+        }
+        float sum = 0.f, z = 0.f;
+        for (int i = 0; i < 128; i++) {
+            const float *p = partial + ((pos + i) % ring) * 1024;
+            float w = expf(p[512 + d] - high);
+            sum = fmaf(w, p[d], sum);
+            z += w;
+        }
+        float v = sum / z;
+        value[d] = v;
+        ss += v * v;
+    }
+    const float inv = rsqrtf(ernie_sum(ss) / 512.f + 1e-6f);
+    for (int d = threadIdx.x; d < 512; d += blockDim.x) {
+        value[d] *= inv * float(norm[d]);
+    }
+    __syncthreads();
+    for (int d = threadIdx.x; d < 512; d += blockDim.x) {
+        float v = value[d];
+        if (d >= 448) {
+            float s, c;
+            ernie_angle((d - 448) / 2, pos, true, s, c);
+            v = v * c + (d % 2 ? s : -s) * value[d ^ 1];
+        }
+        cache[block * 512 + d] = __float2bfloat16_rn(v);
+    }
+}
+
+__device__ __forceinline__ float ernie_scale(float x) { return exp2f(ceilf(log2f(fmaxf(x, 1e-10f) / 448.f))); }
+__device__ __forceinline__ float ernie_wmax(float x) {
+    for (int d = 16; d; d >>= 1) {
+        x = fmaxf(x, __shfl_xor_sync(0xffffffffu, x, d));
+    }
+    return x;
+}
+__global__ void ernie_mla_store(uint8_t *cache, const float *kv, int pos) {
+    int t = blockIdx.x, lane = threadIdx.x % 32, group = threadIdx.x / 32;
+    auto *p = cache + (size_t)(pos + t) * 656;
+    kv += t * 576;
+    float peak = 0.f;
+    for (int i = 0; i < 4; i++) {
+        peak = fmaxf(peak, fabsf(kv[group * 128 + i * 32 + lane]));
+    }
+    const float scale = ernie_scale(ernie_wmax(peak));
+    for (int i = 0; i < 4; i++) {
+        int d = group * 128 + i * 32 + lane;
+        p[d] = __nv_fp8_e4m3(kv[d] / scale).__x;
+    }
+    if (!lane) {
+        ((float *)(p + 512))[group] = scale;
+    }
+    if (threadIdx.x < 64) {
+        ((ernie_bf *)(p + 528))[threadIdx.x] = __float2bfloat16_rn(kv[512 + threadIdx.x]);
+    }
+}
+template <bool KEY>
+__global__ void ernie_index_prepare(float *values, uint8_t *cache, const ernie_bf *w, const ernie_bf *bias,
+                                    int pos) {
+    const int t = blockIdx.y, head = blockIdx.x, d = threadIdx.x;
+    values += (t * (KEY ? 1 : 64) + head) * 128;
+    __shared__ float state[128];
+    float v = values[d];
+    if (KEY) {
+        float mean = ernie_sum(v) / 128.f;
+        float dv = v - mean;
+        float inv = rsqrtf(ernie_sum(dv * dv) / 128.f + 1e-6f);
+        v = glmvq_round(dv * inv * float(w[d]) + float(bias[d]));
+    }
+    state[d] = v;
+    __syncthreads();
+    if (d < 64) {
+        float s, c;
+        ernie_angle(d % 32, pos + t, false, s, c);
+        v = glmvq_round(v * c + (d < 32 ? -s : s) * state[d ^ 32]);
+    }
+    for (int stride = 1; stride < 128; stride <<= 1) {
+        __syncthreads();
+        state[d] = v;
+        __syncthreads();
+        float other = state[d ^ stride];
+        v = d & stride ? other - v : other + v;
+    }
+    v = glmvq_round(v * .08838834764831844f);
+    float peak = ernie_wmax(fabsf(v));
+    __syncthreads();
+    if (!(d % 32)) {
+        state[d / 32] = peak;
+    }
+    __syncthreads();
+    const float scale = ernie_scale(fmaxf(fmaxf(state[0], state[1]), fmaxf(state[2], state[3])));
+    const uint8_t b = __nv_fp8_e4m3(v / scale).__x;
+    if (KEY) {
+        uint8_t *p = cache + (size_t)(pos + t) * 132;
+        p[d] = b;
+        if (!d) {
+            *(float *)(p + 128) = scale;
+        }
+    } else {
+        values[d] = glmvq_e4m3(b) * scale;
+    }
+}
+
+__global__ void ernie_index_scores(float *scores, const float *queries, const float *weights,
+                                   const uint8_t *keys, int pos, int nkeys, int stride) {
+    int lane = threadIdx.x % 32, k = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32, t = blockIdx.y;
+    if (k >= nkeys) {
+        return;
+    }
+    float total = -INFINITY;
+    if (k < pos + t - 127) {
+        const uint8_t *p = keys + (size_t)k * 132;
+        float key[4];
+        for (int d = 0; d < 4; d++) {
+            key[d] = glmvq_e4m3(p[d * 32 + lane]) * *(const float *)(p + 128);
+        }
+        total = 0;
+        for (int h = 0; h < 64; h++) {
+            const float *q = queries + (t * 64 + h) * 128;
+            float v = 0;
+            for (int d = 0; d < 4; d++) {
+                v = fmaf(key[d], q[d * 32 + lane], v);
+            }
+            v = ernie_wsum(v);
+            total = fmaf(fmaxf(v, 0.f), weights[t * 64 + h], total);
+        }
+        total *= .011048543456039806f;
+    }
+    if (!lane) {
+        scores[(size_t)t * stride + k] = total;
+    }
+}
+
+__device__ __forceinline__ float ernie_q8_value(const uint8_t *row, int k) {
+    const uint8_t *block = row + (k / 32) * 34;
+    return __half2float(*(const __half *)block) * float(((const int8_t *)(block + 2))[k % 32]);
+}
+// W_UK maps 192 no-position coordinates onto the 512 cached MLA dimensions.
+__global__ void ernie_absorb(float *out, const float *q, const uint8_t *w) {
+    int h = blockIdx.x, t = blockIdx.y, d = blockIdx.z * blockDim.x + threadIdx.x;
+    q += (t * 64 + h) * 256;
+    w += (size_t)h * 448 * 544;
+    float v = 0.f;
+    for (int k = 0; k < 192; k++) {
+        v = fmaf(q[k], glmvq_round(ernie_q8_value(w + k * 544, d)), v);
+    }
+    out[(t * 64 + h) * 512 + d] = v;
+}
+template <bool MLA> __global__ void ernie_grouped(float *out, const float *x, const uint8_t *w) {
+    constexpr int K = MLA ? 512 : 4096, M = MLA ? 256 : 1024, GROUPS = MLA ? 64 : 8;
+    int t = blockIdx.y, group = blockIdx.z, row = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+    int wr = MLA ? group * 448 + 192 + row : group * M + row;
+    const uint8_t *weight = w + (size_t)wr * (K / 32) * 34;
+    x += (t * GROUPS + group) * K;
+    float sum = 0.f;
+    for (int k = threadIdx.x % 32; k < K; k += 32) {
+        sum = fmaf(x[k], glmvq_round(ernie_q8_value(weight, k)), sum);
+    }
+    sum = ernie_wsum(sum);
+    if (!(threadIdx.x % 32)) {
+        out[(t * GROUPS + group) * M + row] = MLA ? sum : glmvq_round(sum);
+    }
+}
+
+enum ernie_att_kind { ERNIE_HCA, ERNIE_MLA, ERNIE_DRAFT };
+template <ernie_att_kind KIND>
+__global__ void ernie_attention(float *out, const float *q, const float *q_rope, const void *sinks,
+                                const uint8_t *raw, const ernie_bf *comp, const uint32_t *selected,
+                                const float *query_kv, int pos, int n, int ring) {
+    constexpr int WARPS = 8;
+    int h = blockIdx.x, t = blockIdx.y, p = pos + t, lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    int window_start = max(0, p - 127);
+    int window = KIND == ERNIE_DRAFT ? max(0, pos - window_start) : p - window_start + 1;
+    int extra = KIND == ERNIE_HCA ? (p + 1) / 128 : KIND == ERNIE_DRAFT ? n : min(window_start, 2048);
+    float sink = KIND == ERNIE_MLA ? float(((const ernie_bf *)sinks)[h]) : ((const float *)sinks)[h];
+    float high = sink, denom = warp == 0 ? 1.f : 0.f, a[16] = {}, query[16];
+    for (int i = 0; i < 16; i++) {
+        query[i] = q[(t * 64 + h) * 512 + i * 32 + lane];
+    }
+    for (int j = warp; j < window + extra; j += WARPS) {
+        float key[16], score = 0.f;
+        if constexpr (KIND == ERNIE_MLA) {
+            int at = j < window             ? window_start + j
+                     : window_start <= 2048 ? j - window
+                                            : selected[t * 2048 + j - window];
+            const uint8_t *row = raw + (size_t)at * 656;
+            for (int i = 0; i < 16; i++) {
+                key[i] = glmvq_e4m3(row[i * 32 + lane]) * ((const float *)(row + 512))[i / 4];
+            }
+            for (int i = 0; i < 2; i++) {
+                score += q_rope[(t * 64 + h) * 256 + 192 + i * 32 + lane] *
+                         float(((const ernie_bf *)(row + 528))[i * 32 + lane]);
+            }
+        } else {
+            const ernie_bf *row = (const ernie_bf *)raw + ((window_start + j) % ring) * 512;
+            if (KIND == ERNIE_HCA && j >= window) {
+                row = comp + (j - window) * 512;
+            }
+            for (int i = 0; i < 16; i++) {
+                key[i] = KIND == ERNIE_DRAFT && j >= window ? query_kv[(j - window) * 512 + i * 32 + lane]
+                                                            : float(row[i * 32 + lane]);
+            }
+        }
+        for (int i = 0; i < 16; i++) {
+            score = fmaf(query[i], key[i], score);
+        }
+        score = ernie_wsum(score) * (KIND == ERNIE_MLA ? .0625f : .04419417382415922f);
+        float peak = fmaxf(high, score), past = expf(high - peak), add = expf(score - peak);
+        denom = denom * past + add;
+        for (int i = 0; i < 16; i++) {
+            a[i] = a[i] * past + add * key[i];
+        }
+        high = peak;
+    }
+    __shared__ float partial[WARPS][512], highs[WARPS], sums[WARPS];
+    if (!lane) {
+        highs[warp] = high;
+        sums[warp] = denom;
+    }
+    for (int i = 0; i < 16; i++) {
+        partial[warp][i * 32 + lane] = a[i];
+    }
+    __syncthreads();
+    float peak = highs[0], z = 0.f, factors[WARPS];
+    for (int w = 1; w < WARPS; w++) {
+        peak = fmaxf(peak, highs[w]);
+    }
+    for (int w = 0; w < WARPS; w++) {
+        factors[w] = expf(highs[w] - peak);
+        z += sums[w] * factors[w];
+    }
+    for (int d = threadIdx.x; d < 512; d += blockDim.x) {
+        float v = 0.f;
+        for (int w = 0; w < WARPS; w++) {
+            v = fmaf(partial[w][d], factors[w], v);
+        }
+        out[(t * 64 + h) * 512 + d] = KIND == ERNIE_MLA ? v / z : glmvq_round(v / z);
+    }
+}

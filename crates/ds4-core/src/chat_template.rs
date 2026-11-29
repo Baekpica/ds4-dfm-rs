@@ -133,9 +133,11 @@ impl Template {
             let gguf = crate::ling31_vq::metadata(path).map_err(asset_error)?;
             return Self::load(path, &gguf);
         }
-        // Gemma's release ships no tokenizer_config.json: the trunk part
-        // carries the vocabulary and the official template verbatim under
-        // GGUF's own tokenizer.* namespace.
+        if path.is_dir() && crate::ernie55_vq::is_release(path) {
+            let gguf = crate::ernie55_vq::metadata(path).map_err(asset_error)?;
+            return Self::load(path, &gguf);
+        }
+        // Gemma's trunk carries its vocabulary and official template in GGUF.
         if path.is_dir() && crate::gemma4_vq::is_release(path) {
             let gguf = crate::gemma4_vq::metadata(path).map_err(asset_error)?;
             return Self::load(path, &gguf);
@@ -149,6 +151,10 @@ impl Template {
     }
 
     pub(crate) fn load(path: &Path, gguf: &GgufFile) -> Result<Option<Self>> {
+        if gguf.get_string("general.architecture") == Some(b"ernie55_vq") {
+            // The official Python renderer keeps control IDs separate from caller text.
+            return Ok(None);
+        }
         let dir = if path.is_dir() {
             path
         } else {

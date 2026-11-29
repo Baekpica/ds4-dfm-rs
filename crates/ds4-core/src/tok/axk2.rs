@@ -74,77 +74,7 @@ pub(super) fn tables(root: &Path) -> Result<super::glm_vq::Tables, TokError> {
     let bytes = crate::axk2_vq::asset(root, "tokenizer.json").map_err(|_| invalid())?;
     let v: Value = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
     pipeline(&v)?;
-    let vocab = v["model"]["vocab"].as_object().ok_or_else(invalid)?;
-    if vocab.len() != VOCAB {
-        return Err(invalid());
-    }
-    let mut tokens = vec![Vec::new(); VOCAB];
-    for (word, id) in vocab {
-        let id = id
-            .as_u64()
-            .filter(|&i| i < VOCAB as u64)
-            .ok_or_else(invalid)? as usize;
-        if word.is_empty() || !tokens[id].is_empty() {
-            return Err(invalid());
-        }
-        tokens[id] = word.as_bytes().to_vec();
-    }
-    let entries = v["added_tokens"].as_array().ok_or_else(invalid)?;
-    if entries.len() != ADDED {
-        return Err(invalid());
-    }
-    let mut added = Vec::new();
-    for entry in entries {
-        let id = entry["id"]
-            .as_u64()
-            .filter(|&i| i < VOCAB as u64)
-            .ok_or_else(invalid)? as usize;
-        // Every added token keeps its own vocabulary entry, written raw.
-        let word = entry["content"].as_str().ok_or_else(invalid)?;
-        if tokens[id] != word.as_bytes() || added.contains(&id) {
-            return Err(invalid());
-        }
-        for key in ["single_word", "lstrip", "rstrip", "normalized"] {
-            if entry[key] != false {
-                return Err(invalid());
-            }
-        }
-        if !entry["special"].is_boolean() {
-            return Err(invalid());
-        }
-        added.push(id);
-    }
-    let merges = v["model"]["merges"]
-        .as_array()
-        .ok_or_else(invalid)?
-        .iter()
-        .map(|entry| {
-            let pair = entry
-                .as_array()
-                .filter(|p| p.len() == 2)
-                .ok_or_else(invalid)?;
-            let a = pair[0]
-                .as_str()
-                .filter(|s| !s.contains(' '))
-                .ok_or_else(invalid)?;
-            let b = pair[1]
-                .as_str()
-                .filter(|s| !s.contains(' '))
-                .ok_or_else(invalid)?;
-            if !vocab.contains_key(a)
-                || !vocab.contains_key(b)
-                || !vocab.contains_key(&format!("{a}{b}"))
-            {
-                return Err(invalid());
-            }
-            Ok(format!("{a} {b}").into_bytes())
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(super::glm_vq::Tables {
-        tokens,
-        merges,
-        added,
-    })
+    super::embedded_bpe_tables(&v, VOCAB, ADDED, invalid)
 }
 
 /// Generation ends on `<|im_end|>` (generation_config's eos). The template

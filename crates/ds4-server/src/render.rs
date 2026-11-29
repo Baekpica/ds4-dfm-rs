@@ -201,6 +201,7 @@ pub enum ModelSyntax {
     Axk2Vq = 21,
     Gemma4 = 23,
     Hy4 = 25,
+    Ernie = 27,
 }
 
 /// C `server_model_syntax_for_engine`.
@@ -228,6 +229,7 @@ pub fn syntax_for_model_id(model_id: i32) -> ModelSyntax {
         13 => ModelSyntax::NaiveN05,
         15 => ModelSyntax::IQuestQ1,
         25 => ModelSyntax::Hy4,
+        27 => ModelSyntax::Ernie,
         19 => ModelSyntax::BeamVq,
         20 => ModelSyntax::MinimaxVq,
         21 => ModelSyntax::Axk2Vq,
@@ -252,6 +254,7 @@ pub fn tool_start_marker(syntax: ModelSyntax) -> &'static str {
         ModelSyntax::Inkling => inkling::INVOKE,
         ModelSyntax::IQuestQ1 => IQUEST_TOOL_CALL_START,
         ModelSyntax::Hy4 => crate::tools::hy4::START,
+        ModelSyntax::Ernie => crate::tools::ernie::START,
         // Harmony opens a call as the next assistant message, after analysis;
         // `=` merges into the recipient's first token.
         ModelSyntax::BeamVq => "<|start|>assistant to",
@@ -2481,6 +2484,9 @@ pub fn render_chat_choice_ex(
         ModelSyntax::NaiveN05 => Err(RenderError(
             "Naive input requires its official Jinja template",
         )),
+        ModelSyntax::Ernie => Err(RenderError(
+            "ERNIE chat requires structured protocol segments",
+        )),
         ModelSyntax::Hy4 => Err(RenderError(
             "Hy4 input requires its official Jinja template",
         )),
@@ -2577,6 +2583,9 @@ pub fn render_live_tool_tail(
             return Err(RenderError(
                 "Naive tool results require retained history and Jinja",
             ));
+        }
+        ModelSyntax::Ernie => {
+            return Err(RenderError("ERNIE tool results require structured history"))
         }
         ModelSyntax::Hy4 => {
             return Err(RenderError(

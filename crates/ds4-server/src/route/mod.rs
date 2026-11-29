@@ -383,6 +383,8 @@ pub fn mode_budget(mode: ThinkMode) -> Option<u8> {
 /// collapsed mode, so the reasoning cap and the sampling switches stay put.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RequestedEffort {
+    /// Kept for templates that distinguish medium from the engine's low mode.
+    pub name: Option<&'static str>,
     pub mode: ThinkMode,
     /// `Some` only for a numeric request; a name leaves the number to the mode.
     pub budget: Option<u8>,
@@ -390,7 +392,11 @@ pub struct RequestedEffort {
 
 impl RequestedEffort {
     pub fn named(mode: ThinkMode) -> Self {
-        Self { mode, budget: None }
+        Self {
+            mode,
+            budget: None,
+            name: None,
+        }
     }
 
     /// The number the V4.1 head writes for this request.

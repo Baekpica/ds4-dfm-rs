@@ -121,6 +121,7 @@ fn static_chat_job(inner: &Arc<Mutex<ServerInner>>, tag: &str) -> (OwnerJob, Job
         engine_defaults: false,
         think_on_request: false,
         images_unbounded: false,
+        single_tool_mode: false,
     };
     let body = format!(
         r#"{{"messages":[{{"role":"user","content":"{tag}"}}],"thinking":{{"type":"disabled"}},"temperature":0}}"#

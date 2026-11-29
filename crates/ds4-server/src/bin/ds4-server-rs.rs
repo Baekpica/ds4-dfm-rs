@@ -721,6 +721,7 @@ fn main() {
                     );
                     // Inkling-2 keeps and stages image rows per image: any
                     // number of images per request.
+                    cfg.single_tool_mode = m.family() == ds4_core::ModelFamily::Ernie55Vq;
                     cfg.images_unbounded = m.family() == ds4_core::ModelFamily::Inkling2Vq;
                     cfg.have_engine = true;
                     Some(m)

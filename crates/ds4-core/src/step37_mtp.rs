@@ -46,7 +46,12 @@ impl crate::Session<'_> {
         let mut err = [0u8; 512];
         // SAFETY: Category 8 FFI. The exclusive session and bounded output
         // buffers remain live for the call; native retains no host pointers.
-        let (trial_fn, commit_fn) = if self.host.family == crate::ModelFamily::Hy4 {
+        let (trial_fn, commit_fn) = if self.host.family == crate::ModelFamily::Ernie55Vq {
+            (
+                ds4_sys::ds4_bridge_ernie_trial as Trial,
+                ds4_sys::ds4_bridge_ernie_commit as Commit,
+            )
+        } else if self.host.family == crate::ModelFamily::Hy4 {
             (
                 ds4_sys::ds4_bridge_hy4_trial as Trial,
                 ds4_sys::ds4_bridge_hy4_commit as Commit,

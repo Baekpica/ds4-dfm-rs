@@ -38,6 +38,7 @@ pub enum ChatFormat {
     Inkling,
     IQuestQ1,
     Hy4,
+    Ernie,
     Beam,
     Minimax,
     Gemma4,
@@ -88,6 +89,7 @@ pub fn think_start(fmt: ChatFormat) -> &'static str {
         // The model opens its own thought channel, so the opener is part of
         // the generated text and must be stripped from the reasoning field.
         ChatFormat::Gemma4 => crate::tools::gemma4::THOUGHT_OPEN,
+        ChatFormat::Ernie => "<ernie:think>",
         ChatFormat::Hy4 => "<think:opensource>",
         _ => "<think>",
     }
@@ -101,6 +103,7 @@ pub fn think_end(fmt: ChatFormat) -> &'static str {
         ChatFormat::Beam => crate::tools::beam::END,
         ChatFormat::Minimax => crate::tools::minimax::THINK_END,
         ChatFormat::Gemma4 => crate::tools::gemma4::THOUGHT_CLOSE,
+        ChatFormat::Ernie => "</ernie:think>",
         ChatFormat::Hy4 => "</think:opensource>",
         _ => "</think>",
     }
