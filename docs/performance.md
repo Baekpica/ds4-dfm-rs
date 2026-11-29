@@ -136,8 +136,21 @@ Busy clocks span 2,184–2,190 MHz under the 300–2,200 MHz policy and PSI stay
 Q8_0 twin is **+15.8% prefill**
 ([raw record](../speed-bench/gb10_spark_gemma4_hvq_16ecf327.meta.txt)).
 
-On an RTX 4070 SUPER, two fresh full-prompt passes (one process per request,
-exact prompt lengths, 128 greedy tokens, 4.3 GB expert pool) record
+On an RTX 4070 SUPER, the current full-prompt record is the
+[2K–16K campaign](benchmarks/gemma4-hvq-4070-16k-2026-11-29/README.md) at
+`834d4136`: three fresh processes per frontier, no `--ssd-streaming` flag, a
+4 GiB expert cache, MTP draft 2 and 128 greedy tokens. Decode peaks at
+**109.6 tok/s at 8K**; the median of the three run means is **2,440.34
+prefill / 87.88 decode** tok/s, with 2,787.8 prefill tok/s at 16K. The whole
+routed expert set fits the card (2.35 GiB resident spans plus the 4 GiB pool)
+and the 8K run logs 1,996,343 cache hits against 3,337 misses, so expert
+reads are served from the card. Clocks were unpinned (2,505 MHz median).
+The server qualifies 32K with a 4,096 MiB pool; 64K and the native 262,144
+context are not qualified on 12 GiB with the drafter.
+
+![Gemma-4 26B A4B hVQ prefill and decode on one RTX 4070 SUPER](benchmarks/gemma4-hvq-4070-16k-2026-11-29/throughput.png)
+
+The earlier two-pass 2K–64K record, before the verify-width pass, measured
 **2,635.61 prefill / 42.61 decode** tok/s, 8K 2,676.7 and 64K 2,480.2, with
 the opt-in dense-down tile 32
 ([record](../speed-bench/rtx4070_super_gemma4_hvq_72e0a0fc.meta.txt)). The branch
@@ -145,8 +158,6 @@ default is tile 4, bit-identical to the shared kernel and 2,515.6 at 8K; tile
 32 moves the 8K frontier by rel-RMS 0.10 and needs the family's paired NLL and
 top-1 gate. `DS4_GEMMA4_Q8_DOWN_TOK` selects the dense-down tile; the twin is
 on by default and `DS4_GEMMA4_Q8_DOWN=0` restores the shared entry.
-
-![Gemma-4 26B A4B hVQ full-prompt throughput on an RTX 4070 SUPER](../speed-bench/rtx4070_super_gemma4_hvq_72e0a0fc_ts.svg)
 
 ## Inkling
 

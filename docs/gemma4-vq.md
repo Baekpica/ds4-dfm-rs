@@ -210,6 +210,36 @@ runs it alone.
 
 ## Performance
 
+The current 12 GiB record is the
+[2K–16K full-prompt campaign](benchmarks/gemma4-hvq-4070-16k-2026-11-29/README.md)
+on source `834d4136`: three fresh processes per frontier, one process per
+frontier, no `--ssd-streaming` flag, a 4 GiB device expert cache, MTP draft 2
+and 128 greedy tokens. Decode peaks at **109.6 tok/s at 8K**; the median of
+the three run means is **2,440.34 tok/s prefill / 87.88 tok/s decode**, and
+prefill reaches 2,787.8 tok/s at 16K.
+
+![Gemma-4 26B A4B hVQ prefill and decode on one RTX 4070 SUPER](benchmarks/gemma4-hvq-4070-16k-2026-11-29/throughput.png)
+
+| Frontier | Prefill tok/s | Decode tok/s |
+|---:|---:|---:|
+| 2K | 1,797.2 | 97.1 |
+| 4K | 2,273.4 | 71.7 |
+| 8K | 2,629.2 | 109.6 |
+| 12K | 2,752.4 | 84.9 |
+| 16K | 2,787.8 | 79.2 |
+
+Every row prefills its whole prompt (`prefill_tokens == ctx_tokens`), so no
+frontier reused a prefix. The whole routed expert set fits the card: 2.35 GiB
+of resident spans plus the 4 GiB pool is 6.7 GB, and the 8K run logs
+1,996,343 cache hits against 3,337 misses, so expert reads are served from the
+card rather than per-token host traffic. The 4K decode dip is the verifier's
+kept tokens per round on that continuation, not a kernel change; decode rate
+tracks draft acceptance and therefore the text. Clocks were unpinned (2,505
+MHz median). The server qualifies 32K with a 4,096 MiB pool; 64K and the
+native 262,144-token context are not qualified on 12 GiB with the drafter,
+because bf16 full-layer KV and the session workspace exceed the free memory
+left by the expert cache.
+
 The [2K–64K sweep](../speed-bench/gb10_spark_gemma4_1a8c5199.csv) (server
 binary `1a8c5199`, R13+8 parts of the release's byte sizes, 2,048-row
 chunks, 128 generated tokens per frontier) ran on a GB10 **outside the clock
