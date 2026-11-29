@@ -526,11 +526,13 @@ static int g4_vq_gemm_items(const g4_vqp_item *items, uint32_t count,
              * default per-block shared memory, so opt in once. */
             static bool glu_smem = false;
             if (!glu_smem) {
-                (void)cudaFuncSetAttribute(
-                    g4_vq_gemm_items_kernel<true, G4_VQP_BM, G4_VQP_BN_MMA, G4_VQP_BK,
-                        G4_VQP_THREADS, true>,
-                    cudaFuncAttributeMaxDynamicSharedMemorySize,
-                    (int)g4_vq_xs_bytes(G4_VQP_BN_MMA));
+                if (cudaFuncSetAttribute(
+                        g4_vq_gemm_items_kernel<true, G4_VQP_BM, G4_VQP_BN_MMA, G4_VQP_BK,
+                            G4_VQP_THREADS, true>,
+                        cudaFuncAttributeMaxDynamicSharedMemorySize,
+                        (int)g4_vq_xs_bytes(G4_VQP_BN_MMA)) != cudaSuccess) {
+                    return 0;
+                }
                 glu_smem = true;
             }
             g4_vq_gemm_items_kernel<true, G4_VQP_BM, G4_VQP_BN_MMA, G4_VQP_BK, G4_VQP_THREADS, true>
