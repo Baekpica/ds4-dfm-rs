@@ -9,6 +9,7 @@ struct ernie_gpu_layer {
     ERNIE55_LAYER_WEIGHTS(ERNIE_PTR)
     const ernie_expert *expert;
     float *vha;
+    bool tensor_experts;
 };
 struct ernie_device_model {
     ernie_gpu_layer layer[ERNIE_BLOCKS];
@@ -21,6 +22,8 @@ struct ernie_work {
     ERNIE55_ROWS(ERNIE_BUFFER)
 #undef ERNIE_BUFFER
 };
+
+#include "cuda/ernie55_moe.cuh"
 
 extern "C" void ds4_gpu_ernie55_unbind(ernie_device_model *m) {
     if (!m) {
@@ -61,8 +64,17 @@ extern "C" ernie_device_model *ds4_gpu_ernie55_bind(const void *map, uint64_t si
 #define ERNIE_HEAD_BIND(field, name) m->field = resolve(w->field);
     ERNIE55_HEAD_WEIGHTS(ERNIE_HEAD_BIND)
 #undef ERNIE_HEAD_BIND
+    const char *mma = getenv("DS4_ERNIE55_EXPERT_MMA");
+    const bool tensor_experts =
+        g_cuda_sm_count > 0 && (!mma || strcmp(mma, "0")) &&
+        cudaFuncSetAttribute(mw_kernel<GLMVQ_MMA_GATE, true, ernie_mw_count>,
+                             cudaFuncAttributeMaxDynamicSharedMemorySize, mw_bytes<true>()) == cudaSuccess &&
+        cudaFuncSetAttribute(mw_kernel<GLMVQ_MMA_DOWN, true, ernie_mw_count>,
+                             cudaFuncAttributeMaxDynamicSharedMemorySize, mw_bytes<true>()) == cudaSuccess;
+    (void)cudaGetLastError();
     for (unsigned il = 0; il < blocks && ok; il++) {
         auto &l = m->layer[il];
+        l.tensor_experts = tensor_experts;
         const auto &src = w->layer[il];
 #define ERNIE_LAYER_BIND(field, name) l.field = resolve(src.field);
         ERNIE55_LAYER_WEIGHTS(ERNIE_LAYER_BIND)
@@ -261,6 +273,32 @@ static bool ernie_dsa(ds4_ernie55_graph *g, ernie_work &s, const ernie_gpu_layer
     ernie_apply_gate<<<64 * n, 256, 0, stream>>>(s.mixed, s.gate, n * 16384);
     return ernie_q8(s.branch, l.wo, s.mixed, 4096, n, 16384);
 }
+static bool ernie_moe_tensor(ernie_work &s, const ernie_gpu_layer &l, int n, cudaStream_t stream) {
+    const int pairs = n * ERNIE_USED, capacity = ERNIE_EXPERTS + pairs / MW_BT;
+    // Attention has released query/grouped/attended/idx_q before the FFN.
+    auto *items = (mw_item *)s.query;
+    auto *count = (uint32_t *)s.grouped, *tokens = count + 1, *inverse = tokens + pairs;
+    auto *input = (uint8_t *)s.attended, *mid = input + n * 2048;
+    float *scale = s.idx_q, *midscale = scale + n * 16;
+    auto *gate = (ernie_bf *)s.mid, *up = gate + (size_t)pairs * 2048, *down = (ernie_bf *)s.down;
+    const auto *book = (const uint8_t *)l.book, *book8 = (const uint8_t *)l.book8;
+    ernie_moe_items<<<1, ERNIE_EXPERTS, 0, stream>>>(items, capacity, count, tokens, inverse,
+                                                     (const int *)s.ids, l.expert, pairs);
+    mw_quant<<<n * 2, 256, 0, stream>>>(input, scale, s.latent, n * 16);
+    const int blocks = g_cuda_sm_count;
+    for (int proj = 0; proj < 2; proj++) {
+        mw_kernel<GLMVQ_MMA_GATE, true, ernie_mw_count><<<blocks, MW_THREADS, mw_bytes<true>(), stream>>>(
+            items + proj * capacity, {count}, book, book8, input, scale, tokens, proj ? up : gate, nullptr,
+            2048, 2048);
+    }
+    mw_swiglu_quant<GLMVQ_CLAMP_SOFTCAP>
+        <<<pairs * 2, 256, 0, stream>>>(mid, midscale, gate, up, 2048, pairs, 0.f);
+    mw_kernel<GLMVQ_MMA_DOWN, true, ernie_mw_count><<<blocks, MW_THREADS, mw_bytes<true>(), stream>>>(
+        items + 2 * capacity, {count}, book, book8, mid, midscale, tokens, nullptr, down, 2048, 2048);
+    ernie_moe_gather<<<dim3(n, 8), 256, 0, stream>>>(s.latent, down, inverse, s.probs);
+    return cuda_ok(cudaGetLastError(), "ERNIE routed tensor cores");
+}
+
 static bool ernie_ffn(ernie_work &s, const ernie_gpu_layer &l, int n, bool dense) {
     auto stream = ds4_current_stream();
     int ffn = dense ? 14336 : 2048, count = n * ffn;
@@ -281,12 +319,18 @@ static bool ernie_ffn(ernie_work &s, const ernie_gpu_layer &l, int n, bool dense
     }
     ernie_router<<<n, 512, 0, stream>>>((int *)s.ids, s.probs, s.router0, s.router1, (const float *)l.bias,
                                         (const float *)l.scale);
-    dim3 grid(n == 1 ? 16 : 2, n * 10);
-    ernie_experts<false><<<grid, 256, 71680, stream>>>(l.expert, (const int *)s.ids, s.latent, s.mid,
-                                                       (const uint4 *)l.book, (const uint4 *)l.book8);
-    ernie_experts<true><<<grid, 256, 71680, stream>>>(l.expert, (const int *)s.ids, s.mid, s.down,
-                                                      (const uint4 *)l.book, (const uint4 *)l.book8);
-    ernie_reduce<<<dim3(n, 8), 256, 0, stream>>>(s.latent, s.down, s.probs);
+    if (l.tensor_experts && n >= 32) {
+        if (!ernie_moe_tensor(s, l, n, stream)) {
+            return false;
+        }
+    } else {
+        dim3 grid(n == 1 ? 16 : 2, n * 10);
+        ernie_experts<false><<<grid, 256, 71680, stream>>>(l.expert, (const int *)s.ids, s.latent, s.mid,
+                                                           (const uint4 *)l.book, (const uint4 *)l.book8);
+        ernie_experts<true><<<grid, 256, 71680, stream>>>(l.expert, (const int *)s.ids, s.mid, s.down,
+                                                          (const uint4 *)l.book, (const uint4 *)l.book8);
+        ernie_reduce<<<dim3(n, 8), 256, 0, stream>>>(s.latent, s.down, s.probs);
+    }
     ernie_norm<<<n, 256, 0, stream>>>(s.latent, (const ernie_bf *)l.lat_norm, 2048, 2048);
     if (!ernie_q8(s.branch, l.fc2, s.latent, 4096, n, 2048)) {
         return false;

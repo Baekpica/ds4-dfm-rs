@@ -125,10 +125,11 @@ __global__ void mw_quant(uint8_t *out, float *scales, const float *input, uint64
  * their stage scales `act_scale[token][kt]` and writes BF16 rows into
  * `gate`; DOWN reads pair rows of mw_swiglu_quant's `act` (mid8) with
  * `act_scale[pair][kt]` and writes BF16 rows into `out`. */
-template <glmvq_mma_stage MODE, bool RES>
-__global__ void __launch_bounds__(MW_THREADS, 1) mw_kernel(const mw_item *items, uint32_t nitems,
+template <glmvq_mma_stage MODE, bool RES, typename Count = uint32_t>
+__global__ void __launch_bounds__(MW_THREADS, 1) mw_kernel(const mw_item *items, Count work_count,
         const uint8_t *book, const uint8_t *res_book, const uint8_t *act, const float *act_scale,
         const uint32_t *token_of, __nv_bfloat16 *gate, __nv_bfloat16 *out, uint32_t rows, uint32_t cols) {
+    const uint32_t nitems = work_count;
     static_assert(MODE == GLMVQ_MMA_GATE || MODE == GLMVQ_MMA_DOWN, "up runs as GATE, then mw_swiglu_quant");
     constexpr uint32_t BM = MW_BM, BT = MW_BT, S = mw_stages<RES>(), C = MW_CONSUMERS, MT = MW_MT;
     constexpr uint32_t PT = MW_PRODUCERS * 32, IXB = mw_index_bytes<RES>(), ATB = BT * GLMVQ_MMA8_ROW;

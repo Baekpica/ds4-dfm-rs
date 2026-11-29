@@ -249,6 +249,7 @@ tests/naive_banks
 /tests/hy4_quality
 /tests/ernie55_quality
 /tests/test_hy4_cuda
+/tests/test_ernie55_routes
 /tests/inkling2_quality
 /tests/test_minimax_decode
 /tests/test_minimax_mma8w
