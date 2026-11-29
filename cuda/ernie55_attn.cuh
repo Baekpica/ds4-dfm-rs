@@ -184,14 +184,58 @@ __global__ void ernie_group_weights(ernie_bf *out, const uint8_t *w, int size) {
     }
 }
 
+// HCA output head mix in FP32, as tools/ernie55_ref.py: out[h][d] = sum_g
+// mix[h][g] * in[g][d] after the inverse RoPE of dims 448-511, stored as the
+// grouped projection's BF16 operand. A thread holds one dim of a row's 64
+// heads; the pair (d, d + 1) of a rotation sits in adjacent lanes.
+template <typename IN>
+__global__ void __launch_bounds__(128) ernie_hca_vha(ernie_bf *out, const IN *in, const float *mix, int pos,
+                                                     bool yarn) {
+    __shared__ float4 weights[64 * 16];
+    const int t = blockIdx.y, d = blockIdx.x * blockDim.x + threadIdx.x;
+    for (int i = threadIdx.x; i < 64 * 16; i += blockDim.x) {
+        weights[i] = ((const float4 *)mix)[i];
+    }
+    in += (size_t)t * 32768 + d;
+    float v[64];
+#pragma unroll
+    for (int g = 0; g < 64; g++) {
+        v[g] = float(in[g * 512]);
+    }
+    // Warp-uniform: 128-thread blocks split the row at multiples of 32 dims.
+    if (d >= 448) {
+        float s, c;
+        ernie_angle((d - 448) / 2, pos + t, yarn, s, c);
+        s = -s;
+#pragma unroll
+        for (int g = 0; g < 64; g++) {
+            const float other = __shfl_xor_sync(0xffffffffu, v[g], 1);
+            v[g] = d & 1 ? glmvq_round(other * s + v[g] * c) : glmvq_round(v[g] * c - other * s);
+        }
+    }
+    __syncthreads();
+    out += (size_t)t * 32768 + d;
+#pragma unroll 2
+    for (int h = 0; h < 64; h++) {
+        float acc = 0.f;
+#pragma unroll
+        for (int g = 0; g < 16; g++) {
+            const float4 w = weights[h * 16 + g];
+            acc = fmaf(w.x, v[4 * g], acc);
+            acc = fmaf(w.y, v[4 * g + 1], acc);
+            acc = fmaf(w.z, v[4 * g + 2], acc);
+            acc = fmaf(w.w, v[4 * g + 3], acc);
+        }
+        out[h * 512] = __float2bfloat16_rn(acc);
+    }
+}
+
 // Column-major BLAS sees adjacent token groups as interleaved columns. Up to
 // eight decoded weight groups fit in the query slab released by attention.
-static cublasStatus_t ernie_group_gemm(cublasHandle_t handle, cudaStream_t stream, float *out, const float *x,
-                                      const uint8_t *w, ernie_bf *input, ernie_bf *weights, int rows,
-                                      int groups_per_batch) {
+static cublasStatus_t ernie_group_gemm(cublasHandle_t handle, cudaStream_t stream, float *out, const ernie_bf *input,
+                                      const uint8_t *w, ernie_bf *weights, int rows, int groups_per_batch) {
     constexpr int groups = 8, k = 4096, m = 1024, matrix = k * m;
     const float one = 1, zero = 0;
-    ernie_pack<<<rows * 128, 256, 0, stream>>>(input, x, rows * groups * k);
     for (int g = 0; g < groups; g += groups_per_batch) {
         const int batch = std::min(groups - g, groups_per_batch);
         ernie_group_weights<<<batch * matrix / 256, 256, 0, stream>>>(

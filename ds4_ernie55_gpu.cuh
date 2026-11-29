@@ -10,7 +10,7 @@ struct ernie_gpu_layer {
     ERNIE55_LAYER_WEIGHTS(ERNIE_PTR)
     const ernie_expert *expert;
     float *vha;
-    bool tensor_experts, grouped_q8, mla_flash, index_mma, hca_flash, verify_grid, mla_proj;
+    bool tensor_experts, grouped_q8, mla_flash, index_mma, hca_flash, verify_grid, mla_proj, hca_vha;
 };
 struct ernie_device_model {
     ernie_gpu_layer layer[ERNIE_BLOCKS];
@@ -77,10 +77,13 @@ extern "C" ernie_device_model *ds4_gpu_ernie55_bind(const void *map, uint64_t si
     const bool index_mma = g_cuda_sm_count > 0 && (!index || strcmp(index, "0")) &&
         cudaFuncSetAttribute(ax_score_kernel<4, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                              ax_score_smem<4>()) == cudaSuccess;
-    const char *hca = getenv("DS4_ERNIE55_HCA_FLASH");
+    const char *hca = getenv("DS4_ERNIE55_HCA_FLASH"), *vha = getenv("DS4_ERNIE55_HCA_VHA");
     const bool hca_flash = (!hca || strcmp(hca, "0")) &&
-        cudaFuncSetAttribute(ernie_hca_flash, cudaFuncAttributeMaxDynamicSharedMemorySize,
+        cudaFuncSetAttribute(ernie_hca_flash<float>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                             ERNIE_HCA_SMEM) == cudaSuccess &&
+        cudaFuncSetAttribute(ernie_hca_flash<ernie_bf>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                              ERNIE_HCA_SMEM) == cudaSuccess;
+    const bool hca_vha = !vha || strcmp(vha, "0");
     const char *mma = getenv("DS4_ERNIE55_EXPERT_MMA");
     const bool tensor_experts =
         g_cuda_sm_count > 0 && (!mma || strcmp(mma, "0")) &&
@@ -97,6 +100,7 @@ extern "C" ernie_device_model *ds4_gpu_ernie55_bind(const void *map, uint64_t si
         l.mla_flash = mla_flash;
         l.index_mma = index_mma;
         l.hca_flash = hca_flash;
+        l.hca_vha = hca_vha;
         l.tensor_experts = tensor_experts;
         const auto &src = w->layer[il];
 #define ERNIE_LAYER_BIND(field, name) l.field = resolve(src.field);
@@ -220,13 +224,17 @@ static bool ernie_vha(float *out, const float *in, const float *weights, int d, 
 static bool ernie_group_gemm_rows(const ernie_gpu_layer &l, int n, int cap) {
     return l.grouped_q8 && n > 8 && cap >= 64;
 }
-static bool ernie_group_output(ernie_work &s, const ernie_gpu_layer &l, int n, int cap) {
+static bool ernie_group_output(ernie_work &s, const ernie_gpu_layer &l, int n, int cap, bool packed) {
     auto stream = ds4_current_stream();
     auto *w = (const uint8_t *)l.wo_a;
     if (ernie_group_gemm_rows(l, n, cap)) {
         const int groups = std::min(8, cap / 64);
-        if (!cublas_ok(ernie_group_gemm(g_cublas, stream, s.grouped, s.mixed, w, (ernie_bf *)s.attended,
-                                        (ernie_bf *)s.query, n, groups), "ERNIE grouped output GEMM")) {
+        auto *input = (ernie_bf *)(packed ? s.mixed : s.attended);
+        if (!packed) {
+            ernie_pack<<<n * 128, 256, 0, stream>>>(input, s.mixed, n * 32768);
+        }
+        if (!cublas_ok(ernie_group_gemm(g_cublas, stream, s.grouped, input, w, (ernie_bf *)s.query, n, groups),
+                       "ERNIE grouped output GEMM")) {
             return false;
         }
     } else if (l.grouped_q8 && n <= 8) {
@@ -248,6 +256,10 @@ static bool ernie_group_output(ernie_work &s, const ernie_gpu_layer &l, int n, i
 static bool ernie_hca(ds4_ernie55_graph *g, ernie_work &s, const ernie_gpu_layer &l, int layer, int pos, int n,
                       bool draft) {
     auto stream = ds4_current_stream();
+    // Prefill rows: tiled attention, then the FP32 head mix writes the
+    // grouped GEMM's BF16 operand (DS4_ERNIE55_HCA_VHA=0: TF32 BLAS mix).
+    const bool flash = !draft && l.hca_flash && n >= 32;
+    const bool fused = l.hca_vha && ernie_group_gemm_rows(l, n, g->row_cap);
     float *down[] = {s.ql, s.kv}, *up[] = {s.query, s.gate};
     const void *down_w[] = {l.q_down, l.kv}, *up_w[] = {l.q_up, l.gate};
     const int down_m[] = {1024, 512}, up_m[] = {32768, 8192};
@@ -282,20 +294,32 @@ static bool ernie_hca(ds4_ernie55_graph *g, ernie_work &s, const ernie_gpu_layer
             ernie_compress<<<complete, 256, 0, stream>>>(comp, partial, (const ernie_bf *)l.cmp_norm, pos / 128,
                                                          ring);
         }
-        if (l.hca_flash && n >= 32) {
+        if (flash) {
             const ernie_hca_rows rows{uint32_t(pos), uint32_t(ring), comp, (const float *)l.sink};
-            ernie_hca_flash<<<n, GLMVQ_FA_THREADS, ERNIE_HCA_SMEM, stream>>>(
-                s.attended, s.query, (const ernie_bf *)raw, rows);
+            if (fused) {
+                ernie_hca_flash<<<n, GLMVQ_FA_THREADS, ERNIE_HCA_SMEM, stream>>>(
+                    (ernie_bf *)s.attended, s.query, (const ernie_bf *)raw, rows);
+            } else {
+                ernie_hca_flash<<<n, GLMVQ_FA_THREADS, ERNIE_HCA_SMEM, stream>>>(
+                    s.attended, s.query, (const ernie_bf *)raw, rows);
+            }
         } else {
             ernie_attention<ERNIE_HCA><<<dim3(64, n), 256, 0, stream>>>(s.attended, s.query, nullptr, l.sink,
                                                                         raw, comp, nullptr, nullptr, pos, n, ring);
         }
     }
-    ernie_rope<<<dim3(64, n), 32, 0, stream>>>(s.attended, 512, 64, pos, !draft, true);
-    if (!ernie_vha(s.mixed, s.attended, l.vha, 512, n, !ernie_group_gemm_rows(l, n, g->row_cap))) {
-        return false;
+    if (fused && flash) {
+        ernie_hca_vha<<<dim3(4, n), 128, 0, stream>>>((ernie_bf *)s.mixed, (const ernie_bf *)s.attended, l.vha,
+                                                      pos, !draft);
+    } else if (fused) {
+        ernie_hca_vha<<<dim3(4, n), 128, 0, stream>>>((ernie_bf *)s.mixed, s.attended, l.vha, pos, !draft);
+    } else {
+        ernie_rope<<<dim3(64, n), 32, 0, stream>>>(s.attended, 512, 64, pos, !draft, true);
+        if (!ernie_vha(s.mixed, s.attended, l.vha, 512, n, !ernie_group_gemm_rows(l, n, g->row_cap))) {
+            return false;
+        }
     }
-    if (!ernie_group_output(s, l, n, g->row_cap)) {
+    if (!ernie_group_output(s, l, n, g->row_cap, fused)) {
         return false;
     }
     ernie_apply_gate<true><<<32 * n, 256, 0, stream>>>(s.grouped, s.gate, n * 8192);

@@ -23,8 +23,10 @@ struct ernie_hca_rows {
 static constexpr uint32_t ERNIE_HCA_SMEM =
     2 * GLMVQ_FA_TILE + L31_FA_EXCHANGE + 2 * GLMVQ_FA_KEYS * sizeof(uint32_t);
 
+// OUT = __nv_bfloat16 stores the rounding the F32 rows take, for a BF16 consumer.
+template <typename OUT>
 __global__ void __launch_bounds__(GLMVQ_FA_THREADS, 1) ernie_hca_flash(
-        float *out, const float *q, const __nv_bfloat16 *raw, ernie_hca_rows rows) {
+        OUT *out, const float *q, const __nv_bfloat16 *raw, ernie_hca_rows rows) {
     l31_fa_tile<false>(out, nullptr, nullptr, nullptr, q, raw, nullptr, nullptr, rows, UINT32_MAX, .04419417382415922f);
 }
 #endif

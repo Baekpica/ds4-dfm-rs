@@ -96,19 +96,26 @@ static void check_hca(uint32_t pos) {
     }
     ernie_attention<ERNIE_HCA><<<dim3(heads, rows), 256>>>(
         want, q, nullptr, sinks, (const uint8_t *)raw, compressed, nullptr, nullptr, pos, rows, ring);
-    assert(cudaFuncSetAttribute(ernie_hca_flash, cudaFuncAttributeMaxDynamicSharedMemorySize,
+    auto *packed = managed<ernie_bf>(count);
+    assert(cudaFuncSetAttribute(ernie_hca_flash<float>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                ERNIE_HCA_SMEM) == cudaSuccess);
+    assert(cudaFuncSetAttribute(ernie_hca_flash<ernie_bf>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                 ERNIE_HCA_SMEM) == cudaSuccess);
     ernie_hca_flash<<<rows, GLMVQ_FA_THREADS, ERNIE_HCA_SMEM>>>(
         got, q, raw, {pos, ring, compressed, sinks});
+    ernie_hca_flash<<<rows, GLMVQ_FA_THREADS, ERNIE_HCA_SMEM>>>(
+        packed, q, raw, {pos, ring, compressed, sinks});
     assert(cudaDeviceSynchronize() == cudaSuccess);
     double error = 0, norm = 0;
     for (size_t i = 0; i < count; i++) {
         const double d = got[i] - want[i];
         error += d * d;
         norm += double(want[i]) * want[i];
+        // BF16 rows hold the F32 rows' rounding.
+        assert(__bfloat162float(packed[i]) == got[i]);
     }
     assert(norm > 0 && error < norm * 1e-4);
-    for (void *p : std::array<void *, 6>{raw, compressed, q, sinks, want, got}) {
+    for (void *p : std::array<void *, 7>{raw, compressed, q, sinks, want, got, packed}) {
         assert(cudaFree(p) == cudaSuccess);
     }
 }

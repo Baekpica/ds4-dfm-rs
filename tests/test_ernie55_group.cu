@@ -39,7 +39,8 @@ int main() {
     }
     cublasHandle_t handle;
     assert(cublasCreate(&handle) == CUBLAS_STATUS_SUCCESS);
-    assert(ernie_group_gemm(handle, nullptr, y, x, w, xb, wb, n, batch) == CUBLAS_STATUS_SUCCESS);
+    ernie_pack<<<n * 128, 256>>>(xb, x, n * groups * k);
+    assert(ernie_group_gemm(handle, nullptr, y, xb, w, wb, n, batch) == CUBLAS_STATUS_SUCCESS);
     assert(cudaDeviceSynchronize() == cudaSuccess);
     for (int t = 0; t < n; t++) {
         for (int row = 0; row < m * groups; row++) {
@@ -62,6 +63,36 @@ int main() {
         for (int i = 0; i < n * (value ? 16384 : 32768); i++) {
             assert(y[i] == ref[i]);
         }
+    }
+    // The fused FP32 head mix against the inverse RoPE kernel and an FP32
+    // BLAS mix: BF16 outputs within one step, nearly all identical.
+    constexpr int hn = 5;
+    auto *hin = managed<float>(hn * 32768), *mix = managed<float>(64 * 64);
+    auto *hb = managed<ernie_bf>(hn * 32768), *hout = managed<ernie_bf>(hn * 32768);
+    for (int i = 0; i < hn * 32768; i++) {
+        hin[i] = float(int((i * 37u) % 255) - 127) / 64.f;
+        hb[i] = __float2bfloat16_rn(hin[i]);
+    }
+    for (int i = 0; i < 64 * 64; i++) {
+        mix[i] = (i % 65 ? 0.f : 1.f) + float(int((i * 13u) % 97) - 48) / 3001.f;
+    }
+    const float one = 1, zero = 0;
+    for (bool yarn : {false, true}) {
+        const int pos = yarn ? 70001 : 9;
+        ernie_hca_vha<<<dim3(4, hn), 128>>>(hout, hb, mix, pos, yarn);
+        std::memcpy(ref, hin, sizeof(float) * hn * 32768);
+        ernie_rope<<<dim3(64, hn), 32>>>(ref, 512, 64, pos, yarn, true);
+        assert(cublasSgemmStridedBatched(handle, CUBLAS_OP_N, CUBLAS_OP_N, 512, 64, 64, &one, ref, 512, 32768, mix,
+                                         64, 0, &zero, y, 512, 32768, hn) == CUBLAS_STATUS_SUCCESS);
+        assert(cudaDeviceSynchronize() == cudaSuccess);
+        int same = 0;
+        for (int i = 0; i < hn * 32768; i++) {
+            const ernie_bf want = __float2bfloat16_rn(y[i]);
+            const int a = *(const uint16_t *)&hout[i], b = *(const uint16_t *)&want;
+            assert(abs(a - b) <= 1);
+            same += a == b;
+        }
+        assert(same * 100 >= hn * 32768 * 99);
     }
     assert(cublasDestroy(handle) == CUBLAS_STATUS_SUCCESS);
     std::puts("ERNIE HCA and MLA projections agree across all groups and token rows");
