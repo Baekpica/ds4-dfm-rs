@@ -49,6 +49,7 @@ Other recipes and dated gates retain their hardware and workload limits.
 | [Qwen FP8 PLE](qwen38-ple-fp8.md) | Sidecar selection, KV compatibility and paired card sweeps |
 | [Qwen benchmark reference](qwen38-benchmark-reference.md) | Consolidated source limits, protocols, campaign numbers, candidate adoption and optimization target |
 | [Hy4-flash MXQ](hy4-flash-mxq.md) | Weight placement, sparse and sliding caches, DFly2 and visual inputs on CUDA |
+| [ERNIE 5.5 Flash Preview hVQ](ernie55-vq.md) | Named release parts, HCA and DSA caches, DSpark, chat and verification |
 | [GLM](ds4-dfm-model-families.md#glm-53-flash-release-scope) | Q2 + vision; recorded serial 2K qualification |
 | [GLM Uncensored](glm53-uncensored.md) | Mixed recipe, SSD/bank contracts and current verification boundaries |
 | [GLM VQ](glm53-vq.md) | GVQ1 format concept, GB10 execution paths, numerical contract and optimization log |
@@ -138,6 +139,7 @@ These reports preserve successful gates, rejected experiments and unresolved lim
   three adopted rounds each; [fresh 2K–64K DSpark graph](benchmarks/minimax-vq-spark-64k-2026-10-27/README.md),
   raw clocks, exact output checks and observed repeat ranges.
 - **Ponytail audit:** [October 26 repairs, cleanup and local-model 8K smoke](benchmarks/2026-10-26-ponytail-audit/README.md).
+- [ERNIE 5.5 Flash Preview hVQ on GB10](ernie55-optimization-2026-11-30.md) covers routed prefill, window and sparse attention, decode and DSpark.
 - **Qwen:** [September 4 long prefill](qwen38-long-context-prefill-2026-09-04.md),
   [September 6](qwen38-prefill-2026-09-06.md),
   [September 7 prefill](qwen38-prefill-2026-09-07.md),

@@ -42,15 +42,6 @@ Special token values come from the local
 tokenizer configuration and GGUF token metadata. Rendered chat is tokenized
 without adding a second BOS/EOS wrapper.
 
-ERNIE 5.5 Flash Preview ships a segmented Python encoder. Its text adapter
-recognizes a control token only where the renderer introduced its bytes.
-The same spelling inside a user message passes through ordinary BPE. Six
-reference conversations cover thinking, multiple tool results, literal
-markers, and a leading system turn. Set `DS4_ERNIE55_MODEL` to the release
-directory when running `cargo test -p ds4-core released_chat_reference`
-to check every token ID in addition to the rendered bytes and controls.
-[Release encoder](https://huggingface.co/baidu/ERNIE-5.5-Flash-Preview-FP8/blob/be26a1d08b6153aed72a047e8690e1df2d02843b/encoding_ernie.py) · [Reference cases](../tests/fixtures/ernie55/chat.json)
-
 For a missing sidecar, resolve the GGUF's base-model source revision, download
 that revision's official template, and put it next to the GGUF. Pin the source
 revision and record its SHA-256; a quantization repository's current `main`
@@ -75,6 +66,14 @@ not an official Jinja. The host encodes it with a Rust port of the native
 encoder, checked against `ds4.c` by the tokenizer oracle; the
 historical embedded Jinja is not selected automatically. No replacement Jinja
 was invented or downloaded from a different family.
+
+**ERNIE 5.5 Flash Preview ships a segmented Python encoder.** Its Rust
+adapter recognizes a control token only where the renderer introduced
+it. The same spelling inside a user message passes through ordinary BPE.
+Six reference conversations cover thinking, tools, literal markers and a
+leading system turn. Set `DS4_ERNIE55_MODEL` to the release directory
+when running `cargo test -p ds4-core released_chat_reference` to compare
+every token ID as well as the rendered bytes and controls. [Release encoder](https://huggingface.co/baidu/ERNIE-5.5-Flash-Preview-FP8/blob/be26a1d08b6153aed72a047e8690e1df2d02843b/encoding_ernie.py) · [Reference cases](../tests/fixtures/ernie55/chat.json) · [Family guide](ernie55-vq.md)
 
 ## Normalization and continuation
 

@@ -1,0 +1,74 @@
+# ERNIE 5.5 Flash Preview hVQ
+
+This release serves text, reasoning and function calls. The CUDA runtime accepts the release directory containing `release.json`, `config.json`, `tokenizer.json` and the named GGUF parts. The manifest pins the allowed names, layout and SHA-256 digests. Each process hashes the selected parts and reuses the verdict for files with unchanged metadata. The tokenizer and chat controls follow the Preview checkpoint at revision `be26a1d08b6153aed72a047e8690e1df2d02843b`. [hVQ release](https://huggingface.co/Baekpica/ERNIE-5.5-Flash-Preview-VQ-GGUF) · [Baidu checkpoint](https://huggingface.co/baidu/ERNIE-5.5-Flash-Preview-FP8/tree/be26a1d08b6153aed72a047e8690e1df2d02843b)
+
+| Part | Placement and use |
+|---|---|
+| `body-nonexpert.gguf`, `layer-01-experts.gguf` through `layer-42-experts.gguf` | GPU-resident trunk. Layer 0 has a dense feed-forward block. Each of the other 42 layers routes to 10 of 512 experts with a 2,048-wide latent. Each expert dot uses its 13-bit codebook, 8-bit residual and row gain. |
+| `embed-tokens-bf16.gguf` | The host reads the selected 8 KiB rows for prefill, decode and draft input. |
+| `dspark-q8_0.gguf`, `layer-43-experts.gguf` through `layer-45-experts.gguf` | The optional three-block DSpark drafter runs on the GPU and shares the target's input embedding and language-model head. |
+
+## Running the model
+
+```sh
+model=ERNIE-5.5-Flash-Preview-VQ-GGUF
+./ds4-server --cuda -m "$model" --check-config
+./ds4-server --cuda -m "$model" --host 127.0.0.1 --port 8000 --model-id ernie
+```
+
+Set `-c` to choose a context length. The default follows the checkpoint at 1,048,576 tokens. At a 512-row native chunk, one bank's cache is about 5.02 GiB at that capacity. The 37 HCA layers retain a sliding window and a BF16 row per 128 positions. The six DSA layers retain 656 bytes of latent and rotary state and 132 bytes of index state per position and layer. DSA scores the 64 index heads and selects up to 2,048 older positions in addition to the recent window. Score workspace is bounded separately from the per-position cache. Use the [host memory guard](host-memory-guard.md) for resident GPU runs.
+
+On one serial lane, the server's automatic mode selects two DSpark proposals. That depth increased decode from 16.45 to 20.20 tok/s on a 2K story and led on each of four short chat requests. Set `--mtp-mode off` for plain decode or use `--mtp-mode on --mtp-draft N --max-seqs 1` for an explicit depth. The CLI and benchmark select DSpark with `--mtp-draft N` for two through seven proposals. Two server banks use the target alone.
+
+The draft consumes the target features produced after layers 39–41. Its three blocks attend to recent committed context and the noncausal query block. A rank-256 Markov head conditions each proposal on its predecessor. The host verifies at the configured width and commits the accepted target prefix, observing stop tokens and the remaining generation budget. The release includes a confidence head for adaptive depth. This implementation uses a fixed proposal count.
+
+The Preview release supplies a segmented Python encoder. The Rust renderer follows its ordinary-text and control-token boundaries. Six fixtures pin the official rendered bytes and token IDs across chat, reasoning and tools. [Reference fixtures](../tests/fixtures/ernie55/chat.json)
+
+The chat API renders roles, thinking and tools using that protocol. A literal control marker inside user text passes through the ordinary BPE. The server returns reasoning in `reasoning_content` and a parsed function request in `tool_calls`. Clients send a tool result back as a `tool` message with the call ID. Scalar JSON Schema types and type arrays distinguish verbatim strings from JSON arguments. Ambiguous values and malformed envelopes remain visible as text. Clients validate further schema constraints before executing a function.
+
+For a cold 2K prefix and 64 greedy output tokens, run the same story fixture used in the draft comparison.
+
+```sh
+./ds4-bench --cuda -m "$model" --prompt-file tests/long_context_story_prompt.txt \
+  --ctx-alloc 2200 --ctx-start 2048 --ctx-max 2048 --gen-tokens 64 --csv ernie-2k.csv
+```
+
+## Verification
+
+```sh
+make CUDA_ARCH=sm_121 ds4 ds4-server ds4-bench tests/ernie55_quality
+./ds4 --cuda -m "$model" --serving-check --nothink --prompt-file tests/ds41-long-prompt.txt
+for depth in 2 3; do
+  ./ds4 --cuda -m "$model" --serving-check --mtp-draft "$depth" --nothink --prompt-file tests/ds41-long-prompt.txt
+done
+```
+
+Run `DS4_ERNIE55_MODEL="$model" make CUDA_ARCH=sm_121 gate-ernie55` for GPU routing, projections and attention, the six official token-ID comparisons and the host tool fixtures. The standalone ordinary-text tokenizer cases run with `DS4_ERNIE55_MODEL="$model" cargo test -p ds4-core released_ordinary_token_ids -- --ignored`.
+
+At a 4,096-token allocation and an 852-token prompt, the target passed all ten cache and bank checks, and DSpark passed all eleven checks independently at two and three proposals. Disk and snapshot restore matched 17/17 next-token IDs. Partial continuation matched 16/17, with one choice inside the measured near-tie band. At each depth, DSpark's width-matched target replay agreed on 16 greedy outputs and eight sampled outputs at temperature 0.8. Both runs also checked a stop inside an accepted block. Ordinary one-row decoding also matched both streams on this prompt. On a separate 46-token fixture, width-matched replay passed and ordinary greedy decoding diverged.
+
+Two target banks also served real HTTP requests at the default 1,048,576-token allocation. A cold 329-token chat used all 329 rows. Its identical resend reused 328 and the next turn reused 330 of 359. A new server process restored 360 of 391 tokens from disk on its first request. Reasoning deltas, a streamed function call, the client's tool result and two simultaneous arithmetic completions passed. The one-bank DSpark server also completed the tool exchange. A bank's common partial-prefix minimum is 192 tokens.
+
+At the native allocation, one serial server using the automatic two-proposal setting retrieved the exact six-digit code from a cold 1,048,512-token HTTP prompt at 284.9 prefill tok/s. Two fresh target-only servers retrieved a different code from 65,536 tokens at 584.4 and 584.9 tok/s. All three requests used zero cached tokens and ran with disk KV disabled. [Retrieval fixtures and timings](ernie55-optimization-2026-11-30.md#retrieval-at-the-native-allocation)
+
+On Chat Completions, Messages and Responses, the three-proposal server passed all 18 requests in the common HTTP check. Each API answered a question and a follow-up, returned a named function with its arguments in buffered and streaming mode, and accepted the client's result under the exact call ID it had sent. All six tool exchanges returned the supplied Seoul temperature of 21°C. [HTTP check](../tests/chat_template_live.py)
+
+The teacher-forcing example accepts `tests/ernie55_quality "$model" cases.json result.jsonl [drafts]`. Each case holds a `case` name, token `ids` and ordered `positions`. A position is the zero-based index of the last consumed token. Its `nll` is the reference negative log probability of the following corpus token. `top1` may hold the reference token ID, or a boolean for whether the reference selected the corpus token. The output records both the supplied reference and the runtime's greedy ID and NLL. With a drafter, consecutive positions also report the trial width and prefix accepted by the target.
+
+## Memory and runtime controls
+
+At 1,048,576 tokens the one-bank plan with DSpark quotes 98.089 GiB shared, 5.024 GiB of target cache, 0.007 GiB of draft state and 0.524 GiB of scratch. With `--mem-floor-gb 2` the total is 105.643 GiB. Two target banks with partial reuse and disk KV use `--max-seqs 2 --prefix-reuse partial --kv-disk-dir "$cache" --kv-disk-space-mb 1024`. The dedicated DSpark lane uses `--max-seqs 1`. The host gathers BF16 embedding rows from the separate file. Target and draft weights and the active KV reside in GPU-accessible memory, while disk KV holds restorable session snapshots.
+
+| Variable | Default and effect |
+|---|---|
+| `DS4_ERNIE55_PREFILL_CHUNK` | 512 rows, with 1–2,048 accepted. Sets the native row capacity and affects both the memory quote and prefill dispatch. |
+| `DS4_ERNIE55_BATCH` | The server sets `1` for the resolved bank plan. Without it the native backend uses the serial lane. |
+| `DS4_ERNIE55_EXPERT_MMA` | Enables routed FP8 tensor-core prefill for at least 32 rows. `0` selects the scalar expert path. |
+| `DS4_ERNIE55_GROUP_Q8` | Enables grouped Q8 vector products at narrow widths and batched BF16 GEMMs at larger widths. `0` selects the scalar projection. |
+| `DS4_ERNIE55_MLA_FLASH` | Enables tiled BF16 attention over the selected FP8 MLA rows during prefill. `0` selects scalar attention. |
+| `DS4_ERNIE55_INDEX_MMA` | Enables tensor-core sparse index scoring of all 64 heads. `0` selects scalar scoring. |
+| `DS4_ERNIE55_HCA_FLASH` | Enables tiled attention over the raw window and compressed history for at least 32 rows. `0` selects scalar attention. |
+| `DS4_ERNIE55_MLA_PROJ` | Batches sparse-layer key and value projections when the existing expert scratch can hold their decoded weights and at least 32 query rows are present. `0` uses scalar projection. |
+| `DS4_ERNIE55_VERIFY_GRID` | Chooses the measured expert grid for rows 1–8 on the 48-SM GB10. `0` restores the previous grid. |
+
+The dated report includes the cold and incremental benchmarks, draft-depth measurements and numerical comparisons. [GB10 measurements](ernie55-optimization-2026-11-30.md)

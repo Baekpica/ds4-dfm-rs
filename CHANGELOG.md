@@ -8,6 +8,14 @@ for exact provenance. Historical entries retain their original scope.
 
 ## Unreleased
 
+- Added Baekpica's ERNIE 5.5 Flash Preview hVQ release to the Rust CUDA hosts.
+  The target averaged 627.93 tok/s for incremental prefill and 16.26 tok/s
+  for plain decode at six 2K–64K frontiers on GB10. The serial server's
+  two DSpark proposals raised the mean decode rate on four short chats
+  from 16.83 to 22.13 tok/s. On one Spark it retrieved the planted code
+  from a cold 1,048,512-token prompt at 284.9 tok/s. Two target banks support
+  partial reuse, session snapshots and disk KV. [Family guide](docs/ernie55-vq.md) ·
+  [GB10 measurements](docs/ernie55-optimization-2026-11-30.md).
 - Inkling-2-Small hVQ improved from 1,239.9 to 1,428.9 tok/s for incremental
   prefill and from 29.72 to 31.53 tok/s for plain decode across 2K–64K, and
   from 617.3 / 20.66 to 846.2 / 24.63 at the 258K frontier; a cold 258K
