@@ -56,6 +56,12 @@ per expert matrix, because an hVQ build carries no residual tensors. The
 host accepts it in `gemma4_vq.rs::part_metadata` and
 `gemma4_vq/release.rs::version_recipe`.
 
+For calibration, `DS4_GEMMA4_HVQ_STATS=DIR` writes each layer's MoE input
+(`x`), activation (`a`) and routes under `DIR`, and
+`DS4_GEMMA4_HVQ_STATS_LAYERS=0,1,2` limits the layers. The capture is off by
+default and stays outside the serving path; the fold consumes the files one
+layer at a time.
+
 ## Execution
 
 **Decode (one row).** Q4_K projections run the shared direct kernels and
@@ -301,6 +307,8 @@ Values and opt-ins:
 | `DS4_GEMMA4_MOE_TRACE=1`, `DS4_GEMMA4_MOE_STAGING_TRACE=1` | routing histogram at exit; the mapping's read rate |
 | `DS4_GEMMA4_VQ_VERIFY`, `DS4_GEMMA4_MOE_PERSIST_VERIFY`, `DS4_GEMMA4_Q4_DECODE_VERIFY`, `DS4_GEMMA4_ATTN_CMP` | compare a fast path with its reference in the running model |
 | `DS4_GEMMA4_DEBUG=1`, `DS4_GEMMA4_HASH_LAYER=N`, `DS4_GEMMA4_HASH_LAYERS=all` | stage probes and row hashes (each a host readback) |
+| `DS4_GEMMA4_HVQ_STATS=DIR` | write the hVQ calibration capture (`x`, `a`, `routes`) under DIR; off by default |
+| `DS4_GEMMA4_HVQ_STATS_LAYERS=0,1,2` | capture those layers; unset means all |
 
 Set diagnostic switches before starting a fresh process.
 
