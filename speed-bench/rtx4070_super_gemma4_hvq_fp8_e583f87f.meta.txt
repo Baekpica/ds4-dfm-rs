@@ -1,5 +1,5 @@
 Gemma-4 26B A4B hVQ record, one NVIDIA GeForce RTX 4070 SUPER, 2026-11-29
-Source branch gemma4-hvq e583f87f; ds4-bench SHA256 9f840e48303a376f7437fd0c2ab8c7e24a2def15007d0e2a46a6fb90aed228a1.
+Source: the submission's binary; ds4-bench SHA256 9f840e48303a376f7437fd0c2ab8c7e24a2def15007d0e2a46a6fb90aed228a1.
 Artifact $MODEL_DIR (the hVQ release directory), recipe gemma-4-26b-a4b-hvq,
 format 1, 7.29 GiB in three parts; part hashes are in the release's
 release.json and model card.

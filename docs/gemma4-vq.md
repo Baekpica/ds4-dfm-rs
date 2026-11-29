@@ -230,8 +230,8 @@ runs it alone.
 ## Performance
 
 The current 12 GiB record is the
-[2K–16K full-prompt campaign](benchmarks/gemma4-hvq-4070-16k-2026-11-29/README.md)
-on source `834d4136`: three fresh processes per frontier, one process per
+[2K–16K full-prompt campaign](benchmarks/gemma4-hvq-4070-16k-2026-11-29/README.md):
+three fresh processes per frontier, one process per
 frontier, no `--ssd-streaming` flag, a 4 GiB device expert cache, MTP draft 2
 and 128 greedy tokens. Decode peaks at **109.6 tok/s at 8K**; the median of
 the three run means is **2,440.34 tok/s prefill / 87.88 tok/s decode**, and
@@ -254,11 +254,12 @@ of resident spans plus the 4 GiB pool is 6.7 GB, and the 8K run logs
 card rather than per-token host traffic. The 4K decode dip is the verifier's
 kept tokens per round on that continuation, not a kernel change; decode rate
 tracks draft acceptance and therefore the text. Clocks were unpinned (2,505
-MHz median). With `DS4_GEMMA4_FULL_KV=fp8` the server qualifies 128K: the
-full-layer rows fall from 2.89 to 1.65 GiB at that context, the drafter reads
-them through the trunk's split FP8 attention, and a 4,096 MiB expert pool
-leaves the session its 2.07 GiB at a 1,024-row chunk. A warm 70,833-token
-prompt decodes 128 tokens in 2.40 s (53.3 tok/s) against 48.6 on the bf16 arm.
+MHz median). With `DS4_GEMMA4_FULL_KV=fp8` the server fits 128K on the card:
+the full-layer rows fall from 2.89 to 1.65 GiB at that context, the drafter
+reads them through the trunk's split FP8 attention, and a 4,096 MiB expert
+pool leaves the session its 2.07 GiB at a 1,024-row chunk; the
+[128K bench record](benchmarks/gemma4-hvq-4070-fp8-128k-2026-11-29/README.md)
+carries the rates.
 The native 262,144-token context is not qualified on 12 GiB with the drafter.
 
 ```bash
@@ -270,7 +271,7 @@ DS4_GEMMA4_FULL_KV=fp8 DS4_GEMMA4_MOE_CACHE_MIB=4096 DS4_GEMMA4_PREFILL_CHUNK=10
 ### 128K with E4M3 full-layer rows
 
 The [2K–128K campaign](benchmarks/gemma4-hvq-4070-fp8-128k-2026-11-29/README.md)
-at `e583f87f` runs the lane above through the bench: three fresh processes per
+runs the lane above through the bench: three fresh processes per
 frontier, whole prompts, zero KV reuse, 128 greedy tokens. The median of the
 three run means is **2,153.06 prefill / 82.88 decode** tok/s; decode peaks at
 **107.9 tok/s at 8K** and reads **58.1 at 128K**, where prefill is 1,668.3.
@@ -288,8 +289,8 @@ expert pool. Decode tracks draft acceptance, so 32K (68.4) reads below 64K
 ### DGX Spark / GB10
 
 The resident full-prompt record is the
-[2K–128K campaign](benchmarks/gemma4-hvq-spark-128k-2026-11-29/README.md) at
-`28ff2df3`: the whole release in unified memory, no `--ssd-streaming` flag,
+[2K–128K campaign](benchmarks/gemma4-hvq-spark-128k-2026-11-29/README.md):
+the whole release in unified memory, no `--ssd-streaming` flag,
 MTP draft 2, 128 greedy tokens and three fresh processes per frontier. Decode
 peaks at **62.4 tok/s at 8K**; the median of the three run means is **1,540.02
 prefill / 44.30 decode** tok/s, with 1,236.9 prefill and 22.9 decode at 128K.
@@ -377,7 +378,9 @@ median prefill 1,223.36 tok/s against 1,056.59 before the twin (+15.8%),
 The verify-width pass makes draft 2 the fast decode path on the 4070 SUPER:
 multi-row split attention (rows 2–8), multi-row persistent MoE, a fused
 vocabulary head and argmax, a device-side drafter token chain, and the
-drafter's device copy on by default. On the 8K raw prompt with the 4.3 GB
+drafter's device copy on by default. A 24-token greedy check at ctx 8,192 is
+identical with `DS4_GEMMA4_DRAFTER_DEVICE` off and on (peak 5,270 against
+5,864 MiB). On the 8K raw prompt with the 4.3 GB
 pool and tile 32, plain decode measures 63.47 tok/s and draft 2 109.20
 (2.72 kept tokens per round); draft 6 is 82.50. Draft 2 measures 92.78 at
 2K and 88.65 at 16K, where plain decode is 61.39. The multi-row kernels are

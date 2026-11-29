@@ -1,6 +1,7 @@
 gemma4 hVQ matched speed sweep (speed-bench standard), 2026-11-29
-Source branch gemma4-hvq 299e53ac (the dense-down Q8_0 twin); the previous
-default record is 9cb8fd0c (1,056.59 prefill / 25.73 decode).
+Source: the submission's binary, ds4-bench SHA256 below (the dense-down Q8_0
+twin); the earlier default measured 1,056.59 prefill / 25.73 decode in the
+same campaign.
 Binary ds4-bench SHA256 16ecf32783a98ebc93ae985a4c66328e912bdcb72c85d22d79dff146e8127963;
 ds4 SHA256 aa7e0ebfdadda15b80f7467d326975783acd105c76052f714c815377ff2799a9.
 Build: make ds4 ds4-bench, CUDA 13.0.88, native sm_121a.
@@ -32,7 +33,8 @@ Clocks over all three runs: 582 samples, 348 busy; busy 2,164-2,190 MHz
 (2,184 x234, 2,190 x89); temperature 35-61 C; reported power max 48.69 W.
 Summary: median of three arithmetic run means over 32 frontier rates
 (not pooled token/wall throughput): 1,223.36 prefill, 25.69 decode tok/s.
-Against the pre-twin default 9cb8fd0c: +15.79% prefill, -0.16% decode.
+Against the earlier default measured in the same campaign: +15.79% prefill,
+-0.16% decode.
 Per-frontier medians of three, prefill/decode:
 2048: 1189.75/28.39
 4096: 1463.63/28.18
@@ -69,5 +71,5 @@ Per-frontier medians of three, prefill/decode:
 Files: speed-bench/gb10_spark_gemma4_hvq_16ecf327_{1,2,3}.csv (32 rows each);
 plot speed-bench/gb10_spark_gemma4_hvq_16ecf327_ts.svg (run 1).
 The dense-down twin is bit-identical to the shared kernel at tile 4, so the
-increase against 9cb8fd0c is an exact-arithmetic change; tile 8/32 remain
+increase against that default is an exact-arithmetic change; tile 8/32 remain
 opt-in and are not measured here.

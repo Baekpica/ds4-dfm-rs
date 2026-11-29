@@ -1,5 +1,5 @@
 Gemma-4 26B A4B hVQ full-prompt record, RTX 4070 SUPER, 2026-11-29
-Source branch gemma4-hvq 299e53ac. Binary ds4-bench SHA256
+Source: the submission's binary; ds4-bench SHA256
 72e0a0fcd54baba28196450eabe0b9e9283018f9a1bc922c99ca8efea93c969a,
 built with CUDA 13.3.73 for sm_89 plus the local guard for a pre-existing
 HY4 compile issue outside this family; that guard is a disclosed deviation

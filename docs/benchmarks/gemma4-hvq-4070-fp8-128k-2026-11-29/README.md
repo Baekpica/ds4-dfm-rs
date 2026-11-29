@@ -33,7 +33,7 @@ shading is the observed minimum–maximum of the three processes.
 - One NVIDIA GeForce RTX 4070 SUPER, 12,282 MiB, driver 610.43.03, CUDA
   compiler 13.3.73, `sm_89`. SM clocks were not pinned; samples during the
   campaign read a 2,775 MHz median (2,805 maximum, 210 idle).
-- Source `e583f87f` (branch `gemma4-hvq`); `ds4-bench` SHA-256
+- Source: the submission's binary; `ds4-bench` SHA-256
   `9f840e48303a376f7437fd0c2ab8c7e24a2def15007d0e2a46a6fb90aed228a1`.
 - Release `gemma-4-26b-a4b-hvq-gguf`, 7.29 GiB in three parts, with the
   assistant drafter; hashes are in its `release.json` and model card.

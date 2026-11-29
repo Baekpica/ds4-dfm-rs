@@ -32,8 +32,8 @@ of the three processes, not a confidence interval.
 - One DGX Spark / GB10, 121 GiB unified memory, `sm_121`, under the
   300–2200 MHz clock policy. The policy service was active; sampled SM clocks
   read 2,190 MHz median (2,190 maximum, 201 idle) across the campaign.
-- Source `28ff2df3` (branch `gemma4-hvq`); the binary was built from
-  `834d4136`, whose only later change is this documentation. `ds4-bench`
+- Source: the submission's binary, whose only later change is this
+  documentation. `ds4-bench`
   SHA-256 `299dbbbaaabe145907fbc49a2591d4acd8422a19bb4e90bb6db33447ba82f271`.
 - Release `gemma-4-26b-a4b-hvq-gguf`, 7.29 GiB in three parts, with the
   assistant drafter; hashes are in its `release.json` and model card.
@@ -56,7 +56,7 @@ The 16K dip (40.1 against 47.5 at 32K) is that effect, not a kernel change.
 
 This is one serial text workload at 2K–128K. It does not establish
 concurrency, other prompts, answer quality, or the server's warm long-context
-path; a warm 70,833-token server request with draft 2 measured 28.8 tok/s.
+path.
 The 128K frontier here uses bf16 full-layer raw KV, because the bench arm
 predates the FP8 full-layer drafter read; the server's 128K lane can store
 those rows as E4M3 and return 1.25 GiB to the expert pool. The model's native

@@ -32,7 +32,7 @@ processes, not a confidence interval.
 - One NVIDIA GeForce RTX 4070 SUPER, 12,282 MiB, driver 610.43.03, CUDA
   compiler 13.3.73, `sm_89`. SM clocks were not pinned; samples during the
   campaign read a 2,505 MHz median (2,805 maximum, 210 idle).
-- Source `834d4136` (branch `gemma4-hvq`); `ds4-bench` SHA-256
+- Source: the submission's binary; `ds4-bench` SHA-256
   `9defa97dbe45be2de6582fdc28de53a048373b5334b844b9d7f76a758b36e47e`.
   No rebuild during the campaign.
 - Release `gemma-4-26b-a4b-hvq-gguf`, 7.29 GiB in three parts, with the

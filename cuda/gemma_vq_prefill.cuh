@@ -19,8 +19,8 @@
  * (cuda/ds41_vq_prefill_mma.cuh, which carries the same idea on tensor
  * cores). This header carries the scalar-FMA micro-tile and, by default, its
  * Tensor Core form: 128x32x64 WMMA (16x16x16 bf16 -> f32) over the same
- * decoded tile, ported from JLFN/ds4-dfm-rs 00bf4b60 (PR #143) and gated by
- * DS4_GEMMA4_VQ_WMMA=0. It changes only the K accumulation order; the
+ * decoded tile, following the WMMA proposal in Baekpica/ds4-dfm-rs#143 and
+ * gated by DS4_GEMMA4_VQ_WMMA=0. It changes only the K accumulation order; the
  * products, the gain, the GLU epilogue and the bf16 exit are the scalar
  * form's, and the gate is logits within the chunk-size noise.
  *

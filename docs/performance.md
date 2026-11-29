@@ -128,8 +128,8 @@ span 2,184–2,190 MHz under the 300–2,200 MHz policy and PSI stayed 0. The
 ## Gemma-4 26B A4B hVQ
 
 On one DGX Spark / GB10, the current full-prompt record is the
-[2K–128K campaign](benchmarks/gemma4-hvq-spark-128k-2026-11-29/README.md) at
-`28ff2df3`: the whole release resident in unified memory, no
+[2K–128K campaign](benchmarks/gemma4-hvq-spark-128k-2026-11-29/README.md):
+the whole release resident in unified memory, no
 `--ssd-streaming` flag, MTP draft 2 and 128 greedy tokens, three fresh
 processes per frontier. Decode peaks at **62.4 tok/s at 8K**; the median of
 the three run means is **1,540.02 prefill / 44.30 decode** tok/s, with 1,236.9
@@ -148,24 +148,25 @@ enabler.
 
 ![Gemma-4 26B A4B hVQ 2K-128K with E4M3 full-layer KV on one DGX Spark](../speed-bench/gb10_spark_gemma4_hvq_fp8_e583f87f_ts.png)
 
-The earlier twin pass at `299e53ac` recorded **1,223.36 prefill / 25.69
+The earlier twin pass recorded **1,223.36 prefill / 25.69
 decode** tok/s over 2K–64K (incremental, 2,048 new prompt tokens per frontier,
 chunk 512, no drafter); the dense-down Q8_0 twin was **+15.8% prefill** over
-`9cb8fd0c`
+the earlier default measured in the same campaign
 ([raw record](../speed-bench/gb10_spark_gemma4_hvq_16ecf327.meta.txt)).
 
 On an RTX 4070 SUPER, the current full-prompt record is the
-[2K–16K campaign](benchmarks/gemma4-hvq-4070-16k-2026-11-29/README.md) at
-`834d4136`: three fresh processes per frontier, no `--ssd-streaming` flag, a
+[2K–16K campaign](benchmarks/gemma4-hvq-4070-16k-2026-11-29/README.md):
+three fresh processes per frontier, no `--ssd-streaming` flag, a
 4 GiB expert cache, MTP draft 2 and 128 greedy tokens. Decode peaks at
 **109.6 tok/s at 8K**; the median of the three run means is **2,440.34
 prefill / 87.88 decode** tok/s, with 2,787.8 prefill tok/s at 16K. The whole
 routed expert set fits the card (2.35 GiB resident spans plus the 4 GiB pool)
 and the 8K run logs 1,996,343 cache hits against 3,337 misses, so expert
 reads are served from the card. Clocks were unpinned (2,505 MHz median).
-The server qualifies 128K with `DS4_GEMMA4_FULL_KV=fp8` (1.65 GiB of full-layer
-rows against 2.89 GiB bf16), a 4,096 MiB pool and a 1,024-row chunk: a warm
-70,833-token prompt decodes 53.3 tok/s. The native 262,144 context is not
+The server fits 128K with `DS4_GEMMA4_FULL_KV=fp8` (1.65 GiB of full-layer
+rows against 2.89 GiB bf16), a 4,096 MiB pool and a 1,024-row chunk; the
+[128K record](benchmarks/gemma4-hvq-4070-fp8-128k-2026-11-29/README.md) carries
+the rates. The native 262,144 context is not
 qualified on 12 GiB with the drafter.
 
 ![Gemma-4 26B A4B hVQ prefill and decode on one RTX 4070 SUPER](../speed-bench/rtx4070_super_gemma4_hvq_bf16_834d4136_ts.png)

@@ -1,5 +1,5 @@
 Gemma-4 26B A4B hVQ record, one DGX Spark / GB10, 2026-11-29
-Source branch gemma4-hvq 28ff2df3; ds4-bench SHA256 299dbbbaaabe145907fbc49a2591d4acd8422a19bb4e90bb6db33447ba82f271.
+Source: the submission's binary; ds4-bench SHA256 299dbbbaaabe145907fbc49a2591d4acd8422a19bb4e90bb6db33447ba82f271.
 Artifact $MODEL_DIR (the hVQ release directory), recipe gemma-4-26b-a4b-hvq,
 format 1, 7.29 GiB in three parts; part hashes are in the release's
 release.json and model card.

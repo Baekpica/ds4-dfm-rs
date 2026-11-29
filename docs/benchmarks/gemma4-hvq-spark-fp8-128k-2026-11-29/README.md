@@ -33,7 +33,7 @@ minimum–maximum of the three processes.
 - One DGX Spark / GB10, 121 GiB unified memory, `sm_121`, under the
   300–2200 MHz clock policy. The policy service was active; sampled SM clocks
   read 2,184 MHz median (2,190 maximum, 208 idle).
-- Source `e583f87f` (branch `gemma4-hvq`); `ds4-bench` SHA-256
+- Source: the submission's binary; `ds4-bench` SHA-256
   `0d40c54229de5e6ba9bfb043838d82c689be1414e762e7be812eb4b287665f2b`.
 - Release `gemma-4-26b-a4b-hvq-gguf`, 7.29 GiB in three parts, with the
   assistant drafter; hashes are in its `release.json` and model card.
