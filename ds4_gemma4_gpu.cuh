@@ -1113,7 +1113,6 @@ static int g4_moe_run_prefill(ds4_g4_moe *m, ds4_gpu_tensor *out, const ds4_gpu_
         const ds4_gpu_tensor *weights, const uint32_t *matrices, uint32_t rows,
         const uint32_t *counts, const uint32_t *offsets) {
     if (!m || !m->items || !m->qmat || !m->hitems || !m->hqmat) { return 0; }
-    const uint64_t pairs = (uint64_t)rows * G4_USED;
     /* Tile width follows the kernel instantiation: WMMA covers 64 tokens,
      * the scalar fallback 32. */
     const uint32_t bn = g4_vq_prefill_wmma() ? G4_VQP_BN_MMA : G4_VQP_BN;
@@ -1150,16 +1149,13 @@ static int g4_moe_run_prefill(ds4_g4_moe *m, ds4_gpu_tensor *out, const ds4_gpu_
         !ds4_gpu_tensor_write(m->items, 0, m->hitems, (uint64_t)count * sizeof(g4_vqp_item))) {
         return 0;
     }
-    const uint64_t elements = pairs * G4_EMBED;
-    const uint32_t blocks = (uint32_t)((elements + GLMVQ_THREADS - 1) / GLMVQ_THREADS);
+    /* G4_USED routes per token, so order[token] / G4_USED is a >> 3. */
+    static_assert(G4_USED == 8, "the fused gather shift assumes eight routes per token");
     const uint32_t scatter_blocks = (uint32_t)(((uint64_t)rows * G4_EMBED + GLMVQ_THREADS - 1) /
         GLMVQ_THREADS);
-    g4_moe_gather_kernel<<<blocks, GLMVQ_THREADS, 0, ds4_current_stream()>>>(
-        (float *)m->in->ptr, (const float *)input->ptr, (const uint32_t *)m->order->ptr,
-        0u, elements, G4_EMBED);
-    if (!cuda_ok(cudaGetLastError(), "Gemma-4 expert gather")) { return 0; }
     if (!g4_vq_gemm_items((const g4_vqp_item *)m->items->ptr, count,
-            (const glmvq_matrix *)m->qmat->ptr, true, (const float *)m->in->ptr, G4_EMBED,
+            (const glmvq_matrix *)m->qmat->ptr, (const uint32_t *)m->order->ptr, 3u, true,
+            (const float *)input->ptr, G4_EMBED,
             (float *)m->mid->ptr, G4_FF, ds4_current_stream())) {
         return 0;
     }
@@ -1177,7 +1173,8 @@ static int g4_moe_run_prefill(ds4_g4_moe *m, ds4_gpu_tensor *out, const ds4_gpu_
     }
     if (!ds4_gpu_tensor_write(m->items, 0, m->hitems, (uint64_t)count * sizeof(g4_vqp_item)) ||
         !g4_vq_gemm_items((const g4_vqp_item *)m->items->ptr, count,
-            (const glmvq_matrix *)m->qmat->ptr, false, (const float *)m->mid->ptr, G4_FF,
+            (const glmvq_matrix *)m->qmat->ptr, nullptr, 0u, false,
+            (const float *)m->mid->ptr, G4_FF,
             (float *)m->out->ptr, G4_EMBED, ds4_current_stream())) {
         return 0;
     }

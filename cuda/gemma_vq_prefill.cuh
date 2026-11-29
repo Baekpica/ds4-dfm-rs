@@ -172,16 +172,24 @@ __device__ __forceinline__ void g4_vqp_weight_tile(const glmvq_matrix &m, uint32
     }
 }
 
-/* Stage BN tokens x BK columns of the float activation rows as bf16. */
-template <uint32_t BN, uint32_t BK, uint32_t THREADS>
+/* Stage BN tokens x BK columns of the float activation rows as bf16.
+ * GATHER reads the source row recorded in order[token] (the stable expert
+ * sort, shifted by the routes per token) instead of the token row, so the
+ * layer needs no separate F32 gather pass. */
+template <uint32_t BN, uint32_t BK, uint32_t THREADS, bool GATHER = false>
 __device__ __forceinline__ void g4_vqp_activation_tile(const float *x, uint32_t xstride,
-        uint32_t t0, uint32_t tokens, uint32_t k0, __nv_bfloat16 *xs) {
+        const uint32_t *order, uint32_t used_shift, uint32_t t0, uint32_t tokens,
+        uint32_t k0, __nv_bfloat16 *xs) {
     constexpr uint32_t STRIDE = BK + G4_VQP_PAD;
     for (uint32_t i = threadIdx.x; i < BN * BK; i += THREADS) {
         const uint32_t t = i / BK, k = i % BK;
         const uint32_t token = t0 + t;
+        uint32_t src = token;
+        if constexpr (GATHER) {
+            if (token < tokens) { src = __ldg(order + token) >> used_shift; }
+        }
         xs[t * STRIDE + k] = token < tokens
-            ? __float2bfloat16_rn(x[(uint64_t)token * xstride + k0 + k])
+            ? __float2bfloat16_rn(x[(uint64_t)src * xstride + k0 + k])
             : __float2bfloat16_rn(0.0f);
     }
 }
@@ -238,9 +246,11 @@ static int g4_vq_prefill_ready(const glmvq_matrix &m) {
  * writes gelu(a) * b (the g4_gelu_kernel expression, cuda/gemma4_primitives.cuh:125-130);
  * otherwise it writes the rounded single product. Default USE_MMA=true uses
  * Tensor Core WMMA (16x16x16 bf16 -> f32) with coalesced shared staging. */
-template <bool GLU, uint32_t BM, uint32_t BN, uint32_t BK, uint32_t THREADS, bool USE_MMA = true>
+template <bool GLU, uint32_t BM, uint32_t BN, uint32_t BK, uint32_t THREADS, bool USE_MMA = true,
+         bool GATHER = false>
 __global__ __launch_bounds__(THREADS, GLU ? 1 : 2) void g4_vq_gemm_items_kernel(
         const g4_vqp_item *items, uint32_t count, const glmvq_matrix *qmat,
+        const uint32_t *order, uint32_t used_shift,
         const float *x, uint32_t xstride, float *y, uint32_t ystride) {
     if (blockIdx.x >= count) { return; }
     const g4_vqp_item it = items[blockIdx.x];
@@ -281,7 +291,8 @@ __global__ __launch_bounds__(THREADS, GLU ? 1 : 2) void g4_vq_gemm_items_kernel(
                 g4_vqp_weight_tile<BM, BK, THREADS>(b, it.row0, k0, gain_b,
                     b.res ? s_res[1] : nullptr, wb);
             }
-            g4_vqp_activation_tile<BN, BK, THREADS>(x, xstride, it.token0, it.end, k0, xs);
+            g4_vqp_activation_tile<BN, BK, THREADS, GATHER>(x, xstride, order, used_shift,
+                it.token0, it.end, k0, xs);
             __syncthreads();
             #pragma unroll
             for (uint32_t ks = 0; ks < BK; ks += 16u) {
@@ -352,7 +363,8 @@ __global__ __launch_bounds__(THREADS, GLU ? 1 : 2) void g4_vq_gemm_items_kernel(
                 g4_vqp_weight_tile<BM, BK, THREADS>(b, it.row0, k0, gain_b,
                     b.res ? s_res[1] : nullptr, wb);
             }
-            g4_vqp_activation_tile<BN, BK, THREADS>(x, xstride, it.token0, it.end, k0, xs);
+            g4_vqp_activation_tile<BN, BK, THREADS, GATHER>(x, xstride, order, used_shift,
+                it.token0, it.end, k0, xs);
             __syncthreads();
             g4_vqp_compute<BK>(wa, xs, r, t, g);
             if (GLU) { g4_vqp_compute<BK>(wb, xs, r, t, u); }
@@ -406,7 +418,7 @@ __global__ __launch_bounds__(THREADS, 2) void g4_vq_gemm_kernel(glmvq_matrix m,
         }
         for (uint32_t k0 = 0; k0 < m.cols; k0 += BK) {
             g4_vqp_weight_tile<BM, BK, THREADS>(m, r0, k0, gain, m.res ? s_res : nullptr, ws);
-            g4_vqp_activation_tile<BN, BK, THREADS>(x, xstride, t0, tokens, k0, xs);
+            g4_vqp_activation_tile<BN, BK, THREADS>(x, xstride, nullptr, 0u, t0, tokens, k0, xs);
             __syncthreads();
             #pragma unroll
             for (uint32_t ks = 0; ks < BK; ks += 16u) {
@@ -458,7 +470,7 @@ __global__ __launch_bounds__(THREADS, 2) void g4_vq_gemm_kernel(glmvq_matrix m,
         }
         for (uint32_t k0 = 0; k0 < m.cols; k0 += BK) {
             g4_vqp_weight_tile<BM, BK, THREADS>(m, r0, k0, gain, m.res ? s_res : nullptr, ws);
-            g4_vqp_activation_tile<BN, BK, THREADS>(x, xstride, t0, tokens, k0, xs);
+            g4_vqp_activation_tile<BN, BK, THREADS>(x, xstride, nullptr, 0u, t0, tokens, k0, xs);
             __syncthreads();
             g4_vqp_compute<BK>(ws, xs, r, t, acc);
             __syncthreads();
@@ -510,17 +522,21 @@ static int g4_vq_gemm(const glmvq_matrix &m, const float *x, uint32_t xstride,
 
 /* Launch the layer's work-item list. GLU selects the gate/up pair with the
  * fused epilogue; otherwise each item is one matrix (the down projection).
- * The caller owns the item and matrix buffers. */
+ * GLU reads its activation rows through order (no gather pass); the down
+ * projection reads the contiguous gate/up result. The caller owns the item,
+ * matrix and order buffers. */
 static int g4_vq_gemm_items(const g4_vqp_item *items, uint32_t count,
-        const glmvq_matrix *qmat, bool glu, const float *x, uint32_t xstride,
-        float *y, uint32_t ystride, cudaStream_t stream) {
+        const glmvq_matrix *qmat, const uint32_t *order, uint32_t used_shift, bool glu,
+        const float *x, uint32_t xstride, float *y, uint32_t ystride, cudaStream_t stream) {
     if (!items || !count || !qmat || !x || !y) { return 0; }
+    if (glu && !order) { return 0; }
     const int wmma = g4_vq_prefill_wmma();
     if (glu) {
         if (!wmma) {
-            g4_vq_gemm_items_kernel<true, G4_VQP_BM, G4_VQP_BN, G4_VQP_BK, G4_VQP_THREADS, false>
+            g4_vq_gemm_items_kernel<true, G4_VQP_BM, G4_VQP_BN, G4_VQP_BK, G4_VQP_THREADS,
+                false, true>
                 <<<count, G4_VQP_THREADS, g4_vq_xs_bytes(G4_VQP_BN), stream>>>(
-                    items, count, qmat, x, xstride, y, ystride);
+                    items, count, qmat, order, used_shift, x, xstride, y, ystride);
         } else {
             /* wa + wb + s_res + the 9 KiB activation tile pass the 48 KiB
              * default per-block shared memory, so opt in once. */
@@ -528,26 +544,27 @@ static int g4_vq_gemm_items(const g4_vqp_item *items, uint32_t count,
             if (!glu_smem) {
                 if (cudaFuncSetAttribute(
                         g4_vq_gemm_items_kernel<true, G4_VQP_BM, G4_VQP_BN_MMA, G4_VQP_BK,
-                            G4_VQP_THREADS, true>,
+                            G4_VQP_THREADS, true, true>,
                         cudaFuncAttributeMaxDynamicSharedMemorySize,
                         (int)g4_vq_xs_bytes(G4_VQP_BN_MMA)) != cudaSuccess) {
                     return 0;
                 }
                 glu_smem = true;
             }
-            g4_vq_gemm_items_kernel<true, G4_VQP_BM, G4_VQP_BN_MMA, G4_VQP_BK, G4_VQP_THREADS, true>
+            g4_vq_gemm_items_kernel<true, G4_VQP_BM, G4_VQP_BN_MMA, G4_VQP_BK, G4_VQP_THREADS,
+                true, true>
                 <<<count, G4_VQP_THREADS, g4_vq_xs_bytes(G4_VQP_BN_MMA), stream>>>(
-                    items, count, qmat, x, xstride, y, ystride);
+                    items, count, qmat, order, used_shift, x, xstride, y, ystride);
         }
     } else {
         if (!wmma) {
             g4_vq_gemm_items_kernel<false, G4_VQP_BM, G4_VQP_BN, G4_VQP_BK, G4_VQP_THREADS, false>
                 <<<count, G4_VQP_THREADS, g4_vq_xs_bytes(G4_VQP_BN), stream>>>(
-                    items, count, qmat, x, xstride, y, ystride);
+                    items, count, qmat, nullptr, 0u, x, xstride, y, ystride);
         } else {
             g4_vq_gemm_items_kernel<false, G4_VQP_BM, G4_VQP_BN_MMA, G4_VQP_BK, G4_VQP_THREADS, true>
                 <<<count, G4_VQP_THREADS, g4_vq_xs_bytes(G4_VQP_BN_MMA), stream>>>(
-                    items, count, qmat, x, xstride, y, ystride);
+                    items, count, qmat, nullptr, 0u, x, xstride, y, ystride);
         }
     }
     return cudaGetLastError() == cudaSuccess;
