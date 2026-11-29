@@ -1,7 +1,7 @@
 #ifndef DS4_GEMMA_VQ_PREFILL_CUH
 #define DS4_GEMMA_VQ_PREFILL_CUH
 
-/* Gemma-4 direct VQ prefill GEMM (tokens > 1).
+/* Gemma-4 direct hVQ prefill GEMM (tokens > 1).
  *
  * Why this header exists: the grouped expert prefill restores each VQ matrix
  * to bf16 and calls cuBLAS (cuda/glm_vq_linear.cuh:80-110). For the R13+8
