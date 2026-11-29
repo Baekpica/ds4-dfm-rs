@@ -73,6 +73,7 @@ typedef struct ds4_gemma4_mtp_runtime {
     ds4_gpu_tensor *next;        /* [1] i32 */
     float *host;                 /* [(drafts + 1)][262144] verify logits on the host */
     bool hidden_valid;           /* `hidden` matches the last committed row */
+    uint32_t step_idx;           /* next device slot in `r->tokens` during a draft round */
     /* A verified block is pending: `trial[0..trial_n)` hold the spec lane's
      * candidates and g->position is already past them. The commit lands the
      * accepted prefix, exactly as ling31's mtp_n does. */
@@ -147,6 +148,7 @@ static void gemma4_mtp_drop_hidden(ds4_gemma4_graph *g) {
     if (!g || !g->mtp) { return; }
     g->mtp->hidden_valid = false;
     g->mtp->trial_n = 0u;
+    g->mtp->step_idx = 0u;
 }
 
 /* Build the drafter's device state over an existing trunk graph. `w` is the
@@ -179,11 +181,10 @@ static ds4_gemma4_mtp_runtime *gemma4_mtp_create(ds4_gemma4_graph *g,
     }
     r->model = ds4_gpu_gvq_bind(m->map, m->size, records, count);
     free(records);
-    /* Opt-in: on a discrete card every drafter projection otherwise reads the
-     * support part's host map over PCIe. 52 linear launches at ~22 ms each
-     * were 56% of a draft-2 MTP run (nsys, 4070 SUPER, 2026-11-29); GB10 is
-     * unified-memory, so the switch stays off until it is measured there. */
-    if (r->model && ds4_gemma4_knob_drafter_device()) {
+    /* Default on for the drafter's ~0.58 GiB device copy so discrete cards do
+     * not read host-mapped weights over PCIe every step (DS4_GEMMA4_DRAFTER_DEVICE=0
+     * keeps the host map). */
+    if (r->model && !ds4_gemma4_knob_off("DS4_GEMMA4_DRAFTER_DEVICE")) {
         r->weights = ds4_gpu_tensor_alloc(m->size);
         if (!r->weights || !ds4_gpu_tensor_write(r->weights, 0, m->map, m->size) ||
             !ds4_gemma4_hvq_promote_linear(r->model, r->weights, m->size)) {
@@ -235,30 +236,47 @@ static ds4_gemma4_mtp_runtime *gemma4_mtp_create(ds4_gemma4_graph *g,
     } \
 } while (0)
 
+static bool gemma4_mtp_q4_one(ds4_gvq_ctx *gvq, ds4_gpu_tensor *out, uint32_t weight,
+        const ds4_gpu_tensor *in) {
+    if (g4_q4_decode() && ds4_gpu_g4_q4_many(gvq, &out, &weight, 1u, in, 1u) != 0) {
+        return true;
+    }
+    return ds4_gpu_gvq_linear(gvq, out, weight, in, 1u, DS4_GVQ_BF16) != 0;
+}
+
 /* One drafter forward: the token and the trunk hidden row in, the next
- * token and the post-projected hidden out. `pos` is the round's fixed
- * position, the index of the token being committed. */
+ * token (written on device to r->tokens[step + 1]) and the post-projected
+ * hidden out. `pos` is the round's fixed position, the index of the token
+ * being committed. */
 static bool gemma4_mtp_step(ds4_gemma4_mtp_runtime *r, const ds4_model *m,
         const ds4_weights *w, const ds4_gemma4_mtp *b, int token, uint32_t pos,
         int *next) {
     ds4_gemma4_graph *g = r->g;
     const uint32_t start = pos;
-    if (!g || !m || !w || !b || !r->hidden_valid || pos < 1u || pos > g->position) {
+    const uint32_t step = r->step_idx;
+    if (!g || !m || !w || !b || !r->hidden_valid || pos < 1u || pos > g->position ||
+        step >= r->drafts) {
         return false;
     }
     /* candidate_generator.py:1336: the target's own embedding table, with the
-     * trunk's scaled word embedding, is the input half. */
-    const int32_t id = (int32_t)token;
-    G4M_STEP(ds4_gpu_tensor_write(r->tokens, 0, &id, sizeof(id)), "token upload");
-    G4M_STEP(ds4_gpu_embed_tokens_quant_tensor(r->emb, r->tokens, m->map, m->size,
-        w->token_embd->abs_offset, w->token_embd->type, G4_VOCAB, 1u, G4_EMBED),
-        "trunk embedding gather");
+     * trunk's scaled word embedding, is the input half. Only step 0 needs the
+     * initiating token uploaded from host; subsequent steps read r->tokens[step]. */
+    if (step == 0u) {
+        const int32_t id = (int32_t)token;
+        G4M_STEP(ds4_gpu_tensor_write(r->tokens, 0, &id, sizeof(id)), "token upload");
+    }
+    ds4_gpu_tensor *tok_in = ds4_gpu_tensor_view(r->tokens,
+        (uint64_t)step * sizeof(int32_t), sizeof(int32_t));
+    const bool emb_ok = tok_in &&
+        ds4_gpu_embed_tokens_quant_tensor(r->emb, tok_in, m->map, m->size,
+            w->token_embd->abs_offset, w->token_embd->type, G4_VOCAB, 1u, G4_EMBED);
+    ds4_gpu_tensor_free(tok_in);
+    G4M_STEP(emb_ok, "trunk embedding gather");
     G4M_STEP(ds4_gpu_g4_embed_scale(r->emb, G4_EMBED), "embedding scale");
     /* candidate_generator.py:1337 `cat([embedding, hidden])`, then
      * modeling_gemma4_assistant.py:176 `pre_projection`. */
     G4M_STEP(ds4_gpu_gvq_concat(r->cat, r->emb, r->hidden, 1u, G4_EMBED), "input concat");
-    G4M_STEP(ds4_gpu_gvq_linear(r->gvq, r->x, r->pre, r->cat, 1u, DS4_GVQ_BF16),
-        "pre_projection");
+    G4M_STEP(gemma4_mtp_q4_one(r->gvq, r->x, r->pre, r->cat), "pre_projection");
     for (uint32_t il = 0; il < G4_MTP_LAYERS; il++) {
         const ds4_gemma4_mtp_index *ix = &r->layer[il];
         const bool full = gemma4_mtp_is_full(il);
@@ -271,21 +289,19 @@ static bool gemma4_mtp_step(ds4_gemma4_mtp_runtime *r, const ds4_model *m,
          * and k/v from the shared states (lines 1213-1222). */
         G4M_STEP(ds4_gpu_g4_rms(r->gvq, r->xn, r->x, ix->norm[0], 1u, G4_MTP_EMBED,
             G4_RMS_EPS), "input norm");
-        G4M_STEP(ds4_gpu_gvq_linear(r->gvq, r->q, ix->q, r->xn, 1u, DS4_GVQ_BF16),
-            "q projection");
-        G4M_STEP(ds4_gpu_g4_rms(r->gvq, r->q, r->q, ix->q_norm, G4_MTP_HEADS, dim,
-            G4_RMS_EPS), "query norm");
-        G4M_STEP(ds4_gpu_g4_rope(r->q, r->positions, full ? g->inv_full : g->inv_sliding,
-            1u, G4_MTP_HEADS, dim, gemma4_mtp_rot(il)), "query rope");
+        G4M_STEP(gemma4_mtp_q4_one(r->gvq, r->q, ix->q, r->xn), "q projection");
+        if (g4_fuse_rope()) {
+            G4M_STEP(ds4_gpu_g4_rms_rope(r->gvq, r->q, r->q, ix->q_norm, r->positions,
+                full ? g->inv_full : g->inv_sliding, 1u, G4_MTP_HEADS, dim,
+                gemma4_mtp_rot(il), G4_RMS_EPS), "query norm + rope");
+        } else {
+            G4M_STEP(ds4_gpu_g4_rms(r->gvq, r->q, r->q, ix->q_norm, G4_MTP_HEADS, dim,
+                G4_RMS_EPS), "query norm");
+            G4M_STEP(ds4_gpu_g4_rope(r->q, r->positions, full ? g->inv_full : g->inv_sliding,
+                1u, G4_MTP_HEADS, dim, gemma4_mtp_rot(il)), "query rope");
+        }
         /* `keys = start`: the trunk holds rows 0..start-1 (candidate_generator
-         * .py:1316-1319), the window is relative to the query at `start`.
-         * The fast kernel stages one K/V tile per KV head and shares it
-         * across the group's query heads; the oracle gives every head its
-         * own global reads. Both walk the same keys in the same order with
-         * the same arithmetic, so the fast arm is the oracle's bit pattern.
-         * Six draft steps per round made this the O(ctx) cost at long
-         * context (Spark, ctx 13,447: draft 6 2.36 tok/s against 4.55 with
-         * the drafter off). */
+         * .py:1316-1319), the window is relative to the query at `start`. */
         if (g4_attn_split()) {
             G4M_STEP(ds4_gpu_g4_attn_split(r->attn, r->q, gemma4_shared_k(g, full),
                 gemma4_shared_v(g, full), g->positions, 1u, start, G4_MTP_HEADS, kv_heads,
@@ -299,8 +315,7 @@ static bool gemma4_mtp_step(ds4_gemma4_mtp_runtime *r, const ds4_model *m,
                 gemma4_shared_v(g, full), g->positions, 1u, start, G4_MTP_HEADS, kv_heads,
                 dim, full ? 0u : G4_WINDOW, ring, start), "shared attention");
         }
-        G4M_STEP(ds4_gpu_gvq_linear(r->gvq, r->o, ix->o, r->attn, 1u, DS4_GVQ_BF16),
-            "o projection");
+        G4M_STEP(gemma4_mtp_q4_one(r->gvq, r->o, ix->o, r->attn), "o projection");
         G4M_STEP(ds4_gpu_g4_rms(r->gvq, r->o, r->o, ix->norm[1], 1u, G4_MTP_EMBED,
             G4_RMS_EPS), "post-attention norm");
         G4M_STEP(ds4_gpu_add_tensor(r->x, r->x, r->o, G4_MTP_EMBED), "attention residual");
@@ -309,13 +324,14 @@ static bool gemma4_mtp_step(ds4_gemma4_mtp_runtime *r, const ds4_model *m,
          * block in this checkpoint), post-FFN norm, add. */
         G4M_STEP(ds4_gpu_g4_rms(r->gvq, r->xn, r->x, ix->norm[2], 1u, G4_MTP_EMBED,
             G4_RMS_EPS), "pre-FFN norm");
-        G4M_STEP(ds4_gpu_gvq_linear(r->gvq, r->mlp_g, ix->gate, r->xn, 1u, DS4_GVQ_BF16),
-            "FFN gate");
-        G4M_STEP(ds4_gpu_gvq_linear(r->gvq, r->mlp_u, ix->up, r->xn, 1u, DS4_GVQ_BF16),
-            "FFN up");
-        G4M_STEP(ds4_gpu_g4_gelu(r->mlp_m, r->mlp_g, r->mlp_u, G4_MTP_FFN), "FFN gelu");
-        G4M_STEP(ds4_gpu_gvq_linear(r->gvq, r->o, ix->down, r->mlp_m, 1u, DS4_GVQ_BF16),
-            "FFN down");
+        if (g4_q4_decode() &&
+            ds4_gpu_g4_q4_glu(r->gvq, r->mlp_m, ix->gate, ix->up, r->xn, 1u) != 0) {
+        } else {
+            G4M_STEP(gemma4_mtp_q4_one(r->gvq, r->mlp_g, ix->gate, r->xn), "FFN gate");
+            G4M_STEP(gemma4_mtp_q4_one(r->gvq, r->mlp_u, ix->up, r->xn), "FFN up");
+            G4M_STEP(ds4_gpu_g4_gelu(r->mlp_m, r->mlp_g, r->mlp_u, G4_MTP_FFN), "FFN gelu");
+        }
+        G4M_STEP(gemma4_mtp_q4_one(r->gvq, r->o, ix->down, r->mlp_m), "FFN down");
         G4M_STEP(ds4_gpu_g4_rms(r->gvq, r->o, r->o, ix->norm[3], 1u, G4_MTP_EMBED,
             G4_RMS_EPS), "post-FFN norm");
         G4M_STEP(ds4_gpu_add_tensor(r->x, r->x, r->o, G4_MTP_EMBED), "FFN residual");
@@ -326,19 +342,27 @@ static bool gemma4_mtp_step(ds4_gemma4_mtp_runtime *r, const ds4_model *m,
             "layer scalar");
     }
     /* modeling_gemma4.py:1687 the text model's final norm, then
-     * modeling_gemma4_assistant.py:190-194: post_projection for the next
-     * step's hidden half, and the head over the SAME normed row. */
+     * modeling_gemma4_assistant.py:190-194: head + argmax stay on device
+     * (r->tokens[step + 1]), and post_projection only runs while another draft
+     * step remains. */
     G4M_STEP(ds4_gpu_g4_rms(r->gvq, r->xn, r->x, r->norm, 1u, G4_MTP_EMBED, G4_RMS_EPS),
         "final norm");
-    G4M_STEP(ds4_gpu_gvq_linear(r->gvq, r->logits, r->embed, r->xn, 1u, DS4_GVQ_BF16),
-        "tied head");
-    /* No final_logit_softcapping in the assistant's text config: the
-     * checkpoint declares null, so the head is unwrapped (line 194). */
-    G4M_STEP(ds4_gpu_argmax_tensor(r->next, r->logits, G4_VOCAB), "argmax");
-    G4M_STEP(ds4_gpu_tensor_read(r->next, 0, next, sizeof(*next)), "argmax readback");
-    G4M_STEP(ds4_gpu_gvq_linear(r->gvq, r->hidden, r->post, r->xn, 1u, DS4_GVQ_BF16),
-        "post_projection");
-    return *next >= 0 && (uint32_t)*next < G4_VOCAB;
+    if (!ds4_gpu_g4_mtp_head_argmax(r->gvq, r->tokens,
+            (uint64_t)(step + 1u) * sizeof(int32_t), r->logits, r->embed, r->xn)) {
+        G4M_STEP(ds4_gpu_gvq_linear(r->gvq, r->logits, r->embed, r->xn, 1u, DS4_GVQ_BF16),
+            "tied head");
+        ds4_gpu_tensor *next_view = ds4_gpu_tensor_view(r->tokens,
+            (uint64_t)(step + 1u) * sizeof(int32_t), sizeof(int32_t));
+        const bool aok = next_view && ds4_gpu_argmax_tensor(next_view, r->logits, G4_VOCAB);
+        ds4_gpu_tensor_free(next_view);
+        G4M_STEP(aok, "argmax");
+    }
+    if (step + 1u < r->drafts) {
+        G4M_STEP(gemma4_mtp_q4_one(r->gvq, r->hidden, r->post, r->xn), "post_projection");
+    }
+    r->step_idx = step + 1u;
+    *next = 0;
+    return true;
 }
 
 #undef G4M_STEP
@@ -349,16 +373,27 @@ static bool gemma4_mtp_step(ds4_gemma4_mtp_runtime *r, const ds4_model *m,
  * its rows match a one-row decode within cross-width FP noise, not bit for
  * bit; sample-and-match keeps the committed tokens lossless. */
 static bool gemma4_mtp_verify(ds4_gemma4_mtp_runtime *r, ds4_model *m, ds4_weights *w,
-        const int *tokens, uint32_t n, uint32_t pos, int *target) {
+        int *tokens, uint32_t n, uint32_t pos, int *target) {
     ds4_gemma4_graph *g = r->g;
     if (!g || !tokens || !n || n > r->drafts + 1u || pos < 1u || pos + n > g->ctx) {
         return false;
     }
-    uint32_t ids[G4_MTP_DRAFTS + 1];
-    for (uint32_t i = 0; i < n; i++) { ids[i] = (uint32_t)tokens[i]; }
-    if (!gemma4_forward(g, m, w, ids, n, pos, false)) {
-        fprintf(stderr, "ds4: Gemma-4 drafter verify forward failed\n");
-        return false;
+    const bool dev_tokens = (r->step_idx + 1u == n);
+    r->step_idx = 0u;
+    if (dev_tokens) {
+        if (!ds4_gpu_tensor_copy(g->tokens, 0, r->tokens, 0,
+                (uint64_t)n * sizeof(int32_t)) ||
+            !gemma4_forward(g, m, w, NULL, n, pos, false)) {
+            fprintf(stderr, "ds4: Gemma-4 drafter verify forward failed\n");
+            return false;
+        }
+    } else {
+        uint32_t ids[G4_MTP_DRAFTS + 1];
+        for (uint32_t i = 0; i < n; i++) { ids[i] = (uint32_t)tokens[i]; }
+        if (!gemma4_forward(g, m, w, ids, n, pos, false)) {
+            fprintf(stderr, "ds4: Gemma-4 drafter verify forward failed\n");
+            return false;
+        }
     }
     /* One fused pass over the tied table for every verify row: the weight is
      * read once, not once per row, and each row keeps the one-row head's
@@ -386,16 +421,20 @@ static bool gemma4_mtp_verify(ds4_gemma4_mtp_runtime *r, ds4_model *m, ds4_weigh
             }
         }
     }
-    /* The ids come back from the device (n int32); the logits are read only
+    /* The drafted token ids (from r->tokens[1..n-1]) and target ids come back
+     * from the device together after verify finishes; the logits are read only
      * when the sampler needs them, and the commit reads the one row it
      * keeps. */
     if (!ds4_gpu_argmax_rows_tensor(r->next, r->verify, G4_VOCAB, n) ||
+        (dev_tokens && n > 1u && !ds4_gpu_tensor_read(r->tokens, sizeof(int32_t),
+            tokens + 1u, (uint64_t)(n - 1u) * sizeof(int32_t))) ||
         !ds4_gpu_tensor_read(r->next, 0, target, (uint64_t)n * sizeof(int32_t))) {
         fprintf(stderr, "ds4: Gemma-4 verify argmax failed\n");
         return false;
     }
     for (uint32_t i = 0; i < n; i++) {
-        if (target[i] < 0 || (uint32_t)target[i] >= G4_VOCAB) {
+        if (tokens[i] < 0 || (uint32_t)tokens[i] >= G4_VOCAB ||
+            target[i] < 0 || (uint32_t)target[i] >= G4_VOCAB) {
             fprintf(stderr, "ds4: Gemma-4 verify argmax out of range\n");
             return false;
         }

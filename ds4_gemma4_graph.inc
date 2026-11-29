@@ -620,9 +620,12 @@ static bool gemma4_exact_prefill(void) {
     return ds4_gemma4_knob_bool("DS4_GEMMA4_EXACT_PREFILL");
 }
 
-/* Gemma's own Q4_K decode (cuda/gemma4_q4_decode.cuh), off by default
- * (DS4_GEMMA4_Q4_DECODE=1). One token only; the shared dispatcher, and its
- * scalar fallback under 4 MiB, stays the reference. */
+/* Gemma's own Q4_K decode (cuda/gemma4_q4_decode.cuh), opt-in
+ * (DS4_GEMMA4_Q4_DECODE=1). Covers 1..8 verify/decode rows without falling
+ * back to glmvq_q4_small under 4 MiB; the default stays on the shared
+ * dispatcher because the kernel's arithmetic moves the 8K MTP acceptance
+ * down (2.72 -> 2.42 kept tokens per round, 108.8 -> 93.1 tok/s on the
+ * 4070 SUPER). */
 static bool g4_q4_decode(void) {
     static int on = -1;
     if (on < 0) {
@@ -632,13 +635,14 @@ static bool g4_q4_decode(void) {
 }
 
 /* Q4_K projections of one input: the batched prefill path, or the one-row
- * path the exactness gate measures. One token takes the Gemma Q4_K decode
- * when it is enabled and the matrices are all Q4_K; every other shape falls
- * through to the shared dispatcher. */
+ * path the exactness gate measures. Decode and small verify widths (1..8) take
+ * the Gemma Q4_K multi-row kernel when enabled and all matrices are Q4_K;
+ * wider prefill falls through to the shared dispatcher. */
 static bool gemma4_projection_rows(ds4_gemma4_graph *g, ds4_gpu_tensor *const *outs,
         const uint32_t *weights, const uint32_t *widths, uint32_t count,
         const ds4_gpu_tensor *in, uint32_t rows, uint32_t cols) {
-    if (rows == 1u && g4_q4_decode() &&
+    if ((rows == 1u || (rows <= (uint32_t)G4_HEAD_ROWS && !gemma4_exact_prefill())) &&
+        g4_q4_decode() &&
         ds4_gpu_g4_q4_many(g->gvq, outs, weights, count, in, rows) != 0) {
         return true;
     }
@@ -891,9 +895,10 @@ static bool gemma4_moe_run(ds4_gemma4_graph *g, const ds4_model *m,
             return ds4_gpu_g4_moe_run_cpu(g->moe, g->exp_acc, g->norm,
                 g->selected, g->weights, experts, rows, il) != 0;
         }
-        if (rows == 1u && g4_moe_persist() &&
-            ds4_gpu_g4_moe_run_persist(g->moe, g->exp_acc, g->norm, g->selected,
-                g->weights, experts, il) != 0) {
+        if ((rows == 1u || (rows <= (uint32_t)G4_HEAD_ROWS && !gemma4_exact_prefill())) &&
+            g4_moe_persist() &&
+            ds4_gpu_g4_moe_run_persist_rows(g->moe, g->exp_acc, g->norm, g->selected,
+                g->weights, experts, rows, il) != 0) {
             return true;
         }
         return ds4_gpu_g4_moe_run(g->moe, g->exp_acc, g->norm, g->selected,
@@ -901,6 +906,14 @@ static bool gemma4_moe_run(ds4_gemma4_graph *g, const ds4_model *m,
     }
     if (rows == 1u && gemma4_moe_miss_cpu()) {
         return gemma4_moe_run_mix(g, m, w, il, experts);
+    }
+    if (g->stream->count >= (uint32_t)(G4_LAYERS * G4_EXPERTS) &&
+        g->stream->free_slots == 0u && !gemma4_moe_miss_cpu() &&
+        (rows == 1u || (rows <= (uint32_t)G4_HEAD_ROWS && !gemma4_exact_prefill())) &&
+        g4_moe_persist() &&
+        ds4_gpu_g4_moe_run_persist_rows(g->moe, g->exp_acc, g->norm, g->selected,
+            g->weights, experts, rows, il) != 0) {
+        return true;
     }
     for (uint32_t done = 0; done < rows;) {
         const uint32_t chunk = gemma4_stream_stage(g->stream, m, w, il,
@@ -912,13 +925,17 @@ static bool gemma4_moe_run(ds4_gemma4_graph *g, const ds4_model *m,
         ds4_gpu_tensor *in = ds4_gpu_tensor_view(g->norm,
             (uint64_t)done * G4_EMBED * sizeof(float),
             (uint64_t)chunk * G4_EMBED * sizeof(float));
+        ds4_gpu_tensor *sel = ds4_gpu_tensor_view(g->selected,
+            (uint64_t)done * G4_USED * sizeof(uint32_t),
+            (uint64_t)chunk * G4_USED * sizeof(uint32_t));
         ds4_gpu_tensor *wt = ds4_gpu_tensor_view(g->weights,
             (uint64_t)done * G4_USED * sizeof(float),
             (uint64_t)chunk * G4_USED * sizeof(float));
         const bool ok = out && in && wt &&
-            ds4_gpu_g4_moe_run_ids(g->moe, out, in, wt, experts,
+            ds4_gpu_g4_moe_run_ids_sel(g->moe, out, in, sel, wt, experts,
                 g->stream->ids, chunk, il) != 0;
         ds4_gpu_tensor_free(wt);
+        ds4_gpu_tensor_free(sel);
         ds4_gpu_tensor_free(in);
         ds4_gpu_tensor_free(out);
         if (!ok) { return false; }
@@ -1002,8 +1019,8 @@ static bool gemma4_layer(ds4_gemma4_graph *g, ds4_model *m, ds4_weights *w,
          * the same knobs as their bf16 counterparts and fall back to the
          * scalar kernel otherwise. */
         const uint64_t row_bytes = ds4_gemma4_full_kv_row();
-        if (rows == 1u && kv == 2u && dim == 512u &&
-            g4_attn_split() && g4_attn_split_mma()) {
+        if ((rows == 1u || (rows <= (uint32_t)G4_HEAD_ROWS && !gemma4_exact_prefill())) &&
+            kv == 2u && dim == 512u && g4_attn_split() && g4_attn_split_mma()) {
             G4_STEP(ds4_gpu_g4_attn_split_fp8(g->attn, g->q, g->fkcache[il],
                 g->positions, rows, first, G4_HEADS, kv, dim, 0u, ring, 0u, row_bytes),
                 "attention");
@@ -1049,7 +1066,8 @@ static bool gemma4_layer(ds4_gemma4_graph *g, ds4_model *m, ds4_weights *w,
             ring, capacity), "key cache store");
         G4_STEP(ds4_gpu_g4_kv_store(g->vcache[il], g->v, g->positions, rows, kv_width,
             ring, capacity), "value cache store");
-        if (rows == 1u && g4_attn_split()) {
+        if ((rows == 1u || (rows <= (uint32_t)G4_HEAD_ROWS && !gemma4_exact_prefill())) &&
+            g4_attn_split()) {
             G4_STEP(ds4_gpu_g4_attn_split(g->attn, g->q, g->kcache[il], g->vcache[il],
                 g->positions, rows, first, G4_HEADS, kv, dim, full ? 0u : G4_WINDOW,
                 ring, 0u), "attention");
@@ -1122,7 +1140,8 @@ static bool gemma4_layer(ds4_gemma4_graph *g, ds4_model *m, ds4_weights *w,
     const uint32_t dense_width[2] = {G4_DENSE, G4_DENSE};
     ds4_gpu_tensor *dense_out[2] = {g->dense_g, g->dense_u};
     bool dense_ok;
-    if (rows == 1u && g4_q4_decode() &&
+    if ((rows == 1u || (rows <= (uint32_t)G4_HEAD_ROWS && !gemma4_exact_prefill())) &&
+        g4_q4_decode() &&
         ds4_gpu_g4_q4_glu(g->gvq, g->dense_mid, dense[0], dense[1], g->norm, rows) != 0) {
         dense_ok = true;
     } else {
@@ -1130,7 +1149,7 @@ static bool gemma4_layer(ds4_gemma4_graph *g, ds4_model *m, ds4_weights *w,
                 G4_EMBED) &&
             ds4_gpu_g4_gelu(g->dense_mid, g->dense_g, g->dense_u, (uint64_t)rows * G4_DENSE);
     }
-    if (dense_ok && rows > 1u && gemma4_q8_batch() && !gemma4_exact_prefill()) {
+    if (dense_ok && gemma4_q8_batch() && !gemma4_exact_prefill()) {
         /* Gemma's dense down is K = 8*256 + 64; the shared dispatcher's
          * tile path refuses it and falls to the per-element preq kernel.
          * The batch warp8 entry keeps every thread busy (see ds4_cuda.cu). */
@@ -1175,7 +1194,8 @@ static bool gemma4_layer(ds4_gemma4_graph *g, ds4_model *m, ds4_weights *w,
     bool router_ok = ds4_gpu_g4_router_input(g->gvq, g->tmp, g->cur,
         gemma4_index(m, l->router_scale), rows, G4_EMBED, G4_RMS_EPS, G4_ROUTER_ROOT);
     if (router_ok) {
-        const bool own_dot = g4_router_dot() && rows == 1u;
+        const bool own_dot = g4_router_dot() &&
+            (rows == 1u || (rows <= (uint32_t)G4_HEAD_ROWS && !gemma4_exact_prefill()));
         router_ok = own_dot
             ? ds4_gpu_g4_router_logits(g->gvq, g->router_logits,
                 gemma4_index(m, l->router), g->tmp, rows) != 0
@@ -1253,10 +1273,10 @@ static bool gemma4_forward(ds4_gemma4_graph *g, ds4_model *m, ds4_weights *w,
     uint32_t pos[G4_PREFILL_MAX];
     if (rows > G4_PREFILL_MAX) { return false; }
     for (uint32_t r = 0; r < rows; r++) {
-        ids[r] = (int32_t)tokens[r];
+        if (tokens) { ids[r] = (int32_t)tokens[r]; }
         pos[r] = first + r;
     }
-    if (!ds4_gpu_tensor_write(g->tokens, 0, ids, (uint64_t)rows * sizeof(int32_t)) ||
+    if ((tokens && !ds4_gpu_tensor_write(g->tokens, 0, ids, (uint64_t)rows * sizeof(int32_t))) ||
         !ds4_gpu_tensor_write(g->positions, 0, pos, (uint64_t)rows * sizeof(uint32_t))) {
         fprintf(stderr, "ds4: Gemma-4 token/position upload failed at row %u\n", first);
         return false;
@@ -1289,8 +1309,9 @@ static bool gemma4_forward(ds4_gemma4_graph *g, ds4_model *m, ds4_weights *w,
     g->position = first + rows;
     /* The drafter's hidden half is this forward's last final-norm row
      * (candidate_generator.py:1321-1324, and modeling_gemma4_assistant.py:176
-     * consumes it as `last_hidden_state`); only the last row is ever needed. */
-    if (g->mtp && !gemma4_mtp_publish(g, rows - 1u)) { return false; }
+     * consumes it as `last_hidden_state`); when want_logits is false (MTP
+     * verify), commit publishes the kept row instead. */
+    if (want_logits && g->mtp && !gemma4_mtp_publish(g, rows - 1u)) { return false; }
     if (!want_logits) { return true; }
     ds4_gpu_tensor *last = ds4_gpu_tensor_view(g->norm,
         (uint64_t)(rows - 1u) * G4_EMBED * sizeof(float), (uint64_t)G4_EMBED * sizeof(float));

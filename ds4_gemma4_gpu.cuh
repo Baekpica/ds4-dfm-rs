@@ -56,6 +56,10 @@ struct ds4_g4_moe {
     ds4_gpu_tensor *ptab;       /* G4_LAYERS x 3 x G4_EXPERTS glmvq_matrix */
     uint32_t *hbind;            /* G4_LAYERS x 3 x G4_EXPERTS indices */
     uint8_t hbind_ok[G4_LAYERS];
+    const uint8_t **hptab_main; /* G4_LAYERS x 3 x G4_EXPERTS cached s.vq.main pointers */
+    const void *hbook[G4_LAYERS][2];
+    const uint8_t *hres_book[G4_LAYERS][2];
+    uint8_t hptab_book_ok[G4_LAYERS];
 };
 
 /* ---------------------------------------------------------------- KV store */
@@ -296,24 +300,45 @@ extern "C" int ds4_gpu_g4_router(ds4_gvq_ctx *ctx, ds4_gpu_tensor *selected,
 }
 
 /* The router projection through the family's own BF16 dot
- * (cuda/gemma4_router.cuh) for one token; 0 for any other shape or record,
- * so the shared linear stays the fallback. */
+ * (cuda/gemma4_router.cuh) for 1..G4_HEAD_ROWS tokens; 0 for any other shape
+ * or record, so the shared linear stays the fallback. */
 extern "C" int ds4_gpu_g4_router_logits(ds4_gvq_ctx *ctx, ds4_gpu_tensor *logits, uint32_t index,
         const ds4_gpu_tensor *input, uint32_t rows) {
-    if (!ctx || !logits || !input || rows != 1u || index >= ctx->model->source.size()) { return 0; }
+    if (!ctx || !logits || !input || !rows || rows > (uint32_t)G4_HEAD_ROWS ||
+        index >= ctx->model->source.size()) { return 0; }
     const glmvq_source &s = ctx->model->source[index];
     if (ctx->model->records[index].type != GVQ_TYPE_BF16 || s.storage != GLMVQ_WEIGHT_BF16 ||
         !s.data || s.rows != G4_EXPERTS || s.cols != G4_EMBED) {
         return 0;
     }
-    if (input->bytes < (uint64_t)s.cols * sizeof(float) ||
-        logits->bytes < (uint64_t)s.rows * sizeof(float)) {
+    if (input->bytes < (uint64_t)rows * s.cols * sizeof(float) ||
+        logits->bytes < (uint64_t)rows * s.rows * sizeof(float)) {
         return 0;
     }
-    g4_router_dot_kernel<<<s.rows, 256, 0, ds4_current_stream()>>>(
-        (const __nv_bfloat16 *)s.data, (const float *)input->ptr, (float *)logits->ptr,
-        s.rows, s.cols);
-    return cuda_ok(cudaGetLastError(), "Gemma-4 router dot");
+    if (rows == 1u) {
+        g4_router_dot_kernel<<<s.rows, 256, 0, ds4_current_stream()>>>(
+            (const __nv_bfloat16 *)s.data, (const float *)input->ptr, (float *)logits->ptr,
+            s.rows, s.cols);
+        return cuda_ok(cudaGetLastError(), "Gemma-4 router dot");
+    }
+#define G4_ROUTER_ROWS_CASE(N) \
+    case N: \
+        g4_router_dot_rows_kernel<N><<<s.rows, 256, 0, ds4_current_stream()>>>( \
+            (const __nv_bfloat16 *)s.data, (const float *)input->ptr, (float *)logits->ptr, \
+            s.rows, s.cols); \
+        break
+    switch (rows) {
+    G4_ROUTER_ROWS_CASE(2);
+    G4_ROUTER_ROWS_CASE(3);
+    G4_ROUTER_ROWS_CASE(4);
+    G4_ROUTER_ROWS_CASE(5);
+    G4_ROUTER_ROWS_CASE(6);
+    G4_ROUTER_ROWS_CASE(7);
+    G4_ROUTER_ROWS_CASE(8);
+    default: return 0;
+    }
+#undef G4_ROUTER_ROWS_CASE
+    return cuda_ok(cudaGetLastError(), "Gemma-4 router dot rows");
 }
 
 extern "C" int ds4_gpu_g4_gelu(ds4_gpu_tensor *out, const ds4_gpu_tensor *gate,
@@ -432,6 +457,47 @@ extern "C" int ds4_gpu_g4_head_rows(ds4_gvq_ctx *ctx, ds4_gpu_tensor *logits,
     }
 #undef G4_HEAD_ROWS_CASE
     return cuda_ok(cudaGetLastError(), "Gemma-4 verify head");
+}
+
+/* Fused drafter head + argmax directly into out_id[out_offset]: avoids
+ * writing/reading 1.05 MB of logits per draft step and replaces 1-CTA argmax. */
+extern "C" int ds4_gpu_g4_mtp_head_argmax(ds4_gvq_ctx *ctx, ds4_gpu_tensor *out_id,
+        uint64_t out_offset, ds4_gpu_tensor *scratch, uint32_t index,
+        const ds4_gpu_tensor *input) {
+    if (!ctx || !out_id || !scratch || !input || (out_offset % sizeof(int32_t)) ||
+        out_offset + sizeof(int32_t) > out_id->bytes ||
+        index >= ctx->model->source.size()) {
+        return 0;
+    }
+    const glmvq_source &s = ctx->model->source[index];
+    if (ctx->model->records[index].type != GVQ_TYPE_BF16 || s.storage != GLMVQ_WEIGHT_BF16 ||
+        !s.data || s.cols != G4_MTP_EMBED || !s.rows) {
+        return 0;
+    }
+    if (input->bytes < (uint64_t)s.cols * sizeof(float) ||
+        scratch->bytes < 256u * (sizeof(float) + sizeof(int32_t))) {
+        return 0;
+    }
+    static int sms = 0;
+    if (sms <= 0) {
+        int n = 0;
+        if (cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, 0) != cudaSuccess || n <= 0) {
+            return 0;
+        }
+        sms = n;
+    }
+    uint32_t blocks = (uint32_t)((s.rows + 7u) / 8u);
+    uint32_t cap_blocks = (uint32_t)sms * 4u;
+    if (cap_blocks > 256u) { cap_blocks = 256u; }
+    if (blocks > cap_blocks) { blocks = cap_blocks; }
+    g4_head_argmax_stage1_kernel<G4_MTP_EMBED><<<blocks, 256, 0, ds4_current_stream()>>>(
+        (const __nv_bfloat16 *)s.data, (const float *)input->ptr, (float *)scratch->ptr,
+        s.rows);
+    if (!cuda_ok(cudaGetLastError(), "Gemma-4 drafter head argmax stage 1")) { return 0; }
+    g4_head_argmax_stage2_kernel<<<1, 256, 0, ds4_current_stream()>>>(
+        (int32_t *)((uint8_t *)out_id->ptr + out_offset), (const float *)scratch->ptr,
+        blocks);
+    return cuda_ok(cudaGetLastError(), "Gemma-4 drafter head argmax stage 2") ? 1 : 0;
 }
 
 extern "C" int ds4_gpu_g4_layer_scale(ds4_gpu_tensor *x, uint64_t count, float scalar) {
@@ -707,104 +773,112 @@ static float *g4_split_scratch(uint64_t partial_count, uint64_t stats_count) {
     return scratch;
 }
 
-/* Split-K decode attention (cuda/gemma4_attn_split.cuh): the fast kernel's
- * per-key arithmetic over `splits` key ranges, joined by a combine kernel.
- * One row only; the drafter's keys=start case is included. */
+/* Split-K decode / verify attention (cuda/gemma4_attn_split.cuh): the fast
+ * kernel's per-key arithmetic over `splits` key ranges, joined by a combine
+ * kernel. Supports rows 1..G4_HEAD_ROWS; the drafter's keys=start case is included. */
 extern "C" int ds4_gpu_g4_attn_split(ds4_gpu_tensor *out, const ds4_gpu_tensor *query,
         const ds4_gpu_tensor *key, const ds4_gpu_tensor *value,
         const ds4_gpu_tensor *positions, uint32_t rows, uint32_t first,
         uint32_t heads, uint32_t kv_heads, uint32_t dim, uint32_t window,
         uint32_t ring, uint32_t keys) {
-    if (!out || !query || !key || !value || !positions || rows != 1u ||
+    if (!out || !query || !key || !value || !positions || !rows || rows > (uint32_t)G4_HEAD_ROWS ||
         !heads || !kv_heads || !dim || dim > 512u || (heads % kv_heads)) { return 0; }
     const uint32_t group = heads / kv_heads;
     if (group == 0u || group > 16u || group * 32u > 512u) { return 0; }
     const uint64_t kv_stride = (uint64_t)kv_heads * dim;
     const uint64_t capacity = ring ? ring : (uint64_t)first + rows;
-    if (out->bytes < (uint64_t)heads * dim * sizeof(float) ||
-        query->bytes < (uint64_t)heads * dim * sizeof(float) ||
+    if (out->bytes < (uint64_t)rows * heads * dim * sizeof(float) ||
+        query->bytes < (uint64_t)rows * heads * dim * sizeof(float) ||
         key->bytes < capacity * kv_stride * sizeof(__nv_bfloat16) ||
         value->bytes < capacity * kv_stride * sizeof(__nv_bfloat16) ||
-        positions->bytes < sizeof(uint32_t)) { return 0; }
-    const uint32_t begin = window && first + 1u > window ? first + 1u - window : 0u;
-    const uint32_t last = keys && keys <= first ? keys - 1u : first;
-    if (begin > last) { return 0; }
+        positions->bytes < (uint64_t)rows * sizeof(uint32_t)) { return 0; }
     const uint32_t span = g4_split_span();
-    uint32_t splits = (last - begin + span) / span;
-    if (splits < 1u) { splits = 1u; }
-    const uint32_t combine_shared = splits * (uint32_t)sizeof(float);
+    uint32_t max_splits = 1u;
+    for (uint32_t r = 0; r < rows; r++) {
+        const uint32_t pos_r = first + r;
+        const uint32_t begin_r = window && pos_r + 1u > window ? pos_r + 1u - window : 0u;
+        const uint32_t last_r = keys && keys <= pos_r ? keys - 1u : pos_r;
+        if (begin_r > last_r) { return 0; }
+        const uint32_t s_r = (last_r - begin_r + span) / span;
+        if (s_r > max_splits) { max_splits = s_r; }
+    }
+    if (max_splits > 65535u || span > 65535u) { return 0; }
+    const uint32_t splits_arg = rows == 1u ? max_splits : (max_splits | (span << 16));
+    const uint32_t combine_shared = max_splits * (uint32_t)sizeof(float);
     if (combine_shared > 48u * 1024u && !g4_split_combine_ready()) { return 0; }
-    const uint64_t partial_count = (uint64_t)splits * heads * dim;
-    const uint64_t stats_count = (uint64_t)splits * heads * 2u;
+    const uint64_t partial_count = (uint64_t)rows * max_splits * heads * dim;
+    const uint64_t stats_count = (uint64_t)rows * max_splits * heads * 2u;
     float *scratch = g4_split_scratch(partial_count, stats_count);
     if (!scratch) { return 0; }
     float *partial = scratch;
     float *stats = scratch + partial_count;
-    /* Full layers (D = 512, group = 8) can run the split on tensor cores;
+    /* Full layers (D = 512, group = 8 or 4) can run the split on tensor cores;
      * the split count, the scratch layout and the combine are the scalar
      * path's, so the option only swaps the per-split kernel. */
-    if (dim == 512u && group == 8u && g4_split_mma() && g4_split_mma_ready<false>(dim)) {
-        g4_attn_split_mma_kernel<false><<<dim3(kv_heads, splits), G4_SMMA_THREADS,
+    if (dim == 512u && (group == 8u || group == 4u) && g4_split_mma() &&
+        g4_split_mma_ready<false>(dim)) {
+        g4_attn_split_mma_kernel<false><<<dim3(kv_heads, max_splits, rows), G4_SMMA_THREADS,
             g4_split_mma_shared(dim), ds4_current_stream()>>>(partial, stats,
             (const float *)query->ptr, (const __nv_bfloat16 *)key->ptr,
             (const __nv_bfloat16 *)value->ptr, nullptr, 0u, first, heads, kv_heads, dim,
-            window, ring, keys, kv_stride, splits);
+            window, ring, keys, kv_stride, splits_arg);
         if (!cuda_ok(cudaGetLastError(), "Gemma-4 split MMA attention")) { return 0; }
-        g4_attn_split_combine_kernel<<<heads, 256u, combine_shared, ds4_current_stream()>>>(
-            (float *)out->ptr, partial, stats, heads, dim, splits);
+        g4_attn_split_combine_kernel<<<dim3(heads, rows), 256u, combine_shared,
+            ds4_current_stream()>>>((float *)out->ptr, partial, stats, heads, dim, splits_arg);
         return cuda_ok(cudaGetLastError(), "Gemma-4 split MMA attention combine");
     }
     const uint32_t shared = 2u * G4_SPLIT_TILE * dim * sizeof(__nv_bfloat16);
-    g4_attn_split_kernel<G4_SPLIT_TILE><<<dim3(kv_heads, splits), group * 32u,
+    g4_attn_split_kernel<G4_SPLIT_TILE><<<dim3(kv_heads, max_splits, rows), group * 32u,
         shared, ds4_current_stream()>>>(partial, stats, (const float *)query->ptr,
         (const __nv_bfloat16 *)key->ptr, (const __nv_bfloat16 *)value->ptr,
-        first, heads, kv_heads, dim, window, ring, keys, kv_stride, splits);
+        first, heads, kv_heads, dim, window, ring, keys, kv_stride, splits_arg);
     if (!cuda_ok(cudaGetLastError(), "Gemma-4 split attention")) { return 0; }
-    g4_attn_split_combine_kernel<<<heads, 256u, combine_shared, ds4_current_stream()>>>(
-        (float *)out->ptr, partial, stats, heads, dim, splits);
+    g4_attn_split_combine_kernel<<<dim3(heads, rows), 256u, combine_shared,
+        ds4_current_stream()>>>((float *)out->ptr, partial, stats, heads, dim, splits_arg);
     return cuda_ok(cudaGetLastError(), "Gemma-4 split attention combine");
 }
 
-/* The same split-K decode over the full layers' E4M3 rows. Before this unit
- * every full_fp8 call went to cuda/gemma4_attn_fp8.cuh whatever the row
- * count (ds4_gemma4_graph.inc), so a decode row ran 16 warps over the whole
- * cache and measured 0.52 tok/s against the bf16 split's 31.80 at 32,768
- * keys. The split count, the scratch layout and the combine kernel are
- * ds4_gpu_g4_attn_split's, so the two paths stay directly comparable. */
+/* The same split-K decode/verify over the full layers' E4M3 rows. */
 extern "C" int ds4_gpu_g4_attn_split_fp8(ds4_gpu_tensor *out, const ds4_gpu_tensor *query,
         const ds4_gpu_tensor *kv, const ds4_gpu_tensor *positions, uint32_t rows,
         uint32_t first, uint32_t heads, uint32_t kv_heads, uint32_t dim,
         uint32_t window, uint32_t ring, uint32_t keys, uint64_t row_bytes) {
-    if (!out || !query || !kv || !positions || rows != 1u || heads != 16u ||
-        kv_heads != 2u || dim != 512u || !row_bytes) { return 0; }
+    if (!out || !query || !kv || !positions || !rows || rows > (uint32_t)G4_HEAD_ROWS ||
+        heads != 16u || kv_heads != 2u || dim != 512u || !row_bytes) { return 0; }
     const uint64_t kv_dim = (uint64_t)kv_heads * dim;
     const uint64_t capacity = ring ? ring : (uint64_t)first + rows;
     if (row_bytes < 2u * kv_dim + 2u * kv_heads * sizeof(uint16_t)) { return 0; }
-    if (out->bytes < (uint64_t)heads * dim * sizeof(float) ||
-        query->bytes < (uint64_t)heads * dim * sizeof(float) ||
+    if (out->bytes < (uint64_t)rows * heads * dim * sizeof(float) ||
+        query->bytes < (uint64_t)rows * heads * dim * sizeof(float) ||
         kv->bytes < capacity * row_bytes ||
-        positions->bytes < sizeof(uint32_t)) { return 0; }
-    const uint32_t begin = window && first + 1u > window ? first + 1u - window : 0u;
-    const uint32_t last = keys && keys <= first ? keys - 1u : first;
-    if (begin > last || !g4_split_mma_ready<true>(dim)) { return 0; }
+        positions->bytes < (uint64_t)rows * sizeof(uint32_t)) { return 0; }
     const uint32_t span = g4_split_span();
-    uint32_t splits = (last - begin + span) / span;
-    if (splits < 1u) { splits = 1u; }
-    const uint32_t combine_shared = splits * (uint32_t)sizeof(float);
+    uint32_t max_splits = 1u;
+    for (uint32_t r = 0; r < rows; r++) {
+        const uint32_t pos_r = first + r;
+        const uint32_t begin_r = window && pos_r + 1u > window ? pos_r + 1u - window : 0u;
+        const uint32_t last_r = keys && keys <= pos_r ? keys - 1u : pos_r;
+        if (begin_r > last_r) { return 0; }
+        const uint32_t s_r = (last_r - begin_r + span) / span;
+        if (s_r > max_splits) { max_splits = s_r; }
+    }
+    if (max_splits > 65535u || span > 65535u || !g4_split_mma_ready<true>(dim)) { return 0; }
+    const uint32_t splits_arg = rows == 1u ? max_splits : (max_splits | (span << 16));
+    const uint32_t combine_shared = max_splits * (uint32_t)sizeof(float);
     if (combine_shared > 48u * 1024u && !g4_split_combine_ready()) { return 0; }
-    const uint64_t partial_count = (uint64_t)splits * heads * dim;
-    const uint64_t stats_count = (uint64_t)splits * heads * 2u;
+    const uint64_t partial_count = (uint64_t)rows * max_splits * heads * dim;
+    const uint64_t stats_count = (uint64_t)rows * max_splits * heads * 2u;
     float *scratch = g4_split_scratch(partial_count, stats_count);
     if (!scratch) { return 0; }
     float *partial = scratch;
     float *stats = scratch + partial_count;
-    g4_attn_split_mma_kernel<true><<<dim3(kv_heads, splits), G4_SMMA_THREADS,
+    g4_attn_split_mma_kernel<true><<<dim3(kv_heads, max_splits, rows), G4_SMMA_THREADS,
         g4_split_mma_shared(dim), ds4_current_stream()>>>(partial, stats,
         (const float *)query->ptr, nullptr, nullptr, (const uint8_t *)kv->ptr, row_bytes,
-        first, heads, kv_heads, dim, window, ring, keys, 0u, splits);
+        first, heads, kv_heads, dim, window, ring, keys, 0u, splits_arg);
     if (!cuda_ok(cudaGetLastError(), "Gemma-4 split MMA attention (E4M3 rows)")) { return 0; }
-    g4_attn_split_combine_kernel<<<heads, 256u, combine_shared, ds4_current_stream()>>>(
-        (float *)out->ptr, partial, stats, heads, dim, splits);
+    g4_attn_split_combine_kernel<<<dim3(heads, rows), 256u, combine_shared,
+        ds4_current_stream()>>>((float *)out->ptr, partial, stats, heads, dim, splits_arg);
     return cuda_ok(cudaGetLastError(), "Gemma-4 split MMA attention combine (E4M3 rows)");
 }
 
@@ -853,9 +927,11 @@ ds4_g4_moe *ds4_gpu_g4_moe_create(ds4_gvq_ctx *gvq, uint32_t chunk) {
     m->ptab = ds4_gpu_tensor_alloc((uint64_t)G4_LAYERS * 3u * G4_EXPERTS *
         sizeof(glmvq_matrix));
     m->hbind = (uint32_t *)calloc((size_t)G4_LAYERS * 3u * G4_EXPERTS, sizeof(uint32_t));
+    m->hptab_main = (const uint8_t **)calloc((size_t)G4_LAYERS * 3u * G4_EXPERTS,
+        sizeof(const uint8_t *));
     if (!m->in || !m->out || !m->gate || !m->up || !m->mid || !m->order ||
         !m->routes || !m->grouped || !m->tokpair || !m->htokpair || !m->items || !m->qmat ||
-        !m->hitems || !m->hqmat || !m->pmid || !m->ptab || !m->hbind) {
+        !m->hitems || !m->hqmat || !m->pmid || !m->ptab || !m->hbind || !m->hptab_main) {
         ds4_gpu_g4_moe_free(m);
         return nullptr;
     }
@@ -881,6 +957,7 @@ void ds4_gpu_g4_moe_free(ds4_g4_moe *m) {
     free(m->hitems);
     free(m->hqmat);
     free(m->hbind);
+    free(m->hptab_main);
     free(m);
 }
 
@@ -1225,9 +1302,22 @@ extern "C" void ds4_gpu_g4_moe_note_routes(uint32_t layer, const int32_t *ids,
     g4_cpu_route_note(layer, ids, count);
 }
 
-static int g4_moe_run_routes(ds4_g4_moe *m, ds4_gpu_tensor *out, const ds4_gpu_tensor *input,
+static bool g4_moe_persist_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        on = !ds4_gemma4_knob_off("DS4_GEMMA4_MOE_PERSIST");
+    }
+    return on != 0;
+}
+
+static int g4_moe_persist_stream_routes(ds4_g4_moe *m, ds4_gpu_tensor *out,
+        const ds4_gpu_tensor *input, const ds4_gpu_tensor *selected_opt,
         const ds4_gpu_tensor *weights, const uint32_t *matrices, const int32_t *routes,
-        uint32_t rows, uint32_t layer) {
+        const uint32_t *counts, uint32_t rows, uint32_t layer);
+
+static int g4_moe_run_routes(ds4_g4_moe *m, ds4_gpu_tensor *out, const ds4_gpu_tensor *input,
+        const ds4_gpu_tensor *selected_opt, const ds4_gpu_tensor *weights,
+        const uint32_t *matrices, const int32_t *routes, uint32_t rows, uint32_t layer) {
     if (!m || !out || !input || !weights || !matrices || !routes || !rows ||
         rows > m->chunk) { return 0; }
     if (gemma4_cpu_moe_on()) {
@@ -1245,6 +1335,12 @@ static int g4_moe_run_routes(ds4_g4_moe *m, ds4_gpu_tensor *out, const ds4_gpu_t
         const int32_t expert = m->routes[i];
         if (expert < 0 || expert >= G4_EXPERTS) { return 0; }
         counts[expert]++;
+    }
+    if (rows <= (uint32_t)G4_HEAD_ROWS && (!g4_exact_prefill() || rows == 1u) &&
+        g4_moe_persist_on() && !ds4_hvq_enabled() &&
+        g4_moe_persist_stream_routes(m, out, input, selected_opt, weights, matrices,
+            m->routes, counts, rows, layer)) {
+        return 1;
     }
     for (uint32_t e = 0; e < G4_EXPERTS; e++) {
         offsets[e + 1] = offsets[e] + counts[e];
@@ -1417,14 +1513,21 @@ extern "C" int ds4_gpu_g4_moe_run(ds4_g4_moe *m, ds4_gpu_tensor *out,
     if (!ds4_gpu_tensor_read(selected, 0, m->routes, pairs * sizeof(int32_t))) {
         return 0;
     }
-    return g4_moe_run_routes(m, out, input, weights, matrices, m->routes, rows, layer);
+    return g4_moe_run_routes(m, out, input, selected, weights, matrices, m->routes, rows, layer);
 }
 
 extern "C" int ds4_gpu_g4_moe_run_ids(ds4_g4_moe *m, ds4_gpu_tensor *out,
         const ds4_gpu_tensor *input, const ds4_gpu_tensor *weights,
         const uint32_t *matrices, const int32_t *routes, uint32_t rows,
         uint32_t layer) {
-    return g4_moe_run_routes(m, out, input, weights, matrices, routes, rows, layer);
+    return g4_moe_run_routes(m, out, input, nullptr, weights, matrices, routes, rows, layer);
+}
+
+extern "C" int ds4_gpu_g4_moe_run_ids_sel(ds4_g4_moe *m, ds4_gpu_tensor *out,
+        const ds4_gpu_tensor *input, const ds4_gpu_tensor *selected,
+        const ds4_gpu_tensor *weights, const uint32_t *matrices,
+        const int32_t *routes, uint32_t rows, uint32_t layer) {
+    return g4_moe_run_routes(m, out, input, selected, weights, matrices, routes, rows, layer);
 }
 
 /* The host arm for one layer (DS4_GEMMA4_MOE_CPU_LAYERS=N): the same route
@@ -1475,18 +1578,19 @@ static int g4_q4_matrix(ds4_gvq_ctx *ctx, uint32_t index, uint32_t cols, uint32_
     return 1;
 }
 
-/* One-token Q4_K decode over `count` matrices sharing one input. The kernel
- * stages eight rows of one matrix per block and walks them with one warp per
- * row; the matrices are laid out matrix by matrix in the same launch. */
+/* Multi-row Q4_K decode (1..G4_HEAD_ROWS tokens) over `count` matrices sharing
+ * one input. The kernel stages eight rows of one matrix per block and walks
+ * them with one warp per row. */
 extern "C" int ds4_gpu_g4_q4_many(ds4_gvq_ctx *ctx, ds4_gpu_tensor *const *outs,
         const uint32_t *weights, uint32_t count, const ds4_gpu_tensor *input, uint32_t rows) {
     if (!ctx || !outs || !weights || !input || !count || count > G4_Q4_MANY ||
-        rows != 1u || (uintptr_t)input->ptr % 16 || weights[0] >= ctx->model->source.size() ||
-        !outs[0]) {
+        !rows || rows > (uint32_t)G4_HEAD_ROWS || (uintptr_t)input->ptr % 16 ||
+        weights[0] >= ctx->model->source.size() || !outs[0]) {
         return 0;
     }
     const uint32_t cols = ctx->model->source[weights[0]].cols;
-    if (!cols || cols % G4_Q4_BLOCK || input->bytes < (uint64_t)cols * sizeof(float)) {
+    if (!cols || cols % G4_Q4_BLOCK ||
+        input->bytes < (uint64_t)rows * cols * sizeof(float)) {
         return 0;
     }
     g4_q4_many many = {};
@@ -1494,7 +1598,10 @@ extern "C" int ds4_gpu_g4_q4_many(ds4_gvq_ctx *ctx, ds4_gpu_tensor *const *outs,
     for (uint32_t c = 0; c < count; c++) {
         if (weights[c] >= ctx->model->source.size() || !outs[c]) { return 0; }
         const glmvq_source &s = ctx->model->source[weights[c]];
-        if (!g4_q4_matrix(ctx, weights[c], cols, s.rows, outs[c])) { return 0; }
+        if (!g4_q4_matrix(ctx, weights[c], cols, s.rows, outs[c]) ||
+            outs[c]->bytes < (uint64_t)rows * s.rows * sizeof(float)) {
+            return 0;
+        }
         many.weight[c] = (const uint8_t *)s.data;
         many.out[c] = (float *)outs[c]->ptr;
         many.rows[c] = s.rows;
@@ -1506,7 +1613,7 @@ extern "C" int ds4_gpu_g4_q4_many(ds4_gvq_ctx *ctx, ds4_gpu_tensor *const *outs,
     for (uint32_t c = count; c <= G4_Q4_MANY; c++) { many.first[c] = groups; }
     const uint64_t shared = (uint64_t)G4_Q4_WARPS * (cols / G4_Q4_BLOCK) * G4_Q4_BYTES;
     if (shared > 48u * 1024u) { return 0; }
-    if (g4_q4_decode_verify()) {
+    if (rows == 1u && g4_q4_decode_verify()) {
         static ds4_gpu_tensor *ref = nullptr;
         static float *a = nullptr, *b = nullptr;
         static uint32_t reports = 0;
@@ -1551,18 +1658,38 @@ extern "C" int ds4_gpu_g4_q4_many(ds4_gvq_ctx *ctx, ds4_gpu_tensor *const *outs,
         }
         return 1;
     }
-    g4_q4_many_kernel<<<groups, G4_Q4_WARPS * 32u, (size_t)shared, ds4_current_stream()>>>(
-        many, (const float *)input->ptr, cols);
-    return cuda_ok(cudaGetLastError(), "Gemma-4 Q4 decode") ? 1 : 0;
+    if (rows == 1u) {
+        g4_q4_many_kernel<<<groups, G4_Q4_WARPS * 32u, (size_t)shared, ds4_current_stream()>>>(
+            many, (const float *)input->ptr, cols);
+        return cuda_ok(cudaGetLastError(), "Gemma-4 Q4 decode") ? 1 : 0;
+    }
+#define G4_Q4_MANY_ROWS_CASE(N) \
+    case N: \
+        g4_q4_many_rows_kernel<N><<<groups, G4_Q4_WARPS * 32u, (size_t)shared, \
+            ds4_current_stream()>>>(many, (const float *)input->ptr, cols); \
+        break
+    switch (rows) {
+    G4_Q4_MANY_ROWS_CASE(2);
+    G4_Q4_MANY_ROWS_CASE(3);
+    G4_Q4_MANY_ROWS_CASE(4);
+    G4_Q4_MANY_ROWS_CASE(5);
+    G4_Q4_MANY_ROWS_CASE(6);
+    G4_Q4_MANY_ROWS_CASE(7);
+    G4_Q4_MANY_ROWS_CASE(8);
+    default: return 0;
+    }
+#undef G4_Q4_MANY_ROWS_CASE
+    return cuda_ok(cudaGetLastError(), "Gemma-4 Q4 decode rows") ? 1 : 0;
 }
 
-/* The dense gate/up pair in one launch: both matrices' eight-row groups are
- * staged beside each other and the epilogue is the gelu product the graph
- * applies today. */
+/* The dense gate/up pair in one launch (1..G4_HEAD_ROWS tokens): both matrices'
+ * eight-row groups are staged beside each other and the epilogue is the gelu
+ * product the graph applies today. */
 extern "C" int ds4_gpu_g4_q4_glu(ds4_gvq_ctx *ctx, ds4_gpu_tensor *out, uint32_t gate,
         uint32_t up, const ds4_gpu_tensor *input, uint32_t rows) {
-    if (!ctx || !out || !input || rows != 1u || gate >= ctx->model->source.size() ||
-        up >= ctx->model->source.size() || (uintptr_t)input->ptr % 16) {
+    if (!ctx || !out || !input || !rows || rows > (uint32_t)G4_HEAD_ROWS ||
+        gate >= ctx->model->source.size() || up >= ctx->model->source.size() ||
+        (uintptr_t)input->ptr % 16) {
         return 0;
     }
     const glmvq_source &g = ctx->model->source[gate], &u = ctx->model->source[up];
@@ -1570,17 +1697,37 @@ extern "C" int ds4_gpu_g4_q4_glu(ds4_gvq_ctx *ctx, ds4_gpu_tensor *out, uint32_t
         ctx->model->records[up].type != GVQ_TYPE_Q4 ||
         !g.data || !u.data || (uintptr_t)g.data % 16 || (uintptr_t)u.data % 16 ||
         g.cols != u.cols || g.rows != u.rows || !g.rows || g.cols % G4_Q4_BLOCK ||
-        input->bytes < (uint64_t)g.cols * sizeof(float) ||
+        input->bytes < (uint64_t)rows * g.cols * sizeof(float) ||
         out->bytes < (uint64_t)rows * g.rows * sizeof(float)) {
         return 0;
     }
     const uint64_t shared = 2ull * G4_Q4_WARPS * (g.cols / G4_Q4_BLOCK) * G4_Q4_BYTES;
     if (shared > 48u * 1024u) { return 0; }
     const uint32_t groups = 1u + (g.rows - 1u) / G4_Q4_WARPS;
-    g4_q4_glu_kernel<<<groups, G4_Q4_WARPS * 32u, (size_t)shared, ds4_current_stream()>>>(
-        (const uint8_t *)g.data, (const uint8_t *)u.data, (float *)out->ptr,
-        (const float *)input->ptr, g.cols, g.rows);
-    return cuda_ok(cudaGetLastError(), "Gemma-4 Q4 gate/up") ? 1 : 0;
+    if (rows == 1u) {
+        g4_q4_glu_kernel<<<groups, G4_Q4_WARPS * 32u, (size_t)shared, ds4_current_stream()>>>(
+            (const uint8_t *)g.data, (const uint8_t *)u.data, (float *)out->ptr,
+            (const float *)input->ptr, g.cols, g.rows);
+        return cuda_ok(cudaGetLastError(), "Gemma-4 Q4 gate/up") ? 1 : 0;
+    }
+#define G4_Q4_GLU_ROWS_CASE(N) \
+    case N: \
+        g4_q4_glu_rows_kernel<N><<<groups, G4_Q4_WARPS * 32u, (size_t)shared, \
+            ds4_current_stream()>>>((const uint8_t *)g.data, (const uint8_t *)u.data, \
+            (float *)out->ptr, (const float *)input->ptr, g.cols, g.rows); \
+        break
+    switch (rows) {
+    G4_Q4_GLU_ROWS_CASE(2);
+    G4_Q4_GLU_ROWS_CASE(3);
+    G4_Q4_GLU_ROWS_CASE(4);
+    G4_Q4_GLU_ROWS_CASE(5);
+    G4_Q4_GLU_ROWS_CASE(6);
+    G4_Q4_GLU_ROWS_CASE(7);
+    G4_Q4_GLU_ROWS_CASE(8);
+    default: return 0;
+    }
+#undef G4_Q4_GLU_ROWS_CASE
+    return cuda_ok(cudaGetLastError(), "Gemma-4 Q4 gate/up rows") ? 1 : 0;
 }
 
 
@@ -1628,13 +1775,53 @@ static int g4_moe_persist_shared(void) {
     return ready;
 }
 
+static int g4_moe_persist_rows_shared(void) {
+    static int ready = -1;
+    if (ready < 0) {
+        ready = 1;
+#define G4_PERSIST_ROWS_ATTR(NT) \
+        ready = ready && \
+            cudaFuncSetAttribute(g4_moe_gu_rows_kernel<G4_MOE_WARPS, NT>, \
+                cudaFuncAttributeMaxDynamicSharedMemorySize, G4_MOE_GU_ROWS_STAGE) == cudaSuccess && \
+            cudaFuncSetAttribute(g4_moe_down_rows_kernel<G4_MOE_WARPS, NT>, \
+                cudaFuncAttributeMaxDynamicSharedMemorySize, G4_MOE_DOWN_ROWS_STAGE) == cudaSuccess;
+        G4_PERSIST_ROWS_ATTR(1)
+        G4_PERSIST_ROWS_ATTR(2)
+        G4_PERSIST_ROWS_ATTR(3)
+        G4_PERSIST_ROWS_ATTR(4)
+        G4_PERSIST_ROWS_ATTR(5)
+        G4_PERSIST_ROWS_ATTR(6)
+        G4_PERSIST_ROWS_ATTR(7)
+        G4_PERSIST_ROWS_ATTR(8)
+#undef G4_PERSIST_ROWS_ATTR
+    }
+    return ready;
+}
+
+static bool g4_moe_persist_valid_q(const glmvq_source &s, uint32_t p) {
+    const glmvq_matrix &q = s.vq;
+    const bool has_res = (q.res != nullptr && q.res_book != nullptr);
+    const bool no_res = (q.res == nullptr && q.res_book == nullptr);
+    if (s.storage != GLMVQ_WEIGHT_VQ || !q.main || !q.book || !q.gain ||
+        (!has_res && !no_res) || q.precision != GLMVQ_E4M3) {
+        return false;
+    }
+    if (p < 2u) {
+        return q.rows == G4_FF && q.cols == G4_EMBED;
+    }
+    return q.rows == G4_EMBED && q.cols == G4_FF;
+}
+
 /* Resolve one layer's 384 GVQ indices into the device table the persistent
  * kernels read, once per layer. The kernels stage one main book and one
- * residual book, so the layer must have exactly the artifact's layout: every
- * gate/up expert on the layer's gate/up book, every down expert on its down
- * book. Anything else returns 0 and the caller keeps the per-expert loop. */
+ * optional residual book, so every gate/up expert must share one book pair
+ * and every down expert its down book pair. Anything else returns 0 and the
+ * caller keeps the per-expert loop. */
 static int g4_moe_persist_bind(ds4_g4_moe *m, const uint32_t *matrices, uint32_t layer) {
-    if (!m || !m->gvq || !m->ptab || !m->hbind || !matrices || layer >= G4_LAYERS) { return 0; }
+    if (!m || !m->gvq || !m->ptab || !m->hbind || !m->hptab_main || !matrices ||
+        layer >= G4_LAYERS) {
+        return 0;
+    }
     const uint32_t count = 3u * G4_EXPERTS;
     uint32_t *bound = m->hbind + (size_t)layer * count;
     if (m->hbind_ok[layer] && !memcmp(bound, matrices, count * sizeof(uint32_t))) { return 1; }
@@ -1644,15 +1831,8 @@ static int g4_moe_persist_bind(ds4_g4_moe *m, const uint32_t *matrices, uint32_t
             const uint32_t index = matrices[p * G4_EXPERTS + e];
             if (index >= m->gvq->model->source.size()) { return 0; }
             const glmvq_source &s = m->gvq->model->source[index];
-            const glmvq_matrix &q = s.vq;
-            if (s.storage != GLMVQ_WEIGHT_VQ || !q.main || !q.plane || !q.book || !q.gain ||
-                !q.res || !q.res_book || q.precision != GLMVQ_E4M3) { return 0; }
-            if (p < 2u) {
-                if (q.rows != G4_FF || q.cols != G4_EMBED) { return 0; }
-            } else if (q.rows != G4_EMBED || q.cols != G4_FF) {
-                return 0;
-            }
-            table[p * G4_EXPERTS + e] = q;
+            if (!g4_moe_persist_valid_q(s, p)) { return 0; }
+            table[p * G4_EXPERTS + e] = s.vq;
         }
     }
     for (uint32_t e = 0; e < G4_EXPERTS; e++) {
@@ -1671,6 +1851,14 @@ static int g4_moe_persist_bind(ds4_g4_moe *m, const uint32_t *matrices, uint32_t
     }
     memcpy(bound, matrices, count * sizeof(uint32_t));
     m->hbind_ok[layer] = 1;
+    m->hbook[layer][0] = table[0].book;
+    m->hres_book[layer][0] = table[0].res_book;
+    m->hbook[layer][1] = table[2u * G4_EXPERTS].book;
+    m->hres_book[layer][1] = table[2u * G4_EXPERTS].res_book;
+    for (uint32_t i = 0; i < count; i++) {
+        m->hptab_main[(size_t)layer * count + i] = table[i].main;
+    }
+    m->hptab_book_ok[layer] = 1;
     return 1;
 }
 
@@ -1700,6 +1888,165 @@ static int g4_moe_persist_launch(ds4_g4_moe *m, ds4_gpu_tensor *out,
         ds4_current_stream()>>>(tab, layer, sel, (const __nv_bfloat16 *)m->pmid->ptr,
         (const float *)weights->ptr, (float *)out->ptr);
     return cuda_ok(cudaGetLastError(), "Gemma-4 persistent MoE down") ? 1 : 0;
+}
+
+static int g4_moe_persist_rows_issue(ds4_g4_moe *m, ds4_gpu_tensor *out,
+        const ds4_gpu_tensor *input, const uint32_t *sel, const ds4_gpu_tensor *weights,
+        uint32_t rows, uint32_t layer) {
+    const uint32_t ctas = g4_moe_persist_ctas();
+    const glmvq_matrix *tab = (const glmvq_matrix *)m->ptab->ptr;
+    __nv_bfloat16 *mid = (rows == 1u) ? (__nv_bfloat16 *)m->pmid->ptr : (__nv_bfloat16 *)m->mid->ptr;
+    const float *in_p = (const float *)input->ptr;
+    const float *w_p = (const float *)weights->ptr;
+    float *out_p = (float *)out->ptr;
+    cudaStream_t st = ds4_current_stream();
+#define G4_PERSIST_ROWS_CASE(NT) \
+    case NT: \
+        g4_moe_gu_rows_kernel<G4_MOE_WARPS, NT><<<ctas, G4_MOE_THREADS, \
+            G4_MOE_GU_ROWS_STAGE, st>>>(tab, layer, sel, in_p, mid); \
+        if (!cuda_ok(cudaGetLastError(), "Gemma-4 persistent MoE gate/up rows")) { return 0; } \
+        g4_moe_down_rows_kernel<G4_MOE_WARPS, NT><<<ctas, G4_MOE_THREADS, \
+            G4_MOE_DOWN_ROWS_STAGE, st>>>(tab, layer, sel, mid, w_p, out_p); \
+        return cuda_ok(cudaGetLastError(), "Gemma-4 persistent MoE down rows") ? 1 : 0
+    switch (rows) {
+    G4_PERSIST_ROWS_CASE(1);
+    G4_PERSIST_ROWS_CASE(2);
+    G4_PERSIST_ROWS_CASE(3);
+    G4_PERSIST_ROWS_CASE(4);
+    G4_PERSIST_ROWS_CASE(5);
+    G4_PERSIST_ROWS_CASE(6);
+    G4_PERSIST_ROWS_CASE(7);
+    G4_PERSIST_ROWS_CASE(8);
+    default: return 0;
+    }
+#undef G4_PERSIST_ROWS_CASE
+}
+
+static int g4_moe_persist_stream_routes(ds4_g4_moe *m, ds4_gpu_tensor *out,
+        const ds4_gpu_tensor *input, const ds4_gpu_tensor *selected_opt,
+        const ds4_gpu_tensor *weights, const uint32_t *matrices, const int32_t *routes,
+        const uint32_t *counts, uint32_t rows, uint32_t layer) {
+    if (!m || !m->gvq || !m->ptab || !m->hqmat || !m->hptab_main || !out || !input ||
+        !weights || !matrices || !routes || !counts || !rows ||
+        rows > (uint32_t)G4_HEAD_ROWS || layer >= G4_LAYERS) {
+        return 0;
+    }
+    if (out->bytes < (uint64_t)rows * G4_EMBED * sizeof(float) ||
+        input->bytes < (uint64_t)rows * G4_EMBED * sizeof(float) ||
+        weights->bytes < (uint64_t)rows * G4_USED * sizeof(float) ||
+        !m->mid || !m->pmid || !g4_moe_persist_rows_shared()) {
+        return 0;
+    }
+    const uint32_t count = 3u * G4_EXPERTS;
+    const uint64_t layer_off = (uint64_t)layer * count;
+    if (!m->hptab_book_ok[layer]) {
+        uint32_t e0 = G4_EXPERTS;
+        for (uint32_t e = 0; e < G4_EXPERTS; e++) {
+            if (counts[e]) { e0 = e; break; }
+        }
+        if (e0 >= G4_EXPERTS) { return 0; }
+        glmvq_source ref_s[3];
+        for (uint32_t p = 0; p < 3u; p++) {
+            const uint32_t idx = matrices[p * G4_EXPERTS + e0];
+            if (idx >= m->gvq->model->source.size()) { return 0; }
+            ref_s[p] = m->gvq->model->source[idx];
+            if (!g4_moe_persist_valid_q(ref_s[p], p)) { return 0; }
+        }
+        if (ref_s[0].vq.book != ref_s[1].vq.book ||
+            ref_s[0].vq.res_book != ref_s[1].vq.res_book) {
+            return 0;
+        }
+        glmvq_matrix *table = m->hqmat;
+        for (uint32_t p = 0; p < 3u; p++) {
+            for (uint32_t e = 0; e < G4_EXPERTS; e++) {
+                table[p * G4_EXPERTS + e] = ref_s[p].vq;
+            }
+        }
+        for (uint32_t i = 0; i < count; i++) {
+            m->hptab_main[layer_off + i] = nullptr;
+        }
+        for (uint32_t e = 0; e < G4_EXPERTS; e++) {
+            if (!counts[e]) { continue; }
+            for (uint32_t p = 0; p < 3u; p++) {
+                const uint32_t idx = matrices[p * G4_EXPERTS + e];
+                if (idx >= m->gvq->model->source.size()) { return 0; }
+                const glmvq_source &s = m->gvq->model->source[idx];
+                if (!g4_moe_persist_valid_q(s, p) ||
+                    s.vq.book != ref_s[p].vq.book ||
+                    s.vq.res_book != ref_s[p].vq.res_book) {
+                    return 0;
+                }
+                table[p * G4_EXPERTS + e] = s.vq;
+                m->hptab_main[layer_off + p * G4_EXPERTS + e] = s.vq.main;
+            }
+        }
+        if (!ds4_gpu_tensor_write(m->ptab, layer_off * sizeof(glmvq_matrix),
+                table, (uint64_t)count * sizeof(glmvq_matrix))) {
+            return 0;
+        }
+        m->hbook[layer][0] = ref_s[0].vq.book;
+        m->hres_book[layer][0] = ref_s[0].vq.res_book;
+        m->hbook[layer][1] = ref_s[2].vq.book;
+        m->hres_book[layer][1] = ref_s[2].vq.res_book;
+        m->hptab_book_ok[layer] = 1;
+    } else {
+        for (uint32_t e = 0; e < G4_EXPERTS; e++) {
+            if (!counts[e]) { continue; }
+            for (uint32_t p = 0; p < 3u; p++) {
+                const uint32_t idx = matrices[p * G4_EXPERTS + e];
+                if (idx >= m->gvq->model->source.size()) { return 0; }
+                const glmvq_source &s = m->gvq->model->source[idx];
+                const uint32_t slot = p * G4_EXPERTS + e;
+                if (m->hptab_main[layer_off + slot] == s.vq.main) { continue; }
+                const uint32_t bk = p < 2u ? 0u : 1u;
+                if (!g4_moe_persist_valid_q(s, p) ||
+                    s.vq.book != m->hbook[layer][bk] ||
+                    s.vq.res_book != m->hres_book[layer][bk]) {
+                    return 0;
+                }
+                if (!ds4_gpu_tensor_write(m->ptab,
+                        (layer_off + slot) * sizeof(glmvq_matrix),
+                        &s.vq, sizeof(glmvq_matrix))) {
+                    return 0;
+                }
+                m->hptab_main[layer_off + slot] = s.vq.main;
+            }
+        }
+    }
+    const uint32_t *sel = nullptr;
+    if (selected_opt && selected_opt->bytes >= (uint64_t)rows * G4_USED * sizeof(uint32_t)) {
+        sel = (const uint32_t *)selected_opt->ptr;
+    } else {
+        if (!ds4_gpu_tensor_write(m->order, 0, routes,
+                (uint64_t)rows * G4_USED * sizeof(int32_t))) {
+            return 0;
+        }
+        sel = (const uint32_t *)m->order->ptr;
+    }
+    return g4_moe_persist_rows_issue(m, out, input, sel, weights, rows, layer);
+}
+
+extern "C" int ds4_gpu_g4_moe_run_persist_rows(ds4_g4_moe *m, ds4_gpu_tensor *out,
+        const ds4_gpu_tensor *input, const ds4_gpu_tensor *selected,
+        const ds4_gpu_tensor *weights, const uint32_t *matrices, uint32_t rows,
+        uint32_t layer) {
+    if (!m || !out || !input || !selected || !weights || !matrices || !rows ||
+        rows > (uint32_t)G4_HEAD_ROWS || layer >= G4_LAYERS || ds4_hvq_enabled()) {
+        return 0;
+    }
+    if (rows == 1u) {
+        return ds4_gpu_g4_moe_run_persist(m, out, input, selected, weights, matrices, layer);
+    }
+    if (out->bytes < (uint64_t)rows * G4_EMBED * sizeof(float) ||
+        input->bytes < (uint64_t)rows * G4_EMBED * sizeof(float) ||
+        selected->bytes < (uint64_t)rows * G4_USED * sizeof(uint32_t) ||
+        weights->bytes < (uint64_t)rows * G4_USED * sizeof(float) ||
+        !m->mid || !m->pmid || !g4_moe_persist_rows_shared() ||
+        !g4_moe_persist_bind(m, matrices, layer)) {
+        return 0;
+    }
+    return g4_moe_persist_rows_issue(m, out, input, (const uint32_t *)selected->ptr,
+        weights, rows, layer);
 }
 
 extern "C" int ds4_gpu_g4_moe_run_persist(ds4_g4_moe *m, ds4_gpu_tensor *out,

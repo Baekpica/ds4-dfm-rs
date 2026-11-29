@@ -35,6 +35,10 @@ int ds4_gpu_g4_moe_run(ds4_g4_moe *moe, ds4_gpu_tensor *out, const ds4_gpu_tenso
 int ds4_gpu_g4_moe_run_ids(ds4_g4_moe *moe, ds4_gpu_tensor *out, const ds4_gpu_tensor *input,
     const ds4_gpu_tensor *weights, const uint32_t *matrices,
     const int32_t *routes, uint32_t rows, uint32_t layer);
+int ds4_gpu_g4_moe_run_ids_sel(ds4_g4_moe *moe, ds4_gpu_tensor *out,
+    const ds4_gpu_tensor *input, const ds4_gpu_tensor *selected,
+    const ds4_gpu_tensor *weights, const uint32_t *matrices,
+    const int32_t *routes, uint32_t rows, uint32_t layer);
 /* One layer's host arm (DS4_GEMMA4_MOE_CPU_LAYERS=N): reads the routes from
  * `selected` and runs only the CPU walk, so the caller can place layers one
  * by one. */
@@ -60,6 +64,10 @@ int ds4_gpu_g4_moe_add_one(ds4_gpu_tensor *out, const ds4_gpu_tensor *d,
 int ds4_gpu_g4_moe_run_persist(ds4_g4_moe *moe, ds4_gpu_tensor *out,
     const ds4_gpu_tensor *input, const ds4_gpu_tensor *selected,
     const ds4_gpu_tensor *weights, const uint32_t *matrices, uint32_t layer);
+int ds4_gpu_g4_moe_run_persist_rows(ds4_g4_moe *moe, ds4_gpu_tensor *out,
+    const ds4_gpu_tensor *input, const ds4_gpu_tensor *selected,
+    const ds4_gpu_tensor *weights, const uint32_t *matrices,
+    uint32_t rows, uint32_t layer);
 
 /* One-token Q4_K decode (cuda/gemma4_q4_decode.cuh): `count` matrices sharing
  * one input, laid out matrix by matrix in one launch with the weights staged
@@ -187,6 +195,9 @@ int ds4_gpu_g4_head(ds4_gvq_ctx *ctx, ds4_gpu_tensor *logits, uint32_t index,
  * 0 when the record is not a BF16 table of the expected width. */
 int ds4_gpu_g4_head_rows(ds4_gvq_ctx *ctx, ds4_gpu_tensor *logits, uint32_t index,
     const ds4_gpu_tensor *input, uint32_t rows, float cap);
+int ds4_gpu_g4_mtp_head_argmax(ds4_gvq_ctx *ctx, ds4_gpu_tensor *out_id,
+    uint64_t out_offset, ds4_gpu_tensor *scratch, uint32_t index,
+    const ds4_gpu_tensor *input);
 int ds4_gpu_g4_layer_scale(ds4_gpu_tensor *x, uint64_t count, float scalar);
 int ds4_gpu_g4_attn(ds4_gpu_tensor *out, const ds4_gpu_tensor *query, const ds4_gpu_tensor *key,
     const ds4_gpu_tensor *value, const ds4_gpu_tensor *positions, uint32_t rows, uint32_t first,

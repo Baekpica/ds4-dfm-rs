@@ -271,6 +271,20 @@ same code is
 median prefill 1,223.36 tok/s against 1,056.59 before the twin (+15.8%),
 8K 1,433.7 and 64K 1,029.8, decode 25.69.
 
+The verify-width pass makes draft 2 the fast decode path on the 4070 SUPER:
+multi-row split attention (rows 2–8), multi-row persistent MoE, a fused
+vocabulary head and argmax, a device-side drafter token chain, and the
+drafter's device copy on by default. On the 8K raw prompt with the 4.3 GB
+pool and tile 32, plain decode measures 63.47 tok/s and draft 2 109.20
+(2.72 kept tokens per round); draft 6 is 82.50. Draft 2 measures 92.78 at
+2K and 88.65 at 16K, where plain decode is 61.39. The multi-row kernels are
+covered by `tests/gemma4_moe_persist.cu` and `tests/gemma4_q4_decode.cu`
+(rows 3 against three one-row passes, bit-identical) and by the rows3
+attention primitives. The Q4_K decode stays opt-in: its arithmetic lowers
+the 8K acceptance from 2.72 to 2.42 kept tokens and costs 13 percent. The
+clocks were not pinned and this is one prompt on one card, so it is not
+GB10 adoption evidence.
+
 A direct `mma.sync` prefill variant, staging the layer's 64 KiB main book in
 shared memory and decoding into `ldmatrix` fragments, was measured and left
 out. With the gain folded into each decoded weight it is bit-identical to
@@ -333,24 +347,28 @@ Values and opt-ins:
 | `DS4_GEMMA4_MOE_CACHE_MIB`, `DS4_GEMMA4_MOE_MISS=cpu` | the expert slot pool and its miss policy |
 | `DS4_GEMMA4_MOE_CPU_LAYERS`, `DS4_GEMMA4_CPU_MOE=1`, `DS4_GEMMA4_CPU_MOE_THREADS` | host experts for the first N or all layers (AVX2), pool width (default 20) |
 | `DS4_GEMMA4_MOE_STAGING_MIB`, `DS4_GEMMA4_MOE_STAGING_PREAD=1`, `DS4_GEMMA4_MOE_STAGING_QUEUED=0`, `DS4_GEMMA4_MOE_WARM=0` | the slot pool's pinned ring (default 256 MiB), its pread source, the blocking fill, no expert warm at open |
-| `DS4_GEMMA4_MOE_FUSED=1`, `DS4_GEMMA4_Q4_DECODE=1` | unadopted fused gate/up and Q4_K decode kernels |
+| `DS4_GEMMA4_MOE_FUSED=1` | the unadopted fused gate/up kernel |
+| `DS4_GEMMA4_Q4_DECODE=1` | the multi-row Gemma Q4_K decode for rows 1–8; opt-in because it lowers the 8K MTP acceptance from 2.72 to 2.42 kept tokens |
 | `DS4_GEMMA4_VQ_GEMV_VARIANT`, `DS4_GEMMA4_VQ_GEMV_THREADS` | GEMV mapping (0 auto, 1 warp, 2 block) and width (128, 256, 512) |
 | `DS4_GEMMA4_MOE_TRACE=1`, `DS4_GEMMA4_MOE_STAGING_TRACE=1` | routing histogram at exit; the mapping's read rate |
 | `DS4_GEMMA4_VQ_VERIFY`, `DS4_GEMMA4_MOE_PERSIST_VERIFY`, `DS4_GEMMA4_Q4_DECODE_VERIFY`, `DS4_GEMMA4_ATTN_CMP` | compare a fast path with its reference in the running model |
 | `DS4_GEMMA4_DEBUG=1`, `DS4_GEMMA4_HASH_LAYER=N`, `DS4_GEMMA4_HASH_LAYERS=all` | stage probes and row hashes (each a host readback) |
 | `DS4_GEMMA4_HVQ_STATS=DIR` | write the hVQ calibration capture (`x`, `a`, `routes`) under DIR; off by default |
 | `DS4_GEMMA4_HVQ_STATS_LAYERS=0,1,2` | capture those layers; unset means all |
-| `DS4_GEMMA4_DRAFTER_DEVICE=1` | copy the drafter to device memory at MTP create; off by default, measured on the 4070 SUPER, not yet on GB10 |
+| `DS4_GEMMA4_DRAFTER_DEVICE=0` | keep the drafter on its host map; the default copies its 0.58 GiB part to device memory at MTP create, measured on the 4070 SUPER, not yet on GB10 |
 
 Set diagnostic switches before starting a fresh process.
 
 ## Limits and next levers
 
-- The drafter is present, not qualified: draft 6 lost to plain decode at a
-  13K prompt (rounds keep 1–2 tokens), its 2–8-row verify blocks stay on
-  the tile attention kernel, and its exact-path byte gate fails because the
-  exact switch does not cover every batched piece of the verify forward.
-  The final build's plain decode has no matched MTP run.
+- The drafter is qualified on the 4070 SUPER at 2K–16K: draft 2 beats plain
+  decode (8K 109.20 against 63.47 tok/s, 16K 88.65 against 61.39), the MTP
+  lossless gate passes (streams equal, max accepted 3, max_abs 0), and the
+  verify widths use the multi-row split attention, persistent MoE and head
+  kernels. Draft 6 is below draft 2 (82.50 at 8K). GB10 has no matched MTP
+  run with this build; the earlier 13K draft-6 loss predates the verify-width
+  fixes. The exactness switch still keeps the one-row reference path for
+  rows 2–8, so the exact-path byte gate does not cover the batched verify.
 - The qualified context is unset: servers booted at 262,144 and answered
   prompts to 137K (GB10) and 126K (12 GiB card), but no gate covers the
   range past the 64K sweep.
