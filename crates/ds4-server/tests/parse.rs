@@ -1123,7 +1123,13 @@ fn requested_effort_budget_survives_the_engine_collapse() {
     // takes the low mapping's 50.
     let low = ask(r#""low""#);
     assert_eq!(low.think_mode, ThinkMode::High);
-    assert_eq!(low.effort, RequestedEffort::named(ThinkMode::Low));
+    assert_eq!(
+        low.effort,
+        RequestedEffort {
+            name: Some("low"),
+            ..RequestedEffort::named(ThinkMode::Low)
+        }
+    );
     assert_eq!(low.effort.head_budget(), Some(50));
 
     // A bare ask keeps the engine's HIGH default, 75 in the head.
