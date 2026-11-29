@@ -288,6 +288,7 @@ path the gates compare against:
 | `DS4_GEMMA4_ATTN_SPLIT`, `DS4_GEMMA4_ATTN_SPLIT_MMA` | the single-CTA decode attention; the scalar split kernel |
 | `DS4_GEMMA4_MOE_PERSIST` | the per-expert decode loop |
 | `DS4_GEMMA4_VQ_GEMV`, `DS4_GEMMA4_VQ_PREFILL` | BF16 restore plus cuBLAS for the expert projections |
+| `DS4_GEMMA4_VQ_WMMA` | the scalar FMA micro-tile of the direct VQ prefill GEMM instead of Tensor Core WMMA |
 | `DS4_GEMMA4_ROUTER_DOT`, `DS4_GEMMA4_ROUTER_PAR` | the shared router linear; the serial top-8 scan |
 | `DS4_GEMMA4_HEAD_GEMV`, `DS4_GEMMA4_Q8_BATCH`, `DS4_GEMMA4_FUSE_ROPE` | the shared head linear; the shared Q8_0 dispatcher; separate norm and RoPE kernels |
 
