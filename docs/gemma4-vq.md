@@ -242,6 +242,23 @@ leaves the session its 2.07 GiB at a 1,024-row chunk. A warm 70,833-token
 prompt decodes 128 tokens in 2.40 s (53.3 tok/s) against 48.6 on the bf16 arm.
 The native 262,144-token context is not qualified on 12 GiB with the drafter.
 
+### DGX Spark / GB10
+
+The resident full-prompt record is the
+[2K–128K campaign](benchmarks/gemma4-hvq-spark-128k-2026-11-29/README.md) at
+`28ff2df3`: the whole release in unified memory, no `--ssd-streaming` flag,
+MTP draft 2, 128 greedy tokens and three fresh processes per frontier. Decode
+peaks at **62.4 tok/s at 8K**; the median of the three run means is **1,540.02
+prefill / 44.30 decode** tok/s, with 1,236.9 prefill and 22.9 decode at 128K.
+Busy SM clocks held 2,190 MHz under the 300–2,200 MHz policy.
+
+![Gemma-4 26B A4B hVQ prefill and decode on one DGX Spark](benchmarks/gemma4-hvq-spark-128k-2026-11-29/throughput.png)
+
+The bench arm keeps bf16 full-layer raw KV; the server's 128K lane stores
+those five layers as E4M3 and returns 1.25 GiB to the expert pool. The Spark
+is slower per token than the 4070 for this family (62.4 against 109.6 at 8K);
+its advantage is the resident 128K context.
+
 The [2K–64K sweep](../speed-bench/gb10_spark_gemma4_1a8c5199.csv) (server
 binary `1a8c5199`, R13+8 parts of the release's byte sizes, 2,048-row
 chunks, 128 generated tokens per frontier) ran on a GB10 **outside the clock

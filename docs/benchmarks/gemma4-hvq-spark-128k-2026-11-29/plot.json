@@ -1,0 +1,14 @@
+{
+  "title": "Gemma-4 26B A4B · hVQ + MTP",
+  "subtitle": "One DGX Spark / GB10 · 2K–128K full-prefill · 2026-11-29",
+  "heading": "Gemma-4 26B A4B hVQ on DGX Spark: 2K–128K throughput",
+  "hardware": "one DGX Spark / GB10 under the 300–2200 MHz clock policy (busy clocks recorded)",
+  "labels": {},
+  "xticks": [2, 4, 8, 16, 32, 64, 128],
+  "footer": [
+    "Curves: per-frontier medians; bands: min–max of 3 fresh processes; legend: median of run means.",
+    "Full prompt prefill + 128 greedy tokens · zero KV reuse · one process per frontier",
+    "Whole release resident in unified memory · no --ssd-streaming flag · MTP draft 2 · Q8_0 dense-down tile 32",
+    "Gemma-4 26B A4B hVQ · JLFN/ds4-dfm-rs gemma4-hvq (28ff2df3)"
+  ]
+}

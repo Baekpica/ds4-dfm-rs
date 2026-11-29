@@ -127,13 +127,21 @@ span 2,184–2,190 MHz under the 300–2,200 MHz policy and PSI stayed 0. The
 
 ## Gemma-4 26B A4B hVQ
 
-Gemma-4 26B A4B with 13-bit hVQ routed experts records **1,223.36 prefill /
-25.69 decode** tok/s over 2K–64K at `299e53ac`: medians of three fresh run
-means across 32 frontiers on one DGX Spark / GB10, incremental (2,048 new
-prompt tokens per frontier), 128 forced greedy tokens, chunk 512, no drafter.
-Busy clocks span 2,184–2,190 MHz under the 300–2,200 MHz policy and PSI stayed
-0. The pre-twin default `9cb8fd0c` records 1,056.59 / 25.73, so the dense-down
-Q8_0 twin is **+15.8% prefill**
+On one DGX Spark / GB10, the current full-prompt record is the
+[2K–128K campaign](benchmarks/gemma4-hvq-spark-128k-2026-11-29/README.md) at
+`28ff2df3`: the whole release resident in unified memory, no
+`--ssd-streaming` flag, MTP draft 2 and 128 greedy tokens, three fresh
+processes per frontier. Decode peaks at **62.4 tok/s at 8K**; the median of
+the three run means is **1,540.02 prefill / 44.30 decode** tok/s, with 1,236.9
+prefill and 22.9 decode at 128K. Busy SM clocks held 2,190 MHz under the
+300–2,200 MHz policy.
+
+![Gemma-4 26B A4B hVQ prefill and decode on one DGX Spark](benchmarks/gemma4-hvq-spark-128k-2026-11-29/throughput.png)
+
+The earlier twin pass at `299e53ac` recorded **1,223.36 prefill / 25.69
+decode** tok/s over 2K–64K (incremental, 2,048 new prompt tokens per frontier,
+chunk 512, no drafter); the dense-down Q8_0 twin was **+15.8% prefill** over
+`9cb8fd0c`
 ([raw record](../speed-bench/gb10_spark_gemma4_hvq_16ecf327.meta.txt)).
 
 On an RTX 4070 SUPER, the current full-prompt record is the
