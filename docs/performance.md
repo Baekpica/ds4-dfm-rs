@@ -160,6 +160,17 @@ qualified on 12 GiB with the drafter.
 
 ![Gemma-4 26B A4B hVQ prefill and decode on one RTX 4070 SUPER](benchmarks/gemma4-hvq-4070-16k-2026-11-29/throughput.png)
 
+The 128K FP8 lane carries its own
+[2K–128K record](benchmarks/gemma4-hvq-4070-fp8-128k-2026-11-29/README.md):
+E4M3 full-layer rows beside MTP draft 2, a 4,096 MiB pool and a 1,024-row
+chunk, three fresh processes per frontier. The median of the three run means
+is **2,153.06 prefill / 82.88 decode** tok/s; decode peaks at **107.9 tok/s at
+8K** and reads **58.1 at 128K**, where prefill is 1,668.3. The E4M3 rows have
+no quality verdict yet: the family's paired long-context NLL and top-1 gate is
+not recorded.
+
+![Gemma-4 26B A4B hVQ 2K-128K with E4M3 full-layer KV](benchmarks/gemma4-hvq-4070-fp8-128k-2026-11-29/throughput.png)
+
 The earlier two-pass 2K–64K record, before the verify-width pass, measured
 **2,635.61 prefill / 42.61 decode** tok/s, 8K 2,676.7 and 64K 2,480.2, with
 the opt-in dense-down tile 32

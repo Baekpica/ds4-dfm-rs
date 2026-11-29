@@ -248,6 +248,24 @@ DS4_GEMMA4_FULL_KV=fp8 DS4_GEMMA4_MOE_CACHE_MIB=4096 DS4_GEMMA4_PREFILL_CHUNK=10
   --mtp gemma-4-26b-a4b-hvq-gguf/gemma4-hvq8-mtp.gguf --mtp-mode on --mtp-draft 2
 ```
 
+### 128K with E4M3 full-layer rows
+
+The [2K–128K campaign](benchmarks/gemma4-hvq-4070-fp8-128k-2026-11-29/README.md)
+at `e583f87f` runs the lane above through the bench: three fresh processes per
+frontier, whole prompts, zero KV reuse, 128 greedy tokens. The median of the
+three run means is **2,153.06 prefill / 82.88 decode** tok/s; decode peaks at
+**107.9 tok/s at 8K** and reads **58.1 at 128K**, where prefill is 1,668.3.
+SM clocks were unpinned (2,775 MHz median).
+
+![Gemma-4 26B A4B hVQ 2K-128K with E4M3 full-layer KV](benchmarks/gemma4-hvq-4070-fp8-128k-2026-11-29/throughput.png)
+
+The E4M3 rows have no quality verdict yet: the format moves logits and the
+family's paired long-context NLL and top-1 gate for the FP8 drafter read is not
+recorded. The 1,024-row chunk also costs prefilling against the 2,048-row bf16
+lane (8K 2,433.5 against 2,629.2) and is what lets 128K fit beside the same
+expert pool. Decode tracks draft acceptance, so 32K (68.4) reads below 64K
+(73.9) on its continuation.
+
 ### DGX Spark / GB10
 
 The resident full-prompt record is the
