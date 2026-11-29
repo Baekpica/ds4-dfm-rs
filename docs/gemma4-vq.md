@@ -152,9 +152,19 @@ default is `max_position_embeddings` = 262,144. Each command is the common
 The check runs 11 declared items at `-c 8192` with
 `DS4_GEMMA4_FULL_KV=fp8` and `--mtp-draft 2`: reuse prefix/rewind/continue,
 disk, snapshot, banks warm/fork/partial/disk/width and MTP lossless (streams
-equal, max accepted 3, max_abs 3.75e-1). On a 12 GiB card the same check
+equal, max accepted 3, max_abs 1.188). On a 12 GiB card the same check
 passes six and fails the five bank items on free memory at `max_seq=2`, which
 is the card's placement limit, not a capability gap.
+
+The sampled row of the MTP gate is a short-prefix check. At a 7,168-token
+prompt the greedy stream still matches exactly, but the temperature-0.8 draws
+flip between arithmetic variants: the bf16 and E4M3 plain streams already
+differ at token 4, E4M3 and bf16 with the Q8_0 dense-down tile 32 pass
+(max_abs 8.75e-1 and 6.875e-1), E4M3 with Q4 decode passes (max_abs 0), and
+the default E4M3 and bf16 lanes and a 6,000-byte prompt each report one
+flipped id. The outcome does not follow the block's max_abs, so long-prefix
+losslessness is the greedy stream and the accepted-prefix state, not id
+equality at temperature.
 
 GB10, native context, the chunk the sweep below measured:
 
