@@ -1,3 +1,6 @@
+#include <algorithm>
+#include <cublas_v2.h>
+
 /* Interleaved RoPE for attention, NeoX for the DSA index. The HCA YaRN
  * correction range is floor/ceil(correction_dim(32/1)) = 15..25. */
 __device__ __forceinline__ void ernie_angle(int pair, int pos, bool yarn, float &s, float &c) {
@@ -174,6 +177,37 @@ __device__ __forceinline__ float ernie_q8_value(const uint8_t *row, int k) {
     const uint8_t *block = row + (k / 32) * 34;
     return __half2float(*(const __half *)block) * float(((const int8_t *)(block + 2))[k % 32]);
 }
+__global__ void ernie_group_weights(ernie_bf *out, const uint8_t *w, int size) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < size) {
+        out[i] = __float2bfloat16_rn(ernie_q8_value(w, i));
+    }
+}
+
+// Column-major BLAS sees adjacent token groups as interleaved columns. Up to
+// eight decoded weight groups fit in the query slab released by attention.
+static cublasStatus_t ernie_group_gemm(cublasHandle_t handle, cudaStream_t stream, float *out, const float *x,
+                                      const uint8_t *w, ernie_bf *input, ernie_bf *weights, int rows,
+                                      int groups_per_batch) {
+    constexpr int groups = 8, k = 4096, m = 1024, matrix = k * m;
+    const float one = 1, zero = 0;
+    ernie_pack<<<rows * 128, 256, 0, stream>>>(input, x, rows * groups * k);
+    for (int g = 0; g < groups; g += groups_per_batch) {
+        const int batch = std::min(groups - g, groups_per_batch);
+        ernie_group_weights<<<batch * matrix / 256, 256, 0, stream>>>(
+            weights, w + (size_t)g * matrix / 32 * 34, batch * matrix);
+        auto rc = cublasGemmStridedBatchedEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, m, rows, k,
+                                             &one, weights, CUDA_R_16BF, k, matrix,
+                                             input + g * k, CUDA_R_16BF, groups * k, k,
+                                             &zero, out + g * m, CUDA_R_32F, groups * m, m, batch,
+                                             CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+        if (rc != CUBLAS_STATUS_SUCCESS) {
+            return rc;
+        }
+    }
+    return CUBLAS_STATUS_SUCCESS;
+}
+
 // W_UK maps 192 no-position coordinates onto the 512 cached MLA dimensions.
 __global__ void ernie_absorb(float *out, const float *q, const uint8_t *w) {
     int h = blockIdx.x, t = blockIdx.y, d = blockIdx.z * blockDim.x + threadIdx.x;

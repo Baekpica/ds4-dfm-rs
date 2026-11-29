@@ -250,6 +250,7 @@ tests/naive_banks
 /tests/ernie55_quality
 /tests/test_hy4_cuda
 /tests/test_ernie55_routes
+/tests/test_ernie55_group
 /tests/inkling2_quality
 /tests/test_minimax_decode
 /tests/test_minimax_mma8w

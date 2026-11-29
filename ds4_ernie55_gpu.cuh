@@ -9,7 +9,7 @@ struct ernie_gpu_layer {
     ERNIE55_LAYER_WEIGHTS(ERNIE_PTR)
     const ernie_expert *expert;
     float *vha;
-    bool tensor_experts;
+    bool tensor_experts, grouped_q8;
 };
 struct ernie_device_model {
     ernie_gpu_layer layer[ERNIE_BLOCKS];
@@ -64,6 +64,8 @@ extern "C" ernie_device_model *ds4_gpu_ernie55_bind(const void *map, uint64_t si
 #define ERNIE_HEAD_BIND(field, name) m->field = resolve(w->field);
     ERNIE55_HEAD_WEIGHTS(ERNIE_HEAD_BIND)
 #undef ERNIE_HEAD_BIND
+    const char *group = getenv("DS4_ERNIE55_GROUP_Q8");
+    const bool grouped_q8 = !group || strcmp(group, "0");
     const char *mma = getenv("DS4_ERNIE55_EXPERT_MMA");
     const bool tensor_experts =
         g_cuda_sm_count > 0 && (!mma || strcmp(mma, "0")) &&
@@ -74,6 +76,7 @@ extern "C" ernie_device_model *ds4_gpu_ernie55_bind(const void *map, uint64_t si
     (void)cudaGetLastError();
     for (unsigned il = 0; il < blocks && ok; il++) {
         auto &l = m->layer[il];
+        l.grouped_q8 = grouped_q8;
         l.tensor_experts = tensor_experts;
         const auto &src = w->layer[il];
 #define ERNIE_LAYER_BIND(field, name) l.field = resolve(src.field);
@@ -181,6 +184,33 @@ static bool ernie_vha(float *out, const float *in, const float *weights, int d, 
     }
     return true;
 }
+static bool ernie_group_output(ernie_work &s, const ernie_gpu_layer &l, int n, int cap) {
+    auto stream = ds4_current_stream();
+    auto *w = (const uint8_t *)l.wo_a;
+    if (l.grouped_q8 && n > 8 && cap >= 64) {
+        const int groups = std::min(8, cap / 64);
+        if (!cublas_ok(ernie_group_gemm(g_cublas, stream, s.grouped, s.mixed, w, (ernie_bf *)s.attended,
+                                        (ernie_bf *)s.query, n, groups), "ERNIE grouped output GEMM")) {
+            return false;
+        }
+    } else if (l.grouped_q8 && n <= 8) {
+        auto *xq = (int8_t *)s.query;
+        float *scales = s.idx_q;
+        quantize_q8_0_f32_kernel<<<dim3(128, n * 8), 32, 0, stream>>>(xq, scales, s.mixed, 4096, 128);
+        if (n == 1) {
+            grouped_q8_0_a_preq_warp8_kernel<<<1024, 256, 0, stream>>>(
+                s.grouped, w, xq, scales, 4096, 1024, 8, 1, 128, 1);
+        } else {
+            grouped_q8_0_a_preq_warp8_mc_launch(s.grouped, w, xq, scales, 4096, 1024, 8, n, 128, 1, stream);
+        }
+    } else {
+        ernie_grouped<false><<<dim3(128, n, 8), 256, 0, stream>>>(s.grouped, s.mixed, w);
+        return cuda_ok(cudaGetLastError(), "ERNIE grouped output");
+    }
+    glmvq_round_rows<<<n * 32, 256, 0, stream>>>(s.grouped, n * 8192);
+    return cuda_ok(cudaGetLastError(), "ERNIE grouped output");
+}
+
 static bool ernie_hca(ds4_ernie55_graph *g, ernie_work &s, const ernie_gpu_layer &l, int layer, int pos, int n,
                       bool draft) {
     auto stream = ds4_current_stream();
@@ -222,7 +252,9 @@ static bool ernie_hca(ds4_ernie55_graph *g, ernie_work &s, const ernie_gpu_layer
     if (!ernie_vha(s.mixed, s.attended, l.vha, 512, n, true)) {
         return false;
     }
-    ernie_grouped<false><<<dim3(128, n, 8), 256, 0, stream>>>(s.grouped, s.mixed, (const uint8_t *)l.wo_a);
+    if (!ernie_group_output(s, l, n, g->row_cap)) {
+        return false;
+    }
     ernie_apply_gate<<<32 * n, 256, 0, stream>>>(s.grouped, s.gate, n * 8192);
     return ernie_q8(s.branch, l.wo, s.grouped, 4096, n, 8192);
 }
