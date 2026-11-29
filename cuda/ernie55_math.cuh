@@ -96,10 +96,11 @@ __global__ void ernie_hc_post(float *h, const float *f, const float *mix) {
         h[j * 4096] = glmvq_round(v);
     }
 }
-__global__ void ernie_apply_gate(float *x, const float *gate, int n) {
+// ROUND: the gated value is a projection still to be rounded to BF16.
+template <bool ROUND> __global__ void ernie_apply_gate(float *x, const float *gate, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) {
-        x[i] = glmvq_round(x[i] * glmvq_sigmoid(gate[i]));
+        x[i] = glmvq_round((ROUND ? glmvq_round(x[i]) : x[i]) * glmvq_sigmoid(gate[i]));
     }
 }
 __global__ void ernie_vha_matrix(float *m, const ernie_bf *u, const ernie_bf *v) {

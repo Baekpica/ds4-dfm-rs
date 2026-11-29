@@ -148,17 +148,29 @@ static uint8_t *ernie_cache(ds4_ernie55_graph *g, ernie_cache_kind kind, int lay
     return (uint8_t *)g->cache[kind]->ptr +
            (size_t)layer * ernie_cache_rows(kind, g->ctx_cap, g->row_cap) * ernie_cache_stride(kind);
 }
-static bool ernie_q8(float *out, const void *w, const float *x, int m, int n, int k, bool round = true) {
+// BF16-rounded Q8_0 projections of one input. MMQ quantizes the input to
+// Q8_1 once for every matrix and rounds in its non-finite scrub pass.
+static bool ernie_q8_many(float *const *out, const void *const *w, const int *m, int count, const float *x, int n,
+                          int k) {
     auto stream = ds4_current_stream();
-    int rc = n <= 4 ? ds4_mmq_q8_0_dense_vec(w, x, out, m, n, k, stream)
-                    : ds4_mmq_q8_0_dense(w, x, out, m, n, k, stream);
-    if (rc) {
-        return false;
+    if (n > 4) {
+        return !ds4_mmq_q8_0_dense_bf16_many(w, out, m, count, x, n, k, stream);
     }
-    if (round) {
-        glmvq_round_rows<<<(n * m + 255) / 256, 256, 0, stream>>>(out, n * m);
+    for (int i = 0; i < count; i++) {
+        if (ds4_mmq_q8_0_dense_vec(w[i], x, out[i], m[i], n, k, stream)) {
+            return false;
+        }
+        glmvq_round_rows<<<(n * m[i] + 255) / 256, 256, 0, stream>>>(out[i], n * m[i]);
     }
     return true;
+}
+static bool ernie_q8(float *out, const void *w, const float *x, int m, int n, int k, bool round = true) {
+    if (round) {
+        return ernie_q8_many(&out, &w, &m, 1, x, n, k);
+    }
+    auto stream = ds4_current_stream();
+    return !(n <= 4 ? ds4_mmq_q8_0_dense_vec(w, x, out, m, n, k, stream)
+                    : ds4_mmq_q8_0_dense(w, x, out, m, n, k, stream));
 }
 static bool ernie_bf_linear(float *out, const void *w, const float *x, ernie_work &s, int m, int n, int k,
                             bool round) {
@@ -204,10 +216,14 @@ static bool ernie_vha(float *out, const float *in, const float *weights, int d, 
     }
     return true;
 }
+// The batched GEMM packs its BF16 input with the rounding glmvq_round applies.
+static bool ernie_group_gemm_rows(const ernie_gpu_layer &l, int n, int cap) {
+    return l.grouped_q8 && n > 8 && cap >= 64;
+}
 static bool ernie_group_output(ernie_work &s, const ernie_gpu_layer &l, int n, int cap) {
     auto stream = ds4_current_stream();
     auto *w = (const uint8_t *)l.wo_a;
-    if (l.grouped_q8 && n > 8 && cap >= 64) {
+    if (ernie_group_gemm_rows(l, n, cap)) {
         const int groups = std::min(8, cap / 64);
         if (!cublas_ok(ernie_group_gemm(g_cublas, stream, s.grouped, s.mixed, w, (ernie_bf *)s.attended,
                                         (ernie_bf *)s.query, n, groups), "ERNIE grouped output GEMM")) {
@@ -225,21 +241,22 @@ static bool ernie_group_output(ernie_work &s, const ernie_gpu_layer &l, int n, i
         }
     } else {
         ernie_grouped<false><<<dim3(128, n, 8), 256, 0, stream>>>(s.grouped, s.mixed, w);
-        return cuda_ok(cudaGetLastError(), "ERNIE grouped output");
     }
-    glmvq_round_rows<<<n * 32, 256, 0, stream>>>(s.grouped, n * 8192);
     return cuda_ok(cudaGetLastError(), "ERNIE grouped output");
 }
 
 static bool ernie_hca(ds4_ernie55_graph *g, ernie_work &s, const ernie_gpu_layer &l, int layer, int pos, int n,
                       bool draft) {
     auto stream = ds4_current_stream();
-    if (!ernie_q8(s.ql, l.q_down, s.input, 1024, n, 4096) || !ernie_q8(s.kv, l.kv, s.input, 512, n, 4096)) {
+    float *down[] = {s.ql, s.kv}, *up[] = {s.query, s.gate};
+    const void *down_w[] = {l.q_down, l.kv}, *up_w[] = {l.q_up, l.gate};
+    const int down_m[] = {1024, 512}, up_m[] = {32768, 8192};
+    if (!ernie_q8_many(down, down_w, down_m, 2, s.input, n, 4096)) {
         return false;
     }
     ernie_norm<<<n, 256, 0, stream>>>(s.ql, (const ernie_bf *)l.q_norm, 1024, 1024);
     ernie_norm<<<n, 256, 0, stream>>>(s.kv, (const ernie_bf *)l.kv_norm, 512, 512);
-    if (!ernie_q8(s.query, l.q_up, s.ql, 32768, n, 1024) || !ernie_q8(s.gate, l.gate, s.ql, 8192, n, 1024)) {
+    if (!ernie_q8_many(up, up_w, up_m, 2, s.ql, n, 1024)) {
         return false;
     }
     ernie_norm<<<n * 64, 128, 0, stream>>>(s.query, nullptr, 512, 512);
@@ -275,26 +292,29 @@ static bool ernie_hca(ds4_ernie55_graph *g, ernie_work &s, const ernie_gpu_layer
         }
     }
     ernie_rope<<<dim3(64, n), 32, 0, stream>>>(s.attended, 512, 64, pos, !draft, true);
-    if (!ernie_vha(s.mixed, s.attended, l.vha, 512, n, true)) {
+    if (!ernie_vha(s.mixed, s.attended, l.vha, 512, n, !ernie_group_gemm_rows(l, n, g->row_cap))) {
         return false;
     }
     if (!ernie_group_output(s, l, n, g->row_cap)) {
         return false;
     }
-    ernie_apply_gate<<<32 * n, 256, 0, stream>>>(s.grouped, s.gate, n * 8192);
+    ernie_apply_gate<true><<<32 * n, 256, 0, stream>>>(s.grouped, s.gate, n * 8192);
     return ernie_q8(s.branch, l.wo, s.grouped, 4096, n, 8192);
 }
 static bool ernie_dsa(ds4_ernie55_graph *g, ernie_work &s, const ernie_gpu_layer &l, int layer, int pos,
                       int n) {
     auto stream = ds4_current_stream();
-    if (!ernie_q8(s.ql, l.mla_q_a, s.input, 1024, n, 4096) ||
-        !ernie_q8(s.kv, l.mla_kv_a, s.input, 576, n, 4096)) {
+    // The indexer scores only past the first 2,176 positions.
+    const bool scored = pos + n > 2176;
+    float *down[] = {s.ql, s.kv}, *up[] = {s.query, s.gate, s.idx_q};
+    const void *down_w[] = {l.mla_q_a, l.mla_kv_a}, *up_w[] = {l.mla_q_b, l.gate, l.idx_q};
+    const int down_m[] = {1024, 576}, up_m[] = {16384, 16384, 8192};
+    if (!ernie_q8_many(down, down_w, down_m, 2, s.input, n, 4096)) {
         return false;
     }
     ernie_norm<<<n, 256, 0, stream>>>(s.ql, (const ernie_bf *)l.mla_q_norm, 1024, 1024);
     ernie_norm<<<n, 128, 0, stream>>>(s.kv, (const ernie_bf *)l.mla_kv_norm, 512, 576);
-    if (!ernie_q8(s.query, l.mla_q_b, s.ql, 16384, n, 1024) ||
-        !ernie_q8(s.gate, l.gate, s.ql, 16384, n, 1024) ||
+    if (!ernie_q8_many(up, up_w, up_m, scored ? 3 : 2, s.ql, n, 1024) ||
         !ernie_bf_linear(s.idx_k, l.idx_k, s.input, s, 128, n, 4096, true)) {
         return false;
     }
@@ -304,9 +324,8 @@ static bool ernie_dsa(ds4_ernie55_graph *g, ernie_work &s, const ernie_gpu_layer
     ernie_mla_store<<<n, 128, 0, stream>>>(latent, s.kv, pos);
     ernie_index_prepare<true><<<dim3(1, n), 128, 0, stream>>>(s.idx_k, keys, (const ernie_bf *)l.idx_norm,
                                                               (const ernie_bf *)l.idx_norm_bias, pos);
-    if (pos + n > 2176) {
-        if (!ernie_q8(s.idx_q, l.idx_q, s.ql, 8192, n, 1024) ||
-            !ernie_bf_linear(s.idx_w, l.idx_weights, s.input, s, 64, n, 4096, true)) {
+    if (scored) {
+        if (!ernie_bf_linear(s.idx_w, l.idx_weights, s.input, s, 64, n, 4096, true)) {
             return false;
         }
         ernie_index_prepare<false><<<dim3(64, n), 128, 0, stream>>>(s.idx_q, nullptr, nullptr, nullptr, pos);
@@ -366,7 +385,7 @@ static bool ernie_dsa(ds4_ernie55_graph *g, ernie_work &s, const ernie_gpu_layer
     if (!ernie_vha(s.mixed, s.query, l.vha, 256, n, false)) {
         return false;
     }
-    ernie_apply_gate<<<64 * n, 256, 0, stream>>>(s.mixed, s.gate, n * 16384);
+    ernie_apply_gate<false><<<64 * n, 256, 0, stream>>>(s.mixed, s.gate, n * 16384);
     return ernie_q8(s.branch, l.wo, s.mixed, 4096, n, 16384);
 }
 static bool ernie_moe_tensor(ernie_work &s, const ernie_gpu_layer &l, int n, cudaStream_t stream) {
@@ -398,8 +417,10 @@ static bool ernie_moe_tensor(ernie_work &s, const ernie_gpu_layer &l, int n, cud
 static bool ernie_ffn(ernie_work &s, const ernie_gpu_layer &l, int n, bool dense) {
     auto stream = ds4_current_stream();
     int ffn = dense ? 14336 : 2048, count = n * ffn;
-    if (!ernie_q8(s.shared_gate, dense ? l.dense_gate : l.sh_gate, s.input, ffn, n, 4096) ||
-        !ernie_q8(s.shared_up, dense ? l.dense_up : l.sh_up, s.input, ffn, n, 4096)) {
+    float *out[] = {s.shared_gate, s.shared_up, s.latent};
+    const void *w[] = {dense ? l.dense_gate : l.sh_gate, dense ? l.dense_up : l.sh_up, l.fc1};
+    const int m[] = {ffn, ffn, 2048};
+    if (!ernie_q8_many(out, w, m, dense ? 2 : 3, s.input, n, 4096)) {
         return false;
     }
     glmvq_swiglu<float, GLMVQ_CLAMP_SOFTCAP>
@@ -409,8 +430,7 @@ static bool ernie_ffn(ernie_work &s, const ernie_gpu_layer &l, int n, bool dense
     }
     if (!ernie_q8(s.shared_up, l.sh_down, s.shared_gate, 4096, n, ffn) ||
         !ernie_bf_linear(s.router0, l.router0, s.input, s, 512, n, 4096, false) ||
-        !ernie_bf_linear(s.router1, l.router1, s.input, s, 512, n, 4096, false) ||
-        !ernie_q8(s.latent, l.fc1, s.input, 2048, n, 4096)) {
+        !ernie_bf_linear(s.router1, l.router1, s.input, s, 512, n, 4096, false)) {
         return false;
     }
     ernie_router<<<n, 512, 0, stream>>>((int *)s.ids, s.probs, s.router0, s.router1, (const float *)l.bias,
