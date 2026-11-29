@@ -124,7 +124,9 @@ reference renders it must reproduce. Reasoning is the
 when thinking is requested: a request thinks when it asks (any
 `reasoning_effort` but `none`, or Anthropic `thinking`), and an omitted
 effort does not. The channel never reaches `content` in any of the three
-stream protocols. Tool calls are `<|tool_call>call:NAME{args}<tool_call|>`
+stream protocols, wherever the model opens it: an agent tool turn may write
+content first and open the channel after it, and a header naming another
+channel is dropped. Tool calls are `<|tool_call>call:NAME{args}<tool_call|>`
 with the template's argument syntax (bare keys, `<|"|>`-quoted strings);
 `crates/ds4-server/src/tools/gemma4.rs` turns them into JSON arguments. A
 call that does not parse is returned as text: the shared malformed-call

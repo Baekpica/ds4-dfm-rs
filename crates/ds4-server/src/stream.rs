@@ -79,6 +79,48 @@ fn gemma4_thought_head(raw: &[u8], flush: Flush) -> ToolHead {
     ToolHead::Absent
 }
 
+/// A channel header the model wrote after the turn head. `Open` starts the
+/// thought channel at `body` (just past the header); `Skip` is a header
+/// naming another channel, dropped with its line; `Hold` is a header the
+/// buffer may still complete, so content before it waits.
+enum Gemma4Channel {
+    None,
+    Hold(usize),
+    Skip { at: usize, next: usize },
+    Open { at: usize, body: usize },
+}
+
+fn gemma4_channel_step(raw: &[u8], pos: usize, final_: bool) -> Gemma4Channel {
+    const HEAD: &[u8] = b"<|channel>";
+    let Some(at) = find_substr(raw, pos, HEAD) else {
+        if final_ {
+            return Gemma4Channel::None;
+        }
+        for k in (1..HEAD.len()).rev() {
+            if raw.len() - pos >= k && raw[raw.len() - k..] == HEAD[..k] {
+                return Gemma4Channel::Hold(raw.len() - k);
+            }
+        }
+        return Gemma4Channel::None;
+    };
+    let Some(nl) = find_substr(raw, at, b"\n") else {
+        return if final_ {
+            Gemma4Channel::Skip {
+                at,
+                next: raw.len(),
+            }
+        } else {
+            Gemma4Channel::Hold(at)
+        };
+    };
+    let next = nl + 1;
+    if &raw[at + HEAD.len()..nl] == b"thought" {
+        Gemma4Channel::Open { at, body: next }
+    } else {
+        Gemma4Channel::Skip { at, next }
+    }
+}
+
 pub fn think_start(fmt: ChatFormat) -> &'static str {
     match fmt {
         ChatFormat::SolarOpen2 => "<|think:start|>",
@@ -1018,6 +1060,37 @@ pub fn openai_sse_stream_update(
             return true;
         }
     }
+    // A turn may write content and then open its thought channel (the agent
+    // tool turns do), so look for the header past the head as well.
+    if r.chat_format == ChatFormat::Gemma4 && st.mode == OpenaiMode::Text {
+        loop {
+            match gemma4_channel_step(raw, st.emit_pos, final_) {
+                Gemma4Channel::None => break,
+                Gemma4Channel::Hold(at) => {
+                    if at > st.emit_pos {
+                        sse_chat_delta_n(w, r, id, "content", &raw[st.emit_pos..at]);
+                        st.emit_pos = at;
+                    }
+                    return true;
+                }
+                Gemma4Channel::Skip { at, next } => {
+                    if at > st.emit_pos {
+                        sse_chat_delta_n(w, r, id, "content", &raw[st.emit_pos..at]);
+                    }
+                    st.emit_pos = next;
+                }
+                Gemma4Channel::Open { at, body } => {
+                    if at > st.emit_pos {
+                        sse_chat_delta_n(w, r, id, "content", &raw[st.emit_pos..at]);
+                    }
+                    st.emit_pos = body;
+                    st.mode = OpenaiMode::Thinking;
+                    st.checked_think_prefix = true;
+                    return true;
+                }
+            }
+        }
+    }
     if st.mode == OpenaiMode::Text && st.iquest.is_some() {
         let channels = st.iquest.as_mut().unwrap();
         channels.pos = channels.pos.max(st.emit_pos);
@@ -1437,6 +1510,56 @@ pub fn anthropic_sse_stream_update(
             return true;
         }
     }
+    // A turn may write content and then open its thought channel (the agent
+    // tool turns do), so look for the header past the head as well.
+    if r.chat_format == ChatFormat::Gemma4 && st.mode == AnthMode::Text {
+        loop {
+            match gemma4_channel_step(raw, st.emit_pos, final_) {
+                Gemma4Channel::None => break,
+                Gemma4Channel::Hold(at) => {
+                    if at > st.emit_pos {
+                        if !anthropic_sse_open_block(w, st, AnthBlock::Text) {
+                            return false;
+                        }
+                        anthropic_sse_delta_live(w, st, AnthBlock::Text, &raw[st.emit_pos..at]);
+                        st.sent_text = true;
+                        st.emit_pos = at;
+                    }
+                    return true;
+                }
+                Gemma4Channel::Skip { at, next } => {
+                    if at > st.emit_pos {
+                        if !anthropic_sse_open_block(w, st, AnthBlock::Text) {
+                            return false;
+                        }
+                        anthropic_sse_delta_live(w, st, AnthBlock::Text, &raw[st.emit_pos..at]);
+                        st.sent_text = true;
+                    }
+                    st.emit_pos = next;
+                }
+                Gemma4Channel::Open { at, body } => {
+                    if at > st.emit_pos {
+                        if !anthropic_sse_open_block(w, st, AnthBlock::Text) {
+                            return false;
+                        }
+                        anthropic_sse_delta_live(w, st, AnthBlock::Text, &raw[st.emit_pos..at]);
+                        st.sent_text = true;
+                    }
+                    // Close the text block the content opened before the
+                    // reasoning block can start.
+                    if st.open_block != AnthBlock::None
+                        && !anthropic_sse_close_block_live(w, id, st)
+                    {
+                        return false;
+                    }
+                    st.emit_pos = body;
+                    st.mode = AnthMode::Thinking;
+                    st.checked_think_prefix = true;
+                    return true;
+                }
+            }
+        }
+    }
     if st.mode == AnthMode::Text && st.iquest.is_some() {
         let mut channels = st.iquest.take().unwrap();
         channels.pos = channels.pos.max(st.emit_pos);
@@ -1698,6 +1821,9 @@ pub struct ResponsesStream {
     message_end: usize,
     message_tail_start: usize,
     message_tail_end: usize,
+    /// Assistant text as emitted. Gemma-4 tracks it because a channel opened
+    /// mid-turn splits the raw span; other formats keep the span.
+    message_text: Option<Vec<u8>>,
     response_id: String,
     reasoning_id: String,
     message_id: String,
@@ -1740,6 +1866,7 @@ pub fn responses_stream_init(
         message_end: 0,
         message_tail_start: 0,
         message_tail_end: 0,
+        message_text: (r.chat_format == ChatFormat::Gemma4).then(Vec::new),
         response_id: response_id.into(),
         reasoning_id: reasoning_id.into(),
         message_id: message_id.into(),
@@ -2009,6 +2136,8 @@ fn responses_message_text_escape_fixed(st: &ResponsesStream, raw: &[u8]) -> Vec<
         b.extend(json_escape_fragment(&channels.text));
     } else if let Some(channels) = &st.channels {
         b.extend(json_escape_fragment(&channels.text(raw, Channel::Text)));
+    } else if let Some(text) = &st.message_text {
+        b.extend(json_escape_fragment(text));
     } else if st.message_end > st.message_start {
         b.extend(json_escape_fragment(&raw[st.message_start..st.message_end]));
     }
@@ -2368,6 +2497,48 @@ pub fn responses_sse_stream_update(
             return true;
         }
     }
+    // A turn may write content and then open its thought channel (the agent
+    // tool turns do), so look for the header past the head as well.
+    if r.chat_format == ChatFormat::Gemma4 && st.mode == RespMode::Text {
+        loop {
+            let (at, next, open) = match gemma4_channel_step(raw, st.emit_pos, final_) {
+                Gemma4Channel::None => break,
+                Gemma4Channel::Hold(at) => (at, at, false),
+                Gemma4Channel::Skip { at, next } => (at, next, false),
+                Gemma4Channel::Open { at, body } => (at, body, true),
+            };
+            if at > st.emit_pos {
+                if !st.message_item_opened {
+                    st.message_index = st.next_output_index;
+                    st.next_output_index += 1;
+                    responses_sse_message_added(w, st);
+                    st.message_item_opened = true;
+                }
+                if !st.message_text_part_open {
+                    responses_sse_message_text_part_added(w, st);
+                    st.message_text_part_open = true;
+                }
+                responses_sse_output_text_delta(w, st, &raw[st.emit_pos..at]);
+                if let Some(text) = st.message_text.as_mut() {
+                    text.extend_from_slice(&raw[st.emit_pos..at]);
+                }
+                if !st.message_emitted_any {
+                    st.message_start = st.emit_pos;
+                }
+                st.message_end = at;
+                st.message_emitted_any = true;
+            }
+            st.emit_pos = next;
+            if open {
+                st.mode = RespMode::Thinking;
+                st.checked_think_prefix = true;
+                return true;
+            }
+            if next == at {
+                return true;
+            }
+        }
+    }
     if st.mode == RespMode::Text && st.iquest.is_some() {
         let mut channels = st.iquest.take().unwrap();
         channels.pos = channels.pos.max(st.emit_pos);
@@ -2414,6 +2585,9 @@ pub fn responses_sse_stream_update(
                 st.message_text_part_open = true;
             }
             responses_sse_output_text_delta(w, st, &raw[st.emit_pos..limit]);
+            if let Some(text) = st.message_text.as_mut() {
+                text.extend_from_slice(&raw[st.emit_pos..limit]);
+            }
             if !st.message_emitted_any {
                 st.message_start = st.emit_pos;
             }
@@ -2932,6 +3106,79 @@ mod stream_failure_tests {
         let out = String::from_utf8(w.out).unwrap();
         assert!(
             out.contains("Paris.") && !out.contains("<|channel>"),
+            "{out}"
+        );
+    }
+
+    /// The agent tool turns wrote content first and opened the channel after
+    /// it (2026-11-29). The header is held back at the chunk boundary, then
+    /// framed as reasoning, in every API stream.
+    #[test]
+    fn gemma4_late_channel_stays_out_of_every_api_stream() {
+        let full: &[u8] = b"plan.\n\n<|channel>thought\nthink<channel|>Done.";
+        let held: &[u8] = &full[..13];
+
+        let r = StreamReq {
+            syntax: ModelSyntax::Gemma4,
+            chat_format: ChatFormat::Gemma4,
+            think_mode: ThinkMode::None,
+            ..StreamReq::default()
+        };
+        let mut w = Writer::new(CREATED_TEST);
+        let mut st = openai_stream_start(&r);
+        openai_sse_stream_update(&mut w, &r, "chat_test", &mut st, held, false);
+        let first = String::from_utf8(w.out.clone()).unwrap();
+        assert!(
+            first.contains("plan.") && !first.contains("<|chan"),
+            "{first}"
+        );
+        w.out.clear();
+        openai_sse_stream_update(&mut w, &r, "chat_test", &mut st, full, false);
+        openai_sse_finish_live(&mut w, &r, "chat_test", &mut st, full, "stop", 7, 4, &[]);
+        let out = String::from_utf8(w.out).unwrap();
+        assert!(
+            out.contains("\"reasoning_content\":\"think\"")
+                && out.contains("\"content\":\"Done.\"")
+                && !out.contains("<|channel>"),
+            "{out}"
+        );
+
+        let mut r = r;
+        r.api = Api::Anthropic;
+        let mut w = Writer::new(CREATED_TEST);
+        let mut st = anthropic_sse_start_live(&mut w, &r, "msg_test", 7);
+        anthropic_sse_stream_update(&mut w, &r, "msg_test", &mut st, held, false);
+        anthropic_sse_stream_update(&mut w, &r, "msg_test", &mut st, full, false);
+        anthropic_sse_finish_live(&mut w, &r, "msg_test", &mut st, full, "stop", None, 4, &[]);
+        let out = String::from_utf8(w.out).unwrap();
+        assert!(
+            out.contains("Done.") && out.contains("think") && !out.contains("<|channel>"),
+            "{out}"
+        );
+
+        r.api = Api::Responses;
+        r.reasoning_summary_emit = true;
+        let mut w = Writer::new(CREATED_TEST);
+        let mut st = responses_stream_init(&r, TEST_RESP_ID, TEST_RS_ID, TEST_MSG_ID);
+        st.active = true;
+        responses_sse_created(&mut w, &r, &mut st, CREATED_TEST);
+        responses_sse_stream_update(&mut w, &r, &mut st, held, false);
+        responses_sse_stream_update(&mut w, &r, &mut st, full, false);
+        responses_sse_finish_live(
+            &mut w,
+            &r,
+            &mut st,
+            full,
+            "stop",
+            7,
+            4,
+            1,
+            CREATED_TEST,
+            &[],
+        );
+        let out = String::from_utf8(w.out).unwrap();
+        assert!(
+            out.contains("Done.") && out.contains("think") && !out.contains("<|channel>"),
             "{out}"
         );
     }
