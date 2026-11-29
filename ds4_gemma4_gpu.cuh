@@ -838,9 +838,11 @@ ds4_g4_moe *ds4_gpu_g4_moe_create(ds4_gvq_ctx *gvq, uint32_t chunk) {
     m->htokpair = (uint32_t *)calloc((size_t)pairs, sizeof(uint32_t));
     /* Every expert's token tiles sum to at most pairs / BN + one per expert,
      * so the layer list is bounded by that many token tiles times the
-     * matrix's row tiles (the down projection has the most). */
+     * matrix's row tiles. Gate/up (six tiles of 704 rows) and down (22 tiles
+     * of 2,816) share one upload, so the capacity covers both. */
     const uint32_t token_tiles = (uint32_t)(pairs / G4_VQP_BN) + G4_EXPERTS;
-    const uint32_t row_tiles = (G4_EMBED + G4_VQP_BM - 1u) / G4_VQP_BM;
+    const uint32_t row_tiles = (G4_FF + G4_VQP_BM - 1u) / G4_VQP_BM +
+        (G4_EMBED + G4_VQP_BM - 1u) / G4_VQP_BM;
     m->items_cap = token_tiles * row_tiles;
     m->items = ds4_gpu_tensor_alloc((uint64_t)m->items_cap * sizeof(g4_vqp_item));
     m->qmat = ds4_gpu_tensor_alloc(3u * G4_EXPERTS * sizeof(glmvq_matrix));
@@ -1145,21 +1147,9 @@ static int g4_moe_run_prefill(ds4_g4_moe *m, ds4_gpu_tensor *out, const ds4_gpu_
             }
         }
     }
-    if (!ds4_gpu_tensor_write(m->qmat, 0, m->hqmat, 3u * G4_EXPERTS * sizeof(glmvq_matrix)) ||
-        !ds4_gpu_tensor_write(m->items, 0, m->hitems, (uint64_t)count * sizeof(g4_vqp_item))) {
-        return 0;
-    }
-    /* G4_USED routes per token, so order[token] / G4_USED is a >> 3. */
-    static_assert(G4_USED == 8, "the fused gather shift assumes eight routes per token");
-    const uint32_t scatter_blocks = (uint32_t)(((uint64_t)rows * G4_EMBED + GLMVQ_THREADS - 1) /
-        GLMVQ_THREADS);
-    if (!g4_vq_gemm_items((const g4_vqp_item *)m->items->ptr, count,
-            (const glmvq_matrix *)m->qmat->ptr, (const uint32_t *)m->order->ptr, 3u, true,
-            (const float *)input->ptr, G4_EMBED,
-            (float *)m->mid->ptr, G4_FF, ds4_current_stream())) {
-        return 0;
-    }
-    count = 0;
+    const uint32_t count_glu = count;
+    /* Both item lists go up in one copy: a second upload here waits for the
+     * GLU launch on the same buffer and drains the stream mid-layer. */
     for (uint32_t e = 0; e < G4_EXPERTS; e++) {
         const uint32_t n = counts[e];
         if (!n) { continue; }
@@ -1171,8 +1161,21 @@ static int g4_moe_run_prefill(ds4_g4_moe *m, ds4_gpu_tensor *out, const ds4_gpu_
             }
         }
     }
-    if (!ds4_gpu_tensor_write(m->items, 0, m->hitems, (uint64_t)count * sizeof(g4_vqp_item)) ||
-        !g4_vq_gemm_items((const g4_vqp_item *)m->items->ptr, count,
+    if (!ds4_gpu_tensor_write(m->qmat, 0, m->hqmat, 3u * G4_EXPERTS * sizeof(glmvq_matrix)) ||
+        !ds4_gpu_tensor_write(m->items, 0, m->hitems, (uint64_t)count * sizeof(g4_vqp_item))) {
+        return 0;
+    }
+    /* G4_USED routes per token, so order[token] / G4_USED is a >> 3. */
+    static_assert(G4_USED == 8, "the fused gather shift assumes eight routes per token");
+    const uint32_t scatter_blocks = (uint32_t)(((uint64_t)rows * G4_EMBED + GLMVQ_THREADS - 1) /
+        GLMVQ_THREADS);
+    if (!g4_vq_gemm_items((const g4_vqp_item *)m->items->ptr, count_glu,
+            (const glmvq_matrix *)m->qmat->ptr, (const uint32_t *)m->order->ptr, 3u, true,
+            (const float *)input->ptr, G4_EMBED,
+            (float *)m->mid->ptr, G4_FF, ds4_current_stream())) {
+        return 0;
+    }
+    if (!g4_vq_gemm_items((const g4_vqp_item *)m->items->ptr + count_glu, count - count_glu,
             (const glmvq_matrix *)m->qmat->ptr, nullptr, 0u, false,
             (const float *)m->mid->ptr, G4_FF,
             (float *)m->out->ptr, G4_EMBED, ds4_current_stream())) {
