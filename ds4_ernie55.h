@@ -80,13 +80,16 @@ typedef struct ds4_gpu_tensor ds4_gpu_tensor;
     X(draft_head_scale, "model.mtp.mhc_contract.hc_head_scale")                                                \
     X(draft_norm, "model.mtp.norm.weight")
 
+// Prefill streams each routed expert once per chunk: 2,048 rows read the
+// 2.1 GB of a layer's experts once per 2,048 tokens instead of four times
+// (cold 8K 633 -> 785 tok/s) for 1.5 GiB more row workspace.
 enum {
     ERNIE_LAYERS = 43,
     ERNIE_BLOCKS = 46,
     ERNIE_EXPERTS = 512,
     ERNIE_USED = 10,
     ERNIE_CTX = 1048576,
-    ERNIE_PREFILL = 512,
+    ERNIE_PREFILL = 2048,
     ERNIE_MAX_ROWS = 2048
 };
 typedef struct {

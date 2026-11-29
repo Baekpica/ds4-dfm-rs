@@ -16,7 +16,7 @@ model=ERNIE-5.5-Flash-Preview-VQ-GGUF
 ./ds4-server --cuda -m "$model" --host 127.0.0.1 --port 8000 --model-id ernie
 ```
 
-Set `-c` to choose a context length. The default follows the checkpoint at 1,048,576 tokens. At a 512-row native chunk, one bank's cache is about 5.02 GiB at that capacity. The 37 HCA layers retain a sliding window and a BF16 row per 128 positions. The six DSA layers retain 656 bytes of latent and rotary state and 132 bytes of index state per position and layer. DSA scores the 64 index heads and selects up to 2,048 older positions in addition to the recent window. Score workspace is bounded separately from the per-position cache. Use the [host memory guard](host-memory-guard.md) for resident GPU runs.
+Set `-c` to choose a context length. The default follows the checkpoint at 1,048,576 tokens. At the 2,048-row native chunk, one bank's cache is about 5.30 GiB at that capacity. The 37 HCA layers retain a sliding window and a BF16 row per 128 positions. The six DSA layers retain 656 bytes of latent and rotary state and 132 bytes of index state per position and layer. DSA scores the 64 index heads and selects up to 2,048 older positions in addition to the recent window. Score workspace is bounded separately from the per-position cache. Use the [host memory guard](host-memory-guard.md) for resident GPU runs.
 
 On one serial lane, the server's automatic mode selects two DSpark proposals. That depth increased decode from 16.45 to 20.20 tok/s on a 2K story and led on each of four short chat requests. Set `--mtp-mode off` for plain decode or use `--mtp-mode on --mtp-draft N --max-seqs 1` for an explicit depth. The CLI and benchmark select DSpark with `--mtp-draft N` for two through seven proposals. Two server banks use the target alone.
 
@@ -57,11 +57,11 @@ The teacher-forcing example accepts `tests/ernie55_quality "$model" cases.json r
 
 ## Memory and runtime controls
 
-At 1,048,576 tokens the one-bank plan with DSpark quotes 98.089 GiB shared, 5.024 GiB of target cache, 0.007 GiB of draft state and 0.524 GiB of scratch. With `--mem-floor-gb 2` the total is 105.643 GiB. Two target banks with partial reuse and disk KV use `--max-seqs 2 --prefix-reuse partial --kv-disk-dir "$cache" --kv-disk-space-mb 1024`. The dedicated DSpark lane uses `--max-seqs 1`. The host gathers BF16 embedding rows from the separate file. Target and draft weights and the active KV reside in GPU-accessible memory, while disk KV holds restorable session snapshots.
+At 1,048,576 tokens the one-bank plan with DSpark quotes 98.089 GiB shared, 5.295 GiB of target cache, 0.011 GiB of draft state and 1.999 GiB of scratch. With `--mem-floor-gb 2` the total is 107.394 GiB. Two target banks with partial reuse and disk KV use `--max-seqs 2 --prefix-reuse partial --kv-disk-dir "$cache" --kv-disk-space-mb 1024`. The dedicated DSpark lane uses `--max-seqs 1`. The host gathers BF16 embedding rows from the separate file. Target and draft weights and the active KV reside in GPU-accessible memory, while disk KV holds restorable session snapshots.
 
 | Variable | Default and effect |
 |---|---|
-| `DS4_ERNIE55_PREFILL_CHUNK` | 512 rows, with 1–2,048 accepted. Sets the native row capacity and affects both the memory quote and prefill dispatch. |
+| `DS4_ERNIE55_PREFILL_CHUNK` | 2,048 rows, with 1–2,048 accepted. Sets the native row capacity and affects both the memory quote and prefill dispatch. |
 | `DS4_ERNIE55_BATCH` | The server sets `1` for the resolved bank plan. Without it the native backend uses the serial lane. |
 | `DS4_ERNIE55_EXPERT_MMA` | Enables routed FP8 tensor-core prefill for at least 32 rows. `0` selects the scalar expert path. |
 | `DS4_ERNIE55_GROUP_Q8` | Enables grouped Q8 vector products at narrow widths and batched BF16 GEMMs at larger widths. `0` selects the scalar projection. |
