@@ -387,6 +387,7 @@ fn write_family(family: ModelFamily) -> PathBuf {
         | ModelFamily::Gemma4Vq
         | ModelFamily::Inkling2Vq
         | ModelFamily::K2hVq
+        | ModelFamily::Ernie55Vq
         | ModelFamily::Hy4 => {
             panic!("this family uses a dedicated upstream tokenizer oracle")
         }
@@ -640,6 +641,7 @@ fn family_cases(family: ModelFamily) {
         | ModelFamily::Gemma4Vq
         | ModelFamily::Inkling2Vq
         | ModelFamily::K2hVq
+        | ModelFamily::Ernie55Vq
         | ModelFamily::Hy4 => {
             panic!("this family uses a dedicated upstream tokenizer oracle")
         }
@@ -766,6 +768,7 @@ fn family_cases(family: ModelFamily) {
         | ModelFamily::Gemma4Vq
         | ModelFamily::Inkling2Vq
         | ModelFamily::K2hVq
+        | ModelFamily::Ernie55Vq
         | ModelFamily::Hy4 => {
             panic!("this family uses a dedicated upstream tokenizer oracle")
         }

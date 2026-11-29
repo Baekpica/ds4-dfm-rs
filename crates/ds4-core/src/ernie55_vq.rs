@@ -153,8 +153,8 @@ pub(crate) fn part_layout(g: &GgufFile, tensors: &mut [TensorInfo], data_pos: u6
                 if &header[..8] != tag
                     || !offsets
                         .iter()
-                        .zip(header[32..64].chunks_exact(8))
-                        .all(|(&expected, v)| v == expected.to_le_bytes())
+                        .zip(header[32..64].as_chunks::<8>().0)
+                        .all(|(&expected, v)| *v == expected.to_le_bytes())
                 {
                     return Err(fail(format!("VQ header {}", t.name)));
                 }
