@@ -72,10 +72,10 @@ impl Channels {
                     if !final_ {
                         return None;
                     }
-                    if let Some((_, calls)) = ernie::terminal_group(&raw[first..], orders) {
+                    if ernie::terminal_group(&raw[first..], orders).is_some() {
+                        // The finish writer emits the calls with their registered continuation IDs.
                         self.pos = raw.len();
-                        self.pending.extend(calls);
-                        return self.next_call();
+                        return None;
                     }
                     raw.len()
                 } else if let Some(rel) = raw[first..].windows(end.len()).position(|x| x == end) {

@@ -2,7 +2,7 @@ use ds4_server::generate::chat_format_for_syntax;
 use ds4_server::tools::parse_generated_for_model_id;
 use ds4_server::{
     anthropic_sse_finish_live, anthropic_sse_start_live, anthropic_sse_stream_update,
-    openai_sse_stream_update, openai_stream_start, responses_sse_created,
+    openai_sse_finish_live, openai_sse_stream_update, openai_stream_start, responses_sse_created,
     responses_sse_finish_live, responses_sse_stream_update, responses_stream_init,
     syntax_for_model_id, Api, SemAccum, StreamReq, ThinkMode, ToolSchemaOrder, Writer,
     CREATED_TEST,
@@ -64,7 +64,8 @@ fn check_chat(id: i32, think: &str, group: &str, suffix: &str, answer: &str) {
         tool_orders: orders(),
         ..Default::default()
     };
-    let parsed = parse_generated_for_model_id(id, raw.as_bytes(), true, &r.tool_orders);
+    let mut parsed = parse_generated_for_model_id(id, raw.as_bytes(), true, &r.tool_orders);
+    ds4_server::assign_tool_ids(&mut parsed.calls, "call_");
     assert!(parsed.ok);
     assert_eq!(parsed.reasoning, "생각".as_bytes());
     assert_eq!(parsed.content, answer.as_bytes());
@@ -97,13 +98,16 @@ fn check_chat(id: i32, think: &str, group: &str, suffix: &str, answer: &str) {
                 false
             ));
         }
-        assert!(openai_sse_stream_update(
+        assert!(openai_sse_finish_live(
             &mut writer,
             &r,
             "model",
             &mut state,
             &current,
-            true
+            "tool_calls",
+            2,
+            5,
+            &parsed.calls
         ));
         let mut reasoning = String::new();
         let mut text = String::new();
@@ -116,6 +120,9 @@ fn check_chat(id: i32, think: &str, group: &str, suffix: &str, answer: &str) {
             if let Some(calls) = delta["tool_calls"].as_array() {
                 for call in calls {
                     if let Some(name) = call["function"]["name"].as_str() {
+                        if id == 27 {
+                            assert_eq!(call["id"], parsed.calls[names.len()].id);
+                        }
                         names.push(name.to_owned());
                     }
                 }
@@ -153,7 +160,9 @@ fn check_other_streams(id: i32, end: &str, group: &str, suffix: &str, answer: &s
         reasoning_summary_emit: true,
         ..messages_req.clone()
     };
-    let parsed = parse_generated_for_model_id(id, raw.as_bytes(), true, &messages_req.tool_orders);
+    let mut parsed =
+        parse_generated_for_model_id(id, raw.as_bytes(), true, &messages_req.tool_orders);
+    ds4_server::assign_tool_ids(&mut parsed.calls, "toolu_");
     for width in [1, raw.len()] {
         let mut messages = Writer::new(CREATED_TEST);
         let mut anth = anthropic_sse_start_live(&mut messages, &messages_req, "model", 2);
@@ -224,6 +233,21 @@ fn check_other_streams(id: i32, end: &str, group: &str, suffix: &str, answer: &s
             .filter_map(|e| e["delta"].as_str())
             .collect();
         assert_eq!((thinking.as_str(), text.as_str()), ("생각", answer));
+        if id == 27 {
+            let streamed: Vec<_> = mes
+                .iter()
+                .filter(|e| e["content_block"]["type"] == "tool_use")
+                .map(|e| e["content_block"]["id"].as_str().unwrap())
+                .collect();
+            assert_eq!(
+                streamed,
+                parsed
+                    .calls
+                    .iter()
+                    .map(|c| c.id.as_str())
+                    .collect::<Vec<_>>()
+            );
+        }
         let names: Vec<_> = mes
             .iter()
             .filter_map(|e| e["content_block"]["name"].as_str())
