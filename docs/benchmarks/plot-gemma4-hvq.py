@@ -140,13 +140,15 @@ def plot(reports, frontiers, config):
                                 color=color, alpha=0.17, linewidth=0)
             ax.plot(x, [row["median"] for row in values], color=color, linewidth=2,
                     label=f"{label} · {center:,.1f} tok/s")
-            # The card's headline is the top decode rate, so mark it.
-            if key == "gen_tps" and report["repeats"] > 1 and len(values) > 1:
+            # The record's headline is the top rate of each panel.
+            if report["repeats"] > 1 and len(values) > 1:
                 best = max(range(len(values)), key=lambda i: values[i]["median"])
+                ha = "right" if best == len(values) - 1 else ("left" if best == 0 else "center")
+                dx = -6 if ha == "right" else (6 if ha == "left" else 0)
                 ax.plot([x[best]], [values[best]["median"]], marker="o", color=color, markersize=5)
                 ax.annotate(f"{values[best]['median']:,.1f} at {frontiers[best] // 1024}K",
                             (x[best], values[best]["median"]), textcoords="offset points",
-                            xytext=(0, 10), ha="center", fontsize=9, color=color)
+                            xytext=(dx, 10), ha=ha, fontsize=9, color=color)
         ax.set_title(heading, loc="left", fontsize=13, pad=10)
         ax.set_ylabel("Tokens / second")
         ax.grid(alpha=0.2)
