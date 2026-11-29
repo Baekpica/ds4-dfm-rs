@@ -242,6 +242,12 @@ leaves the session its 2.07 GiB at a 1,024-row chunk. A warm 70,833-token
 prompt decodes 128 tokens in 2.40 s (53.3 tok/s) against 48.6 on the bf16 arm.
 The native 262,144-token context is not qualified on 12 GiB with the drafter.
 
+```bash
+DS4_GEMMA4_FULL_KV=fp8 DS4_GEMMA4_MOE_CACHE_MIB=4096 DS4_GEMMA4_PREFILL_CHUNK=1024 \
+  DS4_GEMMA4_Q8_DOWN_TOK=32 ./ds4-server --cuda -m gemma-4-26b-a4b-hvq-gguf -c 131072 \
+  --mtp gemma-4-26b-a4b-hvq-gguf/gemma4-hvq8-mtp.gguf --mtp-mode on --mtp-draft 2
+```
+
 ### DGX Spark / GB10
 
 The resident full-prompt record is the
