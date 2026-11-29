@@ -3,6 +3,7 @@
 #include "cuda/glm_vq_decode.cuh"
 #include "cuda/ernie55_math.cuh"
 #include "cuda/ernie55_attn.cuh"
+#include "cuda/ernie55_hca.cuh"
 
 #include <array>
 #include <cassert>
@@ -20,7 +21,7 @@ static float value(uint32_t i) {
     return float(int((i * 2654435761u) >> 19) - 4096) / 4096.f;
 }
 
-static void check(uint32_t pos) {
+static void check_dsa(uint32_t pos) {
     constexpr uint32_t rows = 5;
     const uint32_t cap = pos + rows;
     uint8_t *index = managed<uint8_t>(size_t(cap) * 132), *kv = managed<uint8_t>(size_t(cap) * 656);
@@ -80,9 +81,46 @@ static void check(uint32_t pos) {
     }
 }
 
+static void check_hca(uint32_t pos) {
+    constexpr uint32_t rows = 5, width = 512, heads = 64, ring = 132;
+    const size_t count = rows * heads * width;
+    const uint32_t blocks = (pos + rows) / 128;
+    auto *raw = managed<ernie_bf>(ring * width), *compressed = managed<ernie_bf>((blocks + 1) * width);
+    float *q = managed<float>(count), *want = managed<float>(count), *got = managed<float>(count);
+    float *sinks = managed<float>(heads);
+    for (uint32_t i = 0; i < count; i++) {
+        q[i] = float(__float2bfloat16(value(i * 3)));
+        if (i < ring * width) { raw[i] = __float2bfloat16(value(i * 11)); }
+        if (i < (blocks + 1) * width) { compressed[i] = __float2bfloat16(value(i * 17)); }
+        if (i < heads) { sinks[i] = i % 2 ? 8.f : -8.f; }
+    }
+    ernie_attention<ERNIE_HCA><<<dim3(heads, rows), 256>>>(
+        want, q, nullptr, sinks, (const uint8_t *)raw, compressed, nullptr, nullptr, pos, rows, ring);
+    assert(cudaFuncSetAttribute(ernie_hca_flash, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                ERNIE_HCA_SMEM) == cudaSuccess);
+    ernie_hca_flash<<<rows, GLMVQ_FA_THREADS, ERNIE_HCA_SMEM>>>(
+        got, q, raw, {pos, ring, compressed, sinks});
+    assert(cudaDeviceSynchronize() == cudaSuccess);
+    double error = 0, norm = 0;
+    for (size_t i = 0; i < count; i++) {
+        const double d = got[i] - want[i];
+        error += d * d;
+        norm += double(want[i]) * want[i];
+    }
+    assert(norm > 0 && error < norm * 1e-4);
+    for (void *p : std::array<void *, 6>{raw, compressed, q, sinks, want, got}) {
+        assert(cudaFree(p) == cudaSuccess);
+    }
+}
+
 int main() {
-    check(0);
-    check(2174);
-    check(2281);
+    check_dsa(0);
+    check_dsa(2174);
+    check_dsa(2281);
+    check_hca(0);
+    check_hca(125);
+    check_hca(131);
+    check_hca(1278);
+    std::puts("ERNIE HCA ring and compressor boundaries agree");
     std::puts("ERNIE DSA causal mask, dense-to-selected transition, sink and inline scales agree");
 }

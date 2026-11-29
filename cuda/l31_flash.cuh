@@ -61,9 +61,9 @@ __device__ __forceinline__ void l31_fa_tile(
     uint8_t *tiles = fa_shared;
     uint8_t *stages = fa_shared + GLMVQ_FA_TILE;
     uint8_t *pe_tiles = fa_shared + 2 * GLMVQ_FA_TILE;
-    float *exchange = (float *)(pe_tiles + 2 * L31_FA_PE_TILE);
+    float *exchange = (float *)(pe_tiles + (Keys::query_dim ? 2 * L31_FA_PE_TILE : 0));
     uint8_t *qpe = (uint8_t *)exchange + L31_FA_EXCHANGE;
-    uint32_t *kidx = (uint32_t *)(qpe + L31_FA_QPE);
+    uint32_t *kidx = (uint32_t *)(qpe + (Keys::query_dim ? L31_FA_QPE : 0));
     int8_t *kexp = (int8_t *)(kidx + 2 * GLMVQ_FA_KEYS);
     const uint32_t tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5;
     constexpr uint32_t head_count = Keys::heads, groups = head_count / 16;
@@ -77,11 +77,13 @@ __device__ __forceinline__ void l31_fa_tile(
     const uint32_t head0 = group * 16;
 
     // q_pe of all heads as BF16 rows for the rope A fragments.
-    for (uint32_t i = tid; i < head_count * (L31_FA_ROPE / 8); i += threads) {
-        const uint32_t head = i / (L31_FA_ROPE / 8), chunk = i % (L31_FA_ROPE / 8);
-        const float *src = q + ((uint64_t)row * head_count + head) * Keys::query_dim + (Keys::query_dim - L31_FA_ROPE) + chunk * 8;
-        const uint4 v = make_uint4(l31_fa_pack2(src), l31_fa_pack2(src + 2), l31_fa_pack2(src + 4), l31_fa_pack2(src + 6));
-        *(uint4 *)(qpe + l31_fa_pe_swz(head, chunk)) = v;
+    if constexpr (Keys::query_dim != 0) {
+        for (uint32_t i = tid; i < head_count * (L31_FA_ROPE / 8); i += threads) {
+            const uint32_t head = i / (L31_FA_ROPE / 8), chunk = i % (L31_FA_ROPE / 8);
+            const float *src = q + ((uint64_t)row * head_count + head) * Keys::query_dim + (Keys::query_dim - L31_FA_ROPE) + chunk * 8;
+            const uint4 v = make_uint4(l31_fa_pack2(src), l31_fa_pack2(src + 2), l31_fa_pack2(src + 4), l31_fa_pack2(src + 6));
+            *(uint4 *)(qpe + l31_fa_pe_swz(head, chunk)) = v;
+        }
     }
     // q_abs fragments for this warp's 16 heads and latent half, in registers.
     uint32_t qa[16][4];
@@ -118,13 +120,18 @@ __device__ __forceinline__ void l31_fa_tile(
                 glmvq_fa_copy(dst + key_slot * GLMVQ_FA_LATENT + lane * 16,
                     (const uint8_t *)latent + at * GLMVQ_FA_LATENT + lane * 16, bytes);
             } else {
-                const uint8_t *src = (const uint8_t *)latent + at * GLMVQ_FA_ROW;
+                const uint8_t *src;
+                if constexpr (Keys::query_dim == 0) {
+                    src = (const uint8_t *)keys.values((const __nv_bfloat16 *)latent, at);
+                } else {
+                    src = (const uint8_t *)latent + at * GLMVQ_FA_ROW;
+                }
                 #pragma unroll
                 for (uint32_t c = 0; c < GLMVQ_FA_ROW / 16; c += 32) {
                     glmvq_fa_copy(dst + glmvq_fa_swz(key_slot, c + lane), src + (c + lane) * 16, bytes);
                 }
             }
-            if (lane < L31_FA_PE_ROW / 16) {
+            if (Keys::query_dim && lane < L31_FA_PE_ROW / 16) {
                 glmvq_fa_copy(pe + l31_fa_pe_swz(key_slot, lane), (const uint8_t *)(k_pe + at * L31_FA_ROPE) + lane * 16, bytes);
             }
         }
@@ -191,7 +198,7 @@ __device__ __forceinline__ void l31_fa_tile(
                 }
             }
         }
-        if (!half) {
+        if (Keys::query_dim && !half) {
             #pragma unroll
             for (uint32_t k = 0; k < L31_FA_ROPE / 16; k++) {
                 uint32_t a[4];
@@ -305,7 +312,11 @@ __device__ __forceinline__ void l31_fa_tile(
         #pragma unroll
         for (uint32_t t = 0; t < 32; t++) {
             if constexpr (std::is_same_v<OUT, float>) {
-                *(float2 *)(dst + t * 8) = make_float2(o[t][2 * h] * inv, o[t][2 * h + 1] * inv);
+                float2 v = make_float2(o[t][2 * h] * inv, o[t][2 * h + 1] * inv);
+                if constexpr (Keys::query_dim == 0) {
+                    v = make_float2(glmvq_round(v.x), glmvq_round(v.y));
+                }
+                *(float2 *)(dst + t * 8) = v;
             } else {
                 *(__nv_bfloat162 *)(dst + t * 8) = __floats2bfloat162_rn(o[t][2 * h] * inv, o[t][2 * h + 1] * inv);
             }

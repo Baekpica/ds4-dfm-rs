@@ -3,13 +3,14 @@
 #include "ds4_ernie55.h"
 #include "cuda/ernie55_math.cuh"
 #include "cuda/ernie55_attn.cuh"
+#include "cuda/ernie55_hca.cuh"
 
 #define ERNIE_PTR(field, key) const void *field;
 struct ernie_gpu_layer {
     ERNIE55_LAYER_WEIGHTS(ERNIE_PTR)
     const ernie_expert *expert;
     float *vha;
-    bool tensor_experts, grouped_q8, mla_flash, index_mma;
+    bool tensor_experts, grouped_q8, mla_flash, index_mma, hca_flash;
 };
 struct ernie_device_model {
     ernie_gpu_layer layer[ERNIE_BLOCKS];
@@ -73,6 +74,10 @@ extern "C" ernie_device_model *ds4_gpu_ernie55_bind(const void *map, uint64_t si
     const bool index_mma = g_cuda_sm_count > 0 && (!index || strcmp(index, "0")) &&
         cudaFuncSetAttribute(ax_score_kernel<4, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                              ax_score_smem<4>()) == cudaSuccess;
+    const char *hca = getenv("DS4_ERNIE55_HCA_FLASH");
+    const bool hca_flash = (!hca || strcmp(hca, "0")) &&
+        cudaFuncSetAttribute(ernie_hca_flash, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                             ERNIE_HCA_SMEM) == cudaSuccess;
     const char *mma = getenv("DS4_ERNIE55_EXPERT_MMA");
     const bool tensor_experts =
         g_cuda_sm_count > 0 && (!mma || strcmp(mma, "0")) &&
@@ -86,6 +91,7 @@ extern "C" ernie_device_model *ds4_gpu_ernie55_bind(const void *map, uint64_t si
         l.grouped_q8 = grouped_q8;
         l.mla_flash = mla_flash;
         l.index_mma = index_mma;
+        l.hca_flash = hca_flash;
         l.tensor_experts = tensor_experts;
         const auto &src = w->layer[il];
 #define ERNIE_LAYER_BIND(field, name) l.field = resolve(src.field);
@@ -254,8 +260,14 @@ static bool ernie_hca(ds4_ernie55_graph *g, ernie_work &s, const ernie_gpu_layer
             ernie_compress<<<complete, 256, 0, stream>>>(comp, partial, (const ernie_bf *)l.cmp_norm, pos / 128,
                                                          ring);
         }
-        ernie_attention<ERNIE_HCA><<<dim3(64, n), 256, 0, stream>>>(s.attended, s.query, nullptr, l.sink, raw,
-                                                                    comp, nullptr, nullptr, pos, n, ring);
+        if (l.hca_flash && n >= 32) {
+            const ernie_hca_rows rows{uint32_t(pos), uint32_t(ring), comp, (const float *)l.sink};
+            ernie_hca_flash<<<n, GLMVQ_FA_THREADS, ERNIE_HCA_SMEM, stream>>>(
+                s.attended, s.query, (const ernie_bf *)raw, rows);
+        } else {
+            ernie_attention<ERNIE_HCA><<<dim3(64, n), 256, 0, stream>>>(s.attended, s.query, nullptr, l.sink,
+                                                                        raw, comp, nullptr, nullptr, pos, n, ring);
+        }
     }
     ernie_rope<<<dim3(64, n), 32, 0, stream>>>(s.attended, 512, 64, pos, !draft, true);
     if (!ernie_vha(s.mixed, s.attended, l.vha, 512, n, true)) {
