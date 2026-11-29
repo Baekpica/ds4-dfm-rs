@@ -15,7 +15,8 @@ for exact provenance. Historical entries retain their original scope.
   from 16.83 to 22.13 tok/s. On one Spark it retrieved the planted code
   from a cold 1,048,512-token prompt at 284.9 tok/s. Two target banks support
   partial reuse, session snapshots and disk KV. [Family guide](docs/ernie55-vq.md) ·
-  [GB10 measurements](docs/ernie55-optimization-2026-11-30.md).
+  [GB10 measurements](docs/ernie55-optimization-2026-11-30.md) ·
+  [PR #162](https://github.com/Baekpica/ds4-dfm-rs/pull/162).
 - Inkling-2-Small hVQ improved from 1,239.9 to 1,428.9 tok/s for incremental
   prefill and from 29.72 to 31.53 tok/s for plain decode across 2K–64K, and
   from 617.3 / 20.66 to 846.2 / 24.63 at the 258K frontier; a cold 258K
