@@ -71,5 +71,6 @@ At 1,048,576 tokens the one-bank plan with DSpark quotes 98.089 GiB shared, 5.29
 | `DS4_ERNIE55_HCA_VHA` | Prefill rows mix the 64 HCA heads in FP32, after the inverse rotary step, straight into the grouped projection's BF16 input. `0` restores the TF32 BLAS mix. |
 | `DS4_ERNIE55_MLA_PROJ` | Batches sparse-layer key and value projections when the existing expert scratch can hold their decoded weights and at least 32 query rows are present. `0` uses scalar projection. |
 | `DS4_ERNIE55_VERIFY_GRID` | Chooses the measured expert grid for rows 1–8 on the 48-SM GB10. `0` restores the previous grid. |
+| `DS4_ERNIE55_DECODE_EXPERTS` | Runs decode and verify rows 1–8 on persistent expert kernels with bit-identical outputs. `0` selects the per-pair kernels. |
 
 The dated report includes the cold and incremental benchmarks, draft-depth measurements and numerical comparisons. [GB10 measurements](ernie55-optimization-2026-11-30.md)

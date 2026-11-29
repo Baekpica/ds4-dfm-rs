@@ -212,6 +212,117 @@ __global__ void ernie_experts(const ernie_expert *experts, const int *ids, const
         }
     }
 }
+/* Decode and verify rows (1-8) on persistent CTAs, one per SM beside the
+ * 66 KiB books, instead of a CTA per (tile, pair) that stages them again:
+ * 1-row gate/up 0.196 -> 0.133 ms and down 0.108 -> 0.074 ms on layer 1's
+ * real routes (184-207 GB/s), three verify rows 0.739 -> 0.49 ms. CTA group
+ * r = blockIdx.x / (gridDim.x / rows) serves row r and every group walks
+ * (expert slot, weight row) in one order, so an expert two verify rows share
+ * meets in L2. Each (pair, row) dot is ernie_expert_dot's: bit-identical. */
+enum { ERNIE_DEC_BOOKS = 67584, ERNIE_DEC_WARPS = 16, ERNIE_DEC_GROUP = 5, ERNIE_DEC_ROWS = 8 };
+static constexpr uint32_t ERNIE_DEC_GU_SMEM = ERNIE_DEC_BOOKS + 2048 * sizeof(ernie_bf);
+static constexpr uint32_t ERNIE_DEC_DOWN_SMEM = ERNIE_DEC_BOOKS + ERNIE_DEC_GROUP * 2048 * sizeof(ernie_bf);
+
+__device__ __forceinline__ glmvq_matrix ernie_expert_matrix(const ernie_expert &e, int proj) {
+    const uint8_t *src = e.slot[proj];
+    glmvq_matrix m = {};
+    m.gain = (const __half *)(src + 128);
+    m.main = src + 4224;
+    m.plane = src + 790656;
+    m.res = e.slot[proj + 3] + 128;
+    return m;
+}
+
+// Gate and up of row r's ten pairs. Up's first block loads under the gate
+// dot and the next task's gate block under the up dot (one row: -11%).
+__global__ void __launch_bounds__(ERNIE_DEC_WARPS * 32, 1)
+    ernie_decode_gu(const ernie_expert *experts, const int *ids, const float *latent, float *mid, const uint4 *book,
+                    const uint4 *res_book, uint32_t rows) {
+    extern __shared__ __align__(16) uint8_t buf[];
+    auto *x = (ernie_bf *)(buf + ERNIE_DEC_BOOKS);
+    const uint32_t ctas = gridDim.x / rows, r = blockIdx.x / ctas;
+    glmvq_decode_book<13, true>((uint4 *)buf, book, res_book);
+    for (uint32_t d = threadIdx.x; d < 2048; d += blockDim.x) {
+        x[d] = __float2bfloat16_rn(latent[r * 2048 + d]);
+    }
+    __syncthreads();
+    const auto *words = (const uint2 *)buf, *res_words = (const uint2 *)(buf + 65536);
+    const uint32_t lane = threadIdx.x & 31, warp = (blockIdx.x % ctas) * ERNIE_DEC_WARPS + threadIdx.x / 32;
+    const uint32_t tasks = ERNIE_USED * 2048, stride = ctas * ERNIE_DEC_WARPS;
+    // One row keeps expert-major order; verify rows interleave the experts.
+    auto locate = [&](uint32_t task, uint32_t &pair, uint32_t &row) {
+        pair = r * ERNIE_USED + (rows == 1 ? task / 2048 : task % ERNIE_USED);
+        row = rows == 1 ? task % 2048 : task / ERNIE_USED;
+    };
+    uint32_t pair, row;
+    locate(warp, pair, row);
+    glmvq_matrix gm = ernie_expert_matrix(experts[ids[pair]], 0);
+    glmvq_decode_block carry = {};
+    if (warp < tasks) {
+        carry = glmvq_decode_load<13, 8, true>((const uint32_t *)gm.main + row * 96,
+                                               (const uint32_t *)gm.plane + row * 8,
+                                               (const uint32_t *)gm.res + row * 64);
+    }
+    for (uint32_t task = warp; task < tasks; task += stride) {
+        const glmvq_matrix um = ernie_expert_matrix(experts[ids[pair]], 1);
+        const float g = glmvq_decode_dot<2048, 13, GLMVQ_GAIN_WEIGHT, true>(
+            gm, row, x, words, &carry, (const uint32_t *)um.main + row * 96, (const uint32_t *)um.plane + row * 8,
+            res_words, (const uint32_t *)um.res + row * 64);
+        uint32_t next_pair = pair, next_row = row;
+        const bool more = task + stride < tasks;
+        if (more) {
+            locate(task + stride, next_pair, next_row);
+        }
+        const glmvq_matrix nm = ernie_expert_matrix(experts[ids[next_pair]], 0);
+        const float u = glmvq_decode_dot<2048, 13, GLMVQ_GAIN_WEIGHT, true>(
+            um, row, x, words, &carry, more ? (const uint32_t *)nm.main + next_row * 96 : nullptr,
+            (const uint32_t *)nm.plane + next_row * 8, res_words, (const uint32_t *)nm.res + next_row * 64);
+        if (!lane) {
+            mid[pair * 2048 + row] = glmvq_swiglu_value<GLMVQ_CLAMP_SOFTCAP>(g, u, 0.f);
+        }
+        gm = nm;
+        pair = next_pair;
+        row = next_row;
+    }
+}
+
+// Down of row r's ten pairs, five staged mid rows at a time beside the books.
+__global__ void __launch_bounds__(ERNIE_DEC_WARPS * 32, 1)
+    ernie_decode_down(const ernie_expert *experts, const int *ids, const float *mid, float *down, const uint4 *book,
+                      const uint4 *res_book, uint32_t rows) {
+    extern __shared__ __align__(16) uint8_t buf[];
+    auto *x = (ernie_bf *)(buf + ERNIE_DEC_BOOKS);
+    const uint32_t ctas = gridDim.x / rows, r = blockIdx.x / ctas;
+    glmvq_decode_book<13, true>((uint4 *)buf, book, res_book);
+    const auto *words = (const uint2 *)buf, *res_words = (const uint2 *)(buf + 65536);
+    const uint32_t lane = threadIdx.x & 31, warp = (blockIdx.x % ctas) * ERNIE_DEC_WARPS + threadIdx.x / 32;
+    for (uint32_t first = 0; first < ERNIE_USED; first += ERNIE_DEC_GROUP) {
+        if (first) {
+            __syncthreads();
+        }
+        for (uint32_t i = threadIdx.x; i < ERNIE_DEC_GROUP * 2048; i += blockDim.x) {
+            x[i] = __float2bfloat16_rn(mid[(r * ERNIE_USED + first) * 2048 + i]);
+        }
+        __syncthreads();
+        for (uint32_t task = warp; task < ERNIE_DEC_GROUP * 2048; task += ctas * ERNIE_DEC_WARPS) {
+            const uint32_t e = first + (rows == 1 ? task / 2048 : task % ERNIE_DEC_GROUP);
+            const uint32_t row = rows == 1 ? task % 2048 : task / ERNIE_DEC_GROUP;
+            const uint32_t pair = r * ERNIE_USED + e;
+            const glmvq_matrix m = ernie_expert_matrix(experts[ids[pair]], 2);
+            auto carry = glmvq_decode_load<13, 8, true>((const uint32_t *)m.main + row * 96,
+                                                        (const uint32_t *)m.plane + row * 8,
+                                                        (const uint32_t *)m.res + row * 64);
+            const float v = glmvq_decode_dot<2048, 13, GLMVQ_GAIN_WEIGHT, true>(
+                m, row, x + (e - first) * 2048, words, &carry, nullptr, nullptr, res_words, nullptr);
+            if (!lane) {
+                down[pair * 2048 + row] = v;
+            }
+        }
+    }
+}
+// CTA groups of equal size, one per row.
+static inline unsigned ernie_decode_grid(int rows, int sms) { return rows * (sms >= rows ? sms / rows : 1); }
+
 __global__ void ernie_reduce(float *out, const float *down, const float *weight) {
     int t = blockIdx.x, d = blockIdx.y * blockDim.x + threadIdx.x;
     float sum = 0.f;
