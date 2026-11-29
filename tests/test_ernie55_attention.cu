@@ -76,7 +76,24 @@ static void check_dsa(uint32_t pos) {
         norm += double(want[i]) * want[i];
     }
     assert(norm > 0 && error < norm * 2.5e-5);
-    for (void *p : std::array<void *, 9>{kv, index, q, pe, w, sinks, selected, want, got}) {
+    // Decode-width splits and their combine against the scalar rows.
+    uint32_t per;
+    const uint32_t splits = ernie_fa_splits(pos, rows, &per);
+    float *partial = managed<float>(size_t(rows) * splits * (32768 + 128));
+    ax_fa_kernel<float, ax_fa_keys::ernie><<<dim3(rows, splits), GLMVQ_FA_THREADS, ERNIE_FA_SMEM>>>(
+        got, splits > 1 ? partial : nullptr, partial + size_t(rows) * splits * 32768, pe, q, ernie_fa_cache{kv, sinks},
+        nullptr, nullptr, selected, pos, splits > 1 ? per : UINT32_MAX, .0625f);
+    if (splits > 1) {
+        l31_fa_combine<<<dim3(rows, 64), 256>>>(got, partial, partial + size_t(rows) * splits * 32768, splits);
+    }
+    assert(cudaDeviceSynchronize() == cudaSuccess);
+    error = 0;
+    for (size_t i = 0; i < rows * 32768; i++) {
+        const double d = got[i] - want[i];
+        error += d * d;
+    }
+    assert(error < norm * 2.5e-5);
+    for (void *p : std::array<void *, 10>{kv, index, q, pe, w, sinks, selected, want, got, partial}) {
         assert(cudaFree(p) == cudaSuccess);
     }
 }

@@ -11,7 +11,7 @@ struct ernie_gpu_layer {
     const ernie_expert *expert;
     float *vha;
     bool tensor_experts, grouped_q8, mla_flash, index_mma, hca_flash, verify_grid, mla_proj, hca_vha,
-        decode_experts;
+        decode_experts, mla_split;
 };
 struct ernie_device_model {
     ernie_gpu_layer layer[ERNIE_BLOCKS];
@@ -72,6 +72,7 @@ extern "C" ernie_device_model *ds4_gpu_ernie55_bind(const void *map, uint64_t si
     const bool verify_grid = g_cuda_sm121 && g_cuda_sm_count == 48 && (!grid || strcmp(grid, "0"));
     const char *proj = getenv("DS4_ERNIE55_MLA_PROJ");
     const char *flash = getenv("DS4_ERNIE55_MLA_FLASH"), *index = getenv("DS4_ERNIE55_INDEX_MMA");
+    const char *split = getenv("DS4_ERNIE55_MLA_SPLIT");
     const bool mla_flash = (!flash || strcmp(flash, "0")) &&
         cudaFuncSetAttribute(ax_fa_kernel<float, ax_fa_keys::ernie>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                              ERNIE_FA_SMEM) == cudaSuccess;
@@ -105,6 +106,7 @@ extern "C" ernie_device_model *ds4_gpu_ernie55_bind(const void *map, uint64_t si
         l.verify_grid = verify_grid;
         l.mla_proj = !proj || strcmp(proj, "0");
         l.mla_flash = mla_flash;
+        l.mla_split = mla_flash && (!split || strcmp(split, "0"));
         l.index_mma = index_mma;
         l.hca_flash = hca_flash;
         l.hca_vha = hca_vha;
@@ -401,6 +403,19 @@ static bool ernie_dsa(ds4_ernie55_graph *g, ernie_work &s, const ernie_gpu_layer
         ax_fa_kernel<float, ax_fa_keys::ernie><<<n, GLMVQ_FA_THREADS, ERNIE_FA_SMEM, stream>>>(
             s.attended, nullptr, nullptr, s.query, s.mixed, cache, nullptr, nullptr, s.selected,
             pos, UINT32_MAX, .0625f);
+    } else if (l.mla_split) {
+        // The expert intermediate holds each split's unnormalized O, max and sum.
+        uint32_t per;
+        const uint32_t splits = ernie_fa_splits(pos, n, &per);
+        float *partial = s.mid, *stats = partial + (size_t)n * splits * GLMVQ_FA_HEADS * GLMVQ_FA_LATENT;
+        const ernie_fa_cache cache{latent, (const ernie_bf *)l.mla_sink};
+        ax_fa_kernel<float, ax_fa_keys::ernie><<<dim3(n, splits), GLMVQ_FA_THREADS, ERNIE_FA_SMEM, stream>>>(
+            s.attended, splits > 1 ? partial : nullptr, stats, s.query, s.mixed, cache, nullptr, nullptr,
+            s.selected, pos, splits > 1 ? per : UINT32_MAX, .0625f);
+        if (splits > 1) {
+            l31_fa_combine<<<dim3(n, GLMVQ_FA_HEADS), GLMVQ_FA_LATENT / 2, 0, stream>>>(s.attended, partial,
+                                                                                       stats, splits);
+        }
     } else {
         ernie_attention<ERNIE_MLA><<<dim3(64, n), 256, 0, stream>>>(s.attended, s.mixed, s.query, l.mla_sink,
                                                                     latent, nullptr, (const uint32_t *)s.selected,
