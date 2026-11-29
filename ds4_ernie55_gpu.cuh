@@ -162,21 +162,13 @@ static uint8_t *ernie_cache(ds4_ernie55_graph *g, ernie_cache_kind kind, int lay
     return (uint8_t *)g->cache[kind]->ptr +
            (size_t)layer * ernie_cache_rows(kind, g->ctx_cap, g->row_cap) * ernie_cache_stride(kind);
 }
-// BF16-rounded Q8_0 projections of one input. MMQ quantizes the input to
-// Q8_1 once for every matrix and rounds in its non-finite scrub pass.
+// BF16-rounded Q8_0 projections of one input. MMQ and MMVQ quantize the
+// input to Q8_1 once for every matrix and round in their output writes.
 static bool ernie_q8_many(float *const *out, const void *const *w, const int *m, int count, const float *x, int n,
                           int k) {
     auto stream = ds4_current_stream();
-    if (n > 4) {
-        return !ds4_mmq_q8_0_dense_bf16_many(w, out, m, count, x, n, k, stream);
-    }
-    for (int i = 0; i < count; i++) {
-        if (ds4_mmq_q8_0_dense_vec(w[i], x, out[i], m[i], n, k, stream)) {
-            return false;
-        }
-        glmvq_round_rows<<<(n * m[i] + 255) / 256, 256, 0, stream>>>(out[i], n * m[i]);
-    }
-    return true;
+    return n > 4 ? !ds4_mmq_q8_0_dense_bf16_many(w, out, m, count, x, n, k, stream)
+                 : !ds4_mmq_q8_0_dense_vec_bf16_many(w, out, m, count, x, n, k, stream);
 }
 static bool ernie_q8(float *out, const void *w, const float *x, int m, int n, int k, bool round = true) {
     if (round) {
