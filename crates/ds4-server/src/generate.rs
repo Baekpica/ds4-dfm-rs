@@ -4606,7 +4606,7 @@ impl<'a> NativeDecode<'a> {
                 false,
                 PromptReuse::Off,
             )
-        } else if crate::chat_input::renders_history(self.model_id(), self.model.chat_template()) {
+        } else if crate::chat_input::renders_history(model_id, self.model.chat_template()) {
             disk_sync_template(
                 &mut io,
                 store.as_deref_mut(),

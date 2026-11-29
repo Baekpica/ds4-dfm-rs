@@ -14,9 +14,8 @@
 //! - the raw request body block (:12008-12016) is absent -- this host's parse
 //!   does not retain the body;
 //! - the live-vs-prompt token window (:11920-11950) is absent: the host keeps
-//!   no per-position live id array.  The prompt's own ids are written, taken by
-//!   tokenizing the rendered prompt (`GenerateEngine::tokenize_rendered_chat`),
-//!   which is the reference's "prompt" column;
+//!   no per-position live id array. The reference's prompt column contains the
+//!   prepared token IDs submitted to inference, including segmented chat controls;
 //! - the replay account is the host's cached read/write pair, not the
 //!   reference's mem/disk/canonical/missing split.
 
