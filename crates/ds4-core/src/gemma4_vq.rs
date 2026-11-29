@@ -39,6 +39,13 @@ const RECIPE: &[u8] = b"gemma-4-26b-a4b-family";
 /// The R13+8 build of the same family recipe: the payload above plus a GVR8
 /// residual tensor per expert matrix, container format version 2.
 const RECIPE_R8: &[u8] = b"gemma-4-26b-a4b-family-r8";
+/// The hVQ refit of the version 1 payload: same `dim`, `nc`, index width,
+/// codebooks and tensor set, with the routed experts' code indices and row
+/// gains selected from each expert's input second moment. The container is
+/// byte-format-identical to the iVQ version 1 build, so only the id
+/// distinguishes them. Version 2 is refused because hVQ carries no residual
+/// tensors.
+const RECIPE_HVQ: &[u8] = b"gemma-4-26b-a4b-hvq";
 const ALIGN: u64 = 128;
 const HEADER: u64 = 128;
 const VECTOR: u8 = 8;
@@ -504,14 +511,24 @@ fn validate_books(g: &GgufFile, tensors: &[TensorInfo], links: &[BookLink]) -> R
     Ok(())
 }
 
-fn part_metadata(g: &GgufFile) -> Result<()> {
-    // Version 1 is the plain 13-bit artifact; version 2 adds the R13+8
-    // residual tensors and carries the -r8 recipe id. Either is accepted, and
-    // the version decides which recipe id must accompany it.
-    let supported = match g.get_u32("gemma4_vq.format_version") {
-        Some(FORMAT_VERSION) => g.get_string("gemma4_vq.recipe_id") == Some(RECIPE),
-        Some(RESIDUAL_VERSION) => g.get_string("gemma4_vq.recipe_id") == Some(RECIPE_R8),
+/// The format version and the recipe id must agree. Version 1 is the plain
+/// 13-bit payload (iVQ or hVQ); version 2 is R13+8 and carries the -r8 id.
+fn recipe_accepted(format_version: u32, recipe: &[u8]) -> bool {
+    match format_version {
+        FORMAT_VERSION => recipe == RECIPE || recipe == RECIPE_HVQ,
+        RESIDUAL_VERSION => recipe == RECIPE_R8,
         _ => false,
+    }
+}
+
+fn part_metadata(g: &GgufFile) -> Result<()> {
+    // hVQ reuses the version 1 container, so the id is the only difference
+    // between the iVQ and hVQ parts.
+    let supported = match g.get_u32("gemma4_vq.format_version") {
+        Some(version) => g
+            .get_string("gemma4_vq.recipe_id")
+            .is_some_and(|recipe| recipe_accepted(version, recipe)),
+        None => false,
     };
     if g.get_string("general.architecture") != Some(ARCH)
         || g.alignment != ALIGN
@@ -711,5 +728,23 @@ mod span_tests {
             resident_span_of(&tensors, 30),
             HEADER * 3 + 70_000 + 3_000 + 9_000
         );
+    }
+}
+
+#[cfg(test)]
+mod recipe_tests {
+    use super::*;
+
+    #[test]
+    fn recipe_ids_match_their_format_versions() {
+        // hVQ keeps the version 1 container; version 2 means R13+8 and its
+        // residual tensors, which an hVQ build does not carry.
+        assert!(recipe_accepted(FORMAT_VERSION, RECIPE));
+        assert!(recipe_accepted(FORMAT_VERSION, RECIPE_HVQ));
+        assert!(recipe_accepted(RESIDUAL_VERSION, RECIPE_R8));
+        assert!(!recipe_accepted(FORMAT_VERSION, RECIPE_R8));
+        assert!(!recipe_accepted(RESIDUAL_VERSION, RECIPE_HVQ));
+        assert!(!recipe_accepted(FORMAT_VERSION, b"gemma-4-26b-a4b-other"));
+        assert!(!recipe_accepted(0, RECIPE));
     }
 }

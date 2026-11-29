@@ -43,6 +43,19 @@ GVQ1 header, then binds the HF tensor names. The residual stage lowers the
 converter's expert weight error from 39.29% to 23.38% mean relL2 at the cost
 of one byte per 8 weights.
 
+### hVQ build
+
+`gemma-4-26b-a4b-hvq` is the same version 1 container as the plain 13-bit
+build (`gemma-4-26b-a4b-family`), with the routed experts' code indices and
+row gains refitted from each expert's input second moment. It keeps `dim`,
+`nc`, the 13-bit index width, the codebooks and the whole tensor set, so the
+loader, the kernels and the tensor inventory are unchanged; only
+`gemma4_vq.recipe_id` distinguishes it from the iVQ part. The id is refused
+under format version 2, which means the R13+8 payload with a residual tensor
+per expert matrix, because an hVQ build carries no residual tensors. The
+host accepts it in `gemma4_vq.rs::part_metadata` and
+`gemma4_vq/release.rs::version_recipe`.
+
 ## Execution
 
 **Decode (one row).** Q4_K projections run the shared direct kernels and

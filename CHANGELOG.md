@@ -17,6 +17,11 @@ for exact provenance. Historical entries retain their original scope.
   partial reuse, session snapshots and disk KV. [Family guide](docs/ernie55-vq.md) ·
   [GB10 measurements](docs/ernie55-optimization-2026-11-30.md) ·
   [PR #162](https://github.com/Baekpica/ds4-dfm-rs/pull/162).
+- Gemma-4 26B A4B hVQ is accepted under format version 1. The container is
+  the plain 13-bit payload with the routed experts' indices and row gains
+  refitted, so the loader, kernels and tensor inventory are unchanged and
+  only `gemma4_vq.recipe_id` distinguishes it. [Family guide](docs/gemma4-vq.md).
+  (JLFN)
 - Inkling-2-Small hVQ improved from 1,239.9 to 1,428.9 tok/s for incremental
   prefill and from 29.72 to 31.53 tok/s for plain decode across 2K–64K, and
   from 617.3 / 20.66 to 846.2 / 24.63 at the 258K frontier; a cold 258K
