@@ -78,8 +78,9 @@ typedef struct ds4_gemma4_graph {
  * see G4_SHARED_SLIDING/G4_SHARED_FULL. The rows are already stored by the
  * ordinary forward, post k/v norm and post rope, so publishing is a read. */
 static const ds4_gpu_tensor *gemma4_shared_k(const ds4_gemma4_graph *g, bool full) {
-    /* The full layer is a combined FP8 row; the drafter reads bf16, so the
-     * FP8 option refuses --mtp instead of publishing a row it cannot read. */
+    /* The full layer's FP8 cache is one combined row, published through
+     * gemma4_shared_fp8; the split k/v views exist only for the bf16
+     * layout. */
     if (full && g->full_fp8) { return NULL; }
     return g->kcache[gemma4_shared_layer(full)];
 }
