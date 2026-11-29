@@ -1,10 +1,12 @@
-# Gemma-4 26B A4B VQ: format, execution and serving
+# Gemma-4 26B A4B hVQ: format, execution and serving
 
-Gemma-4 26B A4B VQ (family `Gemma4Vq`, architecture `gemma4_vq`) is a GVQ1
+Gemma-4 26B A4B hVQ (family `Gemma4Vq`, architecture `gemma4_vq`) is a GVQ1
 conversion of
 [google/gemma-4-26B-A4B-it](https://huggingface.co/google/gemma-4-26B-A4B-it/tree/4d7ae4984b7db7de8f8457170b3f1a419ee76d52)
 and its assistant drafter (`google/gemma-4-26B-A4B-it-assistant`, revision
 `6e5aaaf4`):
+[Jlfn/gemma-4-26b-a4b-hvq-gguf](https://huggingface.co/Jlfn/gemma-4-26b-a4b-hvq-gguf)
+(recipe `gemma-4-26b-a4b-hvq`). The same family runs the R13+8 payload at
 [Jlfn/gemma-4-26b-a4b-vq-gguf](https://huggingface.co/Jlfn/gemma-4-26b-a4b-vq-gguf)
 (recipe `gemma-4-26b-a4b-family-r8`). The port is jlFN's
 ([Baekpica/ds4-dfm-rs#141](https://github.com/Baekpica/ds4-dfm-rs/pull/141)).
@@ -252,6 +254,23 @@ decodes 26.9–28.5 tok/s, and the all-CPU expert lane 17–19 on a host shared
 with other jobs
 ([R8 and R9](gemma4-vq-optimization-2026-11-05.md#r8-expert-placement-on-a-12-gib-card)).
 
+The dense-down Q8_0 twin (`cuda/gemma4_q8_down.cuh` with the tile in
+`cuda/gemma4_q8_down_kernel.cuh`) removes the shared entry's runtime 32-wide
+dot test and selects the dp4a sequence at compile time; 2,112 is 66 whole
+Q8_0 blocks. The tile-4 path is checked bit-for-bit by
+`tests/gemma4_q8_down_gate.cu` in `make gate-gemma4`. The
+[4070 SUPER full-prompt record](../speed-bench/rtx4070_super_gemma4_hvq_72e0a0fc.meta.txt)
+(two fresh passes, 2K–64K, one process per request) measures 2,635.61 tok/s
+prefill and 42.61 tok/s decode at tile 32, the opt-in fast setting: 8K
+2,676.7 and 64K 2,480.2. Tile 4, the branch default, measured 2,515.6 at 8K
+against 1,942.9 for the shared kernel in the same session. Tile 32 moves the
+8K frontier by rel-RMS 0.10 and flips its argmax, so it stays opt-in until
+the family's paired NLL and top-1 gate runs. The GB10 default sweep on the
+same code is
+[speed-bench/gb10_spark_gemma4_hvq_16ecf327.meta.txt](../speed-bench/gb10_spark_gemma4_hvq_16ecf327.meta.txt):
+median prefill 1,223.36 tok/s against 1,056.59 before the twin (+15.8%),
+8K 1,433.7 and 64K 1,029.8, decode 25.69.
+
 ## Quality
 
 The reference gate on the GB10 compared post-softcap full-vocabulary
@@ -291,12 +310,14 @@ path the gates compare against:
 | `DS4_GEMMA4_VQ_WMMA` | the scalar FMA micro-tile of the direct VQ prefill GEMM instead of Tensor Core WMMA |
 | `DS4_GEMMA4_ROUTER_DOT`, `DS4_GEMMA4_ROUTER_PAR` | the shared router linear; the serial top-8 scan |
 | `DS4_GEMMA4_HEAD_GEMV`, `DS4_GEMMA4_Q8_BATCH`, `DS4_GEMMA4_FUSE_ROPE` | the shared head linear; the shared Q8_0 dispatcher; separate norm and RoPE kernels |
+| `DS4_GEMMA4_Q8_DOWN` | the shared dense-down Q8_0 entry instead of the 32-wide twin |
 
 Values and opt-ins:
 
 | Variable | Effect |
 |---|---|
 | `DS4_GEMMA4_PREFILL_CHUNK` | prefill rows per forward, 1–8,192 (default 512; `--native-chunk` sets it) |
+| `DS4_GEMMA4_Q8_DOWN_TOK` | dense-down token tile: 4 (default, bit-identical), 8, 16 or 32 (opt-in; reassociates the fp32 sum) |
 | `DS4_GEMMA4_EXACT_PREFILL=1` | one-row calls per route, the chunk-exactness gate |
 | `DS4_GEMMA4_FULL_KV=fp8` | E4M3 full-layer rows |
 | `DS4_GEMMA4_ATTN_SPLIT_SPAN` | keys per split-K CTA, 16–4,096 (default 64) |

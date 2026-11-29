@@ -25,6 +25,7 @@
 #include "cuda/gemma4_moe_fused.cuh"
 #include "cuda/gemma4_moe_persist.cuh"
 #include "cuda/gemma4_q4_decode.cuh"
+#include "cuda/gemma4_q8_down.cuh"
 #include "cuda/gemma4_cpu_moe.cuh"
 
 /* One routed-expert scratch set, sized for `chunk` tokens and reused across

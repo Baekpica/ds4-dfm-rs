@@ -22,6 +22,12 @@ for exact provenance. Historical entries retain their original scope.
   refitted, so the loader, kernels and tensor inventory are unchanged and
   only `gemma4_vq.recipe_id` distinguishes it. [Family guide](docs/gemma4-vq.md).
   (JLFN)
+- Gemma-4's dense FFN down runs through a Q8_0 twin that fixes the dot width
+  at compile time: 1,942.9 to 2,515.6 tok/s prefill at 8K on an RTX 4070
+  SUPER (bit-identical at tile 4), 2,676.6 at the opt-in tile 32, and the
+  GB10 2K–64K median rises from 1,056.6 to 1,223.4 tok/s.
+  [Family guide](docs/gemma4-vq.md) ·
+  [4070 record](speed-bench/rtx4070_super_gemma4_hvq_72e0a0fc.meta.txt). (JLFN)
 - Inkling-2-Small hVQ improved from 1,239.9 to 1,428.9 tok/s for incremental
   prefill and from 29.72 to 31.53 tok/s for plain decode across 2K–64K, and
   from 617.3 / 20.66 to 846.2 / 24.63 at the 258K frontier; a cold 258K

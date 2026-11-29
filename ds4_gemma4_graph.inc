@@ -24,6 +24,11 @@ static bool g4_attn_mma(void);
 static bool g4_attn_split(void);
 static bool g4_attn_split_mma(void);
 
+/* cuda/gemma4_q8_down.cuh: the dense-down Q8_0 twin. */
+int ds4_gpu_gemma4_q8_down_batch(ds4_gpu_tensor *out, const void *model_map,
+        uint64_t model_size, uint64_t weight_offset, uint64_t in_dim, uint64_t out_dim,
+        const ds4_gpu_tensor *x, uint64_t n_tok, uint32_t tok);
+
 typedef struct ds4_gemma4_graph {
     ds4_gvq_model *model;
     ds4_gvq_ctx *gvq;
@@ -754,6 +759,23 @@ static bool gemma4_q8_batch(void) {
     return on != 0;
 }
 
+/* Gemma's dense-down Q8_0 twin (cuda/gemma4_q8_down.cuh): the fixed 32-wide
+ * dot, bit-identical at tile 4. DS4_GEMMA4_Q8_DOWN=0 restores the shared
+ * entry. */
+static bool gemma4_q8_down_twin(void) {
+    return !ds4_gemma4_knob_off("DS4_GEMMA4_Q8_DOWN");
+}
+
+/* Token tile for the twin. 4 keeps the production sum; 8, 16 and 32 trade a
+ * ~1e-7 relative fp32 reassociation for fewer weight passes and need the
+ * family's token and NLL gate before they become a default. */
+static uint32_t gemma4_q8_down_tok(void) {
+    const char *v = getenv("DS4_GEMMA4_Q8_DOWN_TOK");
+    if (!v || !*v) { return 4; }
+    const unsigned long t = strtoul(v, NULL, 10);
+    return (t == 8ul || t == 16ul || t == 32ul) ? (uint32_t)t : 4u;
+}
+
 /* Persistent layer-book MoE decode (cuda/gemma4_moe_persist.cuh), one token
  * only; DS4_GEMMA4_MOE_PERSIST=0 restores the per-expert loop. */
 static bool g4_moe_persist(void) {
@@ -1112,8 +1134,12 @@ static bool gemma4_layer(ds4_gemma4_graph *g, ds4_model *m, ds4_weights *w,
         /* Gemma's dense down is K = 8*256 + 64; the shared dispatcher's
          * tile path refuses it and falls to the per-element preq kernel.
          * The batch warp8 entry keeps every thread busy (see ds4_cuda.cu). */
-        dense_ok = ds4_gpu_matmul_q8_0_dense_batch(g->branch, m->map, m->size,
-            l->dense_down->abs_offset, G4_DENSE, G4_EMBED, g->dense_mid, rows) != 0;
+        dense_ok = gemma4_q8_down_twin()
+            ? ds4_gpu_gemma4_q8_down_batch(g->branch, m->map, m->size,
+                l->dense_down->abs_offset, G4_DENSE, G4_EMBED, g->dense_mid, rows,
+                gemma4_q8_down_tok()) != 0
+            : ds4_gpu_matmul_q8_0_dense_batch(g->branch, m->map, m->size,
+                l->dense_down->abs_offset, G4_DENSE, G4_EMBED, g->dense_mid, rows) != 0;
     } else if (dense_ok && (rows == 1 || !gemma4_exact_prefill())) {
         /* The Q8_0 dense kernel takes the token count directly; one call
          * over the chunk restores the matrix once, like the Q4 projections

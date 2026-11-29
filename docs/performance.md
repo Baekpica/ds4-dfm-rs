@@ -125,6 +125,29 @@ span 2,184–2,190 MHz under the 300–2,200 MHz policy and PSI stayed 0. The
 
 ![K2-Horizon hVQ prefill and decode on one DGX Spark](../speed-bench/gb10_spark_k2h_hvq_aee84ba4_ts.svg)
 
+## Gemma-4 26B A4B hVQ
+
+Gemma-4 26B A4B with 13-bit hVQ routed experts records **1,223.36 prefill /
+25.69 decode** tok/s over 2K–64K at `299e53ac`: medians of three fresh run
+means across 32 frontiers on one DGX Spark / GB10, incremental (2,048 new
+prompt tokens per frontier), 128 forced greedy tokens, chunk 512, no drafter.
+Busy clocks span 2,184–2,190 MHz under the 300–2,200 MHz policy and PSI stayed
+0. The pre-twin default `9cb8fd0c` records 1,056.59 / 25.73, so the dense-down
+Q8_0 twin is **+15.8% prefill**
+([raw record](../speed-bench/gb10_spark_gemma4_hvq_16ecf327.meta.txt)).
+
+On an RTX 4070 SUPER, two fresh full-prompt passes (one process per request,
+exact prompt lengths, 128 greedy tokens, 4.3 GB expert pool) record
+**2,635.61 prefill / 42.61 decode** tok/s, 8K 2,676.7 and 64K 2,480.2, with
+the opt-in dense-down tile 32
+([record](../speed-bench/rtx4070_super_gemma4_hvq_72e0a0fc.meta.txt)). The branch
+default is tile 4, bit-identical to the shared kernel and 2,515.6 at 8K; tile
+32 moves the 8K frontier by rel-RMS 0.10 and needs the family's paired NLL and
+top-1 gate. `DS4_GEMMA4_Q8_DOWN_TOK` selects the dense-down tile; the twin is
+on by default and `DS4_GEMMA4_Q8_DOWN=0` restores the shared entry.
+
+![Gemma-4 26B A4B hVQ full-prompt throughput on an RTX 4070 SUPER](../speed-bench/rtx4070_super_gemma4_hvq_72e0a0fc_ts.svg)
+
 ## Inkling
 
 Inkling Small MQ85GB's [September 22 capped-clock result](inkling-optimization-2026-09-22.md)
