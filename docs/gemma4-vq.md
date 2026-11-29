@@ -235,10 +235,12 @@ of resident spans plus the 4 GiB pool is 6.7 GB, and the 8K run logs
 card rather than per-token host traffic. The 4K decode dip is the verifier's
 kept tokens per round on that continuation, not a kernel change; decode rate
 tracks draft acceptance and therefore the text. Clocks were unpinned (2,505
-MHz median). The server qualifies 32K with a 4,096 MiB pool; 64K and the
-native 262,144-token context are not qualified on 12 GiB with the drafter,
-because bf16 full-layer KV and the session workspace exceed the free memory
-left by the expert cache.
+MHz median). With `DS4_GEMMA4_FULL_KV=fp8` the server qualifies 128K: the
+full-layer rows fall from 2.89 to 1.65 GiB at that context, the drafter reads
+them through the trunk's split FP8 attention, and a 4,096 MiB expert pool
+leaves the session its 2.07 GiB at a 1,024-row chunk. A warm 70,833-token
+prompt decodes 128 tokens in 2.40 s (53.3 tok/s) against 48.6 on the bf16 arm.
+The native 262,144-token context is not qualified on 12 GiB with the drafter.
 
 The [2K–64K sweep](../speed-bench/gb10_spark_gemma4_1a8c5199.csv) (server
 binary `1a8c5199`, R13+8 parts of the release's byte sizes, 2,048-row
@@ -372,7 +374,7 @@ Values and opt-ins:
 | `DS4_GEMMA4_PREFILL_CHUNK` | prefill rows per forward, 1–8,192 (default 512; `--native-chunk` sets it) |
 | `DS4_GEMMA4_Q8_DOWN_TOK` | dense-down token tile: 4 (default, bit-identical), 8, 16 or 32 (opt-in; reassociates the fp32 sum) |
 | `DS4_GEMMA4_EXACT_PREFILL=1` | one-row calls per route, the chunk-exactness gate |
-| `DS4_GEMMA4_FULL_KV=fp8` | E4M3 full-layer rows |
+| `DS4_GEMMA4_FULL_KV=fp8` | E4M3 full-layer rows; the drafter reads them through the same split FP8 attention |
 | `DS4_GEMMA4_ATTN_SPLIT_SPAN` | keys per split-K CTA, 16–4,096 (default 64) |
 | `DS4_GEMMA4_MOE_CACHE_MIB`, `DS4_GEMMA4_MOE_MISS=cpu` | the expert slot pool and its miss policy |
 | `DS4_GEMMA4_MOE_CPU_LAYERS`, `DS4_GEMMA4_CPU_MOE=1`, `DS4_GEMMA4_CPU_MOE_THREADS` | host experts for the first N or all layers (AVX2), pool width (default 20) |

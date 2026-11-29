@@ -145,8 +145,10 @@ prefill / 87.88 decode** tok/s, with 2,787.8 prefill tok/s at 16K. The whole
 routed expert set fits the card (2.35 GiB resident spans plus the 4 GiB pool)
 and the 8K run logs 1,996,343 cache hits against 3,337 misses, so expert
 reads are served from the card. Clocks were unpinned (2,505 MHz median).
-The server qualifies 32K with a 4,096 MiB pool; 64K and the native 262,144
-context are not qualified on 12 GiB with the drafter.
+The server qualifies 128K with `DS4_GEMMA4_FULL_KV=fp8` (1.65 GiB of full-layer
+rows against 2.89 GiB bf16), a 4,096 MiB pool and a 1,024-row chunk: a warm
+70,833-token prompt decodes 53.3 tok/s. The native 262,144 context is not
+qualified on 12 GiB with the drafter.
 
 ![Gemma-4 26B A4B hVQ prefill and decode on one RTX 4070 SUPER](benchmarks/gemma4-hvq-4070-16k-2026-11-29/throughput.png)
 
