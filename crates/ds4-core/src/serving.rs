@@ -1449,7 +1449,11 @@ pub fn resolve_plan(
     let draft = req.mtp_draft.unwrap_or(caps.spec_draft_min);
     if matches!(
         caps.family,
-        ModelFamily::Glm53 | ModelFamily::Glm53Vq | ModelFamily::Ling31Vq | ModelFamily::Hy4
+        ModelFamily::Glm53
+            | ModelFamily::Glm53Vq
+            | ModelFamily::Ling31Vq
+            | ModelFamily::Hy4
+            | ModelFamily::Ernie55Vq
     ) {
         if let Err(failure) = crate::check_mtp_draft(caps.family, draft as i32) {
             issues.push(error("mtp_draft", failure.message));
@@ -4295,6 +4299,20 @@ mod tests {
         let p = plan(req, ModelFamily::Step37, Variant::Step37Flash);
         assert!(!p.has_errors());
         assert_eq!(p.effective.prefix_reuse, ReuseKind::Partial);
+    }
+
+    #[test]
+    fn ernie_plan_rejects_more_proposals_than_the_release_provides() {
+        for (depth, valid) in [(1, false), (2, true), (7, true), (8, false)] {
+            let req = ServingRequest {
+                max_seqs: MaxSeqs::Fixed(1),
+                mtp_mode: MtpMode::On,
+                mtp_draft: Some(depth),
+                ..Default::default()
+            };
+            let p = plan(req, ModelFamily::Ernie55Vq, Variant::Ernie55FlashPreviewVq);
+            assert_eq!(!p.has_errors(), valid, "depth {depth}");
+        }
     }
 
     #[test]
