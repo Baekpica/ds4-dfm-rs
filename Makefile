@@ -1086,12 +1086,13 @@ gate-ernie55: tests/test_ernie55_routes tests/test_ernie55_group tests/test_erni
 	cargo test -p ds4-core --lib ernie
 	cargo test -p ds4-server --lib ernie
 	cargo test -p ds4-server --test parse ernie
+	cargo test -p ds4-server --test grouped_output ernie
 
 .PHONY: gate-hy4
 gate-hy4: tests/test_hy4_cuda
 	./tests/test_hy4_cuda
 	cargo test -p ds4-core --lib hy4
-	cargo test -p ds4-server --test hy4_output
+	cargo test -p ds4-server --test grouped_output
 
 # K2-Horizon hVQ: attention kernels against FP64, the warp-specialized
 # experts at K2's shape, and the host's release, layout and quote checks.

@@ -1,8 +1,8 @@
 //! The Preview decoder's invoke/parameter envelope. A string parameter is
 //! verbatim, so JSON-looking strings keep their type from the offered schema.
 use super::{
-    find_substr, split_reasoning_response, tool_schema_order_prop_type,
-    tool_schema_order_prop_type_first, tool_schema_orders_find, ParsedGenerated,
+    find_substr, split_reasoning_response, tool_schema_order_prop_type, tool_schema_orders_find,
+    ParsedGenerated,
 };
 use crate::parse::{ToolCall, ToolSchemaOrder};
 use crate::stream::ChatFormat;
@@ -21,23 +21,37 @@ fn named_tag<'a>(text: &'a str, tag: &str) -> Option<(&'a str, &'a str)> {
     (!name.is_empty() && !name.contains('"')).then_some((name, next))
 }
 
-fn value(raw: &str, typ: Option<&str>) -> Option<Value> {
-    let parsed = serde_json::from_str::<Value>(raw)
-        .ok()
-        .filter(|v| !v.is_string());
-    match typ {
-        Some("string") => Some(raw.into()),
-        Some("integer") => parsed.filter(|v| v.is_i64() || v.is_u64()),
-        Some("number") => parsed.filter(Value::is_number),
-        Some("boolean") => parsed.filter(Value::is_boolean),
-        Some("null") => parsed.filter(Value::is_null),
-        Some("array") => parsed.filter(Value::is_array),
-        Some("object") => parsed.filter(Value::is_object),
-        _ => parsed.is_none().then(|| raw.into()),
+fn value(raw: &str, key: &str, order: Option<&ToolSchemaOrder>) -> Option<Value> {
+    let scalar = tool_schema_order_prop_type(order, key).filter(|t| !t.is_empty());
+    let members = order.and_then(|s| s.prop_type_lists.iter().find(|(name, _)| name == key));
+    let allows = |kind: &str| match (scalar, members) {
+        (Some(ty), _) => ty == kind,
+        (_, Some((_, types))) => types.iter().any(|ty| ty == kind),
+        _ => true,
+    };
+    let candidate = serde_json::from_str::<Value>(raw).ok().filter(|v| match v {
+        Value::Number(n) => {
+            allows("number")
+                || (allows("integer")
+                    && (n.is_i64()
+                        || n.is_u64()
+                        || n.as_f64()
+                            .is_some_and(|f| f.is_finite() && f.fract() == 0.0)))
+        }
+        Value::Bool(_) => allows("boolean"),
+        Value::Null => allows("null"),
+        Value::Array(_) => allows("array"),
+        Value::Object(_) => allows("object"),
+        Value::String(_) => false, // Quotation marks belong to the verbatim string.
+    });
+    match (allows("string"), candidate) {
+        (true, None) => Some(raw.into()),
+        (false, parsed) => parsed,
+        (true, Some(_)) => None,
     }
 }
 
-pub(crate) fn group(bytes: &[u8], orders: &[ToolSchemaOrder]) -> Option<Vec<ToolCall>> {
+fn group(bytes: &[u8], orders: &[ToolSchemaOrder]) -> Option<Vec<ToolCall>> {
     let mut tail = std::str::from_utf8(bytes).ok()?.trim();
     let mut calls = Vec::new();
     while !tail.is_empty() {
@@ -51,10 +65,10 @@ pub(crate) fn group(bytes: &[u8], orders: &[ToolSchemaOrder]) -> Option<Vec<Tool
         while !tail.starts_with("</invoke>") {
             let (key, rest) = named_tag(tail, "<parameter")?;
             let (raw, next) = rest.split_once("</parameter>")?;
-            let typ = tool_schema_order_prop_type(order, key)
-                .filter(|t| !t.is_empty())
-                .or_else(|| tool_schema_order_prop_type_first(order, key));
-            if args.insert(key.to_owned(), value(raw, typ)?).is_some() {
+            if args
+                .insert(key.to_owned(), value(raw, key, order)?)
+                .is_some()
+            {
                 return None;
             }
             tail = next.trim_start();
@@ -67,6 +81,18 @@ pub(crate) fn group(bytes: &[u8], orders: &[ToolSchemaOrder]) -> Option<Vec<Tool
         });
     }
     (!calls.is_empty()).then_some(calls)
+}
+
+pub(crate) fn terminal_group(
+    block: &[u8],
+    orders: &[ToolSchemaOrder],
+) -> Option<(usize, Vec<ToolCall>)> {
+    let end = find_substr(block, END.as_bytes())?;
+    let used = end + END.len();
+    if !std::str::from_utf8(&block[used..]).ok()?.trim().is_empty() {
+        return None;
+    }
+    Some((used, group(&block[..end], orders)?))
 }
 
 pub(super) fn parse(text: &[u8], thinking: bool, orders: &[ToolSchemaOrder]) -> ParsedGenerated {
@@ -82,13 +108,12 @@ pub(super) fn parse(text: &[u8], thinking: bool, orders: &[ToolSchemaOrder]) -> 
     };
     out.content.extend_from_slice(&body[..at]);
     let block = &body[at + START.len()..];
-    if let Some(calls) = block
-        .strip_suffix(END.as_bytes())
-        .and_then(|v| group(v, orders))
-    {
+    if let Some((used, calls)) = terminal_group(block, orders) {
         out.calls = calls;
-        out.raw_tool_text = String::from_utf8_lossy(&body[at..]).into_owned();
+        out.raw_tool_text =
+            String::from_utf8_lossy(&body[at..at + START.len() + used]).into_owned();
     } else {
+        out.content.extend_from_slice(&body[at..]);
         out.ok = false;
     }
     out
@@ -111,5 +136,28 @@ mod tests {
             r#"{"x":42,"y":"42"}"#
         );
         assert!(group(call, &[]).is_none());
+    }
+    #[test]
+    fn nullable_and_ambiguous_type_lists_follow_the_offered_schema() {
+        let req = crate::parse::parse_chat_request(
+            &Default::default(),
+            r#"{
+            "messages":[{"role":"user","content":"test"}],"tools":[{"type":"function",
+            "function":{"name":"f","parameters":{"type":"object","properties":{
+            "n":{"type":["integer","null"]},"mixed":{"type":["integer","string"]}}}}}]}"#,
+        )
+        .unwrap();
+        for (key, raw, expected) in [
+            ("n", "null", Some("null")),
+            ("n", "42", Some("42")),
+            ("mixed", "42", None),
+            ("mixed", "abc", Some(r#""abc""#)),
+        ] {
+            let body =
+                format!(r#"<invoke name="f"><parameter name="{key}">{raw}</parameter></invoke>"#);
+            let args = group(body.as_bytes(), &req.tool_orders)
+                .map(|r| serde_json::from_str::<Value>(&r[0].arguments).unwrap()[key].to_string());
+            assert_eq!(args.as_deref(), expected);
+        }
     }
 }

@@ -67,7 +67,18 @@ impl Channels {
         let limit = if let Some(rel) = marker {
             if rel == 0 {
                 let first = self.pos + start.len();
-                if let Some(rel) = raw[first..].windows(end.len()).position(|x| x == end) {
+                if self.format == Some(ChatFormat::Ernie) {
+                    // ERNIE calls are terminal; later non-whitespace invalidates the group.
+                    if !final_ {
+                        return None;
+                    }
+                    if let Some((_, calls)) = ernie::terminal_group(&raw[first..], orders) {
+                        self.pos = raw.len();
+                        self.pending.extend(calls);
+                        return self.next_call();
+                    }
+                    raw.len()
+                } else if let Some(rel) = raw[first..].windows(end.len()).position(|x| x == end) {
                     let close = first + rel;
                     let next = close + end.len();
                     let body = &raw[first..close];
@@ -75,9 +86,6 @@ impl Channels {
                         Some(ChatFormat::Hy4) => self
                             .pending
                             .extend(hy4::group(body, orders).into_iter().flatten()),
-                        Some(ChatFormat::Ernie) => self
-                            .pending
-                            .extend(ernie::group(body, orders).into_iter().flatten()),
                         _ => self.pending.extend(call_body(body, orders)),
                     }
                     if let Some(call) = self.next_call() {
