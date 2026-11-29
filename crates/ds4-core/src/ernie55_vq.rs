@@ -230,17 +230,34 @@ pub(crate) fn inventory(root: &Path, draft: bool) -> Result<TensorInventory> {
         alignment: 128,
         page,
     };
-    let mut base = 0;
-    // The released draft expert GGUF headers say "trunk". Their pinned manifest
-    // role controls residency. The embedding is last for native SSD row reads.
-    for part in parts(&root)?
-        .iter()
+    // The manifest fixes residency and ordering, including the final SSD embedding.
+    let active: Vec<_> = parts(&root)?
+        .into_iter()
         .filter(|p| draft || p.role != "drafter")
-    {
+        .collect();
+    let read = |part: &Part| {
         let path = root.join(&part.file);
         let g = GgufFile::open(&path)?;
         verify(&path, part, &g)?;
-        let mut one = TensorInventory::from_file(&path, &g)?;
+        TensorInventory::from_file(&path, &g)
+    };
+    // Each direct reader owns a 16 MiB buffer. Four independent parts cover
+    // device queueing and CPU hashing while bounding transient load memory.
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
+    let batches = std::thread::scope(|scope| {
+        let jobs: Vec<_> = active
+            .chunks(active.len().div_ceil(workers))
+            .map(|parts| scope.spawn(|| parts.iter().map(&read).collect::<Result<Vec<_>>>()))
+            .collect();
+        jobs.into_iter()
+            .map(|job| {
+                job.join()
+                    .map_err(|_| fail("part verification worker panicked"))?
+            })
+            .collect::<Result<Vec<_>>>()
+    })?;
+    let mut base = 0;
+    for (part, mut one) in active.iter().zip(batches.into_iter().flatten()) {
         if inv.shards.is_empty() {
             inv.data_pos = one.data_pos;
         }
