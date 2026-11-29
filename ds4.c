@@ -75813,7 +75813,8 @@ bool ds4_engine_supports_batching(ds4_engine *e) {
     }
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_ERNIE55_VQ) {
         const char *enabled = getenv("DS4_ERNIE55_BATCH");
-        return e && e->backend == DS4_BACKEND_CUDA && !e->weights.ernie->draft && enabled && !strcmp(enabled, "1");
+        /* Banks use the target graph. A serial session on the same model can use DSpark. */
+        return e && e->backend == DS4_BACKEND_CUDA && enabled && !strcmp(enabled, "1");
     }
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_AXK2_VQ || DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_HY4 ||
         DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_K2H_VQ) {

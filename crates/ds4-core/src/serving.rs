@@ -1006,20 +1006,20 @@ pub fn serving_caps(family: ModelFamily, variant: Variant) -> ServingCaps {
             family,
             variant,
             banks: BankLane::OptIn,
-            bank_support: Support::Present,
+            bank_support: Support::Qualified,
             reuse: ReuseKind::Partial,
-            reuse_support: Support::Present,
-            disk: Support::Present,
-            snapshot: Support::Present,
+            reuse_support: Support::Qualified,
+            disk: Support::Qualified,
+            snapshot: Support::Qualified,
             mtp: MtpKind::Embedded,
             mtp_support: Support::Present,
             spec_lane: SpecLane::Serial,
             spec_draft_min: 2,
             host: HostNeed::Cuda,
             ctx_max: Some(1_048_576),
-            qualified_ctx: None,
-            qualified_banks: None,
-            qualified_prompt: None,
+            qualified_ctx: Some(4096),
+            qualified_banks: Some(2),
+            qualified_prompt: Some(852),
             media_serial: false,
         },
         // K2-Horizon keeps position-indexed full GQA pages in every layer.
@@ -2328,7 +2328,7 @@ fn resolve_reuse(
                 ));
                 return caps.reuse;
             }
-            match partial_block(driver, facts) {
+            match partial_block(caps.family, driver, facts) {
                 Some(block) => {
                     issues.push(error(block.code(), block.message(caps)));
                     ReuseKind::Exact
@@ -2350,7 +2350,7 @@ fn resolve_reuse(
                 ));
                 return ReuseKind::Exact;
             }
-            match partial_block(driver, facts) {
+            match partial_block(caps.family, driver, facts) {
                 Some(block) => {
                     issues.push(warn(block.code(), block.message(caps)));
                     ReuseKind::Exact
@@ -2392,9 +2392,14 @@ impl PartialBlock {
     }
 }
 
-fn partial_block(driver: BankDriver, facts: &EngineFacts) -> Option<PartialBlock> {
+fn partial_block(
+    family: ModelFamily,
+    driver: BankDriver,
+    facts: &EngineFacts,
+) -> Option<PartialBlock> {
     if driver == BankDriver::Absent {
-        return Some(PartialBlock::Lane);
+        // ERNIE resumes directly from the serial graph's sliding window.
+        return (family != ModelFamily::Ernie55Vq).then_some(PartialBlock::Lane);
     }
     (facts.partial_reuse == Some(false)).then_some(PartialBlock::Runtime)
 }
@@ -4290,6 +4295,23 @@ mod tests {
         let p = plan(req, ModelFamily::Step37, Variant::Step37Flash);
         assert!(!p.has_errors());
         assert_eq!(p.effective.prefix_reuse, ReuseKind::Partial);
+    }
+
+    #[test]
+    fn ernie_serial_draft_can_resume_a_partial_prefix() {
+        for reuse in [PrefixReuse::Auto, PrefixReuse::Partial] {
+            let req = ServingRequest {
+                max_seqs: MaxSeqs::Fixed(1),
+                prefix_reuse: reuse,
+                mtp_mode: MtpMode::On,
+                mtp_draft: Some(3),
+                ..Default::default()
+            };
+            let plan = plan(req, ModelFamily::Ernie55Vq, Variant::Ernie55FlashPreviewVq);
+            assert!(!plan.has_errors(), "{:?}", plan.issues);
+            assert_eq!(plan.effective.prefix_reuse, ReuseKind::Partial);
+            assert!(plan.uses_serial_mtp());
+        }
     }
 
     #[test]
