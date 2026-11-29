@@ -104,6 +104,7 @@ candidate. These are scheduler controls, not measurements or speed claims.
 - **Naive-N0.5-Flash:** main-only chunk-2048 buffered retrieval and disk continuation: 256K/two banks, 512K/one bank; draft-loaded and other shapes retain the bounded 8K gate; DSpark acceleration unqualified.
 - **IQuest-Q1:** 8K/two-bank thinking HTTP passed at chunk 128 with short prompts and MTP off/on (draft 3, margin 0); plan bounds stay unqualified because reasoning and margin are not represented; no-thinking output, other shapes and 512K remain unqualified.
 - **Hy4-flash-MXQ:** 8K with two text banks and Q8_0 DFly2 at depth 2 passed HTTP reuse, serial image/video and tool turns. The 4K checklist covers snapshot, disk and fork. The source context is 1M.
+- **ERNIE-5.5-Flash-Preview-VQ:** at native 1M and 512-row chunks, cold serial HTTP retrieval passed at 1,048,512 tokens with two DSpark proposals and 65,536 with the target alone. Disk-backed turns reached 391 tokens with two target banks and 359 with three serial proposals. The 4K checklist covers an 852-token prompt and width-matched greedy and sampled trials at depths two and three. Depths four through seven ran the 2K story benchmark.
 
 Regenerate without loading a model:
 

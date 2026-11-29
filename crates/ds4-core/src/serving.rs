@@ -35,6 +35,7 @@ const INKLING2_CTX_MAX: u32 = 1_048_576;
 const AXK2_CTX_MAX: u32 = 262_144;
 /// K2-Horizon's max_position_embeddings (no RoPE scaling).
 const K2H_CTX_MAX: u32 = 524_288;
+const ERNIE55_QUALIFIED_CHUNK: u32 = 512;
 const GLM_QUALIFIED_CTX: u32 = 2048;
 const GLM_PREFILL_MAX: u32 = 2048;
 const GIB: u64 = 1 << 30;
@@ -1511,7 +1512,8 @@ pub fn resolve_plan(
         }
     };
     let disk = resolve_disk(req, caps, facts, &mut issues);
-    let (qualified_ctx, qualified_prompt) = measured_limits(caps, req, facts, max_seqs, driver);
+    let (qualified_ctx, qualified_prompt) =
+        measured_limits(caps, req, facts, max_seqs, driver, mtp_draft);
 
     // The native open and session creation refuse these hosts outright, so
     // the check cannot approve the one it was pointed at.
@@ -1683,10 +1685,11 @@ pub fn resolve_plan(
     let qualified = QualifiedView {
         // Old qualification covers the recorded width only; wider workspace
         // support and a successful boot cannot extend that evidence.
-        native_chunk: (caps.family == ModelFamily::Glm53
-            && !req.ssd_streaming
-            && !unqualified_artifact)
-            .then_some(128),
+        native_chunk: match caps.family {
+            ModelFamily::Glm53 if !req.ssd_streaming && !unqualified_artifact => Some(128),
+            ModelFamily::Ernie55Vq => qualified_ctx.map(|_| ERNIE55_QUALIFIED_CHUNK),
+            _ => None,
+        },
         ssd_streaming_cache_experts: None,
         // Resolution never returns a reuse stronger than the family's, and
         // exact-frontier reuse is a subset of a qualified partial path, so a
@@ -1702,10 +1705,12 @@ pub fn resolve_plan(
         } else {
             Support::None
         },
-        mtp: if mtp_weights {
-            caps.mtp_support
-        } else {
+        mtp: if !mtp_weights {
             Support::None
+        } else if caps.family == ModelFamily::Ernie55Vq && mtp_draft.is_some_and(|n| n > 3) {
+            Support::Present
+        } else {
+            caps.mtp_support
         },
         banks: if unqualified_artifact {
             Support::Present
@@ -1721,6 +1726,8 @@ pub fn resolve_plan(
         },
         banks_n: if unqualified_artifact {
             None
+        } else if caps.family == ModelFamily::Ernie55Vq {
+            qualified_ctx.map(|_| max_seqs)
         } else {
             caps.qualified_banks
         },
@@ -2859,7 +2866,34 @@ fn measured_limits(
     facts: &EngineFacts,
     width: u32,
     driver: BankDriver,
+    mtp_draft: Option<i32>,
 ) -> (Option<u32>, Option<u32>) {
+    if caps.family == ModelFamily::Ernie55Vq {
+        let chunk = ERNIE55_QUALIFIED_CHUNK;
+        if req.backend != Backend::Cuda
+            || req.distribution != Distribution::Single
+            || req.mtp_path.is_some()
+            || req.ssd_streaming
+            || facts.native_chunk.or(req.native_chunk) != Some(chunk)
+            || req.sched_chunk.is_some_and(|n| n != chunk)
+            || req.sched_chunk_live.is_some_and(|n| n != chunk)
+        {
+            return (None, None);
+        }
+        // The 4K checklist used a longer prompt than the native-context disk turns.
+        let native_disk =
+            req.ctx > 4096 && matches!(req.prefix_reuse, PrefixReuse::Auto | PrefixReuse::Partial);
+        return match (driver, width, mtp_draft, req.kv_disk_dir.is_some()) {
+            (BankDriver::Absent, 1, Some(2), false) => (caps.ctx_max, Some(1_048_512)),
+            (BankDriver::Absent, 1, None, false) => (caps.ctx_max, Some(65_536)),
+            (BankDriver::Absent, 1, Some(3), true) if native_disk => (caps.ctx_max, Some(359)),
+            (BankDriver::Present, 2, None, true) if native_disk => (caps.ctx_max, Some(391)),
+            (BankDriver::Absent, 1, None | Some(2 | 3), _) | (BankDriver::Present, 2, None, _) => {
+                (caps.qualified_ctx, caps.qualified_prompt)
+            }
+            _ => (None, None),
+        };
+    }
     // Near-capacity Naive gates used main-only banks and chunk 2048.
     // Loading DSpark, even with trials off, needs its own memory proof.
     if caps.family == ModelFamily::NaiveN05
@@ -2892,6 +2926,7 @@ fn measured_limits(
 
 fn qualified_note(caps: ServingCaps) -> &'static str {
     match caps.variant {
+        Variant::Ernie55FlashPreviewVq => "at native 1M and 512-row chunks, cold serial HTTP retrieval passed at 1,048,512 tokens with two DSpark proposals and 65,536 with the target alone. Disk-backed turns reached 391 tokens with two target banks and 359 with three serial proposals. The 4K checklist covers an 852-token prompt and width-matched greedy and sampled trials at depths two and three. Depths four through seven ran the 2K story benchmark",
         Variant::Hy4FlashMxq => {
             "8K with two text banks and Q8_0 DFly2 at depth 2 passed HTTP reuse, serial image/video and tool turns. The 4K checklist covers snapshot, disk and fork. The source context is 1M"
         }
@@ -4299,6 +4334,63 @@ mod tests {
         let p = plan(req, ModelFamily::Step37, Variant::Step37Flash);
         assert!(!p.has_errors());
         assert_eq!(p.effective.prefix_reuse, ReuseKind::Partial);
+    }
+
+    #[test]
+    fn ernie_measured_serving_limits() {
+        let family = ModelFamily::Ernie55Vq;
+        let variant = Variant::Ernie55FlashPreviewVq;
+        let base = ServingRequest {
+            ctx: 1_048_576,
+            native_chunk: Some(512),
+            ..Default::default()
+        };
+        for (banks, mode, draft, disk, expected) in [
+            (
+                1,
+                MtpMode::Auto,
+                None,
+                false,
+                (Some(1_048_576), Some(1_048_512)),
+            ),
+            (1, MtpMode::On, Some(2), true, (Some(4096), Some(852))),
+            (
+                1,
+                MtpMode::Off,
+                None,
+                false,
+                (Some(1_048_576), Some(65_536)),
+            ),
+            (2, MtpMode::Auto, None, true, (Some(1_048_576), Some(391))),
+            (1, MtpMode::On, Some(3), true, (Some(1_048_576), Some(359))),
+            (1, MtpMode::On, Some(3), false, (Some(4096), Some(852))),
+            (1, MtpMode::On, Some(7), false, (None, None)),
+            (3, MtpMode::Off, None, true, (None, None)),
+        ] {
+            let req = ServingRequest {
+                max_seqs: MaxSeqs::Fixed(banks),
+                mtp_mode: mode,
+                mtp_draft: draft,
+                kv_disk_dir: disk.then(|| "kv".into()),
+                ..base.clone()
+            };
+            let p = plan(req, family, variant);
+            assert_eq!((p.qualified.ctx, p.qualified.prompt), expected);
+            assert_eq!(p.qualified.banks_n, expected.0.map(|_| banks));
+            assert_eq!(p.qualified.native_chunk, expected.0.map(|_| 512));
+            if draft == Some(7) {
+                assert_eq!(p.qualified.mtp, Support::Present);
+            }
+        }
+        let p = plan(
+            ServingRequest {
+                native_chunk: Some(256),
+                ..base
+            },
+            family,
+            variant,
+        );
+        assert_eq!((p.qualified.ctx, p.qualified.prompt), (None, None));
     }
 
     #[test]
