@@ -20,6 +20,29 @@ template <class T> static T *managed(size_t n) {
     }
     return p;
 }
+
+static void check_verify_tiles(ernie_expert *experts, uint8_t *matrix, int *ids) {
+    constexpr unsigned width = 2048, count = 8 * ERNIE_USED * width;
+    auto *book = managed<uint4>(67584 / sizeof(uint4));
+    auto *input = managed<float>(count), *want = managed<float>(count), *got = managed<float>(count);
+    for (unsigned i = 0; i < 67584; i++) { ((uint8_t *)book)[i] = 0x28 + i % 19; }
+    for (unsigned i = 0; i < 856192; i++) { matrix[i] = uint8_t(i * 37); }
+    for (unsigned i = 0; i < width; i++) { ((__half *)(matrix + 128))[i] = __float2half(0.125f + (i % 8) / 64.f); }
+    for (auto &slot : experts[0].slot) { slot = matrix; }
+    std::fill_n(ids, 8 * ERNIE_USED, 0);
+    for (unsigned i = 0; i < count; i++) { input[i] = float(int(i % 37) - 15) / 64; }
+    assert(cudaFuncSetAttribute(ernie_experts<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, 71680) == cudaSuccess);
+    for (unsigned rows = 2; rows <= 8; rows++) {
+        const unsigned pairs = rows * ERNIE_USED;
+        assert(cudaMemset(got, 0xff, pairs * width * sizeof(float)) == cudaSuccess);
+        ernie_experts<true><<<dim3(2, pairs), 256, 71680>>>(experts, ids, input, want, book, book + 4096);
+        ernie_experts<true><<<dim3(ernie_expert_tiles(rows, true), pairs), 256, 71680>>>(
+            experts, ids, input, got, book, book + 4096);
+        assert(cudaDeviceSynchronize() == cudaSuccess);
+        assert(std::equal(want, want + pairs * width, got));
+    }
+}
+
 int main() {
     constexpr unsigned rows = 137, pairs = rows * ERNIE_USED, capacity = ERNIE_EXPERTS + pairs / MW_BT;
     auto *experts = managed<ernie_expert>(ERNIE_EXPERTS);
@@ -82,4 +105,5 @@ int main() {
         }
     }
     std::printf("ERNIE routes: %u pairs, %u tiles, gather agrees\n", pairs, *count);
+    check_verify_tiles(experts, mock, ids);
 }

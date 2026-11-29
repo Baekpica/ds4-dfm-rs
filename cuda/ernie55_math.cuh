@@ -165,6 +165,11 @@ __global__ void ernie_router(int *ids, float *probs, const float *a, const float
 struct ernie_expert {
     const uint8_t *slot[6];
 };
+static inline unsigned ernie_expert_tiles(int rows, bool gb10) {
+    // At ten pairs per row, short verifies leave partial 48-SM waves.
+    constexpr unsigned tiles[] = {16, 16, 8, 2, 8, 4, 2, 8};
+    return gb10 && rows >= 1 && rows <= 8 ? tiles[rows - 1] : (rows == 1 ? 16 : 2);
+}
 __device__ __forceinline__ float ernie_expert_dot(const ernie_expert &e, int proj, int row, const ernie_bf *x,
                                                   const uint2 *book, const uint2 *res_book) {
     const uint8_t *src = e.slot[proj];

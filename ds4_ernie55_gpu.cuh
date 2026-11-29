@@ -10,7 +10,7 @@ struct ernie_gpu_layer {
     ERNIE55_LAYER_WEIGHTS(ERNIE_PTR)
     const ernie_expert *expert;
     float *vha;
-    bool tensor_experts, grouped_q8, mla_flash, index_mma, hca_flash;
+    bool tensor_experts, grouped_q8, mla_flash, index_mma, hca_flash, verify_grid;
 };
 struct ernie_device_model {
     ernie_gpu_layer layer[ERNIE_BLOCKS];
@@ -67,6 +67,8 @@ extern "C" ernie_device_model *ds4_gpu_ernie55_bind(const void *map, uint64_t si
 #undef ERNIE_HEAD_BIND
     const char *group = getenv("DS4_ERNIE55_GROUP_Q8");
     const bool grouped_q8 = !group || strcmp(group, "0");
+    const char *grid = getenv("DS4_ERNIE55_VERIFY_GRID");
+    const bool verify_grid = g_cuda_sm121 && g_cuda_sm_count == 48 && (!grid || strcmp(grid, "0"));
     const char *flash = getenv("DS4_ERNIE55_MLA_FLASH"), *index = getenv("DS4_ERNIE55_INDEX_MMA");
     const bool mla_flash = (!flash || strcmp(flash, "0")) &&
         cudaFuncSetAttribute(ax_fa_kernel<float, ax_fa_keys::ernie>, cudaFuncAttributeMaxDynamicSharedMemorySize,
@@ -89,6 +91,7 @@ extern "C" ernie_device_model *ds4_gpu_ernie55_bind(const void *map, uint64_t si
     for (unsigned il = 0; il < blocks && ok; il++) {
         auto &l = m->layer[il];
         l.grouped_q8 = grouped_q8;
+        l.verify_grid = verify_grid;
         l.mla_flash = mla_flash;
         l.index_mma = index_mma;
         l.hca_flash = hca_flash;
@@ -395,7 +398,7 @@ static bool ernie_ffn(ernie_work &s, const ernie_gpu_layer &l, int n, bool dense
             return false;
         }
     } else {
-        dim3 grid(n == 1 ? 16 : 2, n * 10);
+        dim3 grid(ernie_expert_tiles(n, l.verify_grid), n * ERNIE_USED);
         ernie_experts<false><<<grid, 256, 71680, stream>>>(l.expert, (const int *)s.ids, s.latent, s.mid,
                                                            (const uint4 *)l.book, (const uint4 *)l.book8);
         ernie_experts<true><<<grid, 256, 71680, stream>>>(l.expert, (const int *)s.ids, s.mid, s.down,
