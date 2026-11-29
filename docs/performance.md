@@ -136,7 +136,7 @@ the three run means is **1,540.02 prefill / 44.30 decode** tok/s, with 1,236.9
 prefill and 22.9 decode at 128K. Busy SM clocks held 2,190 MHz under the
 300–2,200 MHz policy.
 
-![Gemma-4 26B A4B hVQ prefill and decode on one DGX Spark](benchmarks/gemma4-hvq-spark-128k-2026-11-29/throughput.png)
+![Gemma-4 26B A4B hVQ prefill and decode on one DGX Spark](../speed-bench/gb10_spark_gemma4_hvq_bf16_28ff2df3_ts.png)
 
 With E4M3 full-layer rows the same Spark sweep reads **1,354.26 prefill /
 44.06 decode** tok/s median of run means, peaks of 1,636.0 and 59.9, and
@@ -146,7 +146,7 @@ rows save 1.34 GB at 128K over bf16 (1.98 against 3.32 GB) and cost prefill
 against it (128K 1,236.9), so the Spark serves bf16 rows; E4M3 is the 12 GiB
 enabler.
 
-![Gemma-4 26B A4B hVQ 2K-128K with E4M3 full-layer KV on one DGX Spark](benchmarks/gemma4-hvq-spark-fp8-128k-2026-11-29/throughput.png)
+![Gemma-4 26B A4B hVQ 2K-128K with E4M3 full-layer KV on one DGX Spark](../speed-bench/gb10_spark_gemma4_hvq_fp8_e583f87f_ts.png)
 
 The earlier twin pass at `299e53ac` recorded **1,223.36 prefill / 25.69
 decode** tok/s over 2K–64K (incremental, 2,048 new prompt tokens per frontier,
@@ -168,7 +168,7 @@ rows against 2.89 GiB bf16), a 4,096 MiB pool and a 1,024-row chunk: a warm
 70,833-token prompt decodes 53.3 tok/s. The native 262,144 context is not
 qualified on 12 GiB with the drafter.
 
-![Gemma-4 26B A4B hVQ prefill and decode on one RTX 4070 SUPER](benchmarks/gemma4-hvq-4070-16k-2026-11-29/throughput.png)
+![Gemma-4 26B A4B hVQ prefill and decode on one RTX 4070 SUPER](../speed-bench/rtx4070_super_gemma4_hvq_bf16_834d4136_ts.png)
 
 The 128K FP8 lane carries its own
 [2K–128K record](benchmarks/gemma4-hvq-4070-fp8-128k-2026-11-29/README.md):
@@ -179,7 +179,7 @@ is **2,153.06 prefill / 82.88 decode** tok/s; decode peaks at **107.9 tok/s at
 no quality verdict yet: the family's paired long-context NLL and top-1 gate is
 not recorded.
 
-![Gemma-4 26B A4B hVQ 2K-128K with E4M3 full-layer KV](benchmarks/gemma4-hvq-4070-fp8-128k-2026-11-29/throughput.png)
+![Gemma-4 26B A4B hVQ 2K-128K with E4M3 full-layer KV](../speed-bench/rtx4070_super_gemma4_hvq_fp8_e583f87f_ts.png)
 
 The earlier two-pass 2K–64K record, before the verify-width pass, measured
 **2,635.61 prefill / 42.61 decode** tok/s, 8K 2,676.7 and 64K 2,480.2, with

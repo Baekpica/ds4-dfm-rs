@@ -7,7 +7,7 @@ release and keeps a 4 GiB device expert cache, and the 8K run reports
 1,996,343 cache hits against 3,337 misses, so the routed experts are served
 from the card.
 
-![Gemma-4 26B A4B hVQ prefill and decode on one RTX 4070 SUPER](throughput.png)
+![Gemma-4 26B A4B hVQ prefill and decode on one RTX 4070 SUPER](../../../speed-bench/rtx4070_super_gemma4_hvq_bf16_834d4136_ts.png)
 
 | Metric | Median of three run means |
 |---|---:|
@@ -75,13 +75,4 @@ env DS4_GEMMA4_PREFILL_CHUNK=2048 DS4_GEMMA4_Q8_DOWN_TOK=32 \
     --mtp "$MODEL/gemma4-hvq8-mtp.gguf" --mtp-draft 2 --csv "run-$N.csv"
 ```
 
-Regenerate the tables, summary and PNG with
-[the plot script](../plot-gemma4-hvq.py) and Matplotlib:
-
-```sh
-python3 docs/benchmarks/plot-gemma4-hvq.py docs/benchmarks/gemma4-hvq-4070-16k-2026-11-29
-```
-
-Published data: [run 1](run-1.csv), [run 2](run-2.csv), [run 3](run-3.csv),
-[summary](summary.json), [tables](tables.md). The per-frontier server logs and
-the raw clock samples stay outside the tree.
+Published data: [run 1](../../../speed-bench/rtx4070_super_gemma4_hvq_bf16_834d4136_1.csv), [run 2](../../../speed-bench/rtx4070_super_gemma4_hvq_bf16_834d4136_2.csv), [run 3](../../../speed-bench/rtx4070_super_gemma4_hvq_bf16_834d4136_3.csv), with the receipt in [rtx4070_super_gemma4_hvq_bf16_834d4136.meta.txt](../../../speed-bench/rtx4070_super_gemma4_hvq_bf16_834d4136.meta.txt). The chart is [rtx4070_super_gemma4_hvq_bf16_834d4136_ts.png](../../../speed-bench/rtx4070_super_gemma4_hvq_bf16_834d4136_ts.png). Per-frontier logs and raw clock samples stay outside the tree.

@@ -218,7 +218,7 @@ and 128 greedy tokens. Decode peaks at **109.6 tok/s at 8K**; the median of
 the three run means is **2,440.34 tok/s prefill / 87.88 tok/s decode**, and
 prefill reaches 2,787.8 tok/s at 16K.
 
-![Gemma-4 26B A4B hVQ prefill and decode on one RTX 4070 SUPER](benchmarks/gemma4-hvq-4070-16k-2026-11-29/throughput.png)
+![Gemma-4 26B A4B hVQ prefill and decode on one RTX 4070 SUPER](../speed-bench/rtx4070_super_gemma4_hvq_bf16_834d4136_ts.png)
 
 | Frontier | Prefill tok/s | Decode tok/s |
 |---:|---:|---:|
@@ -257,7 +257,7 @@ three run means is **2,153.06 prefill / 82.88 decode** tok/s; decode peaks at
 **107.9 tok/s at 8K** and reads **58.1 at 128K**, where prefill is 1,668.3.
 SM clocks were unpinned (2,775 MHz median).
 
-![Gemma-4 26B A4B hVQ 2K-128K with E4M3 full-layer KV](benchmarks/gemma4-hvq-4070-fp8-128k-2026-11-29/throughput.png)
+![Gemma-4 26B A4B hVQ 2K-128K with E4M3 full-layer KV](../speed-bench/rtx4070_super_gemma4_hvq_fp8_e583f87f_ts.png)
 
 The E4M3 rows have no quality verdict yet: the format moves logits and the
 family's paired long-context NLL and top-1 gate for the FP8 drafter read is not
@@ -276,7 +276,7 @@ peaks at **62.4 tok/s at 8K**; the median of the three run means is **1,540.02
 prefill / 44.30 decode** tok/s, with 1,236.9 prefill and 22.9 decode at 128K.
 Busy SM clocks held 2,190 MHz under the 300–2,200 MHz policy.
 
-![Gemma-4 26B A4B hVQ prefill and decode on one DGX Spark](benchmarks/gemma4-hvq-spark-128k-2026-11-29/throughput.png)
+![Gemma-4 26B A4B hVQ prefill and decode on one DGX Spark](../speed-bench/gb10_spark_gemma4_hvq_bf16_28ff2df3_ts.png)
 
 The bench arm keeps bf16 full-layer raw KV; the server's 128K lane stores
 those five layers as E4M3 and returns 1.25 GiB to the expert pool. The Spark
@@ -292,7 +292,7 @@ runs the same 2K–128K sweep with E4M3 full-layer rows: **1,354.26 prefill /
 128K (1.98 against 3.32 GB) and cost prefill against bf16 (128K 1,236.9), so
 the Spark serves bf16 rows and E4M3 remains the 12 GiB enabler.
 
-![Gemma-4 26B A4B hVQ 2K-128K with E4M3 full-layer KV on one DGX Spark](benchmarks/gemma4-hvq-spark-fp8-128k-2026-11-29/throughput.png)
+![Gemma-4 26B A4B hVQ 2K-128K with E4M3 full-layer KV on one DGX Spark](../speed-bench/gb10_spark_gemma4_hvq_fp8_e583f87f_ts.png)
 
 The [2K–64K sweep](../speed-bench/gb10_spark_gemma4_1a8c5199.csv) (server
 binary `1a8c5199`, R13+8 parts of the release's byte sizes, 2,048-row

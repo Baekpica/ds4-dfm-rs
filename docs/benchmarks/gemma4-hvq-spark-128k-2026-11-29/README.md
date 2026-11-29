@@ -5,7 +5,7 @@ every request prefills its whole prompt with zero reused tokens and generates
 128 greedy tokens. The whole release stays resident in unified memory and no
 `--ssd-streaming` flag is passed.
 
-![Gemma-4 26B A4B hVQ prefill and decode on one DGX Spark](throughput.png)
+![Gemma-4 26B A4B hVQ prefill and decode on one DGX Spark](../../../speed-bench/gb10_spark_gemma4_hvq_bf16_28ff2df3_ts.png)
 
 | Metric | Median of three run means |
 |---|---:|
@@ -79,13 +79,4 @@ env DS4_GEMMA4_PREFILL_CHUNK=2048 DS4_GEMMA4_Q8_DOWN_TOK=32 \
     --mtp "$MODEL/gemma4-hvq8-mtp.gguf" --mtp-draft 2 --csv "run-$N.csv"
 ```
 
-Regenerate the tables, summary and PNG with
-[the plot script](../plot-gemma4-hvq.py) and Matplotlib:
-
-```sh
-python3 docs/benchmarks/plot-gemma4-hvq.py docs/benchmarks/gemma4-hvq-spark-128k-2026-11-29
-```
-
-Published data: [run 1](run-1.csv), [run 2](run-2.csv), [run 3](run-3.csv),
-[summary](summary.json), [tables](tables.md), [plot settings](plot.json). The
-per-frontier logs and raw clock samples stay outside the tree.
+Published data: [run 1](../../../speed-bench/gb10_spark_gemma4_hvq_bf16_28ff2df3_1.csv), [run 2](../../../speed-bench/gb10_spark_gemma4_hvq_bf16_28ff2df3_2.csv), [run 3](../../../speed-bench/gb10_spark_gemma4_hvq_bf16_28ff2df3_3.csv), with the receipt in [gb10_spark_gemma4_hvq_bf16_28ff2df3.meta.txt](../../../speed-bench/gb10_spark_gemma4_hvq_bf16_28ff2df3.meta.txt). The chart is [gb10_spark_gemma4_hvq_bf16_28ff2df3_ts.png](../../../speed-bench/gb10_spark_gemma4_hvq_bf16_28ff2df3_ts.png). Per-frontier logs and raw clock samples stay outside the tree.
