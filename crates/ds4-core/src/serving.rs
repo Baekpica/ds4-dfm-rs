@@ -1012,7 +1012,7 @@ pub fn serving_caps(family: ModelFamily, variant: Variant) -> ServingCaps {
             disk: Support::Qualified,
             snapshot: Support::Qualified,
             mtp: MtpKind::Embedded,
-            mtp_support: Support::Present,
+            mtp_support: Support::Qualified,
             spec_lane: SpecLane::Serial,
             spec_draft_min: 2,
             host: HostNeed::Cuda,

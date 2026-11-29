@@ -47,7 +47,7 @@ The request's effective and qualified plan remains authoritative.
 | Inkling-2-Small-VQ | opt_in / qualified | partial / qualified | qualified | qualified | Embedded / serial / unverified |
 | Hy4-flash-MXQ | persistent / qualified | partial / qualified | qualified | qualified | Sidecar / serial + bank / unverified |
 | K2-Horizon-375B-A23B-hVQ | persistent / qualified | partial / qualified | qualified | qualified | None / none / none |
-| ERNIE-5.5-Flash-Preview-VQ | opt_in / qualified | partial / qualified | qualified | qualified | Embedded / serial / unverified |
+| ERNIE-5.5-Flash-Preview-VQ | opt_in / qualified | partial / qualified | qualified | qualified | Embedded / serial / qualified |
 
 ## Bounds and allocator controls
 

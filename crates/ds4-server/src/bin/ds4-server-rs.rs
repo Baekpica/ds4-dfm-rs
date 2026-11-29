@@ -539,13 +539,26 @@ fn main() {
             );
         }
     }
+    apply_host_quote(
+        &mut facts,
+        &serve_req,
+        caps,
+        ident.as_ref(),
+        model_path.as_deref(),
+        mtp_path.as_deref(),
+        vision_path.as_deref(),
+        dspark_path.as_deref(),
+        weight_slice,
+        vision_path.is_some(),
+        false,
+    );
     if serve_req.check_config {
         // Nothing else opens the model on this path, so the check has to do
         // the open's own pre-device validation itself.
         if let Some(path) = model_path.as_deref() {
-            // MTP parts serve only with --mtp-mode on (auto keeps unqualified
-            // drafts off), so check what that open will map.
-            let parts = if serve_req.mtp_mode == MtpMode::On {
+            // An embedded auto draft opens extra release parts only on its resolved lane.
+            let effective = resolve_plan(&serve_req, caps, &facts).effective;
+            let parts = if mtp_path.is_none() && effective.mtp_draft.is_some() {
                 ProbeParts::WithMtp
             } else {
                 ProbeParts::Trunk
@@ -572,19 +585,6 @@ fn main() {
             }
         }
     }
-    apply_host_quote(
-        &mut facts,
-        &serve_req,
-        caps,
-        ident.as_ref(),
-        model_path.as_deref(),
-        mtp_path.as_deref(),
-        vision_path.as_deref(),
-        dspark_path.as_deref(),
-        weight_slice,
-        vision_path.is_some(),
-        false,
-    );
     let plan = resolve_plan(&serve_req, caps, &facts);
     plan.apply_env();
     cfg.adopt_plan(&plan);

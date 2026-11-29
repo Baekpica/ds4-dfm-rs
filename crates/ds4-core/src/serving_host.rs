@@ -625,7 +625,7 @@ fn quote_native_rows(
             let score_rows = cap.min((8 * 1024 * 1024) / ctx.max(1));
             let scratch =
                 cap * (253_740 * SIZEOF_F32 + 2 * 8192) + score_rows * ctx * SIZEOF_F32 + vocab;
-            let draft = if req.mtp_mode == MtpMode::On {
+            let draft = if quote_ernie_draft(req, caps, facts) {
                 3 * 1024 * ring + 7 * vocab
             } else {
                 0
@@ -1173,8 +1173,8 @@ pub fn attach_host_quote(
         mtp_bytes =
             part(crate::MinimaxFeature::Draft).saturating_sub(part(crate::MinimaxFeature::Trunk));
     }
-    if let (ModelFamily::Ernie55Vq, MtpMode::On, Some(path)) =
-        (caps.family, req.mtp_mode, model_path)
+    if let Some(path) = model_path
+        .filter(|_| caps.family == ModelFamily::Ernie55Vq && quote_ernie_draft(req, caps, facts))
     {
         let part = |draft| crate::ernie55_vq::resident_bytes(path, draft).unwrap_or(0);
         mtp_bytes = part(true).saturating_sub(part(false));
@@ -2232,6 +2232,14 @@ fn quote_bank_lane(req: &ServingRequest, caps: ServingCaps, facts: &EngineFacts)
     req.lane != LaneMode::Serial
         && facts.cont_lane != Some(false)
         && quote_batch_alloc(req, caps, facts)
+}
+
+fn quote_ernie_draft(req: &ServingRequest, caps: ServingCaps, facts: &EngineFacts) -> bool {
+    req.backend == Backend::Cuda
+        && (req.mtp_mode == MtpMode::On
+            || (req.mtp_mode == MtpMode::Auto && caps.mtp_support == Support::Qualified))
+        && req.mtp_draft.unwrap_or(caps.spec_draft_min) >= caps.spec_draft_min
+        && !quote_bank_lane(req, caps, facts)
 }
 
 // Static coalescing still creates banks when the continuous driver is off.
@@ -4094,6 +4102,42 @@ mod tests {
         SHAPE_STEP37_FLASH,
     };
     use std::io::Write;
+
+    #[test]
+    fn ernie_serial_draft_quote_matches_the_open() {
+        let caps = serving_caps(ModelFamily::Ernie55Vq, Variant::Ernie55FlashPreviewVq);
+        for (mode, width, requested, expected) in [
+            (MtpMode::Auto, MaxSeqs::Auto, None, Some(2)),
+            (MtpMode::Auto, MaxSeqs::Fixed(1), Some(3), Some(3)),
+            (MtpMode::On, MaxSeqs::Fixed(1), Some(7), Some(7)),
+            (MtpMode::Auto, MaxSeqs::Fixed(1), Some(1), None),
+            (MtpMode::Auto, MaxSeqs::Fixed(2), None, None),
+            (MtpMode::Off, MaxSeqs::Fixed(1), Some(3), None),
+        ] {
+            let req = ServingRequest {
+                mtp_mode: mode,
+                max_seqs: width,
+                mtp_draft: requested,
+                ctx: 4096,
+                ..Default::default()
+            };
+            let mut facts = EngineFacts::default();
+            fill_quote_facts(
+                &mut facts,
+                &req,
+                caps,
+                Some(crate::shape::SHAPE_ERNIE55_VQ),
+                qwen_host(Some(512)),
+            );
+            let plan = resolve_plan(&req, Some(caps), &facts);
+            assert_eq!(plan.effective.mtp_draft, expected, "{mode:?} {width:?}");
+            assert_eq!(
+                facts.mtp_state_bytes.unwrap() > 0,
+                expected.is_some(),
+                "{mode:?} {width:?} {requested:?}"
+            );
+        }
+    }
 
     fn glm_vq_quote(ctx: i32, native_chunk: Option<u32>) -> EngineFacts {
         let req = ServingRequest {
