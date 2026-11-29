@@ -59,6 +59,14 @@ Tencent Hy4-flash MXQ's `MQ-Q5-Q8` recipe on one DGX Spark processed **1,170.10 
 
 The published [Qwen3.8 Flash Next Base FP8-PLE measurements](qwen38-ple-fp8.md) used the same novel, frontiers and generation length. Hy4 reached **88.4%** of Qwen's 1,323.1 prefill tok/s and **72.5%** of its 28.93 decode tok/s (MQ-Q5: 89.7% and 67.4%). The Qwen reference takes the median of three run means and used its 2 GiB PLE cache, an 8,192-token chunk cap and embedded MTP. Hy4's single run used SSD Engram and the separate DFly2. An MQ-Q5-Q8 decode token reads 11.17 GB of weights (MQ-Q5: 13.45 GB), which bounds plain decode at 21.5 tok/s on this host. [Hy4 optimization and quality measurements](hy4-optimization-2026-11-19.md).
 
+## ERNIE 5.5 Flash Preview hVQ
+
+One GB10 processed **627.93 prefill and 16.26 plain decode tok/s**, averaging six frontiers from 2K to 64K. The first 2,048 tokens were cold. Each later step reused the previous story prefix, doubled its length and generated 32 greedy tokens. Across all tokens and elapsed phase time, prefill was 624.19 tok/s. At 64K the final 32K append processed 616.30 tok/s and decode ran at 15.92 tok/s. [Raw CSV](../speed-bench/gb10_spark_ernie55_hvq_48db1fcc.csv) · [Run conditions and command](../speed-bench/gb10_spark_ernie55_hvq_48db1fcc.meta.txt)
+
+![ERNIE 5.5 hVQ incremental prefill and plain decode on GB10](../speed-bench/gb10_spark_ernie55_hvq_48db1fcc_ts.svg)
+
+In a separate cold 2K + 64 run on the same story, two DSpark proposals raised decode from 16.45 to 20.20 tok/s. At the native allocation, the serial server retrieved a planted code from a cold 1,048,512-token HTTP prompt at 284.9 prefill tok/s. The dated report compares draft depths, kernels and numerical behavior. [Optimization measurements](ernie55-optimization-2026-11-30.md)
+
 ## Solar
 
 Solar Open2 250B MXQ-v1, one GB10, cold `ds4-bench` requests, 64 greedy outputs,

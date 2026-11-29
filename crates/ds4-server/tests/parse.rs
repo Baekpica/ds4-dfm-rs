@@ -52,6 +52,7 @@ fn env() -> ParseEnv {
         engine_defaults: false,
         think_on_request: false,
         images_unbounded: false,
+        single_tool_mode: false,
     }
 }
 
@@ -532,6 +533,23 @@ fn tool_controls_are_not_silently_ignored() {
         );
     }
     assert!(rust_parse("chat", r#"{"messages":[],"parallel_tool_calls":true}"#).is_ok());
+}
+
+#[test]
+fn ernie_template_can_disable_parallel_tools() {
+    let env = ParseEnv {
+        single_tool_mode: true,
+        ..ParseEnv::default()
+    };
+    let chat = parse_chat_request(&env, r#"{"messages":[],"parallel_tool_calls":false}"#).unwrap();
+    let responses =
+        parse_responses_request(&env, r#"{"input":[],"parallel_tool_calls":false}"#).unwrap();
+    assert!(!chat.parallel_tool_calls && !responses.parallel_tool_calls);
+    assert!(
+        parse_chat_request(&env, r#"{"messages":[]}"#)
+            .unwrap()
+            .parallel_tool_calls
+    );
 }
 
 #[test]
@@ -1105,7 +1123,13 @@ fn requested_effort_budget_survives_the_engine_collapse() {
     // takes the low mapping's 50.
     let low = ask(r#""low""#);
     assert_eq!(low.think_mode, ThinkMode::High);
-    assert_eq!(low.effort, RequestedEffort::named(ThinkMode::Low));
+    assert_eq!(
+        low.effort,
+        RequestedEffort {
+            name: Some("low"),
+            ..RequestedEffort::named(ThinkMode::Low)
+        }
+    );
     assert_eq!(low.effort.head_budget(), Some(50));
 
     // A bare ask keeps the engine's HIGH default, 75 in the head.
@@ -1122,6 +1146,7 @@ fn requested_effort_budget_survives_the_engine_collapse() {
     assert_eq!(
         numeric.effort,
         RequestedEffort {
+            name: None,
             mode: ThinkMode::High,
             budget: Some(40)
         }

@@ -46,7 +46,8 @@ The implementation stays close to upstream's style:
 - no plugin registry, graph framework, or broad abstraction layer is added;
 - external MTP sidecars require the exact DeepSeek, Inkling or Step family contract;
   Ling-3.0-flash-VL has no predictor block at all;
-  DSpark uses explicit DeepSeek or Naive artifact contracts. dots3-note
+  External DSpark files use family-specific artifact contracts. ERNIE
+  5.5 Flash Preview bundles its three-block DSpark with its target. dots3-note
   executes its embedded MTP block
   only on the explicitly enabled serial path described below.
 
@@ -64,6 +65,7 @@ This keeps the changes reviewable for a possible future upstream contribution.
 | [dots3-note Preview](#dots3-serving) | `general.architecture=dots3note` (legacy `dots3-note`) | dual-geometry latent KV, DSA keys, and SWA rings |
 | Qwen3.8 Flash Next SSD-PLE | `general.architecture=qwen4exp` | Q5 main + four SSD-PLE sidecars, GDN/QSA state, embedded MTP, still images |
 | [Tencent Hy4-flash MXQ](hy4-flash-mxq.md) | `hy_v4_flash` in two pinned mixed-quant recipes | 42-layer iHC MoE, sparse MLA/IndexPool and SWA, four SSD Engram tables, host-read embedding, SigLIP2 and optional DFly2 |
+| [Baidu ERNIE 5.5 Flash Preview hVQ](ernie55-vq.md) | `ernie55_vq`, Preview R13+8 release | 37 HCA and six DSA layers, 42 latent MoE blocks, host-read embedding and three bundled DSpark blocks |
 | [Prism Bonsai 2 27B](BONSAI.md) | `general.architecture=qwen35` | pinned PQ2_0 with Prism Hadamard-fold metadata; CPU reference and serial CUDA text; banks, snapshots, disk KV, drafting and media unsupported |
 | GLM 5.3 Flash | `general.architecture=glm5-next` | exact Q2 main + vision sidecar |
 | [GLM 5.3 Flash VQ](glm53-vq.md) and its [derivatives](glm53-vq.md#derivatives) (Sage-S2.1-Flash, Swift1.5-GLM-5.3-Flash, Nex-N2.6) | `files.json` directory of GVQ1 parts (`glm5_next`) | 34 KDA and 11 DSA layers, 288 VQ experts top-8 (R13, R13+8 on 19 layers), Q4_K nonexperts, embedded MTP block and vision tower; banks, partial reuse, disk KV, serial images and projected prompt rows |

@@ -1078,11 +1078,21 @@ gate-mimo2: test-mimo2-sync-keep
 gate-inkling2: test-inkling2-sync-keep test-inkling2-banks test-inkling2-res test-inkling2-attn test-inkling2-projections
 gate-gemma4: test-gemma4-ring test-gemma4-memory test-gemma4-mtp-control
 
+.PHONY: gate-ernie55
+gate-ernie55: tests/test_ernie55_routes tests/test_ernie55_group tests/test_ernie55_attention
+	./tests/test_ernie55_routes
+	./tests/test_ernie55_group
+	./tests/test_ernie55_attention
+	cargo test -p ds4-core --lib ernie
+	cargo test -p ds4-server --lib ernie
+	cargo test -p ds4-server --test parse ernie
+	cargo test -p ds4-server --test grouped_output ernie
+
 .PHONY: gate-hy4
 gate-hy4: tests/test_hy4_cuda
 	./tests/test_hy4_cuda
 	cargo test -p ds4-core --lib hy4
-	cargo test -p ds4-server --test hy4_output
+	cargo test -p ds4-server --test grouped_output
 
 # K2-Horizon hVQ: attention kernels against FP64, the warp-specialized
 # experts at K2's shape, and the host's release, layout and quote checks.
@@ -1957,7 +1967,7 @@ tests/inkling2_quality: $(DS4_RS_SOURCES) native/bridge/ds4_bridge.o $(CORE_OBJS
 tests/test_hy4_cuda: tests/test_hy4_cuda.cu ds4_hy4.h ds4_gpu.h $(DS4_CUDA_CORE_OBJS)
 	$(NVCC) $(NVCCFLAGS) -std=c++17 -I. -o $@ $< $(DS4_CUDA_CORE_OBJS) $(CUDA_LDLIBS)
 
-tests/minimax_quality tests/hy4_quality: tests/%: $(DS4_RS_SOURCES) native/bridge/ds4_bridge.o $(CORE_OBJS)
+tests/minimax_quality tests/hy4_quality tests/ernie55_quality: tests/%: $(DS4_RS_SOURCES) native/bridge/ds4_bridge.o $(CORE_OBJS)
 	cargo rustc -p ds4-cli --example $* --release --features native -- \
 		-C metadata=$(DS4_RS_LINK_FINGERPRINT) \
 		$(patsubst %,-C link-arg=$(DS4_RS_ROOT)/%,$(DS4_RS_LINK_OBJS)) \
@@ -2221,6 +2231,15 @@ tools/gb10_peaks: tools/gb10_peaks.cu
 tests/test_minimax_mma8w: tests/test_minimax_mma8w.cu cuda/minimax_mma8w.cuh cuda/beam_mma8w.cuh cuda/glm_vq_mma8.cuh cuda/glm_vq_mma.cuh cuda/glm_vq_linear.cuh cuda/glm_vq_ops.cuh cuda/glm_vq.cuh
 	$(NVCC) $(NVCCFLAGS) -std=c++17 -I. -o $@ $< -lcublas
 
+tests/test_ernie55_group: tests/test_ernie55_group.cu cuda/ernie55_attn.cuh cuda/ernie55_math.cuh cuda/glm_vq_decode.cuh cuda/glm_vq_ops.cuh cuda/glm_vq.cuh
+	$(NVCC) $(NVCCFLAGS) -std=c++17 -I. -o $@ $< -lcublas
+
+tests/test_ernie55_attention: tests/test_ernie55_attention.cu cuda/ernie55_hca.cuh cuda/axk2_index.cuh cuda/axk2_flash.cuh cuda/l31_flash.cuh cuda/l31_latent.cuh cuda/glm_vq_flash.cuh ds4_axk2.h cuda/ernie55_attn.cuh cuda/ernie55_math.cuh cuda/glm_vq_decode.cuh cuda/glm_vq_ops.cuh cuda/glm_vq.cuh
+	$(NVCC) $(NVCCFLAGS) -std=c++17 -I. -o $@ $< -lcublas
+
+tests/test_ernie55_routes: tests/test_ernie55_routes.cu ds4_ernie55.h cuda/ernie55_moe.cuh cuda/ernie55_math.cuh cuda/minimax_mma8w.cuh cuda/glm_vq_decode.cuh cuda/glm_vq_linear.cuh cuda/glm_vq_ops.cuh cuda/glm_vq.cuh
+	$(NVCC) $(NVCCFLAGS) -std=c++17 -I. -o $@ $< -lcublas
+
 tests/test_minimax_decode: tests/test_minimax_decode.cu cuda/minimax_decode.cuh cuda/glm_vq_decode.cuh cuda/glm_vq_ops.cuh cuda/glm_vq.cuh ds4_minimax.h
 	$(NVCC) $(NVCCFLAGS) -std=c++17 -I. -o $@ $<
 
@@ -2344,10 +2363,14 @@ ds4_cuda.o ds4_cuda_range_test.o: ds4_inkling2.h ds4_inkling2_gpu.cuh cuda/inkli
 ds4.o ds4_cpu.o: ds4_hy4.h ds4_hy4_bind.inc ds4_hy4_vision.inc ds4_hy4_graph.inc ds4_hy4_payload.inc ds4_hy4_session.inc ds4_hy4_draft.inc ds4_hy4_batch.inc ds4_hy4_bank_payload.inc
 ds4_cuda.o ds4_cuda_range_test.o: ds4_hy4.h ds4_hy4_gpu.cuh cuda/hy4_moe.cuh
 
+ds4.o ds4_cpu.o: ds4_ernie55.h ds4_ernie55_bind.inc ds4_ernie55_graph.inc ds4_ernie55_session.inc ds4_payload_state.inc \
+	ds4_ernie55_batch.inc ds4_ernie55_payload.inc ds4_ernie55_bank_payload.inc
+ds4_cuda.o ds4_cuda_range_test.o: ds4_ernie55.h ds4_ernie55_gpu.cuh cuda/ernie55_math.cuh cuda/ernie55_attn.cuh cuda/ernie55_moe.cuh cuda/ernie55_hca.cuh
+
 AXK2_NATIVE_DEPS = ds4_axk2.h ds4_axk2_bind.inc ds4_axk2_graph.inc ds4_axk2_payload.inc ds4_axk2_session.inc \
 	ds4_axk2_batch.inc ds4_axk2_bank_payload.inc
 ds4.o ds4_cpu.o: $(AXK2_NATIVE_DEPS)
-ds4_cuda.o ds4_cuda_range_test.o: ds4_axk2.h ds4_axk2_gpu.cuh cuda/axk2_topk.cuh cuda/axk2_flash.cuh cuda/axk2_q8.cuh cuda/axk2_norm.cuh cuda/glm_vq_decode.cuh cuda/glm_vq_mma8.cuh cuda/glm_vq.cuh \
+ds4_cuda.o ds4_cuda_range_test.o: ds4_axk2.h ds4_axk2_gpu.cuh cuda/axk2_topk.cuh cuda/axk2_index.cuh cuda/axk2_flash.cuh cuda/axk2_q8.cuh cuda/axk2_norm.cuh cuda/glm_vq_decode.cuh cuda/glm_vq_mma8.cuh cuda/glm_vq.cuh \
 	cuda/l31_flash.cuh cuda/l31_latent.cuh
 
 K2H_NATIVE_DEPS = ds4_k2h.h ds4_k2h_bind.inc ds4_k2h_graph.inc ds4_k2h_payload.inc ds4_k2h_session.inc \
@@ -2828,7 +2851,7 @@ BUILD_PROGRAMS := \
     tests/libglm_vq_decode.so tests/libglm_vq_fp8.so tests/libglm_vq_index.so \
     tests/libglm_vq_linear.so tests/libglm_vq_mma.so tests/libglm_vq_test.so tests/ling31_mtp_gate \
     tests/gemma4_head_rows tests/gemma4_moe_persist tests/gemma4_mtp_gate tests/gemma4_q4_decode \
-    tests/gemma4_ring tests/ling31_quality tests/minimax_quality tests/hy4_quality tests/test_hy4_cuda tests/minimax_state tests/minimax_vision tests/axk2_quality tests/k2h_quality tests/mimo2_vq_quality tests/mimo2_ga8 \
+    tests/gemma4_ring tests/ling31_quality tests/minimax_quality tests/hy4_quality tests/ernie55_quality tests/test_hy4_cuda tests/minimax_state tests/minimax_vision tests/axk2_quality tests/k2h_quality tests/mimo2_vq_quality tests/mimo2_ga8 \
     tests/naive_attention_profile tests/naive_banks tests/naive_bind tests/naive_dense \
     tests/naive_draft_bind tests/naive_draft_graph tests/naive_draft_ops tests/naive_gate \
     tests/naive_graph tests/naive_index_profile tests/naive_index_u2_profile tests/naive_memory \
@@ -2875,7 +2898,7 @@ BUILD_PROGRAMS := \
     tests/test_ling31_stop tests/test_ling3vl_matmul tests/test_ling3vl_media tests/test_ling3vl_mla \
     tests/test_ling3vl_mla_expand tests/test_ling3vl_moefuse tests/test_ling3vl_primitives \
     tests/test_ling3vl_q5pair tests/test_ling3vl_vision tests/test_minimax_artifacts \
-    tests/test_minimax_decode tests/test_minimax_mma8w tests/test_minimax_rows tests/test_minimax_reduce tests/test_minimax_payload \
+    tests/test_ernie55_routes tests/test_ernie55_group tests/test_ernie55_attention tests/test_minimax_decode tests/test_minimax_mma8w tests/test_minimax_rows tests/test_minimax_reduce tests/test_minimax_payload \
     tests/test_mmid_fast tests/test_mmq_parity tests/test_model_family_kernels \
     tests/test_model_range tests/test_motif3_batch tests/test_motif3_cuda tests/test_motif3_loader \
     tests/test_motif3_long tests/test_motif3_reference tests/test_motif3_resident \

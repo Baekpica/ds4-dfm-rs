@@ -613,6 +613,25 @@ fn quote_native_rows(
         }
         // Each bank owns its latent, rope and index-key rows, host logits
         // and history; graph 0 owns the row workspace and host embedding staging.
+        (ModelFamily::Ernie55Vq, Some(s)) => {
+            // ds4_ernie55.h sizes every layer's ring for a whole append.
+            let cap = u64::from(native).min(ctx);
+            let ring = ctx.min(127 + cap.max(8));
+            let vocab = u64::from(s.n_vocab) * SIZEOF_F32;
+            let bank = 37 * ((1024 + 4096) * ring + 1024 * (ctx / 128))
+                + 6 * (656 + 132) * ctx
+                + vocab
+                + ctx * SIZEOF_I32;
+            let score_rows = cap.min((8 * 1024 * 1024) / ctx.max(1));
+            let scratch =
+                cap * (253_740 * SIZEOF_F32 + 2 * 8192) + score_rows * ctx * SIZEOF_F32 + vocab;
+            let draft = if quote_ernie_draft(req, caps, facts) {
+                3 * 1024 * ring + 7 * vocab
+            } else {
+                0
+            };
+            (bank, scratch, draft, 0)
+        }
         (ModelFamily::Axk2Vq, Some(s)) => (
             axk2_kv_bytes(ctx) + u64::from(s.n_vocab) * SIZEOF_F32 + ctx * SIZEOF_I32,
             axk2_workspace_bytes(ctx, u64::from(native))
@@ -1154,6 +1173,12 @@ pub fn attach_host_quote(
         mtp_bytes =
             part(crate::MinimaxFeature::Draft).saturating_sub(part(crate::MinimaxFeature::Trunk));
     }
+    if let Some(path) = model_path
+        .filter(|_| caps.family == ModelFamily::Ernie55Vq && quote_ernie_draft(req, caps, facts))
+    {
+        let part = |draft| crate::ernie55_vq::resident_bytes(path, draft).unwrap_or(0);
+        mtp_bytes = part(true).saturating_sub(part(false));
+    }
     // Inkling-2 maps its drafter part beside the trunk only when drafting.
     if let (ModelFamily::Inkling2Vq, MtpMode::On, Some(path)) =
         (caps.family, req.mtp_mode, model_path)
@@ -1414,6 +1439,9 @@ pub fn gguf_span_bytes(path: &Path, split_count: u32) -> u64 {
             return crate::ling31_vq::part_bytes(path, crate::Ling31Feature::Trunk).unwrap_or(0);
         }
         // A.X-K2's embedding part stays on SSD (Beam's rule).
+        if crate::ernie55_vq::is_release(path) {
+            return crate::ernie55_vq::resident_bytes(path, false).unwrap_or(0);
+        }
         if crate::axk2_vq::is_release(path) {
             return crate::axk2_vq::trunk_bytes(path).unwrap_or(0);
         }
@@ -1603,6 +1631,7 @@ fn family_native_limit(caps: ServingCaps) -> u32 {
         ModelFamily::BeamVq => BEAM_NATIVE_MAX,
         ModelFamily::MinimaxVq => MINIMAX_NATIVE_MAX,
         ModelFamily::Inkling2Vq => INKLING2_NATIVE_MAX,
+        ModelFamily::Ernie55Vq => 2048,
         ModelFamily::Axk2Vq => AXK2_NATIVE_MAX,
         ModelFamily::K2hVq => K2H_NATIVE_MAX,
         ModelFamily::Gemma4Vq => GEMMA4_NATIVE_MAX,
@@ -1714,6 +1743,7 @@ fn family_native_chunk(caps: ServingCaps, ctx: u32) -> u32 {
             1,
             INKLING2_NATIVE_MAX,
         ),
+        ModelFamily::Ernie55Vq => env_u32("DS4_ERNIE55_PREFILL_CHUNK", 512, 1, 2048),
         ModelFamily::Axk2Vq => env_u32(
             AXK2_PREFILL_CHUNK_ENV,
             AXK2_NATIVE_DEFAULT,
@@ -2202,6 +2232,14 @@ fn quote_bank_lane(req: &ServingRequest, caps: ServingCaps, facts: &EngineFacts)
     req.lane != LaneMode::Serial
         && facts.cont_lane != Some(false)
         && quote_batch_alloc(req, caps, facts)
+}
+
+fn quote_ernie_draft(req: &ServingRequest, caps: ServingCaps, facts: &EngineFacts) -> bool {
+    req.backend == Backend::Cuda
+        && (req.mtp_mode == MtpMode::On
+            || (req.mtp_mode == MtpMode::Auto && caps.mtp_support == Support::Qualified))
+        && req.mtp_draft.unwrap_or(caps.spec_draft_min) >= caps.spec_draft_min
+        && !quote_bank_lane(req, caps, facts)
 }
 
 // Static coalescing still creates banks when the continuous driver is off.
@@ -3570,6 +3608,7 @@ fn quote_fit_headroom(req: &ServingRequest, caps: ServingCaps, facts: &EngineFac
                 | ModelFamily::BeamVq
                 | ModelFamily::MinimaxVq
                 | ModelFamily::Inkling2Vq
+                | ModelFamily::Ernie55Vq
                 | ModelFamily::Axk2Vq
                 | ModelFamily::K2hVq
                 | ModelFamily::Hy4
@@ -4063,6 +4102,42 @@ mod tests {
         SHAPE_STEP37_FLASH,
     };
     use std::io::Write;
+
+    #[test]
+    fn ernie_serial_draft_quote_matches_the_open() {
+        let caps = serving_caps(ModelFamily::Ernie55Vq, Variant::Ernie55FlashPreviewVq);
+        for (mode, width, requested, expected) in [
+            (MtpMode::Auto, MaxSeqs::Auto, None, Some(2)),
+            (MtpMode::Auto, MaxSeqs::Fixed(1), Some(3), Some(3)),
+            (MtpMode::On, MaxSeqs::Fixed(1), Some(7), Some(7)),
+            (MtpMode::Auto, MaxSeqs::Fixed(1), Some(1), None),
+            (MtpMode::Auto, MaxSeqs::Fixed(2), None, None),
+            (MtpMode::Off, MaxSeqs::Fixed(1), Some(3), None),
+        ] {
+            let req = ServingRequest {
+                mtp_mode: mode,
+                max_seqs: width,
+                mtp_draft: requested,
+                ctx: 4096,
+                ..Default::default()
+            };
+            let mut facts = EngineFacts::default();
+            fill_quote_facts(
+                &mut facts,
+                &req,
+                caps,
+                Some(crate::shape::SHAPE_ERNIE55_VQ),
+                qwen_host(Some(512)),
+            );
+            let plan = resolve_plan(&req, Some(caps), &facts);
+            assert_eq!(plan.effective.mtp_draft, expected, "{mode:?} {width:?}");
+            assert_eq!(
+                facts.mtp_state_bytes.unwrap() > 0,
+                expected.is_some(),
+                "{mode:?} {width:?} {requested:?}"
+            );
+        }
+    }
 
     fn glm_vq_quote(ctx: i32, native_chunk: Option<u32>) -> EngineFacts {
         let req = ServingRequest {

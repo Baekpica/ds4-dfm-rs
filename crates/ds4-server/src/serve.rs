@@ -84,6 +84,8 @@ pub struct ServerConfig {
     /// The family's media sync takes any number of images (Inkling-2): no
     /// four-image limit per request. The bin sets it from the opened model.
     pub images_unbounded: bool,
+    /// The input template can omit its parallel tool instruction on request.
+    pub single_tool_mode: bool,
     pub ctx: i32,
     pub default_tokens: i32,
     /// Request-omitted sampling: server flags over the model's own values.
@@ -190,6 +192,7 @@ impl Default for ServerConfig {
             max_effort_default: false,
             think_on_request: false,
             images_unbounded: false,
+            single_tool_mode: false,
             ctx: 8192,
             default_tokens: 393216,
             sampling: Default::default(),
@@ -1278,6 +1281,7 @@ fn prepare_client(
                 engine_defaults: cfg.engine_defaults,
                 think_on_request: cfg.think_on_request,
                 images_unbounded: cfg.images_unbounded,
+                single_tool_mode: cfg.single_tool_mode,
             };
             let body = std::str::from_utf8(&req.body).unwrap_or("");
             match parse_request(surf, &env, body) {
@@ -3827,6 +3831,7 @@ mod owner_tests {
             engine_defaults: false,
             think_on_request: false,
             images_unbounded: false,
+            single_tool_mode: false,
         };
         let mut parsed = parse_request(
             WireSurface::Anthropic,
@@ -3938,6 +3943,7 @@ mod owner_tests {
             engine_defaults: false,
             think_on_request: false,
             images_unbounded: false,
+            single_tool_mode: false,
         };
         let parsed = parse_request(
             WireSurface::Anthropic,
@@ -3998,6 +4004,7 @@ mod owner_tests {
             engine_defaults: false,
             think_on_request: false,
             images_unbounded: false,
+            single_tool_mode: false,
         };
         let body = format!(r#"{{"prompt":"{prompt}","max_tokens":0}}"#);
         let parsed = parse_request(WireSurface::OpenaiCompletion, &env, &body).unwrap();

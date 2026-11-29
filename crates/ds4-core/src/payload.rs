@@ -44,6 +44,7 @@ const LAYOUT_MINIMAX: u32 = u32::from_le_bytes(*b"MMX1");
 const LAYOUT_MINIMAX_DRAFT: u32 = u32::from_le_bytes(*b"MMX2");
 const LAYOUT_AXK2: u32 = u32::from_le_bytes(*b"AXK1");
 const LAYOUT_K2H: u32 = u32::from_le_bytes(*b"K2H1");
+const LAYOUT_ERNIE55: u32 = u32::from_le_bytes(*b"ER51");
 const LAYOUT_HY4: u32 = u32::from_le_bytes(*b"HYF1");
 // Inkling-2: IK22 carries the drafter's context rows (words 8 and 9 count
 // them per local and for the global draft layer); IK21 none.
@@ -78,6 +79,7 @@ pub enum PayloadLayout {
     Gemma4Vq,
     Inkling2Vq,
     Hy4,
+    Ernie55Vq,
     K2hVq,
 }
 
@@ -105,6 +107,7 @@ impl PayloadLayout {
             LAYOUT_MINIMAX | LAYOUT_MINIMAX_DRAFT => Self::MinimaxVq,
             LAYOUT_AXK2 => Self::Axk2Vq,
             LAYOUT_K2H => Self::K2hVq,
+            LAYOUT_ERNIE55 => Self::Ernie55Vq,
             LAYOUT_HY4 => Self::Hy4,
             LAYOUT_GEMMA4 => Self::Gemma4Vq,
             LAYOUT_INKLING2 | LAYOUT_INKLING2_DRAFT => Self::Inkling2Vq,
@@ -133,6 +136,7 @@ impl PayloadLayout {
             Self::MinimaxVq => ModelFamily::MinimaxVq,
             Self::Axk2Vq => ModelFamily::Axk2Vq,
             Self::Hy4 => ModelFamily::Hy4,
+            Self::Ernie55Vq => ModelFamily::Ernie55Vq,
             Self::Gemma4Vq => ModelFamily::Gemma4Vq,
             Self::Inkling2Vq => ModelFamily::Inkling2Vq,
             Self::K2hVq => ModelFamily::K2hVq,
@@ -156,6 +160,7 @@ impl PayloadLayout {
                         | Self::MinimaxVq
                         | Self::Axk2Vq
                         | Self::Hy4
+                        | Self::Ernie55Vq
                         | Self::Gemma4Vq
                         | Self::Inkling2Vq
                         | Self::K2hVq
@@ -367,22 +372,41 @@ fn validate_layout(p: &HostPrefix) -> Result<(), PayloadError> {
                 return Err(err("session payload token count does not match live rows"));
             }
         }
-        PayloadLayout::Hy4 => {
+        layout @ (PayloadLayout::Hy4 | PayloadLayout::Ernie55Vq) => {
+            let (ctx, chunk, layers, window, vocab, message) = if layout == PayloadLayout::Hy4 {
+                (
+                    crate::hy4::CONTEXT,
+                    crate::hy4::PREFILL_MAX,
+                    42,
+                    512,
+                    120832,
+                    "invalid Hy4 session payload prefix",
+                )
+            } else {
+                (
+                    1_048_576,
+                    2048,
+                    43,
+                    128,
+                    201216,
+                    "invalid ERNIE session payload prefix",
+                )
+            };
             let h = &p.fields;
             if p.version() != VERSION
                 || p.tokens.is_empty()
                 || p.token_count() > p.ctx()
-                || p.ctx() > crate::hy4::CONTEXT
+                || p.ctx() > ctx
                 || h[3] == 0
-                || h[3] > p.ctx().min(crate::hy4::PREFILL_MAX)
-                || h[4] != 42
+                || h[3] > p.ctx().min(chunk)
+                || h[4] != layers
                 || h[6] > 1
-                || h[8..12] != [0, 4, 512, 120832]
+                || h[8..12] != [0, 4, window, vocab]
                 || h[12] != p.token_count()
                 || p.tokens.len() != p.token_count() as usize
                 || p.tokens.iter().any(|&t| t >= h[11])
             {
-                return Err(err("invalid Hy4 session payload prefix"));
+                return Err(err(message));
             }
         }
         PayloadLayout::MinimaxVq => {
@@ -568,6 +592,7 @@ impl SessionLedger {
                 | PayloadLayout::MinimaxVq
                 | PayloadLayout::Inkling2Vq
                 | PayloadLayout::Hy4
+                | PayloadLayout::Ernie55Vq
         ) {
             validate_layout(prefix)?;
         }
@@ -988,6 +1013,59 @@ mod tests {
         let mut bad = prefix.clone();
         bad.fields[12] = 2;
         assert!(read(&bad, ModelFamily::BeamVq, 1048576).is_err());
+    }
+
+    #[test]
+    fn ernie55_disk_prefix() {
+        let mut p = HostPrefix {
+            fields: [
+                MAGIC,
+                VERSION,
+                4096,
+                512,
+                43,
+                u32::from_le_bytes(*b"ER51"),
+                0,
+                3,
+                0,
+                4,
+                128,
+                201216,
+                3,
+            ],
+            tokens: vec![7, 8, 201215],
+        };
+        let read = |p: &HostPrefix, family, ctx| {
+            let bytes = p.encode();
+            read_prefix_range(&mut Cursor::new(&bytes), 0, bytes.len() as u64, family, ctx)
+        };
+        for draft in [0, 1] {
+            p.fields[6] = draft;
+            assert_eq!(
+                read(&p, ModelFamily::Ernie55Vq, 3).unwrap().tokens,
+                p.tokens
+            );
+        }
+        assert!(read(&p, ModelFamily::Ernie55Vq, 2).is_err());
+        assert!(read(&p, ModelFamily::DeepSeek4, 4096).is_err());
+        for (word, value) in [
+            (2, 2),
+            (3, 2049),
+            (4, 42),
+            (6, 2),
+            (8, 1),
+            (9, 3),
+            (10, 127),
+            (11, 1),
+            (12, 2),
+        ] {
+            let mut damaged = p.clone();
+            damaged.fields[word] = value;
+            assert!(
+                read(&damaged, ModelFamily::Ernie55Vq, 4096).is_err(),
+                "header word {word}"
+            );
+        }
     }
 
     #[test]

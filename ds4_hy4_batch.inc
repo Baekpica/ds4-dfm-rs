@@ -60,7 +60,7 @@ static bool hy4_bank_transfer(ds4_hy4_batch_runtime *rt, uint32_t src, uint32_t 
     if (src != dst) {
         dg->failed = true;
         rt->bank_logits_valid[dst] = 0;
-        hy4_state_io io = {.op = HY4_COPY};
+        kv_state_io io = {.op = KV_STATE_COPY};
         if (hy4_state_transfer(&io, sg, dg, pos) || !ds4_gpu_synchronize()) {
             return false;
         }

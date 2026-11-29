@@ -106,13 +106,22 @@ pub fn parse_reasoning_effort_value(p: &mut Json<'_>) -> Result<Option<Requested
         return Ok(Some(RequestedEffort {
             mode: ThinkMode::High,
             budget: Some(budget),
+            name: None,
         }));
     }
     let name = json_string(p).ok_or_else(|| String::new())?;
-    parse_reasoning_effort_name(&name)
-        .map(RequestedEffort::named)
-        .map(Some)
-        .ok_or_else(|| String::new())
+    let mode = parse_reasoning_effort_name(&name).ok_or_else(String::new)?;
+    let canonical = match name.as_str() {
+        "medium" => "medium",
+        "minimal" | "low" => "low",
+        "none" | "off" => "none",
+        _ => "high",
+    };
+    Ok(Some(RequestedEffort {
+        mode,
+        budget: None,
+        name: Some(canonical),
+    }))
 }
 
 /// A bare integer token in [1,100]: the oracle asserts `type(effort) is int`

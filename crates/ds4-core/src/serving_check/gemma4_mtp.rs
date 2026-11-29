@@ -459,7 +459,7 @@ pub(super) fn sidecar_gate(model: &Model, prompt: &[i32], ctx: i32, n: usize) ->
         min_p: 0.0,
     };
     let sampled_n = (n / 2).max(4);
-    let replay = if model.family() == ModelFamily::Hy4 {
+    let replay = if matches!(model.family(), ModelFamily::Hy4 | ModelFamily::Ernie55Vq) {
         Some((
             replay_verify_rows(model, &buf, ctx, n, crate::Sampler::GREEDY)?,
             replay_verify_rows(model, &buf, ctx, sampled_n, sampler)?,

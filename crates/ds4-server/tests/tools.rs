@@ -391,6 +391,7 @@ fn parse_chat_request_keeps_a_type_list_head() {
         engine_defaults: false,
         think_on_request: false,
         images_unbounded: false,
+        single_tool_mode: false,
     };
     let request = r#"{"messages":[{"role":"user","content":"find it"}],
         "tools":[{"type":"function","function":{"name":"search_tool","parameters":

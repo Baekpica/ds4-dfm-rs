@@ -1004,6 +1004,7 @@ pub fn bind_names(shape: &Shape) -> Vec<BindName> {
         ModelFamily::MinimaxVq => return layout_names(crate::minimax_vq::layouts()),
         ModelFamily::Inkling2Vq => return layout_names(crate::inkling2_vq::layouts()),
         ModelFamily::Axk2Vq => return layout_names(crate::axk2_vq::layouts()),
+        ModelFamily::Ernie55Vq => return layout_names(crate::ernie55_vq::layouts()),
         ModelFamily::K2hVq => return layout_names(crate::k2h_vq::layouts()),
         ModelFamily::Gemma4Vq => return layout_names(crate::gemma4_vq::layouts()),
         ModelFamily::Glm53 => {
@@ -1157,10 +1158,16 @@ pub fn dump_bind_names() -> String {
 
 impl BindPlan {
     pub fn resolve_names(shape: Shape, names: Vec<BindName>, inventory: &TensorInventory) -> Self {
+        // Named expert releases carry over 100,000 tensors. Preserve the first
+        // occurrence returned by find_index without rescanning for every slot.
+        let mut indices = std::collections::HashMap::with_capacity(inventory.tensors.len());
+        for (i, t) in inventory.tensors.iter().enumerate() {
+            indices.entry(t.name.as_str()).or_insert(i as u32);
+        }
         let slots = names
             .into_iter()
             .map(|n| {
-                let index = inventory.find_index(&n.name).map(|i| i as u32);
+                let index = indices.get(n.name.as_str()).copied();
                 BindSlot {
                     tensor: index.and_then(|i| inventory.tensors.get(i as usize).cloned()),
                     name: n.name,
@@ -1243,7 +1250,7 @@ impl BindPlan {
                     slot.name.contains(".mlp.experts.") && slot.name.ends_with(".gate_proj.weight")
                 }
                 // MiniMax names its routed gate w1.
-                ModelFamily::MinimaxVq => {
+                ModelFamily::MinimaxVq | ModelFamily::Ernie55Vq => {
                     slot.name.contains(".block_sparse_moe.experts.")
                         && slot.name.ends_with(".w1.weight")
                 }

@@ -36,9 +36,8 @@ a split model), in this order:
    from a named array or object.
 3. GGUF `tokenizer.chat_template`.
 
-A selected empty, invalid or unsupported template fails loading; the engine
-does not silently switch grammars. Outside the DeepSeek V4 exception below,
-a missing template allows raw Completions, but chat requests fail explicitly.
+A selected empty, invalid or unsupported template fails loading. A Jinja-backed
+family with a missing template can serve raw Completions. Chat requires its template.
 Special token values come from the local
 tokenizer configuration and GGUF token metadata. Rendered chat is tokenized
 without adding a second BOS/EOS wrapper.
@@ -67,6 +66,14 @@ not an official Jinja. The host encodes it with a Rust port of the native
 encoder, checked against `ds4.c` by the tokenizer oracle; the
 historical embedded Jinja is not selected automatically. No replacement Jinja
 was invented or downloaded from a different family.
+
+**ERNIE 5.5 Flash Preview ships a segmented Python encoder.** Its Rust
+adapter recognizes a control token only where the renderer introduced
+it. The same spelling inside a user message passes through ordinary BPE.
+Six reference conversations cover thinking, tools, literal markers and a
+leading system turn. Set `DS4_ERNIE55_MODEL` to the release directory
+when running `cargo test -p ds4-core released_chat_reference` to compare
+every token ID as well as the rendered bytes and controls. [Release encoder](https://huggingface.co/baidu/ERNIE-5.5-Flash-Preview-FP8/blob/be26a1d08b6153aed72a047e8690e1df2d02843b/encoding_ernie.py) · [Reference cases](../tests/fixtures/ernie55/chat.json) · [Family guide](ernie55-vq.md)
 
 ## Normalization and continuation
 
@@ -111,8 +118,8 @@ sufficient. Changed prefixes are refilled. Invalid tool output is discarded
 before a non-streaming correction retry re-renders the valid conversation.
 
 Tool loops run in HTTP clients for each family's output protocol; the
-server frames calls and never executes them. The retained imperative renderers serve the DeepSeek
-exception and C parity fixtures, not the production Jinja path.
+server frames calls and never executes them. The DeepSeek and ERNIE encoders
+and C parity fixtures have their own rendering paths.
 
 ## Verification
 

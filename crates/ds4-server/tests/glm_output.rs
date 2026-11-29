@@ -36,6 +36,7 @@ fn orders(properties: Value) -> Vec<ToolSchemaOrder> {
         engine_defaults: false,
         think_on_request: false,
         images_unbounded: false,
+        single_tool_mode: false,
     };
     let request = json!({"messages":[{"role":"user","content":"Use inspect."}],
         "tools":[{"type":"function","function":{"name":"inspect",

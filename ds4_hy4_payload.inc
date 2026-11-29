@@ -2,31 +2,7 @@
  * Engram history comes from the saved tokens. A partially filled IndexPool
  * group additionally needs its raw operands and original spatial positions. */
 enum { HY4_PAYLOAD = 0x31465948 }; /* "HYF1" */
-typedef enum { HY4_SAVE, HY4_RESTORE, HY4_COPY } hy4_state_op;
-typedef struct {
-    hy4_state_op op;
-    FILE *fp;
-    uint64_t *left;
-    uint8_t *buf;
-    char *err;
-    size_t len;
-} hy4_state_io;
-
-static int hy4_span(hy4_state_io *io, ds4_gpu_tensor *src, uint64_t off, ds4_gpu_tensor *dst, uint64_t to,
-                    uint64_t n) {
-    if (!n) {
-        return 0;
-    }
-    if (io->op == HY4_COPY) {
-        return !ds4_gpu_tensor_copy(dst, to, src, off, n);
-    }
-    if (io->op == HY4_RESTORE) {
-        return payload_read_tensor_span(io->fp, dst, to, n, io->buf, DS4_SESSION_IO_CHUNK, io->left,
-                                        io->err, io->len);
-    }
-    return payload_write_tensor_span(io->fp, src, off, n, io->buf, DS4_SESSION_IO_CHUNK, io->err, io->len);
-}
-static int hy4_ring_span(hy4_state_io *io, ds4_gpu_tensor *src, unsigned src_cap, ds4_gpu_tensor *dst,
+static int hy4_ring_span(kv_state_io *io, ds4_gpu_tensor *src, unsigned src_cap, ds4_gpu_tensor *dst,
                          unsigned dst_cap, unsigned pos, unsigned count, uint64_t width) {
     while (count) {
         const uint32_t from = pos % src_cap, to = pos % dst_cap;
@@ -37,7 +13,7 @@ static int hy4_ring_span(hy4_state_io *io, ds4_gpu_tensor *src, unsigned src_cap
         if (n > count) {
             n = count;
         }
-        if (hy4_span(io, src, from * width, dst, to * width, n * width)) {
+        if (kv_state_span(io, src, from * width, dst, to * width, n * width)) {
             return 1;
         }
         pos += n;
@@ -46,8 +22,8 @@ static int hy4_ring_span(hy4_state_io *io, ds4_gpu_tensor *src, unsigned src_cap
     return 0;
 }
 
-static int hy4_state_transfer(hy4_state_io *io, ds4_hy4_graph *src, ds4_hy4_graph *dst, uint32_t n) {
-    if (hy4_span(io, src->seed, 0, dst->seed, 0, HY4_SEED_BYTES)) {
+static int hy4_state_transfer(kv_state_io *io, ds4_hy4_graph *src, ds4_hy4_graph *dst, uint32_t n) {
+    if (kv_state_span(io, src->seed, 0, dst->seed, 0, HY4_SEED_BYTES)) {
         return 1;
     }
     for (unsigned i = 0; i < HY4_LAYERS; i++) {
@@ -57,11 +33,11 @@ static int hy4_state_transfer(hy4_state_io *io, ds4_hy4_graph *src, ds4_hy4_grap
         if (s->fp8 != d->fp8 ||
             hy4_ring_span(io, s->latent, s->cap, d->latent, d->cap, n - rows, rows, s->fp8 ? 512 : 1024) ||
             (s->fp8 &&
-             hy4_span(io, s->latent, (uint64_t)s->cap * 512, d->latent, (uint64_t)d->cap * 512, n)) ||
+             kv_state_span(io, s->latent, (uint64_t)s->cap * 512, d->latent, (uint64_t)d->cap * 512, n)) ||
             hy4_ring_span(io, s->rope, s->cap, d->rope, d->cap, n - rows, rows, 128)) {
             return 1;
         }
-        if (sparse && (hy4_span(io, s->groups, 0, d->groups, 0, (uint64_t)(n / 4) * 256) ||
+        if (sparse && (kv_state_span(io, s->groups, 0, d->groups, 0, (uint64_t)(n / 4) * 256) ||
                        hy4_ring_span(io, s->recent, s->recent_cap, d->recent, d->recent_cap, n - n % 4,
                                      n % 4, 259 * 4))) {
             return 1;
@@ -130,7 +106,7 @@ static int hy4_payload_save(ds4_hy4_graph *g, const int *tokens, uint32_t n, con
     if (!rc) {
         rc = payload_write_logits(fp, logits, buf, err, len);
     }
-    hy4_state_io io = {HY4_SAVE, fp, NULL, buf, err, len};
+    kv_state_io io = {KV_STATE_SAVE, fp, NULL, buf, err, len};
     if (!rc) {
         rc = hy4_state_transfer(&io, g, g, n);
     }
@@ -180,7 +156,7 @@ static int hy4_payload_restore(ds4_hy4_graph *g, FILE *fp, uint64_t *left, const
             rc = 1;
         }
     }
-    hy4_state_io io = {HY4_RESTORE, fp, left, buf, err, len};
+    kv_state_io io = {KV_STATE_RESTORE, fp, left, buf, err, len};
     if (!rc) {
         rc = hy4_state_transfer(&io, g, g, n);
     }

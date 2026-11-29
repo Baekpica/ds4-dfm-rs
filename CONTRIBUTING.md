@@ -140,12 +140,15 @@ review had to fix; meet it before opening the PR, not after.
 
 ### Family integration checklist
 
-**Input.** Render the official template (`chat_template.jinja`, the
-artifact's `tokenizer.chat_template` or `tokenizer_config.json`) through the
-shared Jinja engine ([chat templates](docs/chat-templates.md)). No
+**Input.** For Jinja-backed checkpoints, render the official template
+(`chat_template.jinja`, the artifact's `tokenizer.chat_template` or
+`tokenizer_config.json`) through the shared Jinja engine
+([chat templates](docs/chat-templates.md)). No
 imperative renderer, no hand-built prompt and no prompt traces. Check in
 reference renders (`tests/fixtures/<family>/`) and a test that reproduces
-them.
+them. DeepSeek V4 and ERNIE 5.5 Flash Preview publish their protocol as
+Python encoders. Their adapters preserve the pinned encoder's text and
+control boundaries and check the resulting token IDs. [Encoder references](docs/chat-templates.md)
 
 **Tokenizer.** Match the reference tokenizer, not a plausible BPE:
 tokenizers' `merge_all` ranks a pair a merge creates at once, and a round

@@ -1654,11 +1654,13 @@ pub fn cont_prompt_tokens(
         Ok(exec.encode_chat(literal))
     })?;
     exec.restore_chat(parsed)?;
-    let prompt = exec.render_request(parsed)?;
-    let tokens = match parsed.kind {
-        ReqKind::Completion => exec.encode_text(std::str::from_utf8(&prompt).unwrap_or("")),
-        ReqKind::Chat => exec.encode_chat(&prompt),
-    };
+    let (prompt, tokens) = crate::chat_input::encode_request(
+        exec.model_id(),
+        parsed,
+        || exec.render_request(parsed),
+        |s| Ok(exec.encode_text(s)),
+        |b| Ok(exec.encode_chat(b)),
+    )?;
     let tokens = exec.prepare_tokens(parsed, &prompt, tokens)?;
     Ok((prompt, tokens))
 }
@@ -2153,14 +2155,7 @@ mod native {
                 |literal| Ok(self.host.vocab.encode_rendered_bytes(literal)),
             )?;
             self.host.restore_request(self.batch, parsed)?;
-            let prompt = self.host.render_request(parsed)?;
-            let tokens = match parsed.kind {
-                ReqKind::Completion => self
-                    .host
-                    .vocab
-                    .encode_text(std::str::from_utf8(&prompt).unwrap_or("")),
-                ReqKind::Chat => self.host.vocab.encode_rendered_bytes(&prompt),
-            };
+            let (prompt, tokens) = self.host.encode_request(parsed)?;
             let tokens = prepare_qwen_images(self.host.model_id, parsed, None, tokens)?.tokens;
             Ok((prompt, tokens))
         }
@@ -2458,7 +2453,9 @@ mod native {
             batch: &BatchCtx<'_>,
             parsed: &mut ParsedRequest,
         ) -> Result<bool, GenerateError> {
-            if self.template.is_none() || parsed.live_call_ids.is_empty() {
+            if !crate::chat_input::renders_history(self.model_id, self.template)
+                || parsed.live_call_ids.is_empty()
+            {
                 return Ok(false);
             }
             let saved = self.histories.iter().enumerate().find_map(|(bank, saved)| {
@@ -2493,6 +2490,19 @@ mod native {
                 ));
             }
             saved.history.restore(parsed)
+        }
+
+        fn encode_request(
+            &self,
+            parsed: &ParsedRequest,
+        ) -> Result<(Vec<u8>, Vec<i32>), GenerateError> {
+            crate::chat_input::encode_request(
+                self.model_id,
+                parsed,
+                || self.render_request(parsed),
+                |s| Ok(self.vocab.encode_text(s)),
+                |b| Ok(self.vocab.encode_rendered_bytes(b)),
+            )
         }
 
         fn render_request(&self, parsed: &ParsedRequest) -> Result<Vec<u8>, GenerateError> {
@@ -2672,11 +2682,11 @@ mod native {
         ) -> Option<WarmAdmitPlan> {
             // Jinja may rewrite earlier messages. Text prefix keys only pick
             // candidates; the complete rendered token sequence validates reuse.
-            let template = self.template.is_none();
+            let reencode_tail = !crate::chat_input::renders_history(self.model_id, self.template);
             let full = self
                 .warm_full_plan(batch, prompt, cache_prompt)
                 .filter(|plan| {
-                    let kept = template || plan.tokens == prompt_tokens;
+                    let kept = reencode_tail || plan.tokens == prompt_tokens;
                     if !kept {
                         // A live bank held this conversation; the template
                         // re-rendered it.
@@ -3210,7 +3220,9 @@ mod native {
         ) -> Result<PreparedSlot, GenerateError> {
             let mut parsed = work.parsed.clone();
             let restored_chat = self.restore_request(batch, &mut parsed)?;
-            let attached_tool_blocks = if parsed.kind == ReqKind::Chat && self.template.is_none() {
+            let attached_tool_blocks = if parsed.kind == ReqKind::Chat
+                && !crate::chat_input::renders_history(self.model_id, self.template)
+            {
                 if let Ok(model_id) = u8::try_from(self.model_id) {
                     if let Some(store) = store.as_deref() {
                         self.tool_memory
@@ -3228,16 +3240,7 @@ mod native {
             });
             let (prompt, tokens) = match prepared {
                 Some(prepared) => (prepared.prompt.clone(), prepared.tokens.clone()),
-                None => {
-                    let prompt = self.render_request(parsed)?;
-                    let tokens = match parsed.kind {
-                        ReqKind::Completion => self
-                            .vocab
-                            .encode_text(std::str::from_utf8(&prompt).unwrap_or("")),
-                        ReqKind::Chat => self.vocab.encode_rendered_bytes(&prompt),
-                    };
-                    (prompt, tokens)
-                }
+                None => self.encode_request(parsed)?,
             };
             let mut miss = ReuseMiss::None;
             let directed = parsed.directed_bank.filter(|bank| *bank >= 0);
@@ -3252,7 +3255,7 @@ mod native {
                 let snapshot = batch.bank_snapshot(bank).map_err(|_| {
                     GenerateError::Unsupported("continuation bank is no longer live")
                 })?;
-                if self.template.is_some() {
+                if crate::chat_input::renders_history(self.model_id, self.template) {
                     let prepared =
                         prepare_qwen_images(self.model_id, parsed, Some(&prompt), tokens)?;
                     if prepared.tokens.len() > batch.seq_cap() as usize {
@@ -3347,7 +3350,9 @@ mod native {
             );
             stepper.cache_prompt = cache_prompt;
             stepper.chat_request =
-                (self.template.is_some() && parsed.kind == ReqKind::Chat).then(|| parsed.clone());
+                (crate::chat_input::renders_history(self.model_id, self.template)
+                    && parsed.kind == ReqKind::Chat)
+                    .then(|| parsed.clone());
             stepper.image_cache_spans = cache_spans;
             let (temperature, top_k, top_p, min_p) = stepper.sampling(parsed);
             let capture_done = bank_scope(parsed);
@@ -3394,7 +3399,10 @@ mod native {
                                 // An official template re-rendered this
                                 // conversation, so the stored tokens are no
                                 // longer this prompt's prefix.
-                                let kept = self.template.is_none() || plan.tokens == tokens;
+                                let kept = (!crate::chat_input::renders_history(
+                                    self.model_id,
+                                    self.template,
+                                )) || plan.tokens == tokens;
                                 if !kept {
                                     Self::note_miss(&mut miss, ReuseMiss::RenderedPrefix);
                                 }
@@ -3534,7 +3542,7 @@ mod native {
             admit.min_p = min_p;
             admit.seed = parsed.seed;
             admit.images = images;
-            let frontier = (self.template.is_some()
+            let frontier = (crate::chat_input::renders_history(self.model_id, self.template)
                 && self.warm_reuse != ReuseKind::None
                 && parsed.kind == ReqKind::Chat
                 && parsed.images.is_empty()

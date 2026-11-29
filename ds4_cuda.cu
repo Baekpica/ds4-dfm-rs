@@ -1497,8 +1497,8 @@ static float *g_comp_pair_partials = NULL;
  * machine (n_head < SM count). On small-SM integrated GPUs (GB10, 48 SMs, 64
  * heads) the condition is false -> no split -> output unchanged. */
 static int g_cuda_sm_count = 0;
-/* The four-query vision mapping is speed-qualified on GB10 only. */
-static bool g_qwen_vision_quad_ok = false;
+/* Device-specific mappings are qualified on the reference SM 12.1 host. */
+static bool g_cuda_sm121 = false;
 /* Dedicated capture-stable scratch for the flash-decode attention partials
  * (per (head,split): m, l, acc[head_dim]). Allocated once in ds4_gpu_init. */
 static float *g_attn_split_partials = NULL;
@@ -4490,9 +4490,9 @@ extern "C" int ds4_gpu_init(void) {
     if (!cuda_ok(cudaSetDevice(dev), "set device")) return 0;
     m2_hmma_init();
     cudaDeviceProp prop;
-    g_qwen_vision_quad_ok = false;
+    g_cuda_sm121 = false;
     if (cudaGetDeviceProperties(&prop, dev) == cudaSuccess) {
-        g_qwen_vision_quad_ok = prop.major == 12 && prop.minor == 1;
+        g_cuda_sm121 = prop.major == 12 && prop.minor == 1;
         fprintf(stderr, "ds4: CUDA backend initialized on %s (sm_%d%d)\n",
                 prop.name, prop.major, prop.minor);
     }
@@ -29687,7 +29687,7 @@ extern "C" int ds4_gpu_qwen4exp_vision_qkv_rope_tensor(
     const uint32_t dim = 3u * (uint32_t)width;
     const uint64_t pairs = (uint64_t)rows * heads * (head_dim / 2u);
     const char *control = getenv("DS4_QWEN_VISION_FUSE_ROPE");
-    if (g_qwen_vision_quad_ok && head_dim == 72u && rows >= 512u &&
+    if (g_cuda_sm121 && head_dim == 72u && rows >= 512u &&
         (!control || strcmp(control, "1") == 0)) {
         const float *bias = qwen_vision_bias_ptr(qkv, model_map, model_size,
                                               bias_offset, rows, dim);
@@ -29862,13 +29862,13 @@ extern "C" int ds4_gpu_qwen4exp_vision_attention_tensor(
     } else if (head_dim == 72u && rows >= 512u &&
                getenv("DS4_QWEN_VISION_LEGACY") == NULL) {
         const char *control = getenv("DS4_QWEN_VISION_QUAD");
-        const bool quad = control ? strcmp(control, "0") != 0 : g_qwen_vision_quad_ok;
+        const bool quad = control ? strcmp(control, "0") != 0 : g_cuda_sm121;
         const uint32_t query_tile = quad ? 32u : 16u;
         const dim3 grid((rows + query_tile - 1u) / query_tile, heads);
         const uint32_t shared = 2u * 32u * head_dim * sizeof(float);
         if (quad) {
             const char *pack_control = getenv("DS4_QWEN_VISION_PACK");
-            const bool packed = g_qwen_vision_quad_ok &&
+            const bool packed = g_cuda_sm121 &&
                 (!pack_control || strcmp(pack_control, "0") != 0);
             if (packed) {
                 qwen_vision_tile_kernel<4u, true><<<grid, 256u, shared, ds4_current_stream()>>>(
@@ -49755,6 +49755,7 @@ static int ds4_gpu_glm53_matmul_bf16(
 #include "ds4_ds41_gpu.cuh"
 #include "ds4_minimax_gpu.cuh"
 #include "ds4_axk2_gpu.cuh"
+#include "ds4_ernie55_gpu.cuh"
 #include "ds4_inkling2_gpu.cuh"
 #include "ds4_hy4_gpu.cuh"
 #include "ds4_k2h_gpu.cuh"

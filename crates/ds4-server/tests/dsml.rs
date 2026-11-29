@@ -184,9 +184,8 @@ fn live_orders() -> Vec<ToolSchemaOrder> {
             responses_tool_search: false,
             prop: props.into_iter().map(str::to_string).collect(),
             prop_type: types.iter().copied().map(str::to_string).collect(),
-            // These fixtures declare a scalar type, so the head of the `type`
-            // list is the type itself (parse.rs schema_property_type_first).
             prop_type_first: types.iter().copied().map(str::to_string).collect(),
+            ..Default::default()
         });
     }
     out

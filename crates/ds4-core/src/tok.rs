@@ -15,6 +15,7 @@ use crate::TokenBuffer;
 
 mod axk2;
 mod beam;
+mod ernie55;
 mod gemma4;
 mod glm_vq;
 mod hy4;
@@ -27,6 +28,86 @@ mod minimax;
 mod naive;
 mod qwen4exp;
 mod step37;
+
+/// Byte-level BPE assets whose added tokens also occupy ordinary vocabulary slots.
+fn embedded_bpe_tables(
+    v: &serde_json::Value,
+    size: usize,
+    added_count: usize,
+    invalid: fn() -> TokError,
+) -> Result<glm_vq::Tables, TokError> {
+    let vocab = v["model"]["vocab"].as_object().ok_or_else(invalid)?;
+    if vocab.len() != size {
+        return Err(invalid());
+    }
+    let mut tokens = vec![Vec::new(); size];
+    for (word, id) in vocab {
+        let id = id
+            .as_u64()
+            .filter(|&i| i < size as u64)
+            .ok_or_else(invalid)? as usize;
+        if word.is_empty() || !tokens[id].is_empty() {
+            return Err(invalid());
+        }
+        tokens[id] = word.as_bytes().to_vec();
+    }
+    let entries = v["added_tokens"].as_array().ok_or_else(invalid)?;
+    if entries.len() != added_count {
+        return Err(invalid());
+    }
+    let mut added = Vec::new();
+    for entry in entries {
+        let id = entry["id"]
+            .as_u64()
+            .filter(|&i| i < size as u64)
+            .ok_or_else(invalid)? as usize;
+        // Every added token keeps its own vocabulary entry, written raw.
+        let word = entry["content"].as_str().ok_or_else(invalid)?;
+        if tokens[id] != word.as_bytes() || added.contains(&id) {
+            return Err(invalid());
+        }
+        for key in ["single_word", "lstrip", "rstrip", "normalized"] {
+            if entry[key] != false {
+                return Err(invalid());
+            }
+        }
+        if !entry["special"].is_boolean() {
+            return Err(invalid());
+        }
+        added.push(id);
+    }
+    let merges = v["model"]["merges"]
+        .as_array()
+        .ok_or_else(invalid)?
+        .iter()
+        .map(|entry| {
+            let pair = entry
+                .as_array()
+                .filter(|p| p.len() == 2)
+                .ok_or_else(invalid)?;
+            let a = pair[0]
+                .as_str()
+                .filter(|s| !s.contains(' '))
+                .ok_or_else(invalid)?;
+            let b = pair[1]
+                .as_str()
+                .filter(|s| !s.contains(' '))
+                .ok_or_else(invalid)?;
+            if !vocab.contains_key(a)
+                || !vocab.contains_key(b)
+                || !vocab.contains_key(&format!("{a}{b}"))
+            {
+                return Err(invalid());
+            }
+            Ok(format!("{a} {b}").into_bytes())
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(glm_vq::Tables {
+        tokens,
+        merges,
+        added,
+    })
+}
 
 const REASONING_EFFORT_HIGH_PREFIX: &str = concat!(
     "Reasoning Effort: Absolute maximum with no shortcuts permitted.\n",
@@ -381,6 +462,7 @@ impl Vocab {
             ModelFamily::Ling31Vq => ling31::specials(self, g)?,
             ModelFamily::BeamVq => beam::specials(self)?,
             ModelFamily::MinimaxVq => minimax::specials(self)?,
+            ModelFamily::Ernie55Vq => ernie55::specials(self)?,
             ModelFamily::Axk2Vq => axk2::specials(self)?,
             ModelFamily::K2hVq => k2h::specials(self)?,
             ModelFamily::Gemma4Vq => gemma4::specials(self, g)?,
@@ -695,6 +777,10 @@ impl Vocab {
                 .map_err(|_| TokError::InvalidTokenizer("Hy4 release metadata"))?;
             return Self::load(&g, family);
         }
+        if family == ModelFamily::Ernie55Vq {
+            let g = crate::ernie55_vq::metadata(path).map_err(|_| ernie55::invalid())?;
+            return Self::load_tables(&g, family, Some(ernie55::tables(path)?));
+        }
         if family == ModelFamily::Axk2Vq {
             let g = crate::axk2_vq::metadata(path)
                 .map_err(|_| TokError::InvalidTokenizer("A.X-K2 release metadata"))?;
@@ -804,6 +890,9 @@ impl Vocab {
             )),
             ModelFamily::Inkling2Vq => Some(TokError::InvalidTokenizer(
                 "Inkling-2 VQ chat requires official Jinja",
+            )),
+            ModelFamily::Ernie55Vq => Some(TokError::InvalidTokenizer(
+                "ERNIE chat requires protocol segments",
             )),
             ModelFamily::Axk2Vq => Some(TokError::InvalidTokenizer(
                 "A.X-K2 VQ chat requires official Jinja",
@@ -937,6 +1026,7 @@ impl Vocab {
             | ModelFamily::BeamVq
             | ModelFamily::MinimaxVq
             | ModelFamily::Axk2Vq
+            | ModelFamily::Ernie55Vq
             | ModelFamily::Mimo2
             | ModelFamily::NaiveN05
             | ModelFamily::IQuestQ1
@@ -1142,6 +1232,7 @@ impl Vocab {
             | ModelFamily::BeamVq
             | ModelFamily::MinimaxVq
             | ModelFamily::Axk2Vq
+            | ModelFamily::Ernie55Vq
             | ModelFamily::Mimo2
             | ModelFamily::NaiveN05
             | ModelFamily::IQuestQ1
@@ -1364,6 +1455,7 @@ impl Vocab {
                     || (self.im_start_id >= 0 && token == self.im_start_id)
             }
             // `<|call|>` ends a tool-call turn as `<|return|>` ends an answer.
+            ModelFamily::Ernie55Vq => token == self.im_end_id,
             ModelFamily::BeamVq => self.eot_id >= 0 && token == self.eot_id,
             // `<|endoftext|>` ends a document and `<|im_start|>` opens the
             // next turn: neither may leak into assistant content.
@@ -1594,7 +1686,10 @@ fn bpe_emit_piece(vocab: &Vocab, raw: &[u8], out: &mut Vec<i32>) {
         off += n;
     }
 
-    if matches!(vocab.family, ModelFamily::Hy4 | ModelFamily::K2hVq) {
+    if matches!(
+        vocab.family,
+        ModelFamily::Hy4 | ModelFamily::K2hVq | ModelFamily::Ernie55Vq
+    ) {
         merge_by(&mut sym, |a, b| bpe_rank(vocab, a, b));
     } else {
         merge_in_rounds(vocab, &mut sym);
@@ -2637,6 +2732,7 @@ fn bpe_tokenize_text(vocab: &Vocab, text: &[u8], out: &mut Vec<i32>) {
             mimo2::encode(vocab, text, out)
         }
         ModelFamily::MinimaxVq => minimax::encode(vocab, text, out),
+        ModelFamily::Ernie55Vq => ernie55::encode(vocab, text, out),
         ModelFamily::Axk2Vq => axk2::encode(vocab, text, out),
         ModelFamily::K2hVq => k2h::encode(vocab, text, out),
         ModelFamily::Glm53 | ModelFamily::Glm53Vq => bpe_tokenize_text_glm4(vocab, text, out),
@@ -2666,6 +2762,7 @@ fn special_token_at(vocab: &Vocab, p: &[u8]) -> Option<(i32, usize)> {
             | ModelFamily::BeamVq
             | ModelFamily::MinimaxVq
             | ModelFamily::Axk2Vq
+            | ModelFamily::Ernie55Vq
             | ModelFamily::Mimo2
             | ModelFamily::NaiveN05
             | ModelFamily::IQuestQ1

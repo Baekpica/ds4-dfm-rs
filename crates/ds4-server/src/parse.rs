@@ -103,14 +103,10 @@ pub struct ToolSchemaOrder {
     pub responses_tool_search: bool,
     pub prop: Vec<String>,
     pub prop_type: Vec<String>,
-    /// The leading non-null member of a `type` array.  A client that renders an
-    /// optional field the way schemars does -- `Option<u8>` goes out as
-    /// `{"type":["integer","null"]}` -- writes no scalar type at all, so
-    /// `prop_type` is empty for it.  Only the GLM path reads this, because
-    /// GLM's template writes a string verbatim and every other value as JSON
-    /// (chat_template.jinja:50) and the declared type is the only way to tell
-    /// the two apart; the tolerant paths keep reading `prop_type` alone.
+    /// The leading non-null member of a type array for formats that use one declared type.
     pub prop_type_first: Vec<String>,
+    /// All declared alternatives for properties with a JSON Schema type array.
+    pub prop_type_lists: Vec<(String, Vec<String>)>,
 }
 
 #[derive(Debug, Clone)]
@@ -139,6 +135,8 @@ pub struct ParseEnv {
     /// The family takes any number of images (Inkling-2's per-image reuse
     /// and staged rows): no four-image limit.
     pub images_unbounded: bool,
+    /// The input template can omit its parallel tool instruction on request.
+    pub single_tool_mode: bool,
 }
 
 impl Default for ParseEnv {
@@ -152,6 +150,7 @@ impl Default for ParseEnv {
             engine_defaults: false,
             think_on_request: false,
             images_unbounded: false,
+            single_tool_mode: false,
         }
     }
 }
@@ -192,6 +191,7 @@ pub struct ParsedRequest {
     pub effort: RequestedEffort,
     pub eos_policy: EosPolicy,
     pub has_tools: bool,
+    pub parallel_tool_calls: bool,
     pub has_tool_results: bool,
     pub tool_choice: ToolChoice,
     /// The function name of the named tool_choice form.  The OpenAI wire
@@ -247,6 +247,7 @@ impl ParsedRequest {
             effort: RequestedEffort::named(ThinkMode::Low),
             eos_policy: EosPolicy::Default,
             has_tools: false,
+            parallel_tool_calls: true,
             has_tool_results: false,
             tool_choice: ToolChoice::Auto,
             forced_tool: None,
@@ -796,10 +797,18 @@ fn parse_stream_options(p: &mut Json<'_>) -> Option<bool> {
     Some(include)
 }
 
-fn parse_parallel_tool_calls(p: &mut Json<'_>, err: &mut String) -> bool {
+fn parse_parallel_tool_calls(
+    p: &mut Json<'_>,
+    single_tool_mode: bool,
+    parallel: &mut bool,
+    err: &mut String,
+) -> bool {
     match json_bool(p) {
-        Some(true) => true,
-        Some(false) => {
+        Some(value) if value || single_tool_mode => {
+            *parallel = value;
+            true
+        }
+        Some(_) => {
             *err = "parallel_tool_calls=false is not supported".into();
             false
         }
@@ -2087,90 +2096,6 @@ fn responses_special_schema_from_tool(raw: &str) -> Option<String> {
     None
 }
 
-fn schema_property_type(json: &str) -> Option<String> {
-    let mut p = Json::new(json);
-    p.ws();
-    if p.bump() != Some(b'{') {
-        return None;
-    }
-    p.ws();
-    while p.peek().is_some() && p.peek() != Some(b'}') {
-        let key = json_string(&mut p)?;
-        p.ws();
-        if p.bump() != Some(b':') {
-            return None;
-        }
-        if key == "type" {
-            return json_string(&mut p);
-        }
-        json_skip_ok(&mut p)?;
-        p.ws();
-        if p.peek() == Some(b',') {
-            p.i += 1;
-        }
-        p.ws();
-    }
-    None
-}
-
-/// The head of a `type` array, skipping "null": schemars renders `Option<u8>`
-/// as `{"type":["integer","null"]}`, and `schema_property_type` reads only the
-/// scalar spelling, so the GLM path needs this to learn the declared type.
-fn schema_property_type_first(json: &str) -> Option<String> {
-    let mut p = Json::new(json);
-    p.ws();
-    if p.bump() != Some(b'{') {
-        return None;
-    }
-    p.ws();
-    while p.peek().is_some() && p.peek() != Some(b'}') {
-        let key = json_string(&mut p)?;
-        p.ws();
-        if p.bump() != Some(b':') {
-            return None;
-        }
-        if key == "type" {
-            return json_type_list_first(&mut p);
-        }
-        json_skip_ok(&mut p)?;
-        p.ws();
-        if p.peek() == Some(b',') {
-            p.i += 1;
-        }
-        p.ws();
-    }
-    None
-}
-
-/// Reads a `type` value written as an array and returns its first member that
-/// is not "null" (the first member when every entry is "null"); a scalar type
-/// or anything unreadable yields None.
-fn json_type_list_first(p: &mut Json) -> Option<String> {
-    p.ws();
-    if p.peek() != Some(b'[') {
-        return None;
-    }
-    p.i += 1;
-    let mut head: Option<String> = None;
-    loop {
-        p.ws();
-        if p.peek() != Some(b'"') {
-            return head;
-        }
-        let member = json_string(p)?;
-        if head.is_none() {
-            head = Some(member.clone());
-        }
-        if member != "null" {
-            return Some(member);
-        }
-        p.ws();
-        if p.peek() == Some(b',') {
-            p.i += 1;
-        }
-    }
-}
-
 fn parse_schema_properties(json: &str, order: &mut ToolSchemaOrder) -> bool {
     let mut p = Json::new(json);
     p.ws();
@@ -2203,11 +2128,27 @@ fn parse_schema_properties(json: &str, order: &mut ToolSchemaOrder) -> bool {
                 let Some(property) = json_raw_value(&mut p) else {
                     return false;
                 };
-                let typ = schema_property_type(&property).unwrap_or_default();
-                let typ_first = schema_property_type_first(&property).unwrap_or_default();
+                let property = serde_json::from_str::<serde_json::Value>(&property).ok();
+                let ty = property.as_ref().and_then(|p| p.get("type"));
+                let scalar = ty.and_then(|t| t.as_str()).unwrap_or_default();
+                let mut first = String::new();
+                if let Some(types) = ty.and_then(|t| t.as_array()) {
+                    let members: Vec<String> = types
+                        .iter()
+                        .map_while(|t| t.as_str().map(str::to_owned))
+                        .collect();
+                    if let Some(head) = members
+                        .iter()
+                        .find(|t| t.as_str() != "null")
+                        .or(members.first())
+                    {
+                        first = head.clone();
+                    }
+                    order.prop_type_lists.push((prop.clone(), members));
+                }
                 order.prop.push(prop);
-                order.prop_type.push(typ);
-                order.prop_type_first.push(typ_first);
+                order.prop_type.push(scalar.to_owned());
+                order.prop_type_first.push(first);
                 p.ws();
                 if p.peek() == Some(b',') {
                     p.i += 1;
@@ -3262,7 +3203,12 @@ pub fn parse_chat_request(env: &ParseEnv, body: &str) -> Result<ParsedRequest, S
                 None => false,
             }
         } else if key == "parallel_tool_calls" {
-            parse_parallel_tool_calls(&mut p, &mut err)
+            parse_parallel_tool_calls(
+                &mut p,
+                env.single_tool_mode,
+                &mut r.parallel_tool_calls,
+                &mut err,
+            )
         } else if key == "model" {
             match json_string(&mut p) {
                 Some(m) => {
@@ -3926,7 +3872,12 @@ pub fn parse_responses_request(env: &ParseEnv, body: &str) -> Result<ParsedReque
                 None => false,
             }
         } else if key == "parallel_tool_calls" {
-            parse_parallel_tool_calls(&mut p, &mut err)
+            parse_parallel_tool_calls(
+                &mut p,
+                env.single_tool_mode,
+                &mut r.parallel_tool_calls,
+                &mut err,
+            )
         } else if key == "model" {
             match json_string(&mut p) {
                 Some(m) => {

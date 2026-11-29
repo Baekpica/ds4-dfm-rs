@@ -16,6 +16,8 @@ mod bind;
 pub mod chat_template;
 mod dots3_mtp;
 mod engram;
+mod ernie55_vq;
+pub mod ernie_chat;
 mod gemma4_vq;
 mod gguf;
 mod glm_mtp;
@@ -376,6 +378,8 @@ pub fn check_mtp_draft(family: ModelFamily, draft: i32) -> Result<()> {
         "Gemma-4 accepts at most six recursive draft tokens"
     } else if family == ModelFamily::MinimaxVq && draft > MINIMAX_MTP_DRAFTS {
         "MiniMax DSpark drafts at most seven tokens per block"
+    } else if family == ModelFamily::Ernie55Vq && draft > 7 {
+        "ERNIE DSpark drafts at most seven tokens per block"
     } else if family == ModelFamily::Inkling2Vq && draft > INKLING2_MTP_DRAFTS {
         "Inkling-2 DSpark drafts at most seven tokens per block"
     } else {
@@ -1452,6 +1456,12 @@ fn open_input_assets(path: &Path, shape: &Shape) -> Result<(GgufFile, Vocab)> {
         })?;
         let vocab = Vocab::load(&g, shape.family);
         (g, vocab)
+    } else if shape.family == ModelFamily::Ernie55Vq {
+        let g = ernie55_vq::metadata(path).map_err(|e| Error {
+            code: 1,
+            message: e.token(),
+        })?;
+        (g, Vocab::load_path(path, shape.family))
     } else if shape.family == ModelFamily::Inkling2Vq {
         let g = inkling2_vq::metadata(path).map_err(|e| Error {
             code: 1,
@@ -1534,6 +1544,8 @@ pub fn probe_model_artifact(path: &str, parts: ProbeParts) -> Result<()> {
             ProbeParts::WithMtp => MinimaxFeature::Draft,
         };
         TensorInventory::open_minimax(Path::new(path), feature)
+    } else if identified.shape.family == ModelFamily::Ernie55Vq {
+        ernie55_vq::inventory(Path::new(path), matches!(parts, ProbeParts::WithMtp))
     } else if identified.shape.family == ModelFamily::Inkling2Vq {
         let feature = match parts {
             ProbeParts::Trunk => Inkling2Feature::Trunk,
@@ -1827,18 +1839,22 @@ impl Model {
                     .into(),
             });
         }
-        // So are Inkling-2's.
-        if identified.shape.family == ModelFamily::Inkling2Vq
-            && (backend != Backend::Cuda
-                || distributed.is_some()
-                || mtp_path.is_some()
-                || dspark_path.is_some()
-                || tuning.vision_path.is_some())
+        // Both releases bundle their drafter parts.
+        if matches!(
+            identified.shape.family,
+            ModelFamily::Ernie55Vq | ModelFamily::Inkling2Vq
+        ) && (backend != Backend::Cuda
+            || distributed.is_some()
+            || mtp_path.is_some()
+            || dspark_path.is_some()
+            || tuning.vision_path.is_some())
         {
             return Err(Error {
                 code: 1,
-                message: "Inkling-2 VQ requires one CUDA release directory without sidecar paths"
-                    .into(),
+                message: format!(
+                    "{:?} requires one CUDA release directory without sidecar paths",
+                    identified.shape.family
+                ),
             });
         }
         ssd::check_tuning(&tuning, Some(identified.shape.family), backend, distributed)?;
@@ -1934,6 +1950,11 @@ impl Model {
             TensorInventory::open_minimax(
                 Path::new(path),
                 minimax_vq::feature(tuning.mtp_draft_tokens),
+            )
+        } else if identified.shape.family == ModelFamily::Ernie55Vq {
+            ernie55_vq::inventory(
+                Path::new(path),
+                ernie55_vq::drafting(tuning.mtp_draft_tokens),
             )
         } else if identified.shape.family == ModelFamily::Inkling2Vq {
             TensorInventory::open_inkling2(
@@ -2694,6 +2715,16 @@ impl Model {
         messages: &[serde_json::Value],
         mode: ChatThinkMode,
     ) -> Result<TokenBuffer> {
+        if self.family == ModelFamily::Ernie55Vq {
+            let effort = match mode {
+                ChatThinkMode::None => None,
+                ChatThinkMode::Low => Some("low"),
+                ChatThinkMode::High | ChatThinkMode::Max => Some("high"),
+            };
+            let prompt = ernie_chat::render(messages, &[], effort, true)
+                .map_err(|message| Error { code: 1, message })?;
+            return Ok(TokenBuffer::from_tokens(prompt.tokens(&self.vocab)));
+        }
         let template = self.chat_template().ok_or_else(|| Error {
             code: 1,
             message: "missing chat_template.jinja or tokenizer.chat_template".into(),
@@ -2822,6 +2853,7 @@ impl Session<'_> {
                 | ModelFamily::MinimaxVq
                 | ModelFamily::Axk2Vq
                 | ModelFamily::Inkling2Vq
+                | ModelFamily::Ernie55Vq
                 | ModelFamily::K2hVq
         ) {
             return;
@@ -3870,6 +3902,9 @@ impl Session<'_> {
         if self.host.family == ModelFamily::Step37 {
             return self.eval_block_argmax::<4>(first, max_tokens, eos, limit);
         }
+        if self.host.family == ModelFamily::Ernie55Vq {
+            return self.eval_block_argmax::<8>(first, max_tokens, eos, limit);
+        }
         if self.host.family == ModelFamily::Hy4 {
             return self.eval_block_argmax::<6>(first, max_tokens, eos, limit);
         }
@@ -4727,6 +4762,30 @@ mod tests {
             STEP_GENERATION.with(|g| g.set(g.get() + 1));
         }
         1
+    }
+
+    #[no_mangle]
+    extern "C" fn ds4_bridge_ernie_trial(
+        _s: *mut ds4_bridge_session,
+        first: i32,
+        _max: i32,
+        tokens: *mut i32,
+        target: *mut i32,
+        _cap: i32,
+        _err: *mut c_char,
+        _errlen: usize,
+    ) -> i32 {
+        ds4_bridge_hy4_trial(_s, first, _max, tokens, target, _cap, _err, _errlen)
+    }
+
+    #[no_mangle]
+    extern "C" fn ds4_bridge_ernie_commit(
+        _s: *mut ds4_bridge_session,
+        _keep: i32,
+        _err: *mut c_char,
+        _errlen: usize,
+    ) -> i32 {
+        ds4_bridge_hy4_commit(_s, _keep, _err, _errlen)
     }
 
     #[no_mangle]
