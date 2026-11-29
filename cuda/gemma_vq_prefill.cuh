@@ -60,6 +60,7 @@ using namespace nvcuda;
 enum {
     G4_VQP_BM = 128,
     G4_VQP_BN = 32,
+    G4_VQP_BN_MMA = 64,
     G4_VQP_BK = 64,
     G4_VQP_PAD = 8,
     G4_VQP_RT = 4,      /* rows per compute thread (scalar fallback) */
@@ -247,7 +248,10 @@ __global__ __launch_bounds__(THREADS, GLU ? 1 : 2) void g4_vq_gemm_items_kernel(
     const glmvq_matrix b = GLU ? qmat[it.b] : a;
     __shared__ __nv_bfloat16 wa[BM * (BK + G4_VQP_PAD)];
     __shared__ __nv_bfloat16 wb[GLU ? BM * (BK + G4_VQP_PAD) : 1];
-    __shared__ __nv_bfloat16 xs[BN * (BK + G4_VQP_PAD)];
+    /* The activation tile is dynamic: at BN=64 it is 9 KiB, which beside
+     * wa/wb/s_res would exceed the 48 KiB static limit. */
+    extern __shared__ __nv_bfloat16 xs_dyn[];
+    __nv_bfloat16 *xs = xs_dyn;
     __shared__ uint2 s_res[GLU ? 2 : 1][256];
     if (threadIdx.x < 256u) {
         if (a.res) { s_res[0][threadIdx.x] = __ldg((const uint2 *)a.res_book + threadIdx.x); }
@@ -257,15 +261,16 @@ __global__ __launch_bounds__(THREADS, GLU ? 1 : 2) void g4_vq_gemm_items_kernel(
     const uint32_t drow = it.row0 + threadIdx.x / 2u;
     const float gain_a = drow < a.rows ? __half2float(a.gain[drow]) : 0.0f;
     const float gain_b = GLU ? (drow < b.rows ? __half2float(b.gain[drow]) : 0.0f) : 0.0f;
-    if (USE_MMA) {
-        static_assert(BM == 128u && BN == 32u && BK == 64u && THREADS == 256u,
-            "WMMA geometry expects 128x32x64 with 8 warps");
+    if constexpr (USE_MMA) {
+        constexpr uint32_t NT = G4_VQP_BN_MMA / 16u;
+        static_assert(BM == 128u && BN == G4_VQP_BN_MMA && BK == 64u && THREADS == 256u,
+            "WMMA geometry expects 128x64x64 with 8 warps");
         constexpr uint32_t STRIDE = BK + G4_VQP_PAD;
         const uint32_t warp_id = threadIdx.x / 32u;
         const uint32_t m_base = warp_id * 16u;
-        wmma::fragment<wmma::accumulator, 16, 16, 16, float> g_acc[2], u_acc[2];
+        wmma::fragment<wmma::accumulator, 16, 16, 16, float> g_acc[NT], u_acc[NT];
         #pragma unroll
-        for (uint32_t nt = 0; nt < 2u; nt++) {
+        for (uint32_t nt = 0; nt < NT; nt++) {
             wmma::fill_fragment(g_acc[nt], 0.0f);
             if (GLU) { wmma::fill_fragment(u_acc[nt], 0.0f); }
         }
@@ -281,22 +286,28 @@ __global__ __launch_bounds__(THREADS, GLU ? 1 : 2) void g4_vq_gemm_items_kernel(
             #pragma unroll
             for (uint32_t ks = 0; ks < BK; ks += 16u) {
                 wmma::fragment<wmma::matrix_a, 16, 16, 16, __nv_bfloat16, wmma::row_major> a_frag;
-                wmma::fragment<wmma::matrix_b, 16, 16, 16, __nv_bfloat16, wmma::col_major> b_frag0, b_frag1;
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, __nv_bfloat16, wmma::col_major> b_frag[NT];
                 wmma::load_matrix_sync(a_frag, wa + m_base * STRIDE + ks, STRIDE);
-                wmma::load_matrix_sync(b_frag0, xs + 0u * STRIDE + ks, STRIDE);
-                wmma::load_matrix_sync(b_frag1, xs + 16u * STRIDE + ks, STRIDE);
-                wmma::mma_sync(g_acc[0], a_frag, b_frag0, g_acc[0]);
-                wmma::mma_sync(g_acc[1], a_frag, b_frag1, g_acc[1]);
+                #pragma unroll
+                for (uint32_t nt = 0; nt < NT; nt++) {
+                    wmma::load_matrix_sync(b_frag[nt], xs + nt * 16u * STRIDE + ks, STRIDE);
+                }
+                #pragma unroll
+                for (uint32_t nt = 0; nt < NT; nt++) {
+                    wmma::mma_sync(g_acc[nt], a_frag, b_frag[nt], g_acc[nt]);
+                }
                 if (GLU) {
                     wmma::load_matrix_sync(a_frag, wb + m_base * STRIDE + ks, STRIDE);
-                    wmma::mma_sync(u_acc[0], a_frag, b_frag0, u_acc[0]);
-                    wmma::mma_sync(u_acc[1], a_frag, b_frag1, u_acc[1]);
+                    #pragma unroll
+                    for (uint32_t nt = 0; nt < NT; nt++) {
+                        wmma::mma_sync(u_acc[nt], a_frag, b_frag[nt], u_acc[nt]);
+                    }
                 }
             }
             __syncthreads();
         }
         #pragma unroll
-        for (uint32_t nt = 0; nt < 2u; nt++) {
+        for (uint32_t nt = 0; nt < NT; nt++) {
             #pragma unroll
             for (uint32_t e = 0; e < g_acc[nt].num_elements; e++) {
                 g_acc[nt].x[e] = GLU
@@ -304,15 +315,24 @@ __global__ __launch_bounds__(THREADS, GLU ? 1 : 2) void g4_vq_gemm_items_kernel(
                     : g4_round(g_acc[nt].x[e]);
             }
         }
+        /* Two 32-token halves through out_s = wa (16 KiB fits in 18 KiB); the
+         * k0 loop's closing barrier already released wa. */
         float *out_s = (float *)wa;
-        wmma::store_matrix_sync(out_s + 0u * 16u * BM + m_base, g_acc[0], BM, wmma::mem_col_major);
-        wmma::store_matrix_sync(out_s + 1u * 16u * BM + m_base, g_acc[1], BM, wmma::mem_col_major);
-        __syncthreads();
-        for (uint32_t idx = threadIdx.x; idx < BN * BM; idx += THREADS) {
-            const uint32_t t_local = idx / BM, r_local = idx % BM;
-            const uint32_t token = it.token0 + t_local, row = it.row0 + r_local;
-            if (token < it.end && row < a.rows) {
-                y[(uint64_t)token * ystride + row] = out_s[idx];
+        #pragma unroll
+        for (uint32_t half = 0; half < 2u; half++) {
+            if (half && it.token0 + 32u >= it.end) { break; }
+            if (half) { __syncthreads(); }
+            wmma::store_matrix_sync(out_s + 0u * 16u * BM + m_base, g_acc[half * 2u + 0u], BM,
+                wmma::mem_col_major);
+            wmma::store_matrix_sync(out_s + 1u * 16u * BM + m_base, g_acc[half * 2u + 1u], BM,
+                wmma::mem_col_major);
+            __syncthreads();
+            for (uint32_t idx = threadIdx.x; idx < 32u * BM; idx += THREADS) {
+                const uint32_t t_local = half * 32u + idx / BM, r_local = idx % BM;
+                const uint32_t token = it.token0 + t_local, row = it.row0 + r_local;
+                if (token < it.end && row < a.rows) {
+                    y[(uint64_t)token * ystride + row] = out_s[idx];
+                }
             }
         }
     } else {
@@ -361,7 +381,8 @@ template <uint32_t BM, uint32_t BN, uint32_t BK, uint32_t THREADS, bool USE_MMA 
 __global__ __launch_bounds__(THREADS, 2) void g4_vq_gemm_kernel(glmvq_matrix m,
         const float *x, uint32_t xstride, float *y, uint32_t ystride, uint32_t tokens) {
     __shared__ __nv_bfloat16 ws[BM * (BK + G4_VQP_PAD)];
-    __shared__ __nv_bfloat16 xs[BN * (BK + G4_VQP_PAD)];
+    extern __shared__ __nv_bfloat16 xs_dyn[];
+    __nv_bfloat16 *xs = xs_dyn;
     __shared__ uint2 s_res[256];
     const uint32_t r0 = blockIdx.x * BM;
     const uint32_t t0 = blockIdx.y * BN;
@@ -371,15 +392,18 @@ __global__ __launch_bounds__(THREADS, 2) void g4_vq_gemm_kernel(glmvq_matrix m,
     __syncthreads();
     const uint32_t drow = r0 + threadIdx.x / 2u;
     const float gain = drow < m.rows ? __half2float(m.gain[drow]) : 0.0f;
-    if (USE_MMA) {
-        static_assert(BM == 128u && BN == 32u && BK == 64u && THREADS == 256u,
-            "WMMA geometry expects 128x32x64 with 8 warps");
+    if constexpr (USE_MMA) {
+        constexpr uint32_t NT = G4_VQP_BN_MMA / 16u;
+        static_assert(BM == 128u && BN == G4_VQP_BN_MMA && BK == 64u && THREADS == 256u,
+            "WMMA geometry expects 128x64x64 with 8 warps");
         constexpr uint32_t STRIDE = BK + G4_VQP_PAD;
         const uint32_t warp_id = threadIdx.x / 32u;
         const uint32_t m_base = warp_id * 16u;
-        wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc_f[2];
-        wmma::fill_fragment(acc_f[0], 0.0f);
-        wmma::fill_fragment(acc_f[1], 0.0f);
+        wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc_f[NT];
+        #pragma unroll
+        for (uint32_t nt = 0; nt < NT; nt++) {
+            wmma::fill_fragment(acc_f[nt], 0.0f);
+        }
         for (uint32_t k0 = 0; k0 < m.cols; k0 += BK) {
             g4_vqp_weight_tile<BM, BK, THREADS>(m, r0, k0, gain, m.res ? s_res : nullptr, ws);
             g4_vqp_activation_tile<BN, BK, THREADS>(x, xstride, t0, tokens, k0, xs);
@@ -387,31 +411,39 @@ __global__ __launch_bounds__(THREADS, 2) void g4_vq_gemm_kernel(glmvq_matrix m,
             #pragma unroll
             for (uint32_t ks = 0; ks < BK; ks += 16u) {
                 wmma::fragment<wmma::matrix_a, 16, 16, 16, __nv_bfloat16, wmma::row_major> a_frag;
-                wmma::fragment<wmma::matrix_b, 16, 16, 16, __nv_bfloat16, wmma::col_major> b_frag0, b_frag1;
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, __nv_bfloat16, wmma::col_major> b_frag[NT];
                 wmma::load_matrix_sync(a_frag, ws + m_base * STRIDE + ks, STRIDE);
-                wmma::load_matrix_sync(b_frag0, xs + 0u * STRIDE + ks, STRIDE);
-                wmma::load_matrix_sync(b_frag1, xs + 16u * STRIDE + ks, STRIDE);
-                wmma::mma_sync(acc_f[0], a_frag, b_frag0, acc_f[0]);
-                wmma::mma_sync(acc_f[1], a_frag, b_frag1, acc_f[1]);
+                #pragma unroll
+                for (uint32_t nt = 0; nt < NT; nt++) {
+                    wmma::load_matrix_sync(b_frag[nt], xs + nt * 16u * STRIDE + ks, STRIDE);
+                    wmma::mma_sync(acc_f[nt], a_frag, b_frag[nt], acc_f[nt]);
+                }
             }
             __syncthreads();
         }
         #pragma unroll
-        for (uint32_t nt = 0; nt < 2u; nt++) {
+        for (uint32_t nt = 0; nt < NT; nt++) {
             #pragma unroll
             for (uint32_t e = 0; e < acc_f[nt].num_elements; e++) {
                 acc_f[nt].x[e] = g4_round(acc_f[nt].x[e]);
             }
         }
         float *out_s = (float *)ws;
-        wmma::store_matrix_sync(out_s + 0u * 16u * BM + m_base, acc_f[0], BM, wmma::mem_col_major);
-        wmma::store_matrix_sync(out_s + 1u * 16u * BM + m_base, acc_f[1], BM, wmma::mem_col_major);
-        __syncthreads();
-        for (uint32_t idx = threadIdx.x; idx < BN * BM; idx += THREADS) {
-            const uint32_t t_local = idx / BM, r_local = idx % BM;
-            const uint32_t token = t0 + t_local, row = r0 + r_local;
-            if (token < tokens && row < m.rows) {
-                y[(uint64_t)token * ystride + row] = out_s[idx];
+        #pragma unroll
+        for (uint32_t half = 0; half < 2u; half++) {
+            if (half && t0 + 32u >= tokens) { break; }
+            if (half) { __syncthreads(); }
+            wmma::store_matrix_sync(out_s + 0u * 16u * BM + m_base, acc_f[half * 2u + 0u], BM,
+                wmma::mem_col_major);
+            wmma::store_matrix_sync(out_s + 1u * 16u * BM + m_base, acc_f[half * 2u + 1u], BM,
+                wmma::mem_col_major);
+            __syncthreads();
+            for (uint32_t idx = threadIdx.x; idx < 32u * BM; idx += THREADS) {
+                const uint32_t t_local = half * 32u + idx / BM, r_local = idx % BM;
+                const uint32_t token = t0 + t_local, row = r0 + r_local;
+                if (token < tokens && row < m.rows) {
+                    y[(uint64_t)token * ystride + row] = out_s[idx];
+                }
             }
         }
     } else {
@@ -450,20 +482,28 @@ static inline int g4_vq_prefill_wmma(void) {
     return !ds4_gemma4_knob_off("DS4_GEMMA4_VQ_WMMA");
 }
 
+/* Dynamic activation tile: BN tokens x padded row, in bytes. */
+static inline uint32_t g4_vq_xs_bytes(uint32_t bn) {
+    return bn * (G4_VQP_BK + G4_VQP_PAD) * (uint32_t)sizeof(__nv_bfloat16);
+}
+
 /* Launch one direct VQ GEMM over a single matrix. Returns 0 (nothing
  * written) when the geometry or the arguments are outside the tile. */
 static int g4_vq_gemm(const glmvq_matrix &m, const float *x, uint32_t xstride,
         float *y, uint32_t ystride, uint32_t tokens, cudaStream_t stream) {
     if (!x || !y || !tokens || !g4_vq_prefill_ready(m)) { return 0; }
     if (xstride < m.cols || ystride < m.rows) { return 0; }
-    const dim3 grid((m.rows + G4_VQP_BM - 1u) / G4_VQP_BM,
-        (tokens + G4_VQP_BN - 1u) / G4_VQP_BN);
+    const uint32_t rows = (m.rows + G4_VQP_BM - 1u) / G4_VQP_BM;
     if (!g4_vq_prefill_wmma()) {
+        const dim3 grid(rows, (tokens + G4_VQP_BN - 1u) / G4_VQP_BN);
         g4_vq_gemm_kernel<G4_VQP_BM, G4_VQP_BN, G4_VQP_BK, G4_VQP_THREADS, false>
-            <<<grid, G4_VQP_THREADS, 0, stream>>>(m, x, xstride, y, ystride, tokens);
+            <<<grid, G4_VQP_THREADS, g4_vq_xs_bytes(G4_VQP_BN), stream>>>(
+                m, x, xstride, y, ystride, tokens);
     } else {
-        g4_vq_gemm_kernel<G4_VQP_BM, G4_VQP_BN, G4_VQP_BK, G4_VQP_THREADS, true>
-            <<<grid, G4_VQP_THREADS, 0, stream>>>(m, x, xstride, y, ystride, tokens);
+        const dim3 grid(rows, (tokens + G4_VQP_BN_MMA - 1u) / G4_VQP_BN_MMA);
+        g4_vq_gemm_kernel<G4_VQP_BM, G4_VQP_BN_MMA, G4_VQP_BK, G4_VQP_THREADS, true>
+            <<<grid, G4_VQP_THREADS, g4_vq_xs_bytes(G4_VQP_BN_MMA), stream>>>(
+                m, x, xstride, y, ystride, tokens);
     }
     return cudaGetLastError() == cudaSuccess;
 }
@@ -479,18 +519,33 @@ static int g4_vq_gemm_items(const g4_vqp_item *items, uint32_t count,
     if (glu) {
         if (!wmma) {
             g4_vq_gemm_items_kernel<true, G4_VQP_BM, G4_VQP_BN, G4_VQP_BK, G4_VQP_THREADS, false>
-                <<<count, G4_VQP_THREADS, 0, stream>>>(items, count, qmat, x, xstride, y, ystride);
+                <<<count, G4_VQP_THREADS, g4_vq_xs_bytes(G4_VQP_BN), stream>>>(
+                    items, count, qmat, x, xstride, y, ystride);
         } else {
-            g4_vq_gemm_items_kernel<true, G4_VQP_BM, G4_VQP_BN, G4_VQP_BK, G4_VQP_THREADS, true>
-                <<<count, G4_VQP_THREADS, 0, stream>>>(items, count, qmat, x, xstride, y, ystride);
+            /* wa + wb + s_res + the 9 KiB activation tile pass the 48 KiB
+             * default per-block shared memory, so opt in once. */
+            static bool glu_smem = false;
+            if (!glu_smem) {
+                (void)cudaFuncSetAttribute(
+                    g4_vq_gemm_items_kernel<true, G4_VQP_BM, G4_VQP_BN_MMA, G4_VQP_BK,
+                        G4_VQP_THREADS, true>,
+                    cudaFuncAttributeMaxDynamicSharedMemorySize,
+                    (int)g4_vq_xs_bytes(G4_VQP_BN_MMA));
+                glu_smem = true;
+            }
+            g4_vq_gemm_items_kernel<true, G4_VQP_BM, G4_VQP_BN_MMA, G4_VQP_BK, G4_VQP_THREADS, true>
+                <<<count, G4_VQP_THREADS, g4_vq_xs_bytes(G4_VQP_BN_MMA), stream>>>(
+                    items, count, qmat, x, xstride, y, ystride);
         }
     } else {
         if (!wmma) {
             g4_vq_gemm_items_kernel<false, G4_VQP_BM, G4_VQP_BN, G4_VQP_BK, G4_VQP_THREADS, false>
-                <<<count, G4_VQP_THREADS, 0, stream>>>(items, count, qmat, x, xstride, y, ystride);
+                <<<count, G4_VQP_THREADS, g4_vq_xs_bytes(G4_VQP_BN), stream>>>(
+                    items, count, qmat, x, xstride, y, ystride);
         } else {
-            g4_vq_gemm_items_kernel<false, G4_VQP_BM, G4_VQP_BN, G4_VQP_BK, G4_VQP_THREADS, true>
-                <<<count, G4_VQP_THREADS, 0, stream>>>(items, count, qmat, x, xstride, y, ystride);
+            g4_vq_gemm_items_kernel<false, G4_VQP_BM, G4_VQP_BN_MMA, G4_VQP_BK, G4_VQP_THREADS, true>
+                <<<count, G4_VQP_THREADS, g4_vq_xs_bytes(G4_VQP_BN_MMA), stream>>>(
+                    items, count, qmat, x, xstride, y, ystride);
         }
     }
     return cudaGetLastError() == cudaSuccess;

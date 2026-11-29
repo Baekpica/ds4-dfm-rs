@@ -1114,6 +1114,9 @@ static int g4_moe_run_prefill(ds4_g4_moe *m, ds4_gpu_tensor *out, const ds4_gpu_
         const uint32_t *counts, const uint32_t *offsets) {
     if (!m || !m->items || !m->qmat || !m->hitems || !m->hqmat) { return 0; }
     const uint64_t pairs = (uint64_t)rows * G4_USED;
+    /* Tile width follows the kernel instantiation: WMMA covers 64 tokens,
+     * the scalar fallback 32. */
+    const uint32_t bn = g4_vq_prefill_wmma() ? G4_VQP_BN_MMA : G4_VQP_BN;
     for (uint32_t e = 0; e < G4_EXPERTS; e++) {
         if (!counts[e]) { continue; }
         for (uint32_t w = 0; w < 3u; w++) {
@@ -1137,7 +1140,7 @@ static int g4_moe_run_prefill(ds4_g4_moe *m, ds4_gpu_tensor *out, const ds4_gpu_
         const uint32_t n = counts[e];
         if (!n) { continue; }
         for (uint32_t row0 = 0; row0 < G4_FF; row0 += G4_VQP_BM) {
-            for (uint32_t t0 = 0; t0 < n; t0 += G4_VQP_BN) {
+            for (uint32_t t0 = 0; t0 < n; t0 += bn) {
                 if (count >= m->items_cap) { return 0; }
                 m->hitems[count++] = {e, G4_EXPERTS + e, row0, offsets[e] + t0, offsets[e] + n};
             }
@@ -1165,7 +1168,7 @@ static int g4_moe_run_prefill(ds4_g4_moe *m, ds4_gpu_tensor *out, const ds4_gpu_
         const uint32_t n = counts[e];
         if (!n) { continue; }
         for (uint32_t row0 = 0; row0 < G4_EMBED; row0 += G4_VQP_BM) {
-            for (uint32_t t0 = 0; t0 < n; t0 += G4_VQP_BN) {
+            for (uint32_t t0 = 0; t0 < n; t0 += bn) {
                 if (count >= m->items_cap) { return 0; }
                 m->hitems[count++] = {2u * G4_EXPERTS + e, 0u, row0, offsets[e] + t0,
                     offsets[e] + n};
