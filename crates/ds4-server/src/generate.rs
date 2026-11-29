@@ -3217,7 +3217,6 @@ pub(crate) fn generate_terminal_prepared(
     // after the wire bytes: the turn above holds the engine, and an engine call
     // here cannot disturb what the client already received.
     if crate::trace::enabled() {
-        let prompt_ids = engine.tokenize_rendered_chat(&prompt).unwrap_or_default();
         let mut text_of = |token: i32| engine.token_text(token).unwrap_or_default();
         crate::trace::write_request(
             &crate::trace::TraceRequest {
@@ -3229,7 +3228,7 @@ pub(crate) fn generate_terminal_prepared(
                 tools: req.tool_orders.len(),
                 think: req.think_mode,
                 prompt: &prompt,
-                tokens: &prompt_ids,
+                tokens: &tokens,
                 cached: req.cache_read_tokens,
                 prompt_tokens: prompt_n,
                 max_tokens: parsed.max_tokens,
