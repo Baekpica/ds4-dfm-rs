@@ -9,7 +9,7 @@ struct ernie_gpu_layer {
     ERNIE55_LAYER_WEIGHTS(ERNIE_PTR)
     const ernie_expert *expert;
     float *vha;
-    bool tensor_experts, grouped_q8;
+    bool tensor_experts, grouped_q8, mla_flash, index_mma;
 };
 struct ernie_device_model {
     ernie_gpu_layer layer[ERNIE_BLOCKS];
@@ -66,6 +66,13 @@ extern "C" ernie_device_model *ds4_gpu_ernie55_bind(const void *map, uint64_t si
 #undef ERNIE_HEAD_BIND
     const char *group = getenv("DS4_ERNIE55_GROUP_Q8");
     const bool grouped_q8 = !group || strcmp(group, "0");
+    const char *flash = getenv("DS4_ERNIE55_MLA_FLASH"), *index = getenv("DS4_ERNIE55_INDEX_MMA");
+    const bool mla_flash = (!flash || strcmp(flash, "0")) &&
+        cudaFuncSetAttribute(ax_fa_kernel<float, ax_fa_keys::ernie>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                             ERNIE_FA_SMEM) == cudaSuccess;
+    const bool index_mma = g_cuda_sm_count > 0 && (!index || strcmp(index, "0")) &&
+        cudaFuncSetAttribute(ax_score_kernel<4, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                             ax_score_smem<4>()) == cudaSuccess;
     const char *mma = getenv("DS4_ERNIE55_EXPERT_MMA");
     const bool tensor_experts =
         g_cuda_sm_count > 0 && (!mma || strcmp(mma, "0")) &&
@@ -77,6 +84,8 @@ extern "C" ernie_device_model *ds4_gpu_ernie55_bind(const void *map, uint64_t si
     for (unsigned il = 0; il < blocks && ok; il++) {
         auto &l = m->layer[il];
         l.grouped_q8 = grouped_q8;
+        l.mla_flash = mla_flash;
+        l.index_mma = index_mma;
         l.tensor_experts = tensor_experts;
         const auto &src = w->layer[il];
 #define ERNIE_LAYER_BIND(field, name) l.field = resolve(src.field);
@@ -288,16 +297,34 @@ static bool ernie_dsa(ds4_ernie55_graph *g, ernie_work &s, const ernie_gpu_layer
         int score_rows = ernie_score_elems(g->ctx_cap, g->row_cap) / g->ctx_cap;
         for (int t = std::max(0, 2176 - pos); t < n; t += score_rows) {
             int count = std::min(n - t, score_rows), candidates = pos + t + count - 128;
-            ernie_index_scores<<<dim3((candidates + 7) / 8, count), 256, 0, stream>>>(
-                scores, s.idx_q + t * 8192, s.idx_w + t * 64, keys, pos + t, candidates, g->ctx_cap);
+            const float *q = s.idx_q + t * 8192, *weights = s.idx_w + t * 64;
+            if (l.index_mma) {
+                const uint32_t last = pos + t - 128;
+                cudaError_t rc = count == 1
+                    ? ax_score_launch<1, true>(scores, q, weights, keys, count, last, candidates, g->ctx_cap,
+                                               g->ctx_cap, false, g_cuda_sm_count, stream)
+                    : ax_score_launch<4, true>(scores, q, weights, keys, count, last, candidates, g->ctx_cap,
+                                               g->ctx_cap, false, g_cuda_sm_count, stream);
+                if (!cuda_ok(rc, "ERNIE index scores")) { return false; }
+            } else {
+                ernie_index_scores<<<dim3((candidates + 7) / 8, count), 256, 0, stream>>>(
+                    scores, q, weights, keys, pos + t, candidates, g->ctx_cap);
+            }
             axk2_topk_kernel<2048><<<count, AXK2_TOPK_THREADS, 0, stream>>>((uint32_t *)s.selected + t * 2048,
                                                                             scores, candidates, g->ctx_cap);
         }
     }
     ernie_absorb<<<dim3(64, n, 4), 128, 0, stream>>>(s.mixed, s.query, (const uint8_t *)l.mla_kv_b);
-    ernie_attention<ERNIE_MLA><<<dim3(64, n), 256, 0, stream>>>(s.attended, s.mixed, s.query, l.mla_sink,
-                                                                latent, nullptr, (const uint32_t *)s.selected,
-                                                                nullptr, pos, n, 1);
+    if (l.mla_flash && n >= 32) {
+        const ernie_fa_cache cache{latent, (const ernie_bf *)l.mla_sink};
+        ax_fa_kernel<float, ax_fa_keys::ernie><<<n, GLMVQ_FA_THREADS, ERNIE_FA_SMEM, stream>>>(
+            s.attended, nullptr, nullptr, s.query, s.mixed, cache, nullptr, nullptr, s.selected,
+            pos, UINT32_MAX, .0625f);
+    } else {
+        ernie_attention<ERNIE_MLA><<<dim3(64, n), 256, 0, stream>>>(s.attended, s.mixed, s.query, l.mla_sink,
+                                                                    latent, nullptr, (const uint32_t *)s.selected,
+                                                                    nullptr, pos, n, 1);
+    }
     ernie_grouped<true><<<dim3(32, n, 64), 256, 0, stream>>>(s.query, s.attended, (const uint8_t *)l.mla_kv_b);
     if (!ernie_vha(s.mixed, s.query, l.vha, 256, n, false)) {
         return false;
