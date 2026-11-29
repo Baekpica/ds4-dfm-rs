@@ -4383,8 +4383,6 @@ fn serial_mtp_ready(family: ds4_core::ModelFamily, sidecar: bool, dots3: bool, d
         ds4_core::ModelFamily::Glm53
         | ds4_core::ModelFamily::Glm53Vq
         | ds4_core::ModelFamily::Ling31Vq => ds4_core::check_mtp_draft(family, draft).is_ok(),
-        // Gemma-4's drafter is the sibling --mtp part; without it bound the
-        // serial lane has nothing to propose.
         ds4_core::ModelFamily::Gemma4Vq => {
             sidecar && ds4_core::check_mtp_draft(family, draft).is_ok()
         }

@@ -142,9 +142,10 @@ prompt reproduces its bytes and the disk KV text key matches.
 
 The serving surface is the sibling VQ families': persistent banks, partial
 prefix reuse, disk KV and session snapshots, qualified by `ds4
---serving-check`, and the drafter on the serial lane, qualified on GB10 with
-draft 2 and FP8 full-layer rows, so `--mtp-mode auto` drafts when the part is
-given ([capabilities](serving-capabilities.md)). The native context
+--serving-check`, and the drafter on the serial lane: the check passes on GB10
+with draft 2 and FP8 full-layer rows, while the caps declaration stays
+`present`, so pass `--mtp-mode on`
+([capabilities](serving-capabilities.md)). The native context
 default is `max_position_embeddings` = 262,144. Each command is the common
 `ds4-server` one; only the model path and the card's limits change.
 
@@ -161,7 +162,7 @@ GB10, native context, the chunk the sweep below measured:
 ./ds4-server --cuda -m gemma-4-26b-a4b-vq-gguf --native-chunk 2048
 ```
 
-The same with disk KV and the drafter (draft 2 is the qualified arm; deeper
+The same with disk KV and the drafter (draft 2 is the record arm; deeper
 drafts stay the operator's choice):
 
 ```bash
