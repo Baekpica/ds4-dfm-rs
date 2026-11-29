@@ -1,5 +1,6 @@
 /* ERNIE source boundaries (tools/ernie55_ref.py): block mixing and routers
  * accumulate in FP32. RMS, the projections and SiTU return BF16. */
+#include "../ds4_ernie55.h"
 using ernie_bf = __nv_bfloat16;
 __device__ __forceinline__ float ernie_wsum(float v) {
     for (int d = 16; d; d >>= 1) {
