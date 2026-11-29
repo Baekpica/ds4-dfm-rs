@@ -36,12 +36,20 @@ a split model), in this order:
    from a named array or object.
 3. GGUF `tokenizer.chat_template`.
 
-A selected empty, invalid or unsupported template fails loading; the engine
-does not silently switch grammars. Outside the DeepSeek V4 exception below,
-a missing template allows raw Completions, but chat requests fail explicitly.
+A selected empty, invalid or unsupported template fails loading. A Jinja-backed
+family with a missing template can serve raw Completions. Chat requires its template.
 Special token values come from the local
 tokenizer configuration and GGUF token metadata. Rendered chat is tokenized
 without adding a second BOS/EOS wrapper.
+
+ERNIE 5.5 Flash Preview ships a segmented Python encoder. Its text adapter
+recognizes a control token only where the renderer introduced its bytes.
+The same spelling inside a user message passes through ordinary BPE. Six
+reference conversations cover thinking, multiple tool results, literal
+markers, and a leading system turn. Set `DS4_ERNIE55_MODEL` to the release
+directory when running `cargo test -p ds4-core released_chat_reference`
+to check every token ID in addition to the rendered bytes and controls.
+[Release encoder](https://huggingface.co/baidu/ERNIE-5.5-Flash-Preview-FP8/blob/be26a1d08b6153aed72a047e8690e1df2d02843b/encoding_ernie.py) · [Reference cases](../tests/fixtures/ernie55/chat.json)
 
 For a missing sidecar, resolve the GGUF's base-model source revision, download
 that revision's official template, and put it next to the GGUF. Pin the source
@@ -111,8 +119,8 @@ sufficient. Changed prefixes are refilled. Invalid tool output is discarded
 before a non-streaming correction retry re-renders the valid conversation.
 
 Tool loops run in HTTP clients for each family's output protocol; the
-server frames calls and never executes them. The retained imperative renderers serve the DeepSeek
-exception and C parity fixtures, not the production Jinja path.
+server frames calls and never executes them. The DeepSeek and ERNIE encoders
+and C parity fixtures have their own rendering paths.
 
 ## Verification
 

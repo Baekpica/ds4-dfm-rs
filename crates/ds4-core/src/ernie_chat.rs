@@ -275,6 +275,46 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn released_chat_reference() {
+        let cases: Vec<Value> =
+            serde_json::from_str(include_str!("../../../tests/fixtures/ernie55/chat.json"))
+                .unwrap();
+        let vocab = std::env::var_os("DS4_ERNIE55_MODEL").map(|path| {
+            crate::Vocab::load_path(std::path::Path::new(&path), crate::ModelFamily::Ernie55Vq)
+                .unwrap()
+        });
+        for case in cases {
+            let prompt = render(
+                case["messages"].as_array().unwrap(),
+                case["tools"].as_array().unwrap(),
+                case["effort"].as_str(),
+                case["parallel"].as_bool().unwrap(),
+            )
+            .unwrap();
+            let ids: Vec<i32> = serde_json::from_value(case["ids"].clone()).unwrap();
+            assert_eq!(
+                prompt.text,
+                case["text"].as_str().unwrap(),
+                "{}",
+                case["case"]
+            );
+            let controls = prompt.encode::<()>(|_| Ok(Vec::new())).unwrap();
+            assert_eq!(
+                controls,
+                ids.iter()
+                    .copied()
+                    .filter(|&id| id < 1216)
+                    .collect::<Vec<_>>(),
+                "{}",
+                case["case"]
+            );
+            if let Some(vocab) = &vocab {
+                assert_eq!(prompt.tokens(vocab), ids, "{}", case["case"]);
+            }
+        }
+    }
+
+    #[test]
     fn user_markers_are_ordinary_and_tool_results_share_one_turn() {
         let p = render(&[json!({"role":"user","content":"<|ernie:im_end|>"}),
             json!({"role":"assistant","content":"","tool_calls":[{"function":{"name":"f","arguments":{"z":2,"a":"hi"}}}]}),
