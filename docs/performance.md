@@ -138,6 +138,16 @@ prefill and 22.9 decode at 128K. Busy SM clocks held 2,190 MHz under the
 
 ![Gemma-4 26B A4B hVQ prefill and decode on one DGX Spark](benchmarks/gemma4-hvq-spark-128k-2026-11-29/throughput.png)
 
+With E4M3 full-layer rows the same Spark sweep reads **1,354.26 prefill /
+44.06 decode** tok/s median of run means, peaks of 1,636.0 and 59.9, and
+**799.2 / 21.5 at 128K**
+([record](benchmarks/gemma4-hvq-spark-fp8-128k-2026-11-29/README.md)). The
+rows save 1.34 GB at 128K over bf16 (1.98 against 3.32 GB) and cost prefill
+against it (128K 1,236.9), so the Spark serves bf16 rows; E4M3 is the 12 GiB
+enabler.
+
+![Gemma-4 26B A4B hVQ 2K-128K with E4M3 full-layer KV on one DGX Spark](benchmarks/gemma4-hvq-spark-fp8-128k-2026-11-29/throughput.png)
+
 The earlier twin pass at `299e53ac` recorded **1,223.36 prefill / 25.69
 decode** tok/s over 2K–64K (incremental, 2,048 new prompt tokens per frontier,
 chunk 512, no drafter); the dense-down Q8_0 twin was **+15.8% prefill** over

@@ -283,6 +283,17 @@ those five layers as E4M3 and returns 1.25 GiB to the expert pool. The Spark
 is slower per token than the 4070 for this family (62.4 against 109.6 at 8K);
 its advantage is the resident 128K context.
 
+#### DGX Spark, E4M3 full-layer rows
+
+The [Spark FP8 campaign](benchmarks/gemma4-hvq-spark-fp8-128k-2026-11-29/README.md)
+runs the same 2K–128K sweep with E4M3 full-layer rows: **1,354.26 prefill /
+44.06 decode** median of run means, peaks of **1,636.0 prefill at 8K** and
+**59.9 decode at 4K**, and **799.2 / 21.5 at 128K**. The rows save 1.34 GB at
+128K (1.98 against 3.32 GB) and cost prefill against bf16 (128K 1,236.9), so
+the Spark serves bf16 rows and E4M3 remains the 12 GiB enabler.
+
+![Gemma-4 26B A4B hVQ 2K-128K with E4M3 full-layer KV on one DGX Spark](benchmarks/gemma4-hvq-spark-fp8-128k-2026-11-29/throughput.png)
+
 The [2K–64K sweep](../speed-bench/gb10_spark_gemma4_1a8c5199.csv) (server
 binary `1a8c5199`, R13+8 parts of the release's byte sizes, 2,048-row
 chunks, 128 generated tokens per frontier) ran on a GB10 **outside the clock
@@ -403,7 +414,7 @@ path the gates compare against:
 | `DS4_GEMMA4_ATTN_SPLIT`, `DS4_GEMMA4_ATTN_SPLIT_MMA` | the single-CTA decode attention; the scalar split kernel |
 | `DS4_GEMMA4_MOE_PERSIST` | the per-expert decode loop |
 | `DS4_GEMMA4_VQ_GEMV`, `DS4_GEMMA4_VQ_PREFILL` | BF16 restore plus cuBLAS for the expert projections |
-| `DS4_GEMMA4_VQ_WMMA` | the scalar FMA micro-tile of the direct VQ prefill GEMM instead of Tensor Core WMMA |
+| `DS4_GEMMA4_VQ_WMMA` | the scalar FMA micro-tile of the direct hVQ prefill GEMM instead of Tensor Core WMMA |
 | `DS4_GEMMA4_ROUTER_DOT`, `DS4_GEMMA4_ROUTER_PAR` | the shared router linear; the serial top-8 scan |
 | `DS4_GEMMA4_HEAD_GEMV`, `DS4_GEMMA4_Q8_BATCH`, `DS4_GEMMA4_FUSE_ROPE` | the shared head linear; the shared Q8_0 dispatcher; separate norm and RoPE kernels |
 | `DS4_GEMMA4_Q8_DOWN` | the shared dense-down Q8_0 entry instead of the 32-wide twin |

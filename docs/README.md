@@ -65,7 +65,7 @@ Other recipes and dated gates retain their hardware and workload limits.
 | [A.X-K2 optimization campaign](axk2-optimization-2026-10-29.md) | Three prefill and three decode adoptions, paired evidence, costs, fallbacks and the October 29 publication sweep |
 | [MiMo RL](mimo2-serving-2026-09-25.md) | Recorded mixed serving, bank reuse and memory limits |
 | [MiMo-V2.6-Flash VQ](mimo2-vq.md) | GVQ1 release directory (RL and UNCENSORED), FP8 full-layer KV, Q8_0 vision/audio parts, embedded MTP or DFlash, native 1M on the serial lane, 2K–64K sweep |
-| [Gemma-4 26B A4B hVQ](gemma4-vq.md) | GVQ1 release directory (R13+8 and 13-bit hVQ), the two attention geometries, optional FP8 full-layer KV, banks, disk KV, the opt-in drafter, 12 GiB placement, dense-down Q8_0 twin, 2K–64K sweeps |
+| [Gemma-4 26B A4B hVQ](gemma4-vq.md) | GVQ1 release directory (R13+8 and 13-bit hVQ), the two attention geometries, optional FP8 full-layer KV, banks, disk KV, the opt-in drafter, 12 GiB placement, dense-down Q8_0 twin, 2K–128K records on 12 GiB and GB10 |
 | [Gemma-4 optimization rounds](gemma4-vq-optimization-2026-11-05.md) | Verify head, drafter and tensor-core attention, split-K decode, E4M3 KV, tokenizer, disk KV parking, expert placement and fill, session quote |
 | [K2-Horizon hVQ](k2h-vq.md) | GVQ1 release directory (13-bit hVQ), Q8_0 trunk, NVFP4 K/V for the native 512K, partial reuse, disk KV and snapshots, banks, 2K–64K sweep |
 | [K2-Horizon hVQ optimization](k2h-vq-optimization-2026-11-25.md) | Shared Q8_1 quantization, ping-pong NVFP4 prefill attention, 4,096-row chunks and tensor-core decode attention, with paired evidence and fallbacks |
