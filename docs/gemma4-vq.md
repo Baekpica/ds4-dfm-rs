@@ -271,6 +271,15 @@ same code is
 median prefill 1,223.36 tok/s against 1,056.59 before the twin (+15.8%),
 8K 1,433.7 and 64K 1,029.8, decode 25.69.
 
+A direct `mma.sync` prefill variant, staging the layer's 64 KiB main book in
+shared memory and decoding into `ldmatrix` fragments, was measured and left
+out. With the gain folded into each decoded weight it is bit-identical to
+WMMA: 1,199.8 against 1,178.5 tok/s at 8K chunk 512 on GB10 (+1.8%), parity
+at chunk 2,048, and two matched 4070 SUPER passes between -0.5 and +2.2
+percent. The faster epilogue-gain form moved the 8K logits by rel-RMS 0.146
+against the 0.044 chunk-size floor and changed the greedy stream, so it needs
+a family quality gate. The tree keeps only the measured default WMMA path.
+
 ## Quality
 
 The reference gate on the GB10 compared post-softcap full-vocabulary
