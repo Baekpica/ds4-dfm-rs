@@ -20,8 +20,9 @@ int main() {
     constexpr int n = 33, groups = 8, k = 4096, m = 1024, batch = 3;
     const size_t weight_bytes = size_t(groups) * m * k / 32 * 34;
     auto *w = managed<uint8_t>(weight_bytes);
-    auto *x = managed<float>(n * groups * k), *y = managed<float>(n * groups * m);
-    auto *xb = managed<ernie_bf>(n * groups * k), *wb = managed<ernie_bf>(batch * m * k);
+    auto *x = managed<float>(n * groups * k), *y = managed<float>(n * groups * k);
+    auto *xb = managed<ernie_bf>(n * groups * k), *wb = managed<ernie_bf>(ERNIE_MLA_WEIGHTS);
+    static_assert(ERNIE_MLA_WEIGHTS >= batch * m * k);
     std::memset(w, 0, weight_bytes);
     for (int row = 0; row < m * groups; row++) {
         const int col = (row * 17) % k;
@@ -47,6 +48,21 @@ int main() {
             assert(y[t * groups * m + row] == want);
         }
     }
+    auto *ref = managed<float>(n * 32768);
+    ernie_group_weights<<<ERNIE_MLA_WEIGHTS / 256, 256>>>(wb, w, ERNIE_MLA_WEIGHTS);
+    for (bool value : {false, true}) {
+        if (value) {
+            ernie_grouped<true><<<dim3(32, n, 64), 256>>>(ref, x, w);
+            assert(ernie_mla_gemm<true>(handle, nullptr, y, x, xb, wb, n) == CUBLAS_STATUS_SUCCESS);
+        } else {
+            ernie_absorb<<<dim3(64, n, 4), 128>>>(ref, x, w);
+            assert(ernie_mla_gemm<false>(handle, nullptr, y, x, xb, wb, n) == CUBLAS_STATUS_SUCCESS);
+        }
+        assert(cudaDeviceSynchronize() == cudaSuccess);
+        for (int i = 0; i < n * (value ? 16384 : 32768); i++) {
+            assert(y[i] == ref[i]);
+        }
+    }
     assert(cublasDestroy(handle) == CUBLAS_STATUS_SUCCESS);
-    std::puts("ERNIE grouped projection: eight groups, partial last batch, all rows agree");
+    std::puts("ERNIE HCA and MLA projections agree across all groups and token rows");
 }

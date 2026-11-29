@@ -10,7 +10,7 @@ struct ernie_gpu_layer {
     ERNIE55_LAYER_WEIGHTS(ERNIE_PTR)
     const ernie_expert *expert;
     float *vha;
-    bool tensor_experts, grouped_q8, mla_flash, index_mma, hca_flash, verify_grid;
+    bool tensor_experts, grouped_q8, mla_flash, index_mma, hca_flash, verify_grid, mla_proj;
 };
 struct ernie_device_model {
     ernie_gpu_layer layer[ERNIE_BLOCKS];
@@ -69,6 +69,7 @@ extern "C" ernie_device_model *ds4_gpu_ernie55_bind(const void *map, uint64_t si
     const bool grouped_q8 = !group || strcmp(group, "0");
     const char *grid = getenv("DS4_ERNIE55_VERIFY_GRID");
     const bool verify_grid = g_cuda_sm121 && g_cuda_sm_count == 48 && (!grid || strcmp(grid, "0"));
+    const char *proj = getenv("DS4_ERNIE55_MLA_PROJ");
     const char *flash = getenv("DS4_ERNIE55_MLA_FLASH"), *index = getenv("DS4_ERNIE55_INDEX_MMA");
     const bool mla_flash = (!flash || strcmp(flash, "0")) &&
         cudaFuncSetAttribute(ax_fa_kernel<float, ax_fa_keys::ernie>, cudaFuncAttributeMaxDynamicSharedMemorySize,
@@ -92,6 +93,7 @@ extern "C" ernie_device_model *ds4_gpu_ernie55_bind(const void *map, uint64_t si
         auto &l = m->layer[il];
         l.grouped_q8 = grouped_q8;
         l.verify_grid = verify_grid;
+        l.mla_proj = !proj || strcmp(proj, "0");
         l.mla_flash = mla_flash;
         l.index_mma = index_mma;
         l.hca_flash = hca_flash;
@@ -329,7 +331,20 @@ static bool ernie_dsa(ds4_ernie55_graph *g, ernie_work &s, const ernie_gpu_layer
                                                                             scores, candidates, g->ctx_cap);
         }
     }
-    ernie_absorb<<<dim3(64, n, 4), 128, 0, stream>>>(s.mixed, s.query, (const uint8_t *)l.mla_kv_b);
+    // The expert intermediate is free throughout sparse attention.
+    const bool project = l.mla_proj && n >= 32 &&
+        size_t(g->row_cap) * 20480 * sizeof(float) >= ERNIE_MLA_WEIGHTS * sizeof(ernie_bf);
+    auto *weights = (ernie_bf *)s.mid;
+    auto *q8 = (const uint8_t *)l.mla_kv_b;
+    if (project) {
+        ernie_group_weights<<<ERNIE_MLA_WEIGHTS / 256, 256, 0, stream>>>(weights, q8, ERNIE_MLA_WEIGHTS);
+        if (!cublas_ok(ernie_mla_gemm<false>(g_cublas, stream, s.mixed, s.query, (ernie_bf *)s.packed,
+                                            weights, n), "ERNIE MLA key projection")) {
+            return false;
+        }
+    } else {
+        ernie_absorb<<<dim3(64, n, 4), 128, 0, stream>>>(s.mixed, s.query, q8);
+    }
     if (l.mla_flash && n >= 32) {
         const ernie_fa_cache cache{latent, (const ernie_bf *)l.mla_sink};
         ax_fa_kernel<float, ax_fa_keys::ernie><<<n, GLMVQ_FA_THREADS, ERNIE_FA_SMEM, stream>>>(
@@ -340,7 +355,14 @@ static bool ernie_dsa(ds4_ernie55_graph *g, ernie_work &s, const ernie_gpu_layer
                                                                     latent, nullptr, (const uint32_t *)s.selected,
                                                                     nullptr, pos, n, 1);
     }
-    ernie_grouped<true><<<dim3(32, n, 64), 256, 0, stream>>>(s.query, s.attended, (const uint8_t *)l.mla_kv_b);
+    if (project) {
+        if (!cublas_ok(ernie_mla_gemm<true>(g_cublas, stream, s.query, s.attended, (ernie_bf *)s.mixed,
+                                           weights, n), "ERNIE MLA value projection")) {
+            return false;
+        }
+    } else {
+        ernie_grouped<true><<<dim3(32, n, 64), 256, 0, stream>>>(s.query, s.attended, q8);
+    }
     if (!ernie_vha(s.mixed, s.query, l.vha, 256, n, false)) {
         return false;
     }

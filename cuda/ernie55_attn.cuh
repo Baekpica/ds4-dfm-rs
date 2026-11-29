@@ -208,6 +208,22 @@ static cublasStatus_t ernie_group_gemm(cublasHandle_t handle, cudaStream_t strea
     return CUBLAS_STATUS_SUCCESS;
 }
 
+constexpr int ERNIE_MLA_WEIGHTS = 64 * 448 * 512;
+
+// Each head stores 192 key rows followed by 256 value rows. Both products
+// reuse the same expanded weights across the attention operation.
+template <bool VALUE>
+static cublasStatus_t ernie_mla_gemm(cublasHandle_t handle, cudaStream_t stream, float *out, const float *x,
+                                    ernie_bf *input, const ernie_bf *weights, int rows) {
+    constexpr int m = VALUE ? 256 : 512, k = VALUE ? 512 : 192, stride = VALUE ? 512 : 256;
+    const float one = 1, zero = 0;
+    ernie_pack<<<rows * 64 * stride / 256, 256, 0, stream>>>(input, x, rows * 64 * stride);
+    return cublasGemmStridedBatchedEx(handle, VALUE ? CUBLAS_OP_T : CUBLAS_OP_N, CUBLAS_OP_N, m, rows, k,
+                                     &one, weights + (VALUE ? 192 * 512 : 0), CUDA_R_16BF, 512, 448 * 512,
+                                     input, CUDA_R_16BF, 64 * stride, stride, &zero, out, CUDA_R_32F, 64 * m, m,
+                                     64, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+}
+
 // W_UK maps 192 no-position coordinates onto the 512 cached MLA dimensions.
 __global__ void ernie_absorb(float *out, const float *q, const uint8_t *w) {
     int h = blockIdx.x, t = blockIdx.y, d = blockIdx.z * blockDim.x + threadIdx.x;
