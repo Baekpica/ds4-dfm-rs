@@ -89,6 +89,12 @@ static const ds4_gpu_tensor *gemma4_shared_v(const ds4_gemma4_graph *g, bool ful
     return g->vcache[gemma4_shared_layer(full)];
 }
 
+/* The full shared layer's combined E4M3 rows when DS4_GEMMA4_FULL_KV=fp8;
+ * the drafter reads them with the trunk's split FP8 attention. */
+static const ds4_gpu_tensor *gemma4_shared_fp8(const ds4_gemma4_graph *g) {
+    return g->full_fp8 ? g->fkcache[gemma4_shared_layer(true)] : NULL;
+}
+
 static uint32_t gemma4_index(const ds4_model *m, const ds4_tensor *t) {
     return t ? (uint32_t)(t - m->tensors) : DS4_GVQ_NO_LINK;
 }
