@@ -61,11 +61,11 @@ The published [Qwen3.8 Flash Next Base FP8-PLE measurements](../models/qwen38-pl
 
 ## ERNIE 5.5 Flash Preview hVQ
 
-On one GB10, the target averaged **1,035.10 prefill and 19.02 plain decode tok/s** at six frontiers from 2K through 64K. The first 2,048 tokens were cold. Each later step reused the preceding story prefix and generated 32 greedy tokens. The time-weighted prefill rate was 1,043.72 tok/s. At 64K the 32K append ran at 1037.15 tok/s and decode at 18.76 tok/s. [Raw CSV](../../speed-bench/gb10_spark_ernie55_hvq_2a407062.csv) · [Run conditions](../../speed-bench/gb10_spark_ernie55_hvq_2a407062.meta.txt)
+On one GB10, the target averaged **1,173.73 prefill and 19.92 plain decode tok/s** at six frontiers from 2K through 64K. The first 2,048 tokens were cold. Each later step reused the preceding story prefix and generated 32 greedy tokens. The time-weighted prefill rate was 1,176.39 tok/s. At 64K the 32K append ran at 1,165.43 tok/s and decode at 19.62 tok/s. [Raw CSV](../../speed-bench/gb10_spark_ernie55_hvq_02d451e4.csv) · [Run conditions](../../speed-bench/gb10_spark_ernie55_hvq_02d451e4.meta.txt)
 
-![ERNIE 5.5 hVQ incremental prefill and plain decode on GB10](../../speed-bench/gb10_spark_ernie55_hvq_2a407062_ts.svg)
+![ERNIE 5.5 hVQ incremental prefill and plain decode on GB10](../../speed-bench/gb10_spark_ernie55_hvq_02d451e4_ts.svg)
 
-At 2K with 128 greedy outputs, two DSpark proposals raised decode from 19.23 to 21.27 tok/s. A fresh serial server retrieved the planted code from 1,048,512 uncached HTTP prompt tokens at 566.6 prefill tok/s. [Long-context measurements](../evidence/campaigns/2026-11/ernie55-optimization-2026-11-30-r2.md) · [Initial measurements](../evidence/campaigns/2026-11/ernie55-optimization-2026-11-30.md)
+At 2K with 128 greedy outputs, two DSpark proposals raised decode from 20.16 to 23.46 tok/s. [Prefill, decode and DSpark rounds](../evidence/campaigns/2026-11/ernie55-optimization-2026-11-30-r3.md) A fresh serial server retrieved the planted code from 1,048,512 uncached HTTP prompt tokens at 566.6 prefill tok/s. [Long-context measurements](../evidence/campaigns/2026-11/ernie55-optimization-2026-11-30-r2.md) · [Initial measurements](../evidence/campaigns/2026-11/ernie55-optimization-2026-11-30.md)
 
 ## Solar
 

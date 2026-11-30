@@ -18,6 +18,11 @@ Later campaigns carry their own toolchain and clock records.
 - **Noise.** With the model's page cache evicted, the first prefill chunk's
   lazy workspace allocation can stall (PSI spike) and cost 4–7% of prefill.
   Record load time and PSI; prefer repeated fast-load runs.
+- **Run trace pairs in both orders.** The first of two back-to-back ERNIE
+  DSpark traces ran the unchanged routed experts 8% slower per cycle, which
+  hid a 1.9 ms gain in the changed kernels twice. Reversed, the same pair
+  showed the gain. Judge by repeated untraced runs and use traces only to
+  attribute ([ERNIE DSpark rounds](../evidence/campaigns/2026-11/ernie55-optimization-2026-11-30-r3.md#dspark-rounds)).
 - **Peaks.** Per SM and clock `mma.sync` does 1,024 F16/BF16 FLOP, 2,048
   FP8/INT8 and 4,096 NVFP4: ~108 / 215 TFLOPS at the 2.19 GHz cap, 128 / 255
   / 509 at ~2.5 GHz; cuBLAS BF16 65–90 TFLOPS. Streaming reads 231–246 GB/s
@@ -86,7 +91,8 @@ Later campaigns carry their own toolchain and clock records.
   helps; prefetching the next work unit early made the FP8 kernel slower.
 - **Store BF16-rounded rows as BF16.** F32 buffers of values already rounded
   at a BF16 boundary doubled GLM residual and expert-output traffic; BF16
-  storage is lossless (prefill 1042 → 1121 tok/s).
+  storage is lossless (prefill 1042 → 1121 tok/s). ERNIE's four mHC streams
+  as BF16 gave cold 8K prefill +5.2% with identical values.
 - **Name predicates need HF spellings.** The Q8 aligned repack skipped
   `token_embd` but copied Ling-3.1 v2's `model.word_embeddings` (0.64 GiB of
   an ~8 GiB margin). Read the repack log when a tensor type changes.
@@ -217,7 +223,10 @@ Later campaigns carry their own toolchain and clock records.
   operand-register MOVs (`"+f"` constraints), and the weight stream DRAM floor.
 - **Dependent launch.** A GLM token runs ~1,300 kernels; PDL with weights
   staged before the wait gave +1.8% decode, bit-identical. CUPTI durations
-  then include the wait: attribute with PDL off.
+  then include the wait: attribute with PDL off. ERNIE's ~430 Q8_0 MMVQ
+  launches per token gained 1.6% with an L2 prefetch of their first two
+  iterations before the wait; PDL on the persistent expert kernels gained
+  nothing.
 - **Keep copies inside the dependent-launch chain as kernels.** A driver
   `cudaMemcpy` D2D between two PDL launches hung the GLM VQ MTP prefill in
   ~60% of CLI runs (GPU idle, host spinning in the next copy; never under
@@ -339,6 +348,17 @@ Later campaigns carry their own toolchain and clock records.
   shared-memory rows left two to four warps per CTA at K >= 8,192.
   It reached 60–116 GB/s against MMVQ's 247 and reduced ERNIE decode
   throughput by 18%.
+- **Keep MMVQ's one-row grid at verify widths.** For two to eight columns
+  the vendored MMVQ gives each CTA two rows, halving the grid. At ERNIE's
+  three DSpark verify rows q_up fell from 253 to 223 GB/s and the 2,048-row
+  matrices from 223 to 192. One row per CTA keeps each row's lane and warp
+  split (bit-identical) and recovered 1.5 ms per cycle (+1.5–2.9% DSpark
+  decode); only the 512-row matrices lost 0.04 ms.
+- **Stage byte-granular Q8_0 rows with 16-byte copies.** Lanes reading
+  34-byte blocks a byte at a time held ERNIE's grouped decode projection at
+  228 GB/s and its Markov head, in a loop the compiler left rolled, at
+  146 GB/s. Warp or CTA staging by 16-byte copies before the same dot reached
+  250 GB/s and cut the Markov head by a third, bit-identically.
 - **Stage decode codebooks once per SM.** ERNIE's per-pair expert CTAs each
   staged 66 KiB of books before their rows (134 GB/s). One persistent CTA
   per SM staging them once, the next task's block loaded under the current
