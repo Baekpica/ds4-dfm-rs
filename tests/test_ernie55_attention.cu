@@ -21,7 +21,7 @@ static float value(uint32_t i) {
     return float(int((i * 2654435761u) >> 19) - 4096) / 4096.f;
 }
 
-static void check_dsa(uint32_t pos) {
+static void check_dsa(uint32_t pos, uint32_t row_cap = ERNIE_PREFILL) {
     constexpr uint32_t rows = 5;
     const uint32_t cap = pos + rows;
     uint8_t *index = managed<uint8_t>(size_t(cap) * 132), *kv = managed<uint8_t>(size_t(cap) * 656);
@@ -92,7 +92,7 @@ static void check_dsa(uint32_t pos) {
     assert(norm > 0 && error < norm * 2.5e-5);
     // Decode-width splits and their combine against the scalar rows.
     uint32_t per;
-    const uint32_t splits = ernie_fa_splits(pos, rows, &per);
+    const uint32_t splits = ernie_fa_splits(pos, rows, row_cap, &per);
     float *partial = managed<float>(size_t(rows) * splits * (32768 + 128));
     ax_fa_kernel<float, ax_fa_keys::ernie><<<dim3(rows, splits), GLMVQ_FA_THREADS, ERNIE_FA_SMEM>>>(
         got, splits > 1 ? partial : nullptr, partial + size_t(rows) * splits * 32768, pe, q, ernie_fa_cache{kv, sinks},
@@ -112,7 +112,7 @@ static void check_dsa(uint32_t pos) {
     }
 }
 
-static void check_hca(uint32_t pos) {
+static void check_hca(uint32_t pos, uint32_t row_cap = ERNIE_PREFILL) {
     constexpr uint32_t rows = 5, width = 512, heads = 64, ring = 132;
     const size_t count = rows * heads * width;
     const uint32_t blocks = (pos + rows) / 128;
@@ -148,7 +148,7 @@ static void check_hca(uint32_t pos) {
     assert(norm > 0 && error < norm * 1e-4);
     // Decode-width splits and their combine against the scalar rows.
     uint32_t per;
-    const uint32_t splits = ernie_hca_splits(pos, rows, &per);
+    const uint32_t splits = ernie_hca_splits(pos, rows, row_cap, &per);
     float *partial = managed<float>(size_t(rows) * splits * heads * (width + 2));
     float *stats = partial + size_t(rows) * splits * heads * width;
     ernie_hca_flash<<<dim3(rows, splits), GLMVQ_FA_THREADS, ERNIE_HCA_SMEM>>>(
@@ -169,7 +169,26 @@ static void check_hca(uint32_t pos) {
     }
 }
 
+static void check_split_capacity() {
+    uint32_t per;
+    assert(ernie_fa_splits(64, 1, 1, &per) == 1 && per == 3);
+    assert(ernie_fa_splits(64, 1, 4, &per) == 2 && per == 2);
+    for (auto plan : {ernie_fa_splits, ernie_hca_splits}) {
+        for (uint32_t cap = 1; cap <= ERNIE_MAX_ROWS; ++cap) {
+            for (uint32_t rows : {1u, 2u, 8u, cap}) {
+                if (rows > cap) { continue; }
+                const uint32_t splits = plan(ERNIE_CTX - rows, rows, cap, &per);
+                const uint64_t used = uint64_t(rows) * splits * GLMVQ_FA_HEADS * (GLMVQ_FA_LATENT + 2);
+                assert(splits >= 1 && per >= 1);
+                assert(splits == 1 || used <= uint64_t(cap) * ERNIE_MID_FLOATS);
+            }
+        }
+        assert(plan(ERNIE_CTX - 1, 1, ERNIE_PREFILL, &per) == L31_FA_SPLITS);
+    }
+}
+
 int main() {
+    check_split_capacity();
     assert(ernie_gb10_score_tile(135040) == 32);
     assert(ernie_gb10_score_tile(270208) == 16);
     assert(ernie_gb10_score_tile(524288) == 12);
@@ -180,11 +199,13 @@ int main() {
     check_dsa(0);
     check_dsa(2174);
     check_dsa(2281);
+    check_dsa(2281, 17); // two splits per row fit
     check_hca(0);
     check_hca(125);
     check_hca(131);
     check_hca(1278);
     check_hca(131067);
+    check_hca(131067, 50); // six splits per row fit
     std::puts("ERNIE HCA ring and compressor boundaries agree");
     std::puts("ERNIE DSA causal mask, dense-to-selected transition, sink and inline scales agree");
 }

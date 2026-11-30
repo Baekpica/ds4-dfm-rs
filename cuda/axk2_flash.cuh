@@ -19,19 +19,6 @@ struct ernie_fa_cache {
 static constexpr uint32_t ERNIE_FA_SMEM = L31_FA_SMEM + 2 * GLMVQ_FA_KEYS * 4 * sizeof(float);
 static_assert(ERNIE_FA_SMEM <= 101376);
 
-// ERNIE decode and verify rows split their 128 recent and up to 2,048
-// selected keys over the SMs, as A.X-K2's decode does; l31_fa_combine merges
-// the splits. Returns the split count and sets the tiles per split.
-static inline uint32_t ernie_fa_splits(uint32_t pos, uint32_t rows, uint32_t *per) {
-    const uint32_t last = pos + rows, recent = last < 128 ? last : 128, older = last - recent;
-    const uint32_t slots = recent + (older < DS4_AXK2_TOPK ? older : DS4_AXK2_TOPK);
-    const uint32_t tiles = (slots + GLMVQ_FA_KEYS - 1) / GLMVQ_FA_KEYS;
-    uint32_t splits = L31_FA_SPLITS / rows;
-    splits = splits < 1 ? 1 : splits > tiles ? tiles : splits;
-    *per = (tiles + splits - 1) / splits;
-    return splits;
-}
-
 struct __align__(8) ax_fa_key { uint32_t index; int32_t exponent; };
 static_assert(DS4_AXK2_TOPK * sizeof(ax_fa_key) <=
     DS4_AXK2_HEADS * DS4_AXK2_LATENT * sizeof(__nv_bfloat16));

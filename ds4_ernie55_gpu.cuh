@@ -345,7 +345,7 @@ static bool ernie_hca(ds4_ernie55_graph *g, ernie_work &s, const ernie_gpu_layer
                                                          ring);
         }
         uint32_t per = 0;
-        const uint32_t splits = l.hca_split ? ernie_hca_splits(pos, n, &per) : 0;
+        const uint32_t splits = l.hca_split ? ernie_hca_splits(pos, n, g->row_cap, &per) : 0;
         if (flash) {
             const ernie_hca_rows rows{uint32_t(pos), uint32_t(ring), comp, (const float *)l.sink};
             if (fused) {
@@ -361,12 +361,9 @@ static bool ernie_hca(ds4_ernie55_graph *g, ernie_work &s, const ernie_gpu_layer
             float *partial = s.mid, *stats = partial + (size_t)n * splits * GLMVQ_FA_HEADS * GLMVQ_FA_LATENT;
             const ernie_hca_rows rows{uint32_t(pos), uint32_t(ring), comp, (const float *)l.sink};
             ernie_hca_flash<<<dim3(n, splits), GLMVQ_FA_THREADS, ERNIE_HCA_SMEM, stream>>>(
-                s.attended, s.query, (const ernie_bf *)raw, rows, splits > 1 ? partial : nullptr, stats,
-                splits > 1 ? per : UINT32_MAX);
-            if (splits > 1) {
-                l31_fa_combine<<<dim3(n, GLMVQ_FA_HEADS), GLMVQ_FA_LATENT / 2, 0, stream>>>(s.attended, partial,
-                                                                                           stats, splits);
-            }
+                s.attended, s.query, (const ernie_bf *)raw, rows, partial, stats, per);
+            l31_fa_combine<<<dim3(n, GLMVQ_FA_HEADS), GLMVQ_FA_LATENT / 2, 0, stream>>>(
+                s.attended, partial, stats, splits);
         } else {
             ernie_attention<ERNIE_HCA><<<dim3(64, n), 256, 0, stream>>>(s.attended, s.query, nullptr, l.sink,
                                                                         raw, comp, nullptr, nullptr, pos, n, ring);
@@ -486,11 +483,12 @@ static bool ernie_dsa(ds4_ernie55_graph *g, ernie_work &s, const ernie_gpu_layer
     } else if (l.mla_split) {
         // The expert intermediate holds each split's unnormalized O, max and sum.
         uint32_t per;
-        const uint32_t splits = ernie_fa_splits(pos, n, &per);
-        float *partial = s.mid, *stats = partial + (size_t)n * splits * GLMVQ_FA_HEADS * GLMVQ_FA_LATENT;
+        const uint32_t splits = ernie_fa_splits(pos, n, g->row_cap, &per);
+        float *partial = splits > 1 ? s.mid : nullptr;
+        float *stats = partial ? partial + (size_t)n * splits * GLMVQ_FA_HEADS * GLMVQ_FA_LATENT : nullptr;
         const ernie_fa_cache cache{latent, (const ernie_bf *)l.mla_sink};
         ax_fa_kernel<float, ax_fa_keys::ernie><<<dim3(n, splits), GLMVQ_FA_THREADS, ERNIE_FA_SMEM, stream>>>(
-            s.attended, splits > 1 ? partial : nullptr, stats, s.query, s.mixed, cache, nullptr, nullptr,
+            s.attended, partial, stats, s.query, s.mixed, cache, nullptr, nullptr,
             s.selected, pos, splits > 1 ? per : UINT32_MAX, .0625f);
         if (splits > 1) {
             l31_fa_combine<<<dim3(n, GLMVQ_FA_HEADS), GLMVQ_FA_LATENT / 2, 0, stream>>>(s.attended, partial,
