@@ -35,7 +35,7 @@ static bool g_ernie_hidden_bf16 = true, g_ernie_mix_pack = true, g_ernie_post_ad
             g_ernie_query_bf16 = true;
 // Decode and verify paths; each DS4_ERNIE55_* switch at 0 restores its predecessor.
 static bool g_ernie_bf_gemv = true, g_ernie_norm_fuse = true, g_ernie_group_rows = true, g_ernie_mla_rows = true,
-            g_ernie_x_vectors = true;
+            g_ernie_x_vectors = true, g_ernie_markov_rows = true;
 static bool g_ernie_q8_pdl = true, g_ernie_q8_rows = true;
 
 // Row `row` of the four mHC streams in their storage type.
@@ -117,6 +117,7 @@ extern "C" ernie_device_model *ds4_gpu_ernie55_bind(const void *map, uint64_t si
     g_ernie_group_rows = on("DS4_ERNIE55_GROUP_ROWS");
     g_ernie_mla_rows = on("DS4_ERNIE55_MLA_ROWS");
     g_ernie_x_vectors = on("DS4_ERNIE55_X_VECTORS");
+    g_ernie_markov_rows = on("DS4_ERNIE55_MARKOV_ROWS");
     g_ernie_q8_pdl = on("DS4_ERNIE55_Q8_PDL");
     g_ernie_q8_rows = on("DS4_ERNIE55_Q8_ROWS");
     const char *grid = getenv("DS4_ERNIE55_VERIFY_GRID");
@@ -822,21 +823,6 @@ __global__ void ernie_markov_embed(float *embedding, const ernie_bf *w1, const i
     int d = threadIdx.x;
     embedding[d] = float(w1[(size_t)d * 201216 + *previous]);
 }
-__global__ void ernie_markov_logits(float *out, const float *base, const float *embedding, const uint8_t *w2) {
-    int row = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
-    if (row >= 201216) {
-        return;
-    }
-    const uint8_t *weight = w2 + (size_t)row * 272;
-    float v = 0.f;
-    for (int k = threadIdx.x % 32; k < 256; k += 32) {
-        v = fmaf(embedding[k], glmvq_round(ernie_q8_value(weight, k)), v);
-    }
-    v = ernie_wsum(v);
-    if (!(threadIdx.x % 32)) {
-        out[row] = base[row] + v;
-    }
-}
 __global__ void ernie_first(int *ids, int first) { *ids = first; }
 extern "C" int ds4_gpu_ernie55_propose(ds4_ernie55_graph *g, const ernie_device_model *w, uint32_t pos,
                                        int first, int *tokens, uint32_t n) {
@@ -864,11 +850,19 @@ extern "C" int ds4_gpu_ernie55_propose(ds4_ernie55_graph *g, const ernie_device_
         return 0;
     }
     auto *ids = (int *)s.selected;
+    const auto *markov2 = (const uint8_t *)w->markov2;
+    const bool staged = g_ernie_markov_rows && !((uintptr_t)markov2 % 16);
+    const unsigned blocks = (vocab + ERNIE_MARKOV_WARPS - 1) / ERNIE_MARKOV_WARPS, threads = ERNIE_MARKOV_WARPS * 32;
     ernie_first<<<1, 1, 0, stream>>>(ids, first);
     for (unsigned i = 0; i < n - 1; i++) {
         ernie_markov_embed<<<1, 256, 0, stream>>>(s.ql, (const ernie_bf *)w->markov1, ids + i);
-        ernie_markov_logits<<<(vocab + 7) / 8, 256, 0, stream>>>(step, base + (size_t)i * vocab, s.ql,
-                                                                 (const uint8_t *)w->markov2);
+        if (staged) {
+            ernie_markov_logits<ERNIE_ROW_STAGED><<<blocks, threads, 0, stream>>>(step, base + (size_t)i * vocab,
+                                                                                 s.ql, markov2, vocab);
+        } else {
+            ernie_markov_logits<ERNIE_ROW_DIRECT><<<blocks, threads, 0, stream>>>(step, base + (size_t)i * vocab,
+                                                                                 s.ql, markov2, vocab);
+        }
         ernie_multimax<<<(vocab + 255) / 256, 256, 0, stream>>>(step, (const ernie_bf *)w->mm_range,
                                                                 (const ernie_bf *)w->mm_ts, vocab);
         argmax_rows_kernel<<<1, 1024, 0, stream>>>(ids + i + 1, step, vocab, 1);

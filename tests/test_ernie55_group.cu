@@ -244,6 +244,28 @@ static void check_group_rows() {
     }
 }
 
+// Staged Markov rows give the direct kernel's logits, a partial last CTA included.
+static void check_markov() {
+    constexpr int rows = 1001;
+    auto *w2 = managed<uint8_t>(rows * ERNIE_MARKOV_ROW);
+    auto *embedding = managed<float>(256), *base = managed<float>(rows);
+    auto *want = managed<float>(rows), *got = managed<float>(rows);
+    for (int i = 0; i < rows * ERNIE_MARKOV_ROW; i++) { w2[i] = uint8_t((i * 2654435761u) >> 9); }
+    for (int b = 0; b < rows * 8; b++) {
+        *(__half *)(w2 + b * 34) = __float2half(float(b % 89 - 44) / 2048.f);
+    }
+    for (int k = 0; k < 256; k++) { embedding[k] = float(k % 29 - 14) / 16.f; }
+    for (int r = 0; r < rows; r++) { base[r] = float(r % 31) / 8.f; }
+    const int blocks = (rows + ERNIE_MARKOV_WARPS - 1) / ERNIE_MARKOV_WARPS;
+    ernie_markov_logits<ERNIE_ROW_DIRECT><<<blocks, ERNIE_MARKOV_WARPS * 32>>>(want, base, embedding, w2, rows);
+    ernie_markov_logits<ERNIE_ROW_STAGED><<<blocks, ERNIE_MARKOV_WARPS * 32>>>(got, base, embedding, w2, rows);
+    assert(cudaDeviceSynchronize() == cudaSuccess);
+    assert(std::memcmp(want, got, sizeof(float) * rows) == 0);
+    for (void *p : {(void *)w2, (void *)embedding, (void *)base, (void *)want, (void *)got}) {
+        assert(cudaFree(p) == cudaSuccess);
+    }
+}
+
 // Staged MLA projections against ernie_absorb and ernie_grouped<true>.
 static void check_mla_rows() {
     constexpr size_t bytes = size_t(64) * 448 * ERNIE_MLA_ROW;
@@ -356,6 +378,7 @@ int main() {
     check_qnorm_rope();
     check_group_rows();
     check_mla_rows();
+    check_markov();
     assert(cublasDestroy(handle) == CUBLAS_STATUS_SUCCESS);
     std::puts("ERNIE HCA and MLA projections agree across all groups and token rows");
 }

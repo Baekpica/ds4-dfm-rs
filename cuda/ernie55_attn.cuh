@@ -375,6 +375,40 @@ __device__ __forceinline__ float ernie_q8_value(const uint8_t *row, int k) {
     const uint8_t *block = row + (k / 32) * 34;
     return __half2float(*(const __half *)block) * float(((const int8_t *)(block + 2))[k % 32]);
 }
+
+/* DSpark Markov logits: base + W2 x embedding, one warp per 272-byte Q8_0
+ * vocabulary row. STAGED CTAs first copy their eight rows to shared memory in
+ * 16-byte pieces (lanes' byte loads held the kernel at 146 GB/s); each lane
+ * keeps its FMA order and the warp sum is unchanged. */
+enum ernie_row_load { ERNIE_ROW_DIRECT, ERNIE_ROW_STAGED };
+enum { ERNIE_MARKOV_ROW = 272, ERNIE_MARKOV_WARPS = 8 };
+template <ernie_row_load LOAD>
+__global__ void __launch_bounds__(ERNIE_MARKOV_WARPS * 32)
+    ernie_markov_logits(float *out, const float *base, const float *embedding, const uint8_t *w2, int rows) {
+    __shared__ __align__(16) uint8_t staged[LOAD == ERNIE_ROW_STAGED ? ERNIE_MARKOV_WARPS * ERNIE_MARKOV_ROW : 16];
+    const int warp = threadIdx.x / 32, row = blockIdx.x * ERNIE_MARKOV_WARPS + warp;
+    const uint8_t *weight = w2 + (size_t)row * ERNIE_MARKOV_ROW;
+    if constexpr (LOAD == ERNIE_ROW_STAGED) {
+        const int first = blockIdx.x * ERNIE_MARKOV_WARPS, count = min(ERNIE_MARKOV_WARPS, rows - first);
+        const auto *src = (const uint4 *)(w2 + (size_t)first * ERNIE_MARKOV_ROW);
+        for (int i = threadIdx.x; i < count * ERNIE_MARKOV_ROW / 16; i += blockDim.x) {
+            ((uint4 *)staged)[i] = src[i];
+        }
+        __syncthreads();
+        weight = staged + warp * ERNIE_MARKOV_ROW;
+    }
+    if (row >= rows) {
+        return;
+    }
+    float v = 0.f;
+    for (int k = threadIdx.x % 32; k < 256; k += 32) {
+        v = fmaf(embedding[k], glmvq_round(ernie_q8_value(weight, k)), v);
+    }
+    v = ernie_wsum(v);
+    if (!(threadIdx.x % 32)) {
+        out[row] = base[row] + v;
+    }
+}
 __global__ void ernie_group_weights(ernie_bf *out, const uint8_t *w, int size) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < size) {
