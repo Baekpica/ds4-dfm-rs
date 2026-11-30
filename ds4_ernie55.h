@@ -153,6 +153,22 @@ static inline uint64_t ernie_score_elems(uint32_t ctx, uint32_t cap) {
     const uint32_t rows = (8u << 20) / ctx;
     return (uint64_t)ctx * (cap < rows ? cap : rows);
 }
+// For GB10, keep the score tile near 18 MiB in its 24 MiB L2. When even
+// twelve rows exceed L2, 32 queries share each streamed block of index keys.
+static inline uint32_t ernie_gb10_score_tile(uint32_t candidates) {
+    if (candidates > (24u << 20) / (12 * sizeof(float))) { return 32; }
+    // Each width contains an integral number of four-query groups per 192-CTA grid.
+    const uint32_t widths[] = {128, 96, 64, 48, 32, 24, 16};
+    for (uint32_t i = 0; i < sizeof(widths) / sizeof(widths[0]); i++) {
+        if (candidates <= (18u << 20) / (widths[i] * sizeof(float))) { return widths[i]; }
+    }
+    return 12;
+}
+// A short prefill cap can make the expert intermediate smaller than one score row.
+static inline uint64_t ernie_mid_score_room(uint32_t cap, uint64_t scores) {
+    const uint64_t mid = (uint64_t)cap * ERNIE_MID_FLOATS;
+    return mid > scores ? mid : 0;
+}
 typedef struct {
     ds4_gpu_tensor *cache[E_CACHE_COUNT];
     ds4_gpu_tensor *scratch, *embedding, *logits, *scores;

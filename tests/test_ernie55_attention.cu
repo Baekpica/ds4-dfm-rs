@@ -170,6 +170,13 @@ static void check_hca(uint32_t pos) {
 }
 
 int main() {
+    assert(ernie_gb10_score_tile(135040) == 32);
+    assert(ernie_gb10_score_tile(270208) == 16);
+    assert(ernie_gb10_score_tile(524288) == 12);
+    assert(ernie_gb10_score_tile(1048448) == 32);
+    // At native context a nine-row prefill cap cannot fit one late score row in mid.
+    assert(ernie_mid_score_room(9, ernie_score_elems(ERNIE_CTX, 9)) == 0);
+    assert(ernie_mid_score_room(2048, ernie_score_elems(ERNIE_CTX, 2048)) == 2048ull * ERNIE_MID_FLOATS);
     check_dsa(0);
     check_dsa(2174);
     check_dsa(2281);

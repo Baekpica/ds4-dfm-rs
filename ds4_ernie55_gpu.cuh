@@ -11,7 +11,7 @@ struct ernie_gpu_layer {
     const ernie_expert *expert;
     float *vha;
     bool tensor_experts, grouped_q8, mla_flash, index_mma, hca_flash, verify_grid, mla_proj, hca_vha,
-        decode_experts, mla_split, score_stride, hca_split, index_fp8, topk_wide;
+        decode_experts, mla_split, score_stride, hca_split, index_fp8, score_mid, topk_wide;
 };
 struct ernie_device_model {
     ernie_gpu_layer layer[ERNIE_BLOCKS];
@@ -87,7 +87,7 @@ extern "C" ernie_device_model *ds4_gpu_ernie55_bind(const void *map, uint64_t si
     const char *proj = getenv("DS4_ERNIE55_MLA_PROJ");
     const char *flash = getenv("DS4_ERNIE55_MLA_FLASH"), *index = getenv("DS4_ERNIE55_INDEX_MMA");
     const char *split = getenv("DS4_ERNIE55_MLA_SPLIT"), *stride = getenv("DS4_ERNIE55_SCORE_STRIDE");
-    const char *fp8 = getenv("DS4_ERNIE55_INDEX_FP8");
+    const char *fp8 = getenv("DS4_ERNIE55_INDEX_FP8"), *mid = getenv("DS4_ERNIE55_SCORE_MID");
     const char *wide = getenv("DS4_ERNIE55_TOPK_WIDE");
     const bool index_fp8 = (!fp8 || strcmp(fp8, "0")) &&
         cudaFuncSetAttribute(ernie_score_fp8<4>, cudaFuncAttributeMaxDynamicSharedMemorySize,
@@ -130,6 +130,7 @@ extern "C" ernie_device_model *ds4_gpu_ernie55_bind(const void *map, uint64_t si
         l.index_mma = index_mma;
         l.score_stride = !stride || strcmp(stride, "0");
         l.index_fp8 = index_fp8;
+        l.score_mid = g_cuda_sm121 && g_cuda_sm_count == 48 && (!mid || strcmp(mid, "0"));
         l.topk_wide = !wide || strcmp(wide, "0");
         l.hca_flash = hca_flash;
         l.hca_split = hca_flash && (!hca_rows || strcmp(hca_rows, "0"));
@@ -415,11 +416,15 @@ static bool ernie_dsa(ds4_ernie55_graph *g, ernie_work &s, const ernie_gpu_layer
         auto *wq = (float *)(codes + (size_t)g->row_cap * 8192);
         ernie_index_prepare<false><<<dim3(64, n), 128, 0, stream>>>(s.idx_q, fp8 ? codes : nullptr, nullptr,
                                                                     nullptr, pos, s.idx_w, wq);
-        auto *scores = (float *)g->scores->ptr;
-        // Score rows are strided by this chunk's most candidates, not the
-        // allocation: a 1M allocation held 8 rows per tile at any depth.
         const int stride = l.score_stride ? pos + n - 128 : g->ctx_cap;
-        const int score_rows = std::min<uint64_t>(n, ernie_score_elems(g->ctx_cap, g->row_cap) / stride);
+        const uint64_t dedicated = ernie_score_elems(g->ctx_cap, g->row_cap);
+        const bool tiled = l.score_mid && fp8 && l.score_stride && n > ERNIE_DEC_ROWS && stride >= 32768;
+        const int tile = tiled ? std::min(n, (int)ernie_gb10_score_tile(stride)) : n;
+        // Long streamed tiles can exceed the dedicated buffer. The expert intermediate is idle here.
+        const uint64_t mid = tiled && (uint64_t)tile * stride > dedicated
+            ? ernie_mid_score_room(g->row_cap, dedicated) : 0;
+        auto *scores = mid ? s.mid : (float *)g->scores->ptr;
+        const int score_rows = std::min<uint64_t>(tile, (mid ? mid : dedicated) / stride);
         for (int t = std::max(0, 2176 - pos); t < n; t += score_rows) {
             int count = std::min(n - t, score_rows), candidates = pos + t + count - 128;
             const float *q = s.idx_q + t * 8192, *weights = s.idx_w + t * 64;
