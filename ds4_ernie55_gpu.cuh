@@ -11,7 +11,7 @@ struct ernie_gpu_layer {
     const ernie_expert *expert;
     float *vha;
     bool tensor_experts, grouped_q8, mla_flash, index_mma, hca_flash, verify_grid, mla_proj, hca_vha,
-        decode_experts, mla_split, score_stride, hca_split, index_fp8;
+        decode_experts, mla_split, score_stride, hca_split, index_fp8, topk_wide;
 };
 struct ernie_device_model {
     ernie_gpu_layer layer[ERNIE_BLOCKS];
@@ -28,6 +28,17 @@ struct ernie_work {
 #include "cuda/ernie55_moe.cuh"
 
 static bool g_ernie_hc_dots = true; // DS4_ERNIE55_HC_DOTS, set at bind
+
+// Decode and verify rows with 48K or more candidates split each top-k over
+// CTAs: one row took 34 against 70 us at 131K and 65 against 494 at 1M.
+static uint32_t ernie_topk_parts(uint32_t rows, uint32_t candidates) {
+    if (rows > ERNIE_DEC_ROWS || candidates < 49152) {
+        return 1;
+    }
+    constexpr uint32_t max_parts = 48;
+    static_assert(axk2_topk_wide_words(max_parts) <= ERNIE_MID_FLOATS);
+    return std::clamp(candidates / 8192, 16u, std::clamp((uint32_t)g_cuda_sm_count, 16u, max_parts));
+}
 
 extern "C" void ds4_gpu_ernie55_unbind(ernie_device_model *m) {
     if (!m) {
@@ -77,6 +88,7 @@ extern "C" ernie_device_model *ds4_gpu_ernie55_bind(const void *map, uint64_t si
     const char *flash = getenv("DS4_ERNIE55_MLA_FLASH"), *index = getenv("DS4_ERNIE55_INDEX_MMA");
     const char *split = getenv("DS4_ERNIE55_MLA_SPLIT"), *stride = getenv("DS4_ERNIE55_SCORE_STRIDE");
     const char *fp8 = getenv("DS4_ERNIE55_INDEX_FP8");
+    const char *wide = getenv("DS4_ERNIE55_TOPK_WIDE");
     const bool index_fp8 = (!fp8 || strcmp(fp8, "0")) &&
         cudaFuncSetAttribute(ernie_score_fp8<4>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                              ernie_score_smem<4>()) == cudaSuccess;
@@ -118,6 +130,7 @@ extern "C" ernie_device_model *ds4_gpu_ernie55_bind(const void *map, uint64_t si
         l.index_mma = index_mma;
         l.score_stride = !stride || strcmp(stride, "0");
         l.index_fp8 = index_fp8;
+        l.topk_wide = !wide || strcmp(wide, "0");
         l.hca_flash = hca_flash;
         l.hca_split = hca_flash && (!hca_rows || strcmp(hca_rows, "0"));
         l.hca_vha = hca_vha;
@@ -426,8 +439,17 @@ static bool ernie_dsa(ds4_ernie55_graph *g, ernie_work &s, const ernie_gpu_layer
                 ernie_index_scores<<<dim3((candidates + 7) / 8, count), 256, 0, stream>>>(
                     scores, q, weights, keys, pos + t, candidates, stride);
             }
-            axk2_topk_kernel<2048><<<count, AXK2_TOPK_THREADS, 0, stream>>>((uint32_t *)s.selected + t * 2048,
-                                                                            scores, candidates, stride);
+            // Decode and verify rows split over CTAs, their scratch in the
+            // expert intermediate.
+            const uint32_t parts = l.topk_wide ? ernie_topk_parts(n, candidates) : 1;
+            if (parts > 1) {
+                cudaError_t rc = axk2_topk_wide<2048>((uint32_t *)s.selected + t * 2048, scores, count, candidates,
+                                                      stride, (uint32_t *)s.mid, parts, stream);
+                if (!cuda_ok(rc, "ERNIE split top-k")) { return false; }
+            } else {
+                axk2_topk_kernel<2048><<<count, AXK2_TOPK_THREADS, 0, stream>>>(
+                    (uint32_t *)s.selected + t * 2048, scores, candidates, stride);
+            }
         }
     }
     // The expert intermediate is free throughout sparse attention.

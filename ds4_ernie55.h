@@ -112,12 +112,13 @@ typedef struct {
 
 // One scratch slab shared by banks. Names with two uses describe disjoint
 // stages of the same row, e.g. the dense FFN and the routed expert output.
+enum { ERNIE_MID_FLOATS = 20480 };
 #define ERNIE55_ROWS(X)                                                                                        \
     X(hidden, 16384)                                                                                           \
     X(mixes, 24) X(input, 4096) X(branch, 4096) X(ql, 1024) X(query, 32768) X(kv, 576) X(gate, 16384)          \
         X(attended, 32768) X(mixed, 32768) X(grouped, 8192) X(cmp_k, 512) X(cmp_g, 512) X(idx_q, 8192)         \
             X(idx_k, 128) X(idx_w, 64) X(router0, 512) X(router1, 512) X(ids, 10) X(probs, 10) X(latent, 2048) \
-                X(mid, 20480) X(down, 20480) X(shared_gate, 14336) X(shared_up, 14336) X(selected, 2048)       \
+                X(mid, ERNIE_MID_FLOATS) X(down, 20480) X(shared_gate, 14336) X(shared_up, 14336) X(selected, 2048) \
                     X(packed, 8192) X(aux, 12288)
 #define ERNIE_COLS(field, count) +(count)
 enum { ERNIE_ROW_FLOATS = 0 ERNIE55_ROWS(ERNIE_COLS) };
