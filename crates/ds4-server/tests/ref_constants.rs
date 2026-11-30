@@ -1,7 +1,7 @@
 //! The constants leg: every literal the two sides must agree on, read out of
 //! the vendored oracle's own source instead of copied by hand.
 //!
-//! `docs/ds41-dsml-function-map.md` section 3 carries one row per literal of
+//! `docs/models/ds41-dsml-function-map.md` section 3 carries one row per literal of
 //! `tests/ds41_ref/oracle/encoding.py`.  A row that says "pass" because a case
 //! happens to contain the literal is weaker than it reads: the case pins the
 //! bytes of that one prompt, not the constant.  This test closes that gap for

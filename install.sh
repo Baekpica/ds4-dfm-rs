@@ -13,7 +13,7 @@
 # script never loads or starts its server - the process it starts is
 # $REPO/ds4-server, built here.  (The test gates do boot the reference as
 # their oracle, but only the SOURCE-BUILT one, per the owner's rule; see
-# docs/deepseek41-port-plan.md 6.4.)
+# docs/architecture/proposals/deepseek41-port-plan.md 6.4.)
 #
 #   bash install.sh                  check the machine, check the artifact
 #                                    files, build the port, start it on

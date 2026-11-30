@@ -3,7 +3,7 @@
 
 Each rank pushes its shard of the calibration sequences through the FP8 teacher
 (axk2_ref, BF16 math) layer by layer and accumulates FP64 sums of squared
-inputs for every quantized tensor (docs/vq-calibration.md, Statistics): per routed
+inputs for every quantized tensor (docs/knowledge/quantization/calibration.md, Statistics): per routed
 expert the gate/up input x and down input a, unweighted (llama.cpp imatrix)
 and weighted by the squared route weight, plus gate/up row output sensitivities.
 Rank 0 also pushes the held-out set and dumps, per layer, the teacher FFN input

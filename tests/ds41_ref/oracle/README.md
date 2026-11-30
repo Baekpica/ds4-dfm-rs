@@ -23,5 +23,5 @@ same act, so the diff shows both the new reference and its consequences.
 
 The C implementation that once served as a second reference is not vendored
 and is no longer consulted: where the two disagreed the disagreement is
-recorded in `docs/ds41-dsml-reference-matrix.md` part D, and the oracle is
+recorded in `docs/models/ds41-dsml-reference-matrix.md` part D, and the oracle is
 what binds.

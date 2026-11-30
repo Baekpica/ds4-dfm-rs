@@ -1392,7 +1392,7 @@ test-qwen35-rust-host: ds4 ds4-c
 
 # The Bonsai session path, diffed against the in-process CPU reference on both
 # backends.  The CUDA run needs the card (and DS4_CUDA_COPY_MODEL, see
-# docs/BONSAI.md); the CPU run needs no card but pays the reference's ~3 s per
+# docs/models/BONSAI.md); the CPU run needs no card but pays the reference's ~3 s per
 # forward, so it runs fewer steps and skips the long-prompt pass.
 tests/test_qwen35_session.o: tests/test_qwen35_session.c ds4.h
 	$(CC) $(CFLAGS) -Wno-unused-function -DDS4_TEST_HOOKS -I. -I$(CUDA_HOME)/include $(DEPFLAGS) -c -o $@ $<
@@ -2223,7 +2223,7 @@ tests/test_glm_vq_verify: tests/test_glm_vq_verify.cu cuda/glm_vq_linear.cuh cud
 test-glm-vq-verify: tests/test_glm_vq_verify
 	./tests/test_glm_vq_verify
 
-# GB10 peak probes behind docs/gb10-hardware.md (no model; run on an idle GPU).
+# GB10 peak probes behind docs/hardware/gb10.md (no model; run on an idle GPU).
 tools/gb10_peaks: tools/gb10_peaks.cu
 	$(NVCC) $(NVCCFLAGS) -o $@ $<
 

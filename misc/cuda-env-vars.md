@@ -15,7 +15,7 @@ By default, text prefill wider than eight rows stores the same values as
 BF16; decode, verify, media spans and tensor traces keep F32. Embedding,
 RMS, residual adds, the head and DSpark taps carry the selected format.
 Arithmetic and tensor allocations are unchanged. See the
-[October 27 measurements](../docs/minimax-vq-optimization-2026-10-27.md).
+[October 27 measurements](../docs/evidence/campaigns/2026-10/minimax-vq-optimization-2026-10-27.md).
 
 `DS4_MINIMAX_REDUCE_RESIDUAL=0` restores separate expert reduction and
 residual launches. The default consumes the reduced expert branch directly
@@ -71,7 +71,7 @@ tensor-core kernel the GLM VQ family uses (`glmvq_q4p`); the head stays on
 cuBLAS either way. All three are read once per process. With the first two at 0, prefill
 logits equal the build before them bit for bit; the index switch alone
 leaves them identical too (26 held-out cases, 58,777 positions). The
-[November 12 rounds](../docs/deepseek41-optimization-2026-11-12.md) record
+[November 12 rounds](../docs/evidence/campaigns/2026-11/deepseek41-optimization-2026-11-12.md) record
 the paired throughput and the numerical gate.
 
 ## DeepSeek V4.1 rollback diagnostic
@@ -173,8 +173,8 @@ then legacy, then quad; packing applies within eligible quad dispatch.
 Bias/RoPE fusion is independent of attention controls; unrecognized fusion
 values retain the separate kernels.
 Fresh Darwin GB10 evidence is recorded in
-[`docs/qwen-vision-2026-10-02.md`](../docs/qwen-vision-2026-10-02.md) and
-[`the follow-up`](../docs/qwen-vision-followup-2026-10-02.md).
+[`docs/evidence/campaigns/2026-10/qwen-vision-2026-10-02.md`](../docs/evidence/campaigns/2026-10/qwen-vision-2026-10-02.md) and
+[`the follow-up`](../docs/evidence/campaigns/2026-10/qwen-vision-followup-2026-10-02.md).
 
 ## Qwen embedded MTP
 
@@ -296,7 +296,7 @@ The bandwidth figure is informational; we don't tier on it.
 - `DS4_STEP37_NO_Q8_REUSE=1` disables exact post-norm Q8 sharing.
   `DS4_STEP37_LEGACY_TRIAL_HEAD=1` restores the redundant trial head;
   `DS4_STEP37_LEGACY_COMMIT_HEAD=1` reprojects committed logits. These are
-  independent diagnostic controls for the [capped A/B report](../docs/step37-optimization-2026-09-13-r3.md).
+  independent diagnostic controls for the [capped A/B report](../docs/evidence/campaigns/2026-09/step37-optimization-2026-09-13-r3.md).
 
 - `DS4_STEP37_NO_SWA_HMMA=1` restores the warp walk on Step sliding
   prefill. Unset uses the GQA2 HMMA tiles already used on full-attention
@@ -413,13 +413,13 @@ The bandwidth figure is informational; we don't tier on it.
   attention: `mimo2_hmma::prefill<Fp8>` above eight rows and the split walk
   at 1–8. The default `mimo2_ga8` kernels widen each FP8 tile once per head
   pair and run single f16 Q and P. Read once per process. See the
-  [optimization report](../docs/mimo2-vq-optimization-2026-10-30.md).
+  [optimization report](../docs/evidence/campaigns/2026-10/mimo2-vq-optimization-2026-10-30.md).
 - `DS4_MIMO2VQ_GA8_QK=f16` restores f16 Q against widened K tiles in the VQ
   release's full-layer prefill attention. The default `mimo2_ga8::prefill8`
   feeds the stored E4M3 K codes to FP8 MMAs with E4M3 Q (one scale per row
   and head); `=fp8x2` adds a residual Q component, a diagnostic of the Q
   rounding. Read once per process. See the
-  [optimization report](../docs/mimo2-vq-optimization-2026-10-31.md).
+  [optimization report](../docs/evidence/campaigns/2026-10/mimo2-vq-optimization-2026-10-31.md).
 - `DS4_MIMO2VQ_MMAW=0` keeps the VQ release's prefill experts on
   `glmvq_mma8_kernel`; the default warp-specialized kernels produce the same
   rows bit for bit.
@@ -600,7 +600,7 @@ The bandwidth figure is informational; we don't tier on it.
   FP8 E4M3FN sidecar without changing the main GGUF. Unset it to use the
   existing BF16 `ple/` directory beside the main GGUF. Missing or unsupported
   selected files fail loading. Use a separate disk-KV directory per main model
-  and PLE format. See [FP8 PLE support](../docs/qwen38-ple-fp8.md).
+  and PLE format. See [FP8 PLE support](../docs/models/qwen38-ple-fp8.md).
 
 - `DS4_MMQ_IQ2XXS_WORKLIST=0`, `DS4_MMQ_IQ1S_WORKLIST=0` or
   `DS4_MMQ_IQ2XS_WORKLIST=0` disables compact expert worklists for the
@@ -1225,7 +1225,7 @@ ceiling drops by ~50% on discrete GPUs in exchange for the parity.
   gate/up/down matrices. Other shapes, formats or
   alignments retain scalar restore. Gain multiplication and BF16 rounding
   are unchanged. This knob belongs to the separate GLM VQ family. See the
-  [bounded 2K A/B](../docs/glm53-vq-restore-2026-10-15.md).
+  [bounded 2K A/B](../docs/evidence/experiments/glm53-vq-restore-2026-10-15.md).
 
 - `DS4_GLMVQ_MMA=0` disables grouped register-BF16 VQ MMA for prefill
   widths >=32. Default On after bounded 2K A/B, text and combined-path
@@ -1234,7 +1234,7 @@ ceiling drops by ~50% on discrete GPUs in exchange for the parity.
   fused up/SwiGLU; other cases retain restore+GEMM. Gain/BF16 boundaries
   remain, while accumulation order differs. Adds 144.094 MiB of grouped
   activation/worklist workspace at 512 rows. Single-token decode uses its
-  separate dispatch. See the [qualification](../docs/glm53-vq-mma-2026-10-15.md).
+  separate dispatch. See the [qualification](../docs/evidence/experiments/glm53-vq-mma-2026-10-15.md).
 
 - `DS4_GLMVQ_Q4_DIRECT=0` restores BF16 dequantization plus cuBLAS for the
   separate `q4_k_nonexpert_v2` artifact. Default On uses direct Q4_K dots at
@@ -1256,7 +1256,7 @@ ceiling drops by ~50% on discrete GPUs in exchange for the parity.
   loads, with fused gate/up/SwiGLU. Per-weight gain/BF16 boundaries remain;
   FP32 reduction order changes. Unsupported shape/alignment/resources and
   verification batches use restore+GEMM. See the
-  [qualification](../docs/glm53-vq-decode-2026-10-16.md);
+  [qualification](../docs/evidence/experiments/glm53-vq-decode-2026-10-16.md);
   no MTP or graph support is implied.
 
 - `DS4_GLMVQ_FP8_DIRECT=0` disables fused FP8 decode projections.
@@ -1265,7 +1265,7 @@ ceiling drops by ~50% on discrete GPUs in exchange for the parity.
   block-scale restoration. Original weight/input/output BF16 boundaries
   remain; FP32 reduction order changes. Other widths, shapes or alignments
   retain restore+cuBLAS. Artifact precision and workspace sizes are unchanged.
-  See the [evidence and output-format limits](../docs/glm53-vq-fp8-2026-10-16.md).
+  See the [evidence and output-format limits](../docs/evidence/experiments/glm53-vq-fp8-2026-10-16.md).
 
 - `DS4_GLMVQ_KV_BF16=0` restores the latent/expanded KV conversion path.
   Default On after matched 2K off/on checks. Aligned BF16 KV_B projections
@@ -1273,7 +1273,7 @@ ceiling drops by ~50% on discrete GPUs in exchange for the parity.
   GEMM, softmax and PV rounding boundaries, cache ownership and workspace
   capacities are unchanged. Other supported formats/alignments retain the
   previous path; capture remains unsupported. See the
-  [handoff evidence](../docs/glm53-vq-kv-bf16-2026-10-16.md).
+  [handoff evidence](../docs/evidence/experiments/glm53-vq-kv-bf16-2026-10-16.md).
 
 - `DS4_GLMVQ_LATENT_ATTN=0` disables latent single-row attention.
   Default On for aligned BF16 KV_B/cache, 64 heads, dimension 256, latent
@@ -1283,8 +1283,8 @@ ceiling drops by ~50% on discrete GPUs in exchange for the parity.
   select this path; disabling `DS4_GLMVQ_KV_BF16` also disables it. No extra
   allocation or MTP/capture support. Beyond 2048 keys, use the source
   indexer's causal selection mask. See the [2K Q4 evidence and short/long
-  workload distinction](../docs/glm53-vq-latent-2026-10-16.md) and the
-  [8K sparse workload](../docs/glm53-vq-sparse-2026-10-16.md).
+  workload distinction](../docs/evidence/experiments/glm53-vq-latent-2026-10-16.md) and the
+  [8K sparse workload](../docs/evidence/experiments/glm53-vq-sparse-2026-10-16.md).
 
 - `DS4_GLM53_LOW_ATTN=0` restores reference GLM-5.3 compact attention.
   Default enabled: pair latent outputs only for selected2051/128-row/
@@ -1314,7 +1314,7 @@ ceiling drops by ~50% on discrete GPUs in exchange for the parity.
   only when capacity also leaves one complete layer free. No added workspace.
   Same-width logits/tokens are exact. The recorded 24 GiB 2K A/B reduces first
   Decode-token waiting and improves sustained Decode without added storage.
-  See `docs/glm53-prefill-2026-10-08.md` for the adoption and workload boundary.
+  See `docs/evidence/campaigns/2026-10/glm53-prefill-2026-10-08.md` for the adoption and workload boundary.
 - `DS4_GLM53_HOT_COPY=0` restores last-eight-row grouped cache retention.
   Default On fills the funded hot area from recent unique routes across
   physical chunks. It adds weight copies without enlarging the GPU pool.
@@ -1327,7 +1327,7 @@ ceiling drops by ~50% on discrete GPUs in exchange for the parity.
   preserving the original dot-product tree and ordered head sum. No added
   workspace; registers/key reads increase while synchronization decreases.
   Other head counts retain the reference kernel.
-  See `docs/glm53-uncensored.md` for the matched resident A/B boundary.
+  See `docs/models/glm53-uncensored.md` for the matched resident A/B boundary.
 - `DS4_GLM53_SHARED_Q8=0` restores separate GLM shared gate/up and SwiGLU.
   Default enabled only for eager Spark decode, raw Q8_0, K4096/M2048 and
   clamp10. Quantize Q8_1 once; preserve each dot and the four-warp tree.

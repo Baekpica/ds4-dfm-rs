@@ -1,7 +1,7 @@
 # The DS41 DSML reference leg
 
 The conformance oracle for the DS41 DSML carriage, and the harness that drives
-it.  Read `docs/ds41-dsml-reference-matrix.md` first: it is the artifact this
+it.  Read `docs/models/ds41-dsml-reference-matrix.md` first: it is the artifact this
 directory exists to feed, and it pairs every requirement with the case that
 exercises it.
 
@@ -13,7 +13,7 @@ implementation that teaches the format to the model, so it decides the prompt
 bytes and asserts the completion shape.  It is the carriage's single
 authority: the C implementation that once served as a second reference is not
 consulted, and where the two disagreed the disagreement is recorded in
-`docs/ds41-dsml-reference-matrix.md` part D with both citations.
+`docs/models/ds41-dsml-reference-matrix.md` part D with both citations.
 
 `ref_drive.py` pins the vendored file by sha256
 (`13231c592e958fb39e2af6001dae69d90e7a36b265702b9b390236fb387599e2`),

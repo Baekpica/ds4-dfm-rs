@@ -1,0 +1,21 @@
+# Tensor-core matrix multiply-accumulate
+
+## Applicability and state
+
+On GB10, map the tile to an available warp-level `mma.sync` instruction. Match codeword, activation and output layouts to the lane fragments. In Beam's 12-bit expert kernel, an eight-byte E4M3 codeword already has the layout of a B fragment for `m16n8k32` when computing tokens × weightsᵀ.
+
+## Prefill and decode
+
+Prefill supplies enough rows per expert to reuse weight tiles. Replay real route skew before choosing tile sizes. For one-row decode, compare a direct streaming dot. With six or eight query heads sharing one KV head, attention can occupy MMA rows across heads even at decode width one.
+
+## Validated and rejected techniques
+
+Beam R7 used producer warps, a three-stage ring and activations in the matching K order. On a real-route 2,048-row chunk, gate time fell from 6.01 to 3.96 ms and cold 8K prefill rose from 1,209.4 to 1,385.2 tok/s. In contrast, GLM's one-row expert MMA reached only 97 GB/s vs 212 for SIMT due to lane gathers and spills.
+
+## Numerical constraints and performance bound
+
+Record operand precision, accumulator promotion interval and gain placement. E4M3 storage also admits BF16 or FP32 arithmetic. The 2.19 GHz GB10 ceilings are 215.6 TFLOPS E4M3 and 107.8 TFLOPS F16/BF16. Use the larger time of FLOPs/peak and touched bytes/streaming bandwidth. Beam's 627 MB expert projection had a 2.57 ms traffic floor.
+
+## Implementation and evidence
+
+[Beam MMA layout](../../../cuda/beam_mma8w.cuh) · [GLM MMA gate](../../../tests/test_glm_vq_mma.cu) · [Beam campaign including a5ca7007](../../evidence/campaigns/2026-10/beam-vq-optimization-2026-10-21.md) · [GLM rejected kernels](../../models/glm53-vq.md) · [GB10 peak measurements](../../hardware/gb10.md)

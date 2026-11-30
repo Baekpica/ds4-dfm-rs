@@ -1,5 +1,7 @@
 # CUDA MTP on DGX Spark / GB10
 
+This May 2026 record covers the native DeepSeek V4 Flash verifier and its measured configurations. Use the [quick start](../../README.md#quick-start) to build current Rust hosts and the [sampled speculation contract](../../docs/serving/speculative-sampling.md) for their verification policy.
+
 This note covers the CUDA speculative decoding path for DeepSeek V4 Flash MTP
 on NVIDIA GB10 systems such as DGX Spark. The feature is experimental. The
 optimized non-strict path is useful as a small greedy-decoding speedup on the
@@ -23,15 +25,14 @@ two-token target verifier.
 
 ## Build
 
-On Linux, the default build uses CUDA:
+The recorded native build used these Linux commands:
 
 ```sh
 make clean
 make -j8
 ```
 
-The build uses `CUDA_ARCH=native` by default. Override it if the local CUDA
-toolchain cannot infer the GPU architecture:
+That build used `CUDA_ARCH=native` by default and accepted an explicit target:
 
 ```sh
 make clean

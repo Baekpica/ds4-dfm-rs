@@ -528,7 +528,7 @@ extern "C" int ds4_gpu_v41_matmul_q4k_tensor(ds4_gpu_tensor *out, const void *mo
          * returns straight from this arm) -- no second round launch.  This arm
          * used to fall through to the trailing round below, rounding an
          * already-bf16 buffer with one extra kernel per site (328 per decode
-         * step; the node diff against the engine, docs/ds41-perf-2026-10-11.md). */
+         * step; the node diff against the engine, docs/evidence/campaigns/2026-10/ds41-perf-2026-10-11.md). */
         return v41_q4k_gemv(model_map, model_size, weight_offset, in_dim, out_dim, (const float *)x->ptr, (uint32_t)in_dim,
                             (float *)out->ptr, (uint32_t)out_dim, n_tok, 1u, 0u, 0u, round_out, "v41 q4k gemv");
     }

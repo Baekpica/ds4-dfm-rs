@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Client-of-record leg (docs/ds41-dsml-conformance.md clause 6.4, TP-18).
+# Client-of-record leg (docs/evidence/experiments/ds41-dsml-conformance.md clause 6.4, TP-18).
 #
 # The curl suites establish the wire shape.  They cannot establish that the one
 # client that actually consumes this server survives a tool turn, which is what

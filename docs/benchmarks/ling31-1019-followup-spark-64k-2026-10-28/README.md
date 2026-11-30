@@ -1,6 +1,6 @@
 # Ling-3.1-flash-1019 follow-up: 2K–64K on DGX Spark
 
-The six accepted changes in the [follow-up](../../ling31-optimization-2026-10-28-followup.md)
+The six accepted changes in the [follow-up](../../evidence/campaigns/2026-10/ling31-optimization-2026-10-28-followup.md)
 are measured at `e01b409ddb413fdcc7c275eb008745f8629f35c2`. This uses the same incremental
 protocol as the [earlier publication](../ling31-1019-vq-spark-64k-2026-10-28/README.md).
 The per-round matched controls remain in that follow-up report.

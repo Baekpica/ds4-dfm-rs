@@ -7,7 +7,9 @@ Crates.io archive SHA-256:
 
 Source, published tests, documentation and licenses are retained. Cargo.toml
 is the published Cargo.toml.orig. Registry metadata and the upstream lockfile
-are omitted; the workspace lockfile pins dependencies.
+are omitted; the workspace lockfile pins dependencies. The published archive excludes
+the upstream CI corpus and its test runner. Local documentation links to them at
+the commit recorded in the archive, `8608f4a381eb7768f38258ab566e478c2fea04e5`.
 
 Local patches: `src/json.rs` honors Python `tojson` sorting, separators, ASCII
 escaping and integer/string indentation, rejects unsupported options, and

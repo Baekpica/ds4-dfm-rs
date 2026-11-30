@@ -1,6 +1,6 @@
 //! HTTP surface for the h3 family's local v1 contract.
 //!
-//! The contract is `docs/minimax-h3/local-v1-contract.md`, taken from the
+//! The contract is `docs/models/minimax-h3/local-v1-contract.md`, taken from the
 //! official repository's own local clients
 //! (`/data/MiniMax-H3/scripts/readme/*.sh`):
 //!

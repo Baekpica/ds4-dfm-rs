@@ -2,9 +2,7 @@
 
 "Compatible" here means one thing precisely: for a given `(chat_template, input)`, this crate
 produces **the same bytes** as Python `transformers.apply_chat_template(..., tokenize=False)`.
-That claim is enforced by `tests/m3_corpus.rs`, which renders real model templates and diffs
-against committed reference output from `transformers` (see `tests/corpus/README.md` for the
-pinned version and provenance).
+Upstream CI runs [the corpus test](https://github.com/GregoryBolshakov/hf-chat-template/blob/8608f4a381eb7768f38258ab566e478c2fea04e5/tests/m3_corpus.rs) against the committed `transformers` reference output. The [corpus provenance](https://github.com/GregoryBolshakov/hf-chat-template/blob/8608f4a381eb7768f38258ab566e478c2fea04e5/tests/corpus/README.md) identifies the reference version.
 
 ## Verified models
 
@@ -86,9 +84,8 @@ Confirmed against real templates and the corpus:
 ## Reporting a mismatch
 
 If you find a template that renders differently from `transformers`, that's a bug worth a report.
-Ideally include the `chat_template`, the input messages, and both outputs. Adding it to the corpus
-(`tests/corpus/`) and regenerating references with `tools/gen_reference.py` turns the fix into a
-permanent regression test.
+Ideally include the `chat_template`, the input messages, and both outputs. In an upstream
+checkout, add it to `tests/corpus/` and regenerate references with `tools/gen_reference.py`.
 
 [`Error::TemplateRaised`]: https://docs.rs/hf-chat-template/latest/hf_chat_template/enum.Error.html
 [`Clock`]: https://docs.rs/hf-chat-template/latest/hf_chat_template/trait.Clock.html

@@ -26,7 +26,7 @@ ZFLAG=""
 LOG=/tmp/ds41_toolcall_gate
 N=40
 # The recorded mixed-spelling recovery set at the seeds below (measured
-# 2026-10-11, docs/deepseek41-port-plan.md 6.23): the artifact opens the block
+# 2026-10-11, docs/architecture/proposals/deepseek41-port-plan.md 6.23): the artifact opens the block
 # in the spaced spelling and drifts to plain parameter tags inside it; the
 # engine's one-style parse rejects the whole block (finish=error, the call
 # served as raw text), the port's tolerant fallback recovers it.  Deterministic

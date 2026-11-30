@@ -4,7 +4,7 @@
 //!
 //! Prints the header's identifying keys, the per-type tensor census, and the
 //! V4.1-specific keys the engine reads (core_validate_v41.c:46-154). This is
-//! the P2/P3 check of docs/deepseek41-port-plan.md: the Rust host must see the
+//! the P2/P3 check of docs/architecture/proposals/deepseek41-port-plan.md: the Rust host must see the
 //! same artifact the C engine sees before any forward work starts.
 use ds4_core::{tensor_type_name, GgufFile, TensorInventory};
 use std::collections::BTreeMap;

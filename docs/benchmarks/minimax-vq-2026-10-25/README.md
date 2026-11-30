@@ -64,7 +64,7 @@ shape. Preserve weight precision and the bounded SSD page pool; price
 weights, derived artifacts, scratch, snapshots and profiler memory separately.
 
 Hardware ceilings and their measurement conditions are in
-[GB10 hardware limits](../../gb10-hardware.md).
+[GB10 hardware limits](../../hardware/gb10.md).
 
 ## Legacy DSpark restore regression
 

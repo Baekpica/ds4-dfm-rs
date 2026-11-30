@@ -87,7 +87,7 @@ For Naive's short arithmetic gate, also declare `--mtp-margin 0` on the
 server. Its default margin 3 can exclude every proposal on a short reply.
 For IQuest, use `--family iquest`, declare the same draft 2–7 on server and
 runner, and set server `--mtp-margin 0`. Its embedded MTP needs no sidecar.
-Keep the [canonical-only owner recipe](../docs/iquest-q1.md#serving).
+Keep the [canonical-only owner recipe](../docs/models/iquest-q1.md#serving).
 This profile describes runner support; IQuest live qualification is pending.
 
 For Motif, set `DS4_MOTIF3_BATCH_TRACE=1`; for IQuest, set
