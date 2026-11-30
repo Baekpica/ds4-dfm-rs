@@ -68,6 +68,7 @@ At 1,048,576 tokens the one-bank plan with DSpark quotes 98.089 GiB shared, 5.29
 | `DS4_ERNIE55_MLA_FLASH` | Enables tiled BF16 attention over the selected FP8 MLA rows during prefill. `0` selects scalar attention. |
 | `DS4_ERNIE55_MLA_SPLIT` | Runs decode and verify rows on the same tile, their keys split over the SMs and merged. `0` selects scalar attention for rows below 32. |
 | `DS4_ERNIE55_INDEX_MMA` | Enables tensor-core sparse index scoring of all 64 heads. `0` selects scalar scoring. |
+| `DS4_ERNIE55_SCORE_STRIDE` | Strides each index score row by the chunk's candidates, so a 1M allocation scores as many rows per tile as its depth allows. `0` strides by the allocation. |
 | `DS4_ERNIE55_HCA_FLASH` | Enables tiled attention over the raw window and compressed history for at least 32 rows. `0` selects scalar attention. |
 | `DS4_ERNIE55_HCA_VHA` | Prefill rows mix the 64 HCA heads in FP32, after the inverse rotary step, straight into the grouped projection's BF16 input. `0` restores the TF32 BLAS mix. |
 | `DS4_ERNIE55_MLA_PROJ` | Batches sparse-layer key and value projections when the existing expert scratch can hold their decoded weights and at least 32 query rows are present. `0` uses scalar projection. |

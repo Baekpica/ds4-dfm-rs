@@ -11,7 +11,7 @@ struct ernie_gpu_layer {
     const ernie_expert *expert;
     float *vha;
     bool tensor_experts, grouped_q8, mla_flash, index_mma, hca_flash, verify_grid, mla_proj, hca_vha,
-        decode_experts, mla_split;
+        decode_experts, mla_split, score_stride;
 };
 struct ernie_device_model {
     ernie_gpu_layer layer[ERNIE_BLOCKS];
@@ -75,7 +75,7 @@ extern "C" ernie_device_model *ds4_gpu_ernie55_bind(const void *map, uint64_t si
     const bool verify_grid = g_cuda_sm121 && g_cuda_sm_count == 48 && (!grid || strcmp(grid, "0"));
     const char *proj = getenv("DS4_ERNIE55_MLA_PROJ");
     const char *flash = getenv("DS4_ERNIE55_MLA_FLASH"), *index = getenv("DS4_ERNIE55_INDEX_MMA");
-    const char *split = getenv("DS4_ERNIE55_MLA_SPLIT");
+    const char *split = getenv("DS4_ERNIE55_MLA_SPLIT"), *stride = getenv("DS4_ERNIE55_SCORE_STRIDE");
     const bool mla_flash = (!flash || strcmp(flash, "0")) &&
         cudaFuncSetAttribute(ax_fa_kernel<float, ax_fa_keys::ernie>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                              ERNIE_FA_SMEM) == cudaSuccess;
@@ -111,6 +111,7 @@ extern "C" ernie_device_model *ds4_gpu_ernie55_bind(const void *map, uint64_t si
         l.mla_flash = mla_flash;
         l.mla_split = mla_flash && (!split || strcmp(split, "0"));
         l.index_mma = index_mma;
+        l.score_stride = !stride || strcmp(stride, "0");
         l.hca_flash = hca_flash;
         l.hca_vha = hca_vha;
         l.decode_experts = decode_experts;
@@ -375,24 +376,27 @@ static bool ernie_dsa(ds4_ernie55_graph *g, ernie_work &s, const ernie_gpu_layer
         }
         ernie_index_prepare<false><<<dim3(64, n), 128, 0, stream>>>(s.idx_q, nullptr, nullptr, nullptr, pos);
         auto *scores = (float *)g->scores->ptr;
-        int score_rows = ernie_score_elems(g->ctx_cap, g->row_cap) / g->ctx_cap;
+        // Score rows are strided by this chunk's most candidates, not the
+        // allocation: a 1M allocation held 8 rows per tile at any depth.
+        const int stride = l.score_stride ? pos + n - 128 : g->ctx_cap;
+        const int score_rows = std::min<uint64_t>(n, ernie_score_elems(g->ctx_cap, g->row_cap) / stride);
         for (int t = std::max(0, 2176 - pos); t < n; t += score_rows) {
             int count = std::min(n - t, score_rows), candidates = pos + t + count - 128;
             const float *q = s.idx_q + t * 8192, *weights = s.idx_w + t * 64;
             if (l.index_mma) {
                 const uint32_t last = pos + t - 128;
                 cudaError_t rc = count == 1
-                    ? ax_score_launch<1, true>(scores, q, weights, keys, count, last, candidates, g->ctx_cap,
+                    ? ax_score_launch<1, true>(scores, q, weights, keys, count, last, candidates, stride,
                                                g->ctx_cap, false, g_cuda_sm_count, stream)
-                    : ax_score_launch<4, true>(scores, q, weights, keys, count, last, candidates, g->ctx_cap,
+                    : ax_score_launch<4, true>(scores, q, weights, keys, count, last, candidates, stride,
                                                g->ctx_cap, false, g_cuda_sm_count, stream);
                 if (!cuda_ok(rc, "ERNIE index scores")) { return false; }
             } else {
                 ernie_index_scores<<<dim3((candidates + 7) / 8, count), 256, 0, stream>>>(
-                    scores, q, weights, keys, pos + t, candidates, g->ctx_cap);
+                    scores, q, weights, keys, pos + t, candidates, stride);
             }
             axk2_topk_kernel<2048><<<count, AXK2_TOPK_THREADS, 0, stream>>>((uint32_t *)s.selected + t * 2048,
-                                                                            scores, candidates, g->ctx_cap);
+                                                                            scores, candidates, stride);
         }
     }
     // The expert intermediate is free throughout sparse attention.
