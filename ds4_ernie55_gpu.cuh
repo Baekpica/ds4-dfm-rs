@@ -11,7 +11,7 @@ struct ernie_gpu_layer {
     const ernie_expert *expert;
     float *vha;
     bool tensor_experts, grouped_q8, mla_flash, index_mma, hca_flash, verify_grid, mla_proj, hca_vha,
-        decode_experts, mla_split, score_stride;
+        decode_experts, mla_split, score_stride, index_fp8;
 };
 struct ernie_device_model {
     ernie_gpu_layer layer[ERNIE_BLOCKS];
@@ -76,6 +76,10 @@ extern "C" ernie_device_model *ds4_gpu_ernie55_bind(const void *map, uint64_t si
     const char *proj = getenv("DS4_ERNIE55_MLA_PROJ");
     const char *flash = getenv("DS4_ERNIE55_MLA_FLASH"), *index = getenv("DS4_ERNIE55_INDEX_MMA");
     const char *split = getenv("DS4_ERNIE55_MLA_SPLIT"), *stride = getenv("DS4_ERNIE55_SCORE_STRIDE");
+    const char *fp8 = getenv("DS4_ERNIE55_INDEX_FP8");
+    const bool index_fp8 = (!fp8 || strcmp(fp8, "0")) &&
+        cudaFuncSetAttribute(ernie_score_fp8<4>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                             ernie_score_smem<4>()) == cudaSuccess;
     const bool mla_flash = (!flash || strcmp(flash, "0")) &&
         cudaFuncSetAttribute(ax_fa_kernel<float, ax_fa_keys::ernie>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                              ERNIE_FA_SMEM) == cudaSuccess;
@@ -112,6 +116,7 @@ extern "C" ernie_device_model *ds4_gpu_ernie55_bind(const void *map, uint64_t si
         l.mla_split = mla_flash && (!split || strcmp(split, "0"));
         l.index_mma = index_mma;
         l.score_stride = !stride || strcmp(stride, "0");
+        l.index_fp8 = index_fp8;
         l.hca_flash = hca_flash;
         l.hca_vha = hca_vha;
         l.decode_experts = decode_experts;
@@ -374,7 +379,13 @@ static bool ernie_dsa(ds4_ernie55_graph *g, ernie_work &s, const ernie_gpu_layer
         if (!ernie_bf_linear(s.idx_w, l.idx_weights, s.input, s, 64, n, 4096, true)) {
             return false;
         }
-        ernie_index_prepare<false><<<dim3(64, n), 128, 0, stream>>>(s.idx_q, nullptr, nullptr, nullptr, pos);
+        // Rows score on FP8 tensor cores: the query codes and folded weights
+        // sit in the packed operand, free until the MLA projection.
+        const bool fp8 = l.index_fp8;
+        auto *codes = (uint8_t *)s.packed;
+        auto *wq = (float *)(codes + (size_t)g->row_cap * 8192);
+        ernie_index_prepare<false><<<dim3(64, n), 128, 0, stream>>>(s.idx_q, fp8 ? codes : nullptr, nullptr,
+                                                                    nullptr, pos, s.idx_w, wq);
         auto *scores = (float *)g->scores->ptr;
         // Score rows are strided by this chunk's most candidates, not the
         // allocation: a 1M allocation held 8 rows per tile at any depth.
@@ -383,7 +394,11 @@ static bool ernie_dsa(ds4_ernie55_graph *g, ernie_work &s, const ernie_gpu_layer
         for (int t = std::max(0, 2176 - pos); t < n; t += score_rows) {
             int count = std::min(n - t, score_rows), candidates = pos + t + count - 128;
             const float *q = s.idx_q + t * 8192, *weights = s.idx_w + t * 64;
-            if (l.index_mma) {
+            if (fp8) {
+                cudaError_t rc = ernie_score_launch<4>(scores, codes + (size_t)t * 8192, wq + t * 64, keys, count,
+                                                       pos + t - 128, candidates, stride, g_cuda_sm_count, stream);
+                if (!cuda_ok(rc, "ERNIE FP8 index scores")) { return false; }
+            } else if (l.index_mma) {
                 const uint32_t last = pos + t - 128;
                 cudaError_t rc = count == 1
                     ? ax_score_launch<1, true>(scores, q, weights, keys, count, last, candidates, stride,

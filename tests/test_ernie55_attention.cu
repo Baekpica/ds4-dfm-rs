@@ -54,13 +54,27 @@ static void check_dsa(uint32_t pos) {
         ernie_index_scores<<<dim3((count + 7) / 8, rows), 256>>>(want, q, w, index, pos, count, cap);
         assert((ax_score_launch<4, true>(got, q, w, index, rows, pos - 128, count, cap, cap, false, 48, nullptr)
                 == cudaSuccess));
+        // FP8 scores take the query codes and weights folded with their 2^-4 scale.
+        uint8_t *codes = managed<uint8_t>(rows * 8192);
+        float *wq = managed<float>(rows * 64), *fp8 = managed<float>(rows * 32768);
+        for (uint32_t i = 0; i < rows * 8192; i++) { codes[i] = __nv_fp8_e4m3(16.f * value(i)).__x; }
+        for (uint32_t i = 0; i < rows * 64; i++) { wq[i] = w[i] / 16.f * .011048543456039806f; }
+        assert(cudaFuncSetAttribute(ernie_score_fp8<4>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                    ernie_score_smem<4>()) == cudaSuccess);
+        assert(ernie_score_launch<4>(fp8, codes, wq, index, rows, pos - 128, count, cap, 48, nullptr) == cudaSuccess);
         assert(cudaDeviceSynchronize() == cudaSuccess);
         for (uint32_t t = 0; t < rows; t++) {
             for (uint32_t k = 0; k < count; k++) {
                 const size_t i = size_t(t) * cap + k;
-                if (k > pos + t - 128) { assert(want[i] == -INFINITY && got[i] == -INFINITY); }
-                else { assert(fabsf(want[i] - got[i]) < 2e-5f); }
+                if (k > pos + t - 128) {
+                    assert(want[i] == -INFINITY && got[i] == -INFINITY && fp8[i] == -INFINITY);
+                } else {
+                    assert(fabsf(want[i] - got[i]) < 2e-5f && fabsf(want[i] - fp8[i]) < 2e-5f);
+                }
             }
+        }
+        for (void *p : std::array<void *, 3>{codes, wq, fp8}) {
+            assert(cudaFree(p) == cudaSuccess);
         }
     }
     ernie_attention<ERNIE_MLA><<<dim3(64, rows), 256>>>(want, q, pe, sinks, kv, nullptr, selected, nullptr, pos, rows, 1);

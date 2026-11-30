@@ -96,9 +96,11 @@ __global__ void ernie_mla_store(uint8_t *cache, const float *kv, int pos) {
         ((ernie_bf *)(p + 528))[threadIdx.x] = __float2bfloat16_rn(kv[512 + threadIdx.x]);
     }
 }
+// Queries with `cache` set store their E4M3 codes there and fold the head's
+// scale into its weight: wq = w s_q / sqrt(128) / 8 (ernie_score_fp8).
 template <bool KEY>
 __global__ void ernie_index_prepare(float *values, uint8_t *cache, const ernie_bf *w, const ernie_bf *bias,
-                                    int pos) {
+                                    int pos, const float *weights = nullptr, float *wq = nullptr) {
     const int t = blockIdx.y, head = blockIdx.x, d = threadIdx.x;
     values += (t * (KEY ? 1 : 64) + head) * 128;
     __shared__ float state[128];
@@ -138,9 +140,139 @@ __global__ void ernie_index_prepare(float *values, uint8_t *cache, const ernie_b
         if (!d) {
             *(float *)(p + 128) = scale;
         }
+    } else if (cache) {
+        cache[(t * 64 + head) * 128 + d] = b;
+        if (!d) {
+            wq[t * 64 + head] = weights[t * 64 + head] * scale * .011048543456039806f;
+        }
     } else {
         values[d] = glmvq_e4m3(b) * scale;
     }
+}
+
+/* Index scores on FP8 tensor cores. Query and key codes are E4M3 with
+ * power-of-two scales, so mma.m16n8k32.e4m3 forms the exact code products
+ * and the scales apply exactly after it: score = s_k sum_h wq_h relu(c_h).
+ * Eight warps take 16 keys each. A lane loads bytes 8q..8q+7 of each 32-byte
+ * k block and A and B both read them as k 4q..4q+3 and 16+4q..16+4q+3, so
+ * the dot is the same sum. Grid x walks the row groups, so CTAs resident
+ * together read the same keys from L2. */
+enum { ERNIE_SC_WARPS = 8, ERNIE_SC_KEYS = 16 * ERNIE_SC_WARPS };
+
+template <uint32_t ROWS>
+static constexpr uint32_t ernie_score_smem() {
+    return ROWS * 64 * (128 + 4);
+}
+
+__device__ __forceinline__ void ernie_mma_e4m3(float d[4], const uint32_t a[4], uint32_t b0, uint32_t b1) {
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
+template <uint32_t ROWS>
+__global__ void __launch_bounds__(ERNIE_SC_WARPS * 32)
+    ernie_score_fp8(float *scores, const uint8_t *codes, const float *wq, const uint8_t *cache, uint32_t rows,
+                    uint32_t pos0, uint32_t keys, uint32_t stride) {
+    extern __shared__ __align__(16) uint8_t sc8[];
+    auto *ws = (float *)(sc8 + ROWS * 64 * 128);
+    glmvq_pdl_open();
+    glmvq_pdl_wait();
+    const uint32_t tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, qd = lane & 3;
+    const uint32_t r0 = blockIdx.x * ROWS, nrows = min(ROWS, rows - r0);
+
+    // Chunk c (8 bytes) of head h lands at c ^ 4(h & 3): a B load (chunk
+    // 4kb + q of eight consecutive heads) then touches every bank once.
+    for (uint32_t i = tid; i < ROWS * 64 * 16; i += ERNIE_SC_WARPS * 32) {
+        const uint32_t r = i / 1024, h = i / 16 % 64, c = i % 16;
+        const uint2 v = r < nrows ? *(const uint2 *)(codes + ((size_t)(r0 + r) * 64 + h) * 128 + c * 8)
+                                  : make_uint2(0, 0);
+        *(uint2 *)(sc8 + (r * 64 + h) * 128 + (c ^ 4 * (h & 3)) * 8) = v;
+    }
+    for (uint32_t i = tid; i < ROWS * 64; i += ERNIE_SC_WARPS * 32) {
+        ws[i] = i / 64 < nrows ? wq[(size_t)r0 * 64 + i] : 0.f;
+    }
+    __syncthreads();
+
+    const uint32_t last = pos0 + r0 + nrows - 1;   // the group's highest causal key
+    const uint32_t tiles = (keys + ERNIE_SC_KEYS - 1) / ERNIE_SC_KEYS;
+    for (uint32_t tile = blockIdx.y; tile < tiles; tile += gridDim.y) {
+        const uint32_t key0 = tile * ERNIE_SC_KEYS + warp * 16;
+        if (key0 >= keys) {
+            continue;
+        }
+        if (key0 > last) {
+            for (uint32_t i = lane; i < 16 * nrows; i += 32) {
+                const uint32_t key = key0 + i % 16;
+                if (key < keys) {
+                    scores[(size_t)(r0 + i / 16) * stride + key] = -INFINITY;
+                }
+            }
+            continue;
+        }
+
+        // A: keys key0 + g and + 8, straight from the 132-byte rows.
+        const uint8_t *lo_row = cache + (size_t)min(key0 + g, keys - 1) * 132;
+        const uint8_t *hi_row = cache + (size_t)min(key0 + g + 8, keys - 1) * 132;
+        uint32_t a[4][4];
+        #pragma unroll
+        for (uint32_t kb = 0; kb < 4; kb++) {
+            const auto *lo = (const uint32_t *)(lo_row + kb * 32 + qd * 8);
+            const auto *hi = (const uint32_t *)(hi_row + kb * 32 + qd * 8);
+            a[kb][0] = lo[0];
+            a[kb][1] = hi[0];
+            a[kb][2] = lo[1];
+            a[kb][3] = hi[1];
+        }
+        const float s_lo = *(const float *)(lo_row + 128), s_hi = *(const float *)(hi_row + 128);
+
+        for (uint32_t r = 0; r < nrows; r++) {
+            // Eight head groups accumulate side by side; each chain is four MMAs.
+            float c[8][4] = {};
+            const uint8_t *qrow = sc8 + (r * 64 + g) * 128;
+            #pragma unroll
+            for (uint32_t kb = 0; kb < 4; kb++) {
+                #pragma unroll
+                for (uint32_t nt = 0; nt < 8; nt++) {
+                    const uint2 b = *(const uint2 *)(qrow + nt * 1024 + ((4 * kb + qd) ^ 4 * (g & 3)) * 8);
+                    ernie_mma_e4m3(c[nt], a[kb], b.x, b.y);
+                }
+            }
+            const float *w = ws + r * 64 + 2 * qd;
+            float lo = 0.f, hi = 0.f;   // keys g and g + 8
+            #pragma unroll
+            for (uint32_t nt = 0; nt < 8; nt++) {
+                lo = fmaf(w[nt * 8], fmaxf(c[nt][0], 0.f), lo);
+                lo = fmaf(w[nt * 8 + 1], fmaxf(c[nt][1], 0.f), lo);
+                hi = fmaf(w[nt * 8], fmaxf(c[nt][2], 0.f), hi);
+                hi = fmaf(w[nt * 8 + 1], fmaxf(c[nt][3], 0.f), hi);
+            }
+            for (uint32_t s = 1; s < 4; s <<= 1) {
+                lo += __shfl_xor_sync(0xffffffffu, lo, s);
+                hi += __shfl_xor_sync(0xffffffffu, hi, s);
+            }
+            const uint32_t position = pos0 + r0 + r, k_lo = key0 + g, k_hi = key0 + g + 8;
+            float *dst = scores + (size_t)(r0 + r) * stride;
+            if (qd == 0 && k_lo < keys) {
+                dst[k_lo] = k_lo <= position ? lo * s_lo : -INFINITY;
+            }
+            if (qd == 1 && k_hi < keys) {
+                dst[k_hi] = k_hi <= position ? hi * s_hi : -INFINITY;
+            }
+        }
+    }
+}
+
+template <uint32_t ROWS>
+static cudaError_t ernie_score_launch(float *scores, const uint8_t *codes, const float *wq, const uint8_t *cache,
+                                      uint32_t rows, uint32_t pos0, uint32_t keys, uint32_t stride, uint32_t sms,
+                                      cudaStream_t stream) {
+    const uint32_t groups = (rows + ROWS - 1) / ROWS, tiles = (keys + ERNIE_SC_KEYS - 1) / ERNIE_SC_KEYS;
+    const uint32_t across = max(1u, min(tiles, (4u * sms + groups - 1) / groups));
+    ernie_score_fp8<ROWS><<<dim3(groups, across), ERNIE_SC_WARPS * 32, ernie_score_smem<ROWS>(), stream>>>(
+        scores, codes, wq, cache, rows, pos0, keys, stride);
+    return cudaGetLastError();
 }
 
 __global__ void ernie_index_scores(float *scores, const float *queries, const float *weights,
