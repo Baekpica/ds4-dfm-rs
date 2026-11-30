@@ -18,7 +18,7 @@ model=ERNIE-5.5-Flash-Preview-VQ-GGUF
 
 Set `-c` to choose a context length. The default follows the checkpoint at 1,048,576 tokens. At the 2,048-row native chunk, one bank's cache is about 5.30 GiB at that capacity. The 37 HCA layers retain a sliding window and a BF16 row per 128 positions. The six DSA layers retain 656 bytes of latent and rotary state and 132 bytes of index state per position and layer. DSA scores the 64 index heads and selects up to 2,048 older positions in addition to the recent window. Score workspace is bounded separately from the per-position cache. Use the [host memory guard](host-memory-guard.md) for resident GPU runs.
 
-On one serial lane, the server's automatic mode selects two DSpark proposals. That depth increased decode from 16.45 to 20.20 tok/s on a 2K story and led on each of four short chat requests. Set `--mtp-mode off` for plain decode or use `--mtp-mode on --mtp-draft N --max-seqs 1` for an explicit depth. The CLI and benchmark select DSpark with `--mtp-draft N` for two through seven proposals. Two server banks use the target alone.
+On one serial lane, the server's automatic mode selects two DSpark proposals. That depth increased decode from 19.23 to 21.27 tok/s for 128 greedy outputs after a 2K story prefix. It also led on four short chats in the initial qualification. Set `--mtp-mode off` for plain decode or use `--mtp-mode on --mtp-draft N --max-seqs 1` for an explicit depth. The CLI and benchmark select DSpark with `--mtp-draft N` for two through seven proposals. Two server banks use the target alone.
 
 The draft consumes the target features produced after layers 39–41. Its three blocks attend to recent committed context and the noncausal query block. A rank-256 Markov head conditions each proposal on its predecessor. The host verifies at the configured width and commits the accepted target prefix, observing stop tokens and the remaining generation budget. The release includes a confidence head for adaptive depth. This implementation uses a fixed proposal count.
 
@@ -26,30 +26,31 @@ The Preview release supplies a segmented Python encoder. The Rust renderer follo
 
 The chat API renders roles, thinking and tools using that protocol. A literal control marker inside user text passes through the ordinary BPE. The server returns reasoning in `reasoning_content` and a parsed function request in `tool_calls`. Clients send a tool result back as a `tool` message with the call ID. Scalar JSON Schema types and type arrays distinguish verbatim strings from JSON arguments. Ambiguous values and malformed envelopes remain visible as text. Clients validate further schema constraints before executing a function.
 
-For a cold 2K prefix and 64 greedy output tokens, run the same story fixture used in the draft comparison.
+For a cold 2K prefix and 128 greedy output tokens, use the story fixture from the draft comparison.
 
 ```sh
 ./ds4-bench --cuda -m "$model" --prompt-file tests/long_context_story_prompt.txt \
-  --ctx-alloc 2200 --ctx-start 2048 --ctx-max 2048 --gen-tokens 64 --csv ernie-2k.csv
+  --ctx-alloc 2304 --ctx-start 2048 --ctx-max 2048 --gen-tokens 128 --csv ernie-2k.csv
 ```
 
 ## Verification
 
 ```sh
 make CUDA_ARCH=sm_121 ds4 ds4-server ds4-bench tests/ernie55_quality
-./ds4 --cuda -m "$model" --serving-check --nothink --prompt-file tests/ds41-long-prompt.txt
+python3 -c 'from pathlib import Path; s = Path("tests/long_context_story_prompt.txt").read_bytes()[:12600]; Path("ernie-check.txt").write_bytes(s[:s.rfind(b".") + 1] + b"\n\nSummarize what happened in the story so far in three sentences.\n")'
+./ds4 --cuda -m "$model" --serving-check --nothink --prompt-file ernie-check.txt
 for depth in 2 3; do
-  ./ds4 --cuda -m "$model" --serving-check --mtp-draft "$depth" --nothink --prompt-file tests/ds41-long-prompt.txt
+  ./ds4 --cuda -m "$model" --serving-check --mtp-draft "$depth" --nothink --prompt-file ernie-check.txt
 done
 ```
 
 Run `DS4_ERNIE55_MODEL="$model" make CUDA_ARCH=sm_121 gate-ernie55` for GPU routing, projections and attention, the six official token-ID comparisons and the host tool fixtures. The standalone ordinary-text tokenizer cases run with `DS4_ERNIE55_MODEL="$model" cargo test -p ds4-core released_ordinary_token_ids -- --ignored`.
 
-At a 4,096-token allocation and an 852-token prompt, the target passed all ten cache and bank checks, and DSpark passed all eleven checks independently at two and three proposals. Disk and snapshot restore matched 17/17 next-token IDs. Partial continuation matched 16/17, with one choice inside the measured near-tie band. At each depth, DSpark's width-matched target replay agreed on 16 greedy outputs and eight sampled outputs at temperature 0.8. Both runs also checked a stop inside an accepted block. Ordinary one-row decoding also matched both streams on this prompt. On a separate 46-token fixture, width-matched replay passed and ordinary greedy decoding diverged.
+At a 4,096-token allocation and the 2,750-token prompt, the target passed all ten cache and bank checks, and DSpark passed all eleven checks independently at two and three proposals. This fixture places the bank fork at a 2,048-row boundary. The previous 852-token fixture forked at 426, and its bank comparison used different prefill chunkings. Disk and snapshot restore and partial continuation matched 17/17 next-token IDs. At each depth, DSpark's width-matched target replay agreed on 16 greedy outputs and eight sampled outputs at temperature 0.8. Both runs also checked a stop inside an accepted block. Ordinary one-row decoding diverged from both drafted streams on this prompt, since verify rows round apart from one-row rows. [Qualification at 2,048-row chunks](ernie55-optimization-2026-11-30-r2.md#serving-at-2048-row-chunks)
 
 Two target banks also served real HTTP requests at the default 1,048,576-token allocation. A cold 329-token chat used all 329 rows. Its identical resend reused 328 and the next turn reused 330 of 359. A new server process restored 360 of 391 tokens from disk on its first request. Reasoning deltas, a streamed function call, the client's tool result and two simultaneous arithmetic completions passed. The one-bank DSpark server also completed the tool exchange. A bank's common partial-prefix minimum is 192 tokens.
 
-At the native allocation, one serial server using the automatic two-proposal setting retrieved the exact six-digit code from a cold 1,048,512-token HTTP prompt at 284.9 prefill tok/s. Two fresh target-only servers retrieved a different code from 65,536 tokens at 584.4 and 584.9 tok/s. All three requests used zero cached tokens and ran with disk KV disabled. [Retrieval fixtures and timings](ernie55-optimization-2026-11-30.md#retrieval-at-the-native-allocation)
+At the native allocation, a serial server using two automatic DSpark proposals retrieved the exact code from 1,048,512 tokens at 566.6 prefill tok/s. A fresh target-only server retrieved a different code from 65,536 tokens at 1,036.1 tok/s. Both used 2,048-row chunks, zero cached prompt tokens and disk KV disabled. [Retrieval measurements](ernie55-optimization-2026-11-30-r2.md#serving-at-2048-row-chunks)
 
 On Chat Completions, Messages and Responses, the three-proposal server passed all 18 requests in the common HTTP check. Each API answered a question and a follow-up, returned a named function with its arguments in buffered and streaming mode, and accepted the client's result under the exact call ID it had sent. All six tool exchanges returned the supplied Seoul temperature of 21°C. [HTTP check](../tests/chat_template_live.py)
 
@@ -57,7 +58,7 @@ The teacher-forcing example accepts `tests/ernie55_quality "$model" cases.json r
 
 ## Memory and runtime controls
 
-At 1,048,576 tokens the one-bank plan with DSpark quotes 98.089 GiB shared, 5.295 GiB of target cache, 0.011 GiB of draft state and 1.999 GiB of scratch. With `--mem-floor-gb 2` the total is 107.394 GiB. Two target banks with partial reuse and disk KV use `--max-seqs 2 --prefix-reuse partial --kv-disk-dir "$cache" --kv-disk-space-mb 1024`. The dedicated DSpark lane uses `--max-seqs 1`. The host gathers BF16 embedding rows from the separate file. Target and draft weights and the active KV reside in GPU-accessible memory, while disk KV holds restorable session snapshots.
+At 1,048,576 tokens the one-bank DSpark plan quotes 98.089 GiB of shared weights, 5.295 GiB per target bank, 0.011 GiB of draft state and 1.999 GiB of scratch. With the 2 GiB memory floor the total is 107.394 GiB. Under the same floor the plain target quotes 100.760 GiB for one bank and 108.055 GiB for two banks with partial reuse and disk KV. Two target banks with partial reuse and disk KV use `--max-seqs 2 --prefix-reuse partial --kv-disk-dir "$cache" --kv-disk-space-mb 1024`. The dedicated DSpark lane uses `--max-seqs 1`. The host gathers BF16 embedding rows from the separate file. Target and draft weights and the active KV reside in GPU-accessible memory, while disk KV holds restorable session snapshots.
 
 | Variable | Default and effect |
 |---|---|
@@ -67,13 +68,13 @@ At 1,048,576 tokens the one-bank plan with DSpark quotes 98.089 GiB shared, 5.29
 | `DS4_ERNIE55_GROUP_Q8` | Enables grouped Q8 vector products at narrow widths and batched BF16 GEMMs at larger widths. `0` selects the scalar projection. |
 | `DS4_ERNIE55_MLA_FLASH` | Enables tiled BF16 attention over the selected FP8 MLA rows during prefill. `0` selects scalar attention. |
 | `DS4_ERNIE55_MLA_SPLIT` | Runs decode and verify rows on the same tile, their keys split over the SMs and merged. `0` selects scalar attention for rows below 32. |
-| `DS4_ERNIE55_INDEX_MMA` | Enables tensor-core sparse index scoring of all 64 heads. `0` selects scalar scoring. |
-| `DS4_ERNIE55_INDEX_FP8` | Scores sparse-index rows on FP8 tensor cores from the stored E4M3 query and key codes; their power-of-two scales apply after the dot. `0` selects the BF16 tensor-core scorer. |
+| `DS4_ERNIE55_INDEX_MMA` | Enables BF16 tensor-core scoring when the FP8 scorer is disabled or unavailable. Set both index switches to `0` for scalar scoring. |
+| `DS4_ERNIE55_INDEX_FP8` | Scores sparse-index rows on FP8 tensor cores from the stored E4M3 query and key codes; their power-of-two scales apply after the dot. `0` falls back to the scoring path selected by `DS4_ERNIE55_INDEX_MMA`. |
 | `DS4_ERNIE55_SCORE_STRIDE` | Strides each index score row by the chunk's candidates, so a 1M allocation scores as many rows per tile as its depth allows. `0` strides by the allocation. |
 | `DS4_ERNIE55_SCORE_MID` | At 32K or more candidates, GB10 FP8 prefill tiles scoring and top-k for L2 reuse and uses the idle expert buffer when the tile exceeds the dedicated buffer. `0` uses the dedicated buffer at its full tile width. |
 | `DS4_ERNIE55_TOPK_WIDE` | Splits each selection row across up to 48 CTAs for 1–8 rows and at least 49,152 candidates. `0` selects one CTA per row. |
 | `DS4_ERNIE55_HCA_FLASH` | Enables tiled attention over the raw window and compressed history for at least 32 rows. `0` selects scalar attention. |
-| `DS4_ERNIE55_HCA_SPLIT` | Runs decode and verify rows of the 37 HCA layers on the prefill attention tile, each row's window and compressed history split over the SMs and merged. `0` selects scalar attention for rows below 32. |
+| `DS4_ERNIE55_HCA_SPLIT` | Uses tiled HCA attention for narrow rows when the window and compressed history supply at least six splits. Shorter histories use scalar attention. `0` selects scalar attention for rows below 32. |
 | `DS4_ERNIE55_HCA_VHA` | Prefill rows mix the 64 HCA heads in FP32, after the inverse rotary step, straight into the grouped projection's BF16 input. `0` restores the TF32 BLAS mix. |
 | `DS4_ERNIE55_MLA_PROJ` | Batches sparse-layer key and value projections when the existing expert scratch can hold their decoded weights and at least 32 query rows are present. `0` uses scalar projection. |
 | `DS4_ERNIE55_VERIFY_GRID` | Chooses the measured expert grid for rows 1–8 on the 48-SM GB10. `0` restores the previous grid. |
@@ -81,4 +82,4 @@ At 1,048,576 tokens the one-bank plan with DSpark quotes 98.089 GiB shared, 5.29
 | `DS4_ERNIE55_HC_DOTS` | Forms the hyper-connection mix in two launches: split FP32 dots, then each row's weights, combined stream and RMSNorm. `0` restores the BLAS projection and the three following kernels. |
 | `DS4_ERNIE55_HC_PREFETCH` | Loads the hidden row and RMSNorm weights while computing the block mix for 1–8 query rows. `0` uses the ordinary block mix at every width. |
 
-The dated report includes the cold and incremental benchmarks, draft-depth measurements and numerical comparisons. [GB10 measurements](ernie55-optimization-2026-11-30.md)
+The reports cover the cold and incremental workloads, draft depths, and numerical comparisons. [Long-context measurements](ernie55-optimization-2026-11-30-r2.md) · [Initial GB10 measurements](ernie55-optimization-2026-11-30.md)

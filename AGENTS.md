@@ -581,6 +581,28 @@ The notes below were measured on GB10, sm_121, CUDA 13.4, busy clock
   failed on 0.3 GiB of free memory, and the two-bank server plan was refused
   after the open. Rerun `ds4 --serving-check` at the final head and start
   each documented plan; an earlier build's pass does not carry over.
+- **Check the bank fork when changing prefill chunks.** At 2,048-row
+  chunks ERNIE's 852-token prompt forked at 426, off the prefill grid.
+  The bank checks agreed on 2 of 16 greedy tokens across the two
+  chunkings. A 2,750-token prompt forked at 2,048 and passed.
+- **Replay drafted states at the capture's widths.** The MTP gate reached
+  a drafted block by one-row decode and cut a step's budget mid-stream.
+  Where verify rows round apart from one-row rows (Hy4, ERNIE), a
+  prefill-only rounding change flipped the item while the width-matched
+  target replay stayed exact. Replaying the captured steps fixed it.
+- **Round where the value is written.** A BF16 scrub after MMQ re-read
+  2,048-row outputs far larger than L2 (0.64 s of a 9.65 s ERNIE 8K
+  prefill). The same finite-then-BF16 boundary in MMQ's write-back (after
+  the last stream-k partial) and in MMVQ's write produced identical
+  values and improved prefill by 7% and decode by 3.4%.
+- **Compare one-row Q8_0 GEMV with MMVQ.** An F32-input GEMV over
+  shared-memory rows left two to four warps per CTA at K >= 8,192.
+  It reached 60–116 GB/s against MMVQ's 247 and reduced ERNIE decode
+  throughput by 18%.
+- **Stage decode codebooks once per SM.** ERNIE's per-pair expert CTAs each
+  staged 66 KiB of books before their rows (134 GB/s). One persistent CTA
+  per SM staging them once, the next task's block loaded under the current
+  dot, reached 195 GB/s bit-identically (decode +6.8%).
 
 # Agent Notes
 
