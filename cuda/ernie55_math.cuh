@@ -369,11 +369,24 @@ __device__ __forceinline__ glmvq_matrix ernie_expert_matrix(const ernie_expert &
     return m;
 }
 
+// A matrix row streams six 128-byte lines: three of codes, one of the
+// thirteenth plane and two of residual codes. Lanes 0-5 ask L2 for them
+// without holding registers (the warps wait on DRAM: long scoreboard).
+__device__ __forceinline__ void ernie_prefetch_row(const glmvq_matrix &m, uint32_t row, uint32_t lane) {
+    const uint8_t *line = lane < 3    ? (const uint8_t *)m.main + row * 384 + lane * 128
+                          : lane == 3 ? (const uint8_t *)m.plane + row * 32
+                                      : (const uint8_t *)m.res + row * 256 + (lane - 4) * 128;
+    if (lane < 6) {
+        asm volatile("prefetch.global.L2 [%0];" ::"l"(line));
+    }
+}
+
 // Gate and up of row r's ten pairs. Up's first block loads under the gate
 // dot and the next task's gate block under the up dot (one row: -11%).
+// `ahead` > 0 also asks L2 for the gate and up rows that many tasks ahead.
 __global__ void __launch_bounds__(ERNIE_DEC_WARPS * 32, 1)
     ernie_decode_gu(const ernie_expert *experts, const int *ids, const float *latent, float *mid, const uint4 *book,
-                    const uint4 *res_book, uint32_t rows) {
+                    const uint4 *res_book, uint32_t rows, uint32_t ahead = 0) {
     extern __shared__ __align__(16) uint8_t buf[];
     auto *x = (ernie_bf *)(buf + ERNIE_DEC_BOOKS);
     const uint32_t ctas = gridDim.x / rows, r = blockIdx.x / ctas;
@@ -400,6 +413,13 @@ __global__ void __launch_bounds__(ERNIE_DEC_WARPS * 32, 1)
                                                (const uint32_t *)gm.res + row * 64);
     }
     for (uint32_t task = warp; task < tasks; task += stride) {
+        if (ahead && task + ahead * stride < tasks) {
+            uint32_t far_pair, far_row;
+            locate(task + ahead * stride, far_pair, far_row);
+            const ernie_expert &far = experts[ids[far_pair]];
+            ernie_prefetch_row(ernie_expert_matrix(far, 0), far_row, lane);
+            ernie_prefetch_row(ernie_expert_matrix(far, 1), far_row, lane ^ 8);
+        }
         const glmvq_matrix um = ernie_expert_matrix(experts[ids[pair]], 1);
         const float g = glmvq_decode_dot<2048, 13, GLMVQ_GAIN_WEIGHT, true>(
             gm, row, x, words, &carry, (const uint32_t *)um.main + row * 96, (const uint32_t *)um.plane + row * 8,
@@ -423,9 +443,10 @@ __global__ void __launch_bounds__(ERNIE_DEC_WARPS * 32, 1)
 }
 
 // Down of row r's ten pairs, five staged mid rows at a time beside the books.
+// `ahead` > 0 asks L2 for the row that many tasks ahead within the group.
 __global__ void __launch_bounds__(ERNIE_DEC_WARPS * 32, 1)
     ernie_decode_down(const ernie_expert *experts, const int *ids, const float *mid, float *down, const uint4 *book,
-                      const uint4 *res_book, uint32_t rows) {
+                      const uint4 *res_book, uint32_t rows, uint32_t ahead = 0) {
     extern __shared__ __align__(16) uint8_t buf[];
     auto *x = (ernie_bf *)(buf + ERNIE_DEC_BOOKS);
     const uint32_t ctas = gridDim.x / rows, r = blockIdx.x / ctas;
@@ -441,6 +462,12 @@ __global__ void __launch_bounds__(ERNIE_DEC_WARPS * 32, 1)
         }
         __syncthreads();
         for (uint32_t task = warp; task < ERNIE_DEC_GROUP * 2048; task += ctas * ERNIE_DEC_WARPS) {
+            const uint32_t far = task + ahead * ctas * ERNIE_DEC_WARPS;
+            if (ahead && far < ERNIE_DEC_GROUP * 2048) {
+                const uint32_t far_e = first + (rows == 1 ? far / 2048 : far % ERNIE_DEC_GROUP);
+                const uint32_t far_row = rows == 1 ? far % 2048 : far / ERNIE_DEC_GROUP;
+                ernie_prefetch_row(ernie_expert_matrix(experts[ids[r * ERNIE_USED + far_e]], 2), far_row, lane);
+            }
             const uint32_t e = first + (rows == 1 ? task / 2048 : task % ERNIE_DEC_GROUP);
             const uint32_t row = rows == 1 ? task % 2048 : task / ERNIE_DEC_GROUP;
             const uint32_t pair = r * ERNIE_USED + e;

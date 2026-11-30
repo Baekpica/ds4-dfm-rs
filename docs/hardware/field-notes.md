@@ -89,6 +89,11 @@ Later campaigns carry their own toolchain and clock records.
   upload cost ~1.3 ms per decoded token. Keep routing and tables on device.
 - **L2 is small for MoE streams.** Bulk-prefetching each row's 384-byte chunks
   helps; prefetching the next work unit early made the FP8 kernel slower.
+- **Allocate large host copies after the CUDA weights.** A 1.65 GB host
+  copy of ERNIE's embedding made before the device weight binding slowed
+  prefill and decode by 6–10% for the whole process; made after it, the
+  copy cost nothing measurable. The cause was not isolated
+  ([ERNIE resident embedding](../evidence/campaigns/2026-11/ernie55-optimization-2026-11-30-r4.md#resident-input-embedding-ds4_ernie55_embed_resident)).
 - **Store BF16-rounded rows as BF16.** F32 buffers of values already rounded
   at a BF16 boundary doubled GLM residual and expert-output traffic; BF16
   storage is lossless (prefill 1042 → 1121 tok/s). ERNIE's four mHC streams
@@ -354,6 +359,12 @@ Later campaigns carry their own toolchain and clock records.
   matrices from 223 to 192. One row per CTA keeps each row's lane and warp
   split (bit-identical) and recovered 1.5 ms per cycle (+1.5–2.9% DSpark
   decode); only the 512-row matrices lost 0.04 ms.
+- **Prefetch to L2 where tasks hop between matrices.** ERNIE's persistent
+  expert kernels lost 16% when one decode row asked L2 for the next task's
+  rows (tasks stream one expert in order) and gained 4–13% at two to four
+  verify rows, whose tasks interleave experts; end to end DSpark-2 gained
+  0.5% and four rows lost 0.4%. More warps per CTA at fewer registers
+  lost 3–12% at 20 warps and doubled gate/up at 24 ([ERNIE verify levers](../evidence/campaigns/2026-11/ernie55-optimization-2026-11-30-r4.md)).
 - **Stage byte-granular Q8_0 rows with 16-byte copies.** Lanes reading
   34-byte blocks a byte at a time held ERNIE's grouped decode projection at
   228 GB/s and its Markov head, in a loop the compiler left rolled, at

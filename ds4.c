@@ -11365,6 +11365,7 @@ static void weights_free(ds4_weights *w) {
     ds4_gpu_gvq_unbind(w->glmvq_gpu);
     if (w->ernie) ds4_gpu_ernie55_unbind(w->ernie->device);
 #endif
+    if (w->ernie) free(w->ernie->embed);
     free(w->ernie);
     free(w->glmvq);
     free(w->ling31);
@@ -75520,6 +75521,9 @@ int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt) {
             ds4_engine_close(e);
             *out = NULL;
             return 1;
+        }
+        if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_ERNIE55_VQ) {
+            ernie_embed_resident(&e->weights, &e->model);
         }
         if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_AXK2_VQ &&
             !axk2_gpu_bind(&e->weights, &e->model)) {

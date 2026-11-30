@@ -80,6 +80,14 @@ static void check_decode_experts() {
         assert(cudaDeviceSynchronize() == cudaSuccess);
         assert(std::equal(mid, mid + pairs * width, mid2));
         assert(std::equal(down, down + pairs * width, down2));
+        // Asking L2 for the next task's rows leaves every value unchanged.
+        ernie_decode_gu<<<grid, ERNIE_DEC_WARPS * 32, ERNIE_DEC_GU_SMEM>>>(experts, ids, latent, mid2, book,
+                                                                           book + 4096, rows, 1);
+        ernie_decode_down<<<grid, ERNIE_DEC_WARPS * 32, ERNIE_DEC_DOWN_SMEM>>>(experts, ids, mid, down2, book,
+                                                                               book + 4096, rows, 1);
+        assert(cudaDeviceSynchronize() == cudaSuccess);
+        assert(std::equal(mid, mid + pairs * width, mid2));
+        assert(std::equal(down, down + pairs * width, down2));
     }
 }
 
