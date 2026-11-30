@@ -8,6 +8,13 @@ for exact provenance. Historical entries retain their original scope.
 
 ## Unreleased
 
+- ERNIE 5.5 Flash Preview hVQ: across six 2K–64K frontiers on one GB10,
+  mean prefill rose from 1,029.67 to 1,173.73 tok/s and plain decode from
+  19.04 to 19.92 tok/s. Two DSpark proposals decoded a 2K story at 23.46
+  instead of 21.42 tok/s. BF16 hyper-connection streams and q_up GEMMs
+  cut prefill traffic; dependent-launch Q8 GEMVs with one row per CTA at
+  verify widths and staged Q8 rows shortened decode and verification.
+  [Rounds and gates](docs/evidence/campaigns/2026-11/ernie55-optimization-2026-11-30-r3.md).
 - ERNIE 5.5 Flash Preview hVQ retrieved the same code from 1,048,512
   uncached tokens at 566.6 prefill tok/s on one GB10, up from 284.9.
   With 262,144 story tokens resident, cache-sized sparse score tiles

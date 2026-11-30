@@ -18,7 +18,7 @@ model=ERNIE-5.5-Flash-Preview-VQ-GGUF
 
 Set `-c` to choose a context length. The default follows the checkpoint at 1,048,576 tokens. At the 2,048-row native chunk, one bank's cache is about 5.30 GiB at that capacity. The 37 HCA layers retain a sliding window and a BF16 row per 128 positions. The six DSA layers retain 656 bytes of latent and rotary state and 132 bytes of index state per position and layer. DSA scores the 64 index heads and selects up to 2,048 older positions in addition to the recent window. Score workspace is bounded separately from the per-position cache. Use the [host memory guard](../serving/host-memory-guard.md) for resident GPU runs.
 
-On one serial lane, the server's automatic mode selects two DSpark proposals. That depth increased decode from 19.23 to 21.27 tok/s for 128 greedy outputs after a 2K story prefix. It also led on four short chats in the initial qualification. Set `--mtp-mode off` for plain decode or use `--mtp-mode on --mtp-draft N --max-seqs 1` for an explicit depth. The CLI and benchmark select DSpark with `--mtp-draft N` for two through seven proposals. Two server banks use the target alone.
+On one serial lane, the server's automatic mode selects two DSpark proposals. That depth increased decode from 20.16 to 23.46 tok/s for 128 greedy outputs after a 2K story prefix; three proposals reached 21.35. It also led on four short chats in the initial qualification. Set `--mtp-mode off` for plain decode or use `--mtp-mode on --mtp-draft N --max-seqs 1` for an explicit depth. The CLI and benchmark select DSpark with `--mtp-draft N` for two through seven proposals. Two server banks use the target alone.
 
 The draft consumes the target features produced after layers 39–41. Its three blocks attend to recent committed context and the noncausal query block. A rank-256 Markov head conditions each proposal on its predecessor. The host verifies at the configured width and commits the accepted target prefix, observing stop tokens and the remaining generation budget. The release includes a confidence head for adaptive depth. This implementation uses a fixed proposal count.
 
@@ -81,5 +81,20 @@ At 1,048,576 tokens the one-bank DSpark plan quotes 98.089 GiB of shared weights
 | `DS4_ERNIE55_DECODE_EXPERTS` | Runs decode and verify rows 1–8 on persistent expert kernels with bit-identical outputs. `0` selects the per-pair kernels. |
 | `DS4_ERNIE55_HC_DOTS` | Forms the hyper-connection mix in two launches: split FP32 dots, then each row's weights, combined stream and RMSNorm. `0` restores the BLAS projection and the three following kernels. |
 | `DS4_ERNIE55_HC_PREFETCH` | Loads the hidden row and RMSNorm weights while computing the block mix for 1–8 query rows. `0` uses the ordinary block mix at every width. |
+| `DS4_ERNIE55_HIDDEN_BF16` | Stores the four mHC streams as BF16, the values they already hold. Requires `DS4_ERNIE55_HC_DOTS`. `0` keeps F32 streams. |
+| `DS4_ERNIE55_MIX_PACK` | The block mix writes its input's BF16 copy for the compressor, index and router projections. `0` packs before each projection. |
+| `DS4_ERNIE55_POST_ADD` | The mHC post adds the shared expert's output as it reads the routed branch. `0` restores the separate add. |
+| `DS4_ERNIE55_HC_ROWS` | Prefill mixes above 256 rows give each dot warp eight rows of one staged mapping slice. `0` stages the slice for every eight rows. |
+| `DS4_ERNIE55_QUP_BF16` | Chunks of at least 1,024 rows run q_up as one BF16 GEMM over Q8 weights decoded into the idle expert buffer, then one head norm and RoPE pass. `0` keeps MMQ. |
+| `DS4_ERNIE55_QUERY_BF16` | The tiled HCA attention reads the BF16 queries of that pass. `0` stores F32 queries. |
+| `DS4_ERNIE55_EMBED_PREFETCH` | Asks the kernel to read each multi-row gather's embedding rows and the next chunk's ahead (`MADV_WILLNEED`). `0` faults them in on use. |
+| `DS4_ERNIE55_BF_GEMV` | One to four rows run the BF16 router, compressor and index projections as one pass over the F32 input. `0` restores a pack and cuBLAS. |
+| `DS4_ERNIE55_NORM_FUSE` | One launch normalizes both HCA latents and rotates kv; the query head norm and RoPE share another. `0` restores five launches. |
+| `DS4_ERNIE55_Q8_PDL` | Decode and verify Q8_0 GEMVs launch with programmatic dependence and prefetch their first weight blocks before waiting. `0` launches them plainly. |
+| `DS4_ERNIE55_Q8_ROWS` | At two to four rows each Q8_0 GEMV CTA computes one weight row instead of two; sums are bit-identical. `0` restores the pair. |
+| `DS4_ERNIE55_GROUP_ROWS` | Decode and verify grouped HCA projections stage each 4,352-byte weight row with 16-byte copies; sums are bit-identical. `0` restores byte loads. |
+| `DS4_ERNIE55_X_VECTORS` | The staged grouped projection reads each token's quantized inputs in 16-byte loads. `0` reads 4-byte words. |
+| `DS4_ERNIE55_MLA_ROWS` | Decode and verify MLA key absorption and value expansion stage each weight slice once for every row; sums are bit-identical. `0` restores the per-row kernels. |
+| `DS4_ERNIE55_MARKOV_ROWS` | DSpark's Markov head stages eight vocabulary rows per CTA with 16-byte copies; logits are bit-identical. `0` restores byte loads. |
 
-The reports cover the cold and incremental workloads, draft depths, and numerical comparisons. [Long-context measurements](../evidence/campaigns/2026-11/ernie55-optimization-2026-11-30-r2.md) · [Initial GB10 measurements](../evidence/campaigns/2026-11/ernie55-optimization-2026-11-30.md)
+The reports cover the cold and incremental workloads, draft depths, and numerical comparisons. [Prefill, decode and DSpark rounds](../evidence/campaigns/2026-11/ernie55-optimization-2026-11-30-r3.md) · [Long-context measurements](../evidence/campaigns/2026-11/ernie55-optimization-2026-11-30-r2.md) · [Initial GB10 measurements](../evidence/campaigns/2026-11/ernie55-optimization-2026-11-30.md)

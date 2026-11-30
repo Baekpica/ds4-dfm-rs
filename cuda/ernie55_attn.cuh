@@ -22,6 +22,72 @@ __global__ void ernie_rope(float *x, int width, int heads, int pos, bool yarn, b
     x[0] = glmvq_round(a * c - b * s);
     x[1] = glmvq_round(a * s + b * c);
 }
+// ernie_norm<<<n * 64, 128>>> (no weight) and the query's ernie_rope in one
+// pass: from BF16 q_up rows into F32 or BF16 queries, or in place over F32
+// rows at decode widths. Block = (row, head) as in the norm; dims 448-511
+// are x[3] of threads 64-127, each pair in adjacent lanes.
+template <typename IN, typename OUT = float>
+__global__ void __launch_bounds__(128) ernie_qnorm_rope(OUT *query, const IN *product, int pos, bool yarn) {
+    const size_t base = (size_t)blockIdx.x * 512;
+    float x[4], ss = 0.f;
+    for (int i = 0; i < 4; i++) {
+        x[i] = float(product[base + threadIdx.x + i * 128]);
+        ss = fmaf(x[i], x[i], ss);
+    }
+    const float gain = rsqrtf(ernie_sum(ss) / 512 + 1e-6f);
+    for (int i = 0; i < 4; i++) {
+        x[i] = glmvq_round(x[i] * gain * 1.f);
+    }
+    const float other = __shfl_xor_sync(0xffffffffu, x[3], 1);
+    if (threadIdx.x >= 64) {
+        float s, c;
+        ernie_angle((threadIdx.x - 64) / 2, pos + blockIdx.x / 64, yarn, s, c);
+        x[3] = threadIdx.x & 1 ? glmvq_round(other * s + x[3] * c) : glmvq_round(x[3] * c - other * s);
+    }
+    for (int i = 0; i < 4; i++) {
+        query[base + threadIdx.x + i * 128] = glmvq_cast<OUT>(x[i]);
+    }
+}
+// HCA's q and kv latent norms in one launch: blocks [0, rows) take the
+// 1,024-wide q rows, the rest the 512-wide kv rows, whose dims 448-511 then
+// take ernie_rope (x[1] of threads 192-255, pairs in adjacent lanes). Each
+// row keeps ernie_norm's order.
+__global__ void __launch_bounds__(256) ernie_qkv_norm(float *q, const ernie_bf *q_weight, float *kv,
+                                                       const ernie_bf *kv_weight, int rows, int pos, bool yarn) {
+    const bool latent = blockIdx.x >= rows;
+    const int t = latent ? blockIdx.x - rows : blockIdx.x, width = latent ? 512 : 1024;
+    float *x = (latent ? kv : q) + (size_t)t * width;
+    const ernie_bf *weight = latent ? kv_weight : q_weight;
+    float v[4], ss = 0.f;
+    for (int i = 0; i < 4; i++) {
+        const int d = threadIdx.x + i * 256;
+        v[i] = d < width ? x[d] : 0.f;
+        if (d < width) {
+            ss = fmaf(v[i], v[i], ss);
+        }
+    }
+    const float gain = rsqrtf(ernie_sum(ss) / width + 1e-6f);
+    for (int i = 0; i < 4; i++) {
+        const int d = threadIdx.x + i * 256;
+        if (d < width) {
+            v[i] = glmvq_round(v[i] * gain * float(weight[d]));
+        }
+    }
+    if (latent) {
+        const float other = __shfl_xor_sync(0xffffffffu, v[1], 1);
+        if (threadIdx.x >= 192) {
+            float s, c;
+            ernie_angle((threadIdx.x - 192) / 2, pos + t, yarn, s, c);
+            v[1] = threadIdx.x & 1 ? glmvq_round(other * s + v[1] * c) : glmvq_round(v[1] * c - other * s);
+        }
+    }
+    for (int i = 0; i < 4; i++) {
+        const int d = threadIdx.x + i * 256;
+        if (d < width) {
+            x[d] = v[i];
+        }
+    }
+}
 __global__ void ernie_hca_write(ernie_bf *raw, float *partial, const float *kv, const float *keys,
                                 const float *scores, const float *ape, int pos, int ring) {
     int t = blockIdx.x, d = blockIdx.y * blockDim.x + threadIdx.x;
@@ -309,6 +375,40 @@ __device__ __forceinline__ float ernie_q8_value(const uint8_t *row, int k) {
     const uint8_t *block = row + (k / 32) * 34;
     return __half2float(*(const __half *)block) * float(((const int8_t *)(block + 2))[k % 32]);
 }
+
+/* DSpark Markov logits: base + W2 x embedding, one warp per 272-byte Q8_0
+ * vocabulary row. STAGED CTAs first copy their eight rows to shared memory in
+ * 16-byte pieces (lanes' byte loads held the kernel at 146 GB/s); each lane
+ * keeps its FMA order and the warp sum is unchanged. */
+enum ernie_row_load { ERNIE_ROW_DIRECT, ERNIE_ROW_STAGED };
+enum { ERNIE_MARKOV_ROW = 272, ERNIE_MARKOV_WARPS = 8 };
+template <ernie_row_load LOAD>
+__global__ void __launch_bounds__(ERNIE_MARKOV_WARPS * 32)
+    ernie_markov_logits(float *out, const float *base, const float *embedding, const uint8_t *w2, int rows) {
+    __shared__ __align__(16) uint8_t staged[LOAD == ERNIE_ROW_STAGED ? ERNIE_MARKOV_WARPS * ERNIE_MARKOV_ROW : 16];
+    const int warp = threadIdx.x / 32, row = blockIdx.x * ERNIE_MARKOV_WARPS + warp;
+    const uint8_t *weight = w2 + (size_t)row * ERNIE_MARKOV_ROW;
+    if constexpr (LOAD == ERNIE_ROW_STAGED) {
+        const int first = blockIdx.x * ERNIE_MARKOV_WARPS, count = min(ERNIE_MARKOV_WARPS, rows - first);
+        const auto *src = (const uint4 *)(w2 + (size_t)first * ERNIE_MARKOV_ROW);
+        for (int i = threadIdx.x; i < count * ERNIE_MARKOV_ROW / 16; i += blockDim.x) {
+            ((uint4 *)staged)[i] = src[i];
+        }
+        __syncthreads();
+        weight = staged + warp * ERNIE_MARKOV_ROW;
+    }
+    if (row >= rows) {
+        return;
+    }
+    float v = 0.f;
+    for (int k = threadIdx.x % 32; k < 256; k += 32) {
+        v = fmaf(embedding[k], glmvq_round(ernie_q8_value(weight, k)), v);
+    }
+    v = ernie_wsum(v);
+    if (!(threadIdx.x % 32)) {
+        out[row] = base[row] + v;
+    }
+}
 __global__ void ernie_group_weights(ernie_bf *out, const uint8_t *w, int size) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < size) {
@@ -411,6 +511,62 @@ __global__ void ernie_absorb(float *out, const float *q, const uint8_t *w) {
     }
     out[(t * 64 + h) * 512 + d] = v;
 }
+/* Decode and verify rows of the MLA projections from a staged weight slice:
+ * a CTA copies its rows once by cp.async and serves every query row, where
+ * ernie_absorb and ernie_grouped<true> read 34-byte blocks in strided pieces
+ * and again for each row. Each output keeps their FMA order and reduction. */
+enum { ERNIE_MLA_ROW = 544, ERNIE_MLA_QUARTER = 136, ERNIE_MLA_CHUNK = 32 };
+// Key absorption: CTA (head, quarter) stages 192 rows x 136 bytes; thread d.
+__global__ void __launch_bounds__(128) ernie_absorb_rows(float *out, const float *q, const uint8_t *w, int rows) {
+    __shared__ __align__(16) uint8_t slice[192 * ERNIE_MLA_QUARTER];
+    const int h = blockIdx.x, quarter = blockIdx.y, d = quarter * 128 + threadIdx.x;
+    const uint8_t *src = w + (size_t)h * 448 * ERNIE_MLA_ROW + quarter * ERNIE_MLA_QUARTER;
+    for (int i = threadIdx.x; i < 192 * ERNIE_MLA_QUARTER / 8; i += blockDim.x) {
+        const int k = i / (ERNIE_MLA_QUARTER / 8), piece = i % (ERNIE_MLA_QUARTER / 8);
+        const uint32_t to = (uint32_t)__cvta_generic_to_shared(slice + k * ERNIE_MLA_QUARTER + piece * 8);
+        asm volatile("cp.async.ca.shared.global [%0], [%1], 8;" ::"r"(to), "l"(src + k * ERNIE_MLA_ROW + piece * 8)
+                     : "memory");
+    }
+    asm volatile("cp.async.commit_group;" ::: "memory");
+    asm volatile("cp.async.wait_group 0;" ::: "memory");
+    __syncthreads();
+    const int local = threadIdx.x;
+    for (int t = 0; t < rows; t++) {
+        const float *qt = q + (t * 64 + h) * 256;
+        float v = 0.f;
+        for (int k = 0; k < 192; k++) {
+            v = fmaf(qt[k], glmvq_round(ernie_q8_value(slice + k * ERNIE_MLA_QUARTER, local)), v);
+        }
+        out[(t * 64 + h) * 512 + d] = v;
+    }
+}
+// Value expansion: CTA (head, 32-row chunk) stages 32 rows x 544 bytes; a warp per row.
+__global__ void __launch_bounds__(256) ernie_value_rows(float *out, const float *x, const uint8_t *w, int rows) {
+    __shared__ __align__(16) uint8_t chunk[ERNIE_MLA_CHUNK * ERNIE_MLA_ROW];
+    const int h = blockIdx.x, first = blockIdx.y * ERNIE_MLA_CHUNK, lane = threadIdx.x & 31, warp = threadIdx.x / 32;
+    const uint8_t *src = w + ((size_t)h * 448 + 192 + first) * ERNIE_MLA_ROW;
+    for (int i = threadIdx.x; i < ERNIE_MLA_CHUNK * ERNIE_MLA_ROW / 16; i += blockDim.x) {
+        const uint32_t to = (uint32_t)__cvta_generic_to_shared(chunk + i * 16);
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(to), "l"(src + i * 16) : "memory");
+    }
+    asm volatile("cp.async.commit_group;" ::: "memory");
+    asm volatile("cp.async.wait_group 0;" ::: "memory");
+    __syncthreads();
+    for (int r = warp; r < ERNIE_MLA_CHUNK; r += blockDim.x / 32) {
+        const uint8_t *weight = chunk + r * ERNIE_MLA_ROW;
+        for (int t = 0; t < rows; t++) {
+            const float *xt = x + (t * 64 + h) * 512;
+            float sum = 0.f;
+            for (int k = lane; k < 512; k += 32) {
+                sum = fmaf(xt[k], glmvq_round(ernie_q8_value(weight, k)), sum);
+            }
+            sum = ernie_wsum(sum);
+            if (!lane) {
+                out[(t * 64 + h) * 256 + first + r] = sum;
+            }
+        }
+    }
+}
 template <bool MLA> __global__ void ernie_grouped(float *out, const float *x, const uint8_t *w) {
     constexpr int K = MLA ? 512 : 4096, M = MLA ? 256 : 1024, GROUPS = MLA ? 64 : 8;
     int t = blockIdx.y, group = blockIdx.z, row = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
@@ -424,6 +580,92 @@ template <bool MLA> __global__ void ernie_grouped(float *out, const float *x, co
     sum = ernie_wsum(sum);
     if (!(threadIdx.x % 32)) {
         out[(t * GROUPS + group) * M + row] = MLA ? sum : glmvq_round(sum);
+    }
+}
+
+// Decode rows of the HCA grouped output projection, 8 groups of 1,024 x
+// 4,096 Q8_0 over Q8_0 activations with F32 scales. The retained kernel read
+// each lane's 34-byte blocks a byte at a time (228 GB/s). A warp now stages
+// its row by 16-byte copies; lane l still takes blocks l + 32j, so every
+// integer dot, its F32 order and the shuffle reduction are unchanged.
+enum { ERNIE_GQ_WARPS = 8, ERNIE_GQ_BLOCKS = 128, ERNIE_GQ_ROW = ERNIE_GQ_BLOCKS * 34, ERNIE_GQ_ROWS = 8192 };
+// Each token's 32 quantized inputs per block: eight 4-byte or two 16-byte
+// reads (one L1 wavefront per eight lanes' words); same values, same dot.
+enum ernie_x_load { ERNIE_X_WORDS, ERNIE_X_VECTORS };
+template <int NT, ernie_x_load X = ERNIE_X_WORDS>
+__global__ void __launch_bounds__(ERNIE_GQ_WARPS * 32)
+    ernie_group_q8_rows(float *low, const uint8_t *w, const int8_t *xq, const float *xscale) {
+    __shared__ __align__(16) uint8_t rows[ERNIE_GQ_WARPS][ERNIE_GQ_ROW];
+    const uint32_t lane = threadIdx.x & 31, warp = threadIdx.x / 32, row = blockIdx.x * ERNIE_GQ_WARPS + warp;
+    const uint32_t group = row / 1024;
+    uint8_t *mine = rows[warp];
+    const uint8_t *src = w + (size_t)row * ERNIE_GQ_ROW;
+    for (uint32_t i = lane; i < ERNIE_GQ_ROW / 16; i += 32) {
+        const uint32_t to = (uint32_t)__cvta_generic_to_shared(mine + i * 16);
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(to), "l"(src + i * 16) : "memory");
+    }
+    asm volatile("cp.async.commit_group;" ::: "memory");
+    asm volatile("cp.async.wait_group 0;" ::: "memory");
+    __syncwarp();
+    float acc[NT];
+#pragma unroll
+    for (int t = 0; t < NT; t++) {
+        acc[t] = 0.0f;
+    }
+    for (uint32_t b = lane; b < ERNIE_GQ_BLOCKS; b += 32) {
+        const uint8_t *block = mine + b * 34;
+        const uint16_t *half = (const uint16_t *)(block + 2);
+        int q[8];
+#pragma unroll
+        for (int i = 0; i < 8; i++) {
+            q[i] = int(uint32_t(half[2 * i]) | uint32_t(half[2 * i + 1]) << 16);
+        }
+        const float ws = __half2float(*(const __half *)block);
+#pragma unroll
+        for (int t = 0; t < NT; t++) {
+            const uint32_t xrow = t * 8 + group;
+            const int8_t *xb = xq + ((size_t)xrow * ERNIE_GQ_BLOCKS + b) * 32;
+            int x[8];
+            if constexpr (X == ERNIE_X_VECTORS) {
+                const int4 lo = ((const int4 *)xb)[0], hi = ((const int4 *)xb)[1];
+                x[0] = lo.x, x[1] = lo.y, x[2] = lo.z, x[3] = lo.w, x[4] = hi.x, x[5] = hi.y, x[6] = hi.z, x[7] = hi.w;
+            } else {
+#pragma unroll
+                for (int i = 0; i < 8; i++) {
+                    x[i] = ((const int *)xb)[i];
+                }
+            }
+            int dot = 0;
+#pragma unroll
+            for (int i = 0; i < 8; i++) {
+                dot = __dp4a(q[i], x[i], dot);
+            }
+            acc[t] += ws * xscale[xrow * ERNIE_GQ_BLOCKS + b] * (float)dot;
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < NT; t++) {
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            acc[t] += __shfl_down_sync(0xffffffffu, acc[t], offset);
+        }
+        if (!lane) {
+            low[(size_t)t * ERNIE_GQ_ROWS + row] = acc[t];
+        }
+    }
+}
+template <ernie_x_load X>
+static void ernie_group_q8_launch(float *low, const uint8_t *w, const int8_t *xq, const float *xscale, int n,
+                                  cudaStream_t stream) {
+    const dim3 grid(ERNIE_GQ_ROWS / ERNIE_GQ_WARPS), block(ERNIE_GQ_WARPS * 32);
+    switch (n) {
+    case 1: ernie_group_q8_rows<1, X><<<grid, block, 0, stream>>>(low, w, xq, xscale); break;
+    case 2: ernie_group_q8_rows<2, X><<<grid, block, 0, stream>>>(low, w, xq, xscale); break;
+    case 3: ernie_group_q8_rows<3, X><<<grid, block, 0, stream>>>(low, w, xq, xscale); break;
+    case 4: ernie_group_q8_rows<4, X><<<grid, block, 0, stream>>>(low, w, xq, xscale); break;
+    case 5: ernie_group_q8_rows<5, X><<<grid, block, 0, stream>>>(low, w, xq, xscale); break;
+    case 6: ernie_group_q8_rows<6, X><<<grid, block, 0, stream>>>(low, w, xq, xscale); break;
+    case 7: ernie_group_q8_rows<7, X><<<grid, block, 0, stream>>>(low, w, xq, xscale); break;
+    default: ernie_group_q8_rows<8, X><<<grid, block, 0, stream>>>(low, w, xq, xscale); break;
     }
 }
 

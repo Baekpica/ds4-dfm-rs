@@ -7083,7 +7083,7 @@ extern "C" int ds4_mmq_q8_0_dense_vec(
  * scrub and a rounding pass per matrix. */
 extern "C" int ds4_mmq_q8_0_dense_vec_bf16_many(
         const void * const * W, float * const * out, const int * M, int count,
-        const float * X, int N, int K, cudaStream_t stream) {
+        const float * X, int N, int K, cudaStream_t stream, ds4_mmq_launch launch, ds4_mmq_rows rows) {
     const char * tag = "ds4_mmq_q8_0_dense_vec_bf16_many";
     if (!W || !out || !M || count <= 0 || !X || N <= 0 || K <= 0 || K % 256 != 0 || N > MMVQ_MAX_BATCH_SIZE) {
         fprintf(stderr, "%s: bad arguments N=%d K=%d count=%d\n", tag, N, K, count);
@@ -7114,6 +7114,8 @@ extern "C" int ds4_mmq_q8_0_dense_vec_bf16_many(
     const int s11_y = (int)(ne10_padded / QK8_1);
     ggml_cuda_mm_fusion_args_device fusion = {};
     fusion.ds4_bf16_dst = true;
+    fusion.ds4_pdl = launch == DS4_MMQ_LAUNCH_PDL;
+    fusion.ds4_row = rows == DS4_MMQ_ROWS_ONE;
     for (int c = 0; c < count; c++) {
         mul_mat_vec_q_switch_type(
             /*vx=*/W[c], /*type_x=*/GGML_TYPE_Q8_0,

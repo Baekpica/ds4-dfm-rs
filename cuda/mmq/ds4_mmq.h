@@ -1503,7 +1503,13 @@ int ds4_mmq_q8_0_dense_vec(
     cudaStream_t  stream);
 
 /* ds4_mmq_q8_0_dense_vec for `count` matrices sharing X: one Q8_1 pass and
- * every output rounded to BF16 (non-finite to zero) in the MMVQ write. */
+ * every output rounded to BF16 (non-finite to zero) in the MMVQ write.
+ * DS4_MMQ_LAUNCH_PDL launches each MMVQ with programmatic dependence: its
+ * first weight blocks load while the preceding kernel drains.
+ * DS4_MMQ_ROWS_ONE gives each CTA one row for N = 2-4 instead of two, with
+ * bit-identical rows. */
+enum ds4_mmq_launch { DS4_MMQ_LAUNCH_PLAIN, DS4_MMQ_LAUNCH_PDL };
+enum ds4_mmq_rows { DS4_MMQ_ROWS_PAIR, DS4_MMQ_ROWS_ONE };
 int ds4_mmq_q8_0_dense_vec_bf16_many(
     const void  * const * W_q8_0,
     float       * const * out_f32,
@@ -1512,7 +1518,9 @@ int ds4_mmq_q8_0_dense_vec_bf16_many(
     const float * X_f32,
     int           N,
     int           K,
-    cudaStream_t  stream);
+    cudaStream_t  stream,
+    enum ds4_mmq_launch launch,
+    enum ds4_mmq_rows rows);
 
 /* Q4_K MMVQ for decode rows (N <= MMVQ_MAX_BATCH_SIZE, K % 256 == 0). */
 int ds4_mmq_q4_K_dense_vec(

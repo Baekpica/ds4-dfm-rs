@@ -781,6 +781,53 @@ bool run_q8_0_dense_vec_row2(int M, int K, uint32_t seed) {
     return ok;
 }
 
+/* ERNIE verify widths: one row per CTA, with and without programmatic
+ * dependence, must reproduce the two-row CTA bit for bit (M odd: a tail). */
+bool run_q8_0_bf16_many_rows(int M, int N, int K, uint32_t seed) {
+    fprintf(stderr, "=== Q8_0/BF16_MANY_ROWS M=%d N=%d K=%d seed=%u ===\n", M, N, K, seed);
+    std::mt19937 rng(seed);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+
+    const int blocks_per_row = K / QK8_0;
+    std::vector<float> W_src((size_t)M * K), X((size_t)N * K);
+    std::vector<cpu_block_q8_0> W_blk((size_t)M * blocks_per_row);
+    for (auto &v : W_src) v = nd(rng);
+    for (auto &v : X) v = nd(rng);
+    for (int row = 0; row < M; row++)
+        quantize_row_q8_0_cpu(&W_src[(size_t)row * K], &W_blk[(size_t)row * blocks_per_row], K);
+
+    cudaStream_t stream;
+    cudaStreamCreate(&stream);
+    void *dW = nullptr;
+    float *dX = nullptr, *dY[3] = {};
+    const size_t out_bytes = (size_t)N * M * sizeof(float);
+    cudaMalloc(&dW, W_blk.size() * sizeof(cpu_block_q8_0));
+    cudaMalloc(&dX, X.size() * sizeof(float));
+    for (auto &y : dY) cudaMalloc(&y, out_bytes);
+    cudaMemcpyAsync(dW, W_blk.data(), W_blk.size() * sizeof(cpu_block_q8_0), cudaMemcpyHostToDevice, stream);
+    cudaMemcpyAsync(dX, X.data(), X.size() * sizeof(float), cudaMemcpyHostToDevice, stream);
+
+    // Pair rows (reference), one row, one row under programmatic dependence.
+    const ds4_mmq_launch launch[3] = {DS4_MMQ_LAUNCH_PLAIN, DS4_MMQ_LAUNCH_PLAIN, DS4_MMQ_LAUNCH_PDL};
+    const ds4_mmq_rows rows[3] = {DS4_MMQ_ROWS_PAIR, DS4_MMQ_ROWS_ONE, DS4_MMQ_ROWS_ONE};
+    bool ok = true;
+    std::vector<std::vector<float>> got(3, std::vector<float>((size_t)N * M));
+    for (int v = 0; v < 3; v++) {
+        const void *w = dW;
+        ok &= ds4_mmq_q8_0_dense_vec_bf16_many(&w, &dY[v], &M, 1, dX, N, K, stream, launch[v], rows[v]) == 0;
+        cudaMemcpyAsync(got[v].data(), dY[v], out_bytes, cudaMemcpyDeviceToHost, stream);
+    }
+    cudaStreamSynchronize(stream);
+    cudaFree(dW);
+    cudaFree(dX);
+    for (auto y : dY) cudaFree(y);
+    cudaStreamDestroy(stream);
+
+    ok = ok && check_close(got[1], got[0], 0.0f, 0.0f) && check_close(got[2], got[0], 0.0f, 0.0f);
+    fprintf(stderr, "%s\n\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 bool run_q8_0_dense_d2r_floor_policy() {
     if (DS4_MMQ_Q8_0_D2R_DEFAULT_MIN_COLS != 512 ||
         DS4_MMQ_Q8_0_D2R_K128_DEFAULT_MIN_COLS != 4) {
@@ -1790,6 +1837,10 @@ int main(int argc, char ** argv) {
         /*M=*/2560, /*N=*/512, /*K=*/6144, 0xD2A06144);
     all_ok &= run_q8_0_dense_vec_row2(
         /*M=*/257, /*K=*/2560, 0xA11E0002);
+    for (int n = 2; n <= 4; n++) {
+        all_ok &= run_q8_0_bf16_many_rows(/*M=*/257, n, /*K=*/1024, 0xE7A10000 + n);
+        all_ok &= run_q8_0_bf16_many_rows(/*M=*/2048, n, /*K=*/4096, 0xE7A10010 + n);
+    }
 
     // Q2_K - V4 Flash ffn_down_exps per-expert shape is (K=2048, N=4096).
     all_ok &= run_q2_K(/*M=*/64,   /*N=*/4,   /*K=*/256,  0x02C0FFEE);

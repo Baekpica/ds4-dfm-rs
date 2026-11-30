@@ -56,6 +56,11 @@ static int ernie_session_sync(ds4_session *s, const ds4_tokens *p, char *err, si
     while (g->position < end) {
         const uint32_t left = end - g->position;
         const uint32_t n = left < g->row_cap ? left : g->row_cap;
+        // The next chunk's embedding rows load while this one computes.
+        if (n < left) {
+            const uint32_t next = left - n < g->row_cap ? left - n : g->row_cap;
+            ernie_embed_prefetch(&s->engine->model, &s->engine->weights, p->v + g->position + n, next);
+        }
         if (!ernie_forward(g, &s->engine->model, &s->engine->weights, p->v + g->position, n, n == left)) {
             return ernie_failed(s, err, errlen);
         }

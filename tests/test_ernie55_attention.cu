@@ -5,6 +5,7 @@
 #include "cuda/ernie55_attn.cuh"
 #include "cuda/ernie55_hca.cuh"
 
+#include <algorithm>
 #include <array>
 #include <cassert>
 #include <cmath>
@@ -136,7 +137,15 @@ static void check_hca(uint32_t pos, uint32_t row_cap = ERNIE_PREFILL) {
         got, q, raw, {pos, ring, compressed, sinks});
     ernie_hca_flash<<<rows, GLMVQ_FA_THREADS, ERNIE_HCA_SMEM>>>(
         packed, q, raw, {pos, ring, compressed, sinks});
+    // BF16 queries are the A fragments the F32 ones round to: same output.
+    auto *q16 = managed<ernie_bf>(count);
+    auto *got16 = managed<float>(count);
+    for (uint32_t i = 0; i < count; i++) { q16[i] = __float2bfloat16(q[i]); }
+    assert(cudaFuncSetAttribute(ernie_hca_flash<float, ernie_bf>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                ERNIE_HCA_SMEM) == cudaSuccess);
+    ernie_hca_flash<<<rows, GLMVQ_FA_THREADS, ERNIE_HCA_SMEM>>>(got16, q16, raw, {pos, ring, compressed, sinks});
     assert(cudaDeviceSynchronize() == cudaSuccess);
+    assert(std::equal(got, got + count, got16));
     double error = 0, norm = 0;
     for (size_t i = 0; i < count; i++) {
         const double d = got[i] - want[i];
