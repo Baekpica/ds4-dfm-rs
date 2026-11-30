@@ -1,0 +1,19 @@
+Baidu ERNIE 5.5 Flash Preview hVQ R13+8, CUDA on one DGX Spark
+Engine source 2a40706209e1d238426bc056c37aa159478462ab
+Benchmark SHA256 19f46007247a363bc84067e3b2f5a915c6be77a2b5ed86e100d0bea7f3162d91
+Public artifact Baekpica/ERNIE-5.5-Flash-Preview-VQ-GGUF revision ea01bb256530b6f78395cbc9cf825d1a1b5a18ac
+Release manifest SHA256 fdd0677983509765036d4e585a72c6e638307b49f0c68271f2f1c9ab1b39a958
+Source Baidu Preview FP8 be26a1d08b6153aed72a047e8690e1df2d02843b
+Input tests/long_context_story_prompt.txt SHA256 29363eab21bbbccaeea8e13f669e7ce05e8eafc48e31fcf9b725edabb2058666
+Benchmark input SHA256 4db3453fb18ec777708d140a22609e47398ff9b811524fcf6d107f0122dccb15, four copies of that file, each followed by one additional LF
+GB10, 48 SMs, driver 620.70.10, CUDA 13.5.37, sm_121a
+Linux boot ID d1c5b5bb-13f9-462d-abba-39d5bcfa2bef, nvidia-clocks.service applied 300-2200 MHz
+72 busy SM clock samples at >=70% utilization, 2184-2190 MHz
+One fresh Rust process pinned to cores 5-9,15-19, 65,664-token allocation, 2,048-row chunks, plain greedy target, resident FP8 MLA and index KV, BF16 compressed HCA, host-read embedding.
+Six incremental frontiers 2,048 to 65,536 doubling, 32 generated tokens at every frontier. The first step is included in gen_tps.
+Arithmetic mean prefill 1035.10 (914.59 to 1069.42) tok/s, decode 19.02 (18.76 to 19.16) tok/s
+Total tokens divided by phase time prefill 1043.72 and decode 19.02 tok/s, computed from the published rounded rows
+Host memory guard reserve/trip 2 GiB, PSI limit 40%, minimum available 21.56 GiB, maximum PSI full avg10 0.00%, exit 0
+Input preparation: python3 -c 'from pathlib import Path; p=Path("tests/long_context_story_prompt.txt"); Path("ernie-story.txt").write_bytes((p.read_bytes()+bytes([10]))*4)'
+Build: make -j8 CUDA_ARCH=sm_121 ds4-bench-perf
+Command: taskset -c 5-9,15-19 ./ds4-bench-perf --cuda -m "$model" --prompt-file ernie-story.txt --ctx-alloc 65664 --ctx-start 2048 --ctx-max 65536 --step-mul 2 --gen-tokens 32 --dump-frontier-logits-dir "$dump" --csv "$csv"

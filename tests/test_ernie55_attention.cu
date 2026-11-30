@@ -21,7 +21,7 @@ static float value(uint32_t i) {
     return float(int((i * 2654435761u) >> 19) - 4096) / 4096.f;
 }
 
-static void check_dsa(uint32_t pos) {
+static void check_dsa(uint32_t pos, uint32_t row_cap = ERNIE_PREFILL) {
     constexpr uint32_t rows = 5;
     const uint32_t cap = pos + rows;
     uint8_t *index = managed<uint8_t>(size_t(cap) * 132), *kv = managed<uint8_t>(size_t(cap) * 656);
@@ -54,13 +54,27 @@ static void check_dsa(uint32_t pos) {
         ernie_index_scores<<<dim3((count + 7) / 8, rows), 256>>>(want, q, w, index, pos, count, cap);
         assert((ax_score_launch<4, true>(got, q, w, index, rows, pos - 128, count, cap, cap, false, 48, nullptr)
                 == cudaSuccess));
+        // FP8 scores take the query codes and weights folded with their 2^-4 scale.
+        uint8_t *codes = managed<uint8_t>(rows * 8192);
+        float *wq = managed<float>(rows * 64), *fp8 = managed<float>(rows * 32768);
+        for (uint32_t i = 0; i < rows * 8192; i++) { codes[i] = __nv_fp8_e4m3(16.f * value(i)).__x; }
+        for (uint32_t i = 0; i < rows * 64; i++) { wq[i] = w[i] / 16.f * .011048543456039806f; }
+        assert(cudaFuncSetAttribute(ernie_score_fp8<4>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                    ernie_score_smem<4>()) == cudaSuccess);
+        assert(ernie_score_launch<4>(fp8, codes, wq, index, rows, pos - 128, count, cap, 48, nullptr) == cudaSuccess);
         assert(cudaDeviceSynchronize() == cudaSuccess);
         for (uint32_t t = 0; t < rows; t++) {
             for (uint32_t k = 0; k < count; k++) {
                 const size_t i = size_t(t) * cap + k;
-                if (k > pos + t - 128) { assert(want[i] == -INFINITY && got[i] == -INFINITY); }
-                else { assert(fabsf(want[i] - got[i]) < 2e-5f); }
+                if (k > pos + t - 128) {
+                    assert(want[i] == -INFINITY && got[i] == -INFINITY && fp8[i] == -INFINITY);
+                } else {
+                    assert(fabsf(want[i] - got[i]) < 2e-5f && fabsf(want[i] - fp8[i]) < 2e-5f);
+                }
             }
+        }
+        for (void *p : std::array<void *, 3>{codes, wq, fp8}) {
+            assert(cudaFree(p) == cudaSuccess);
         }
     }
     ernie_attention<ERNIE_MLA><<<dim3(64, rows), 256>>>(want, q, pe, sinks, kv, nullptr, selected, nullptr, pos, rows, 1);
@@ -76,12 +90,29 @@ static void check_dsa(uint32_t pos) {
         norm += double(want[i]) * want[i];
     }
     assert(norm > 0 && error < norm * 2.5e-5);
-    for (void *p : std::array<void *, 9>{kv, index, q, pe, w, sinks, selected, want, got}) {
+    // Decode-width splits and their combine against the scalar rows.
+    uint32_t per;
+    const uint32_t splits = ernie_fa_splits(pos, rows, row_cap, &per);
+    float *partial = managed<float>(size_t(rows) * splits * (32768 + 128));
+    ax_fa_kernel<float, ax_fa_keys::ernie><<<dim3(rows, splits), GLMVQ_FA_THREADS, ERNIE_FA_SMEM>>>(
+        got, splits > 1 ? partial : nullptr, partial + size_t(rows) * splits * 32768, pe, q, ernie_fa_cache{kv, sinks},
+        nullptr, nullptr, selected, pos, splits > 1 ? per : UINT32_MAX, .0625f);
+    if (splits > 1) {
+        l31_fa_combine<<<dim3(rows, 64), 256>>>(got, partial, partial + size_t(rows) * splits * 32768, splits);
+    }
+    assert(cudaDeviceSynchronize() == cudaSuccess);
+    error = 0;
+    for (size_t i = 0; i < rows * 32768; i++) {
+        const double d = got[i] - want[i];
+        error += d * d;
+    }
+    assert(error < norm * 2.5e-5);
+    for (void *p : std::array<void *, 10>{kv, index, q, pe, w, sinks, selected, want, got, partial}) {
         assert(cudaFree(p) == cudaSuccess);
     }
 }
 
-static void check_hca(uint32_t pos) {
+static void check_hca(uint32_t pos, uint32_t row_cap = ERNIE_PREFILL) {
     constexpr uint32_t rows = 5, width = 512, heads = 64, ring = 132;
     const size_t count = rows * heads * width;
     const uint32_t blocks = (pos + rows) / 128;
@@ -96,31 +127,85 @@ static void check_hca(uint32_t pos) {
     }
     ernie_attention<ERNIE_HCA><<<dim3(heads, rows), 256>>>(
         want, q, nullptr, sinks, (const uint8_t *)raw, compressed, nullptr, nullptr, pos, rows, ring);
-    assert(cudaFuncSetAttribute(ernie_hca_flash, cudaFuncAttributeMaxDynamicSharedMemorySize,
+    auto *packed = managed<ernie_bf>(count);
+    assert(cudaFuncSetAttribute(ernie_hca_flash<float>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                ERNIE_HCA_SMEM) == cudaSuccess);
+    assert(cudaFuncSetAttribute(ernie_hca_flash<ernie_bf>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                 ERNIE_HCA_SMEM) == cudaSuccess);
     ernie_hca_flash<<<rows, GLMVQ_FA_THREADS, ERNIE_HCA_SMEM>>>(
         got, q, raw, {pos, ring, compressed, sinks});
+    ernie_hca_flash<<<rows, GLMVQ_FA_THREADS, ERNIE_HCA_SMEM>>>(
+        packed, q, raw, {pos, ring, compressed, sinks});
     assert(cudaDeviceSynchronize() == cudaSuccess);
     double error = 0, norm = 0;
     for (size_t i = 0; i < count; i++) {
         const double d = got[i] - want[i];
         error += d * d;
         norm += double(want[i]) * want[i];
+        // BF16 rows hold the F32 rows' rounding.
+        assert(__bfloat162float(packed[i]) == got[i]);
     }
     assert(norm > 0 && error < norm * 1e-4);
-    for (void *p : std::array<void *, 6>{raw, compressed, q, sinks, want, got}) {
+    // Decode-width splits and their combine against the scalar rows.
+    uint32_t per;
+    const uint32_t splits = ernie_hca_splits(pos, rows, row_cap, &per);
+    float *partial = managed<float>(size_t(rows) * splits * heads * (width + 2));
+    float *stats = partial + size_t(rows) * splits * heads * width;
+    ernie_hca_flash<<<dim3(rows, splits), GLMVQ_FA_THREADS, ERNIE_HCA_SMEM>>>(
+        got, q, raw, {pos, ring, compressed, sinks}, splits > 1 ? partial : nullptr, stats,
+        splits > 1 ? per : UINT32_MAX);
+    if (splits > 1) {
+        l31_fa_combine<<<dim3(rows, heads), width / 2>>>(got, partial, stats, splits);
+    }
+    assert(cudaDeviceSynchronize() == cudaSuccess);
+    error = 0;
+    for (size_t i = 0; i < count; i++) {
+        const double d = got[i] - want[i];
+        error += d * d;
+    }
+    assert(error < norm * 1e-4);
+    for (void *p : std::array<void *, 8>{raw, compressed, q, sinks, want, got, packed, partial}) {
         assert(cudaFree(p) == cudaSuccess);
     }
 }
 
+static void check_split_capacity() {
+    uint32_t per;
+    assert(ernie_fa_splits(64, 1, 1, &per) == 1 && per == 3);
+    assert(ernie_fa_splits(64, 1, 4, &per) == 2 && per == 2);
+    for (auto plan : {ernie_fa_splits, ernie_hca_splits}) {
+        for (uint32_t cap = 1; cap <= ERNIE_MAX_ROWS; ++cap) {
+            for (uint32_t rows : {1u, 2u, 8u, cap}) {
+                if (rows > cap) { continue; }
+                const uint32_t splits = plan(ERNIE_CTX - rows, rows, cap, &per);
+                const uint64_t used = uint64_t(rows) * splits * GLMVQ_FA_HEADS * (GLMVQ_FA_LATENT + 2);
+                assert(splits >= 1 && per >= 1);
+                assert(splits == 1 || used <= uint64_t(cap) * ERNIE_MID_FLOATS);
+            }
+        }
+        assert(plan(ERNIE_CTX - 1, 1, ERNIE_PREFILL, &per) == L31_FA_SPLITS);
+    }
+}
+
 int main() {
+    check_split_capacity();
+    assert(ernie_gb10_score_tile(135040) == 32);
+    assert(ernie_gb10_score_tile(270208) == 16);
+    assert(ernie_gb10_score_tile(524288) == 12);
+    assert(ernie_gb10_score_tile(1048448) == 32);
+    // At native context a nine-row prefill cap cannot fit one late score row in mid.
+    assert(ernie_mid_score_room(9, ernie_score_elems(ERNIE_CTX, 9)) == 0);
+    assert(ernie_mid_score_room(2048, ernie_score_elems(ERNIE_CTX, 2048)) == 2048ull * ERNIE_MID_FLOATS);
     check_dsa(0);
     check_dsa(2174);
     check_dsa(2281);
+    check_dsa(2281, 17); // two splits per row fit
     check_hca(0);
     check_hca(125);
     check_hca(131);
     check_hca(1278);
+    check_hca(131067);
+    check_hca(131067, 50); // six splits per row fit
     std::puts("ERNIE HCA ring and compressor boundaries agree");
     std::puts("ERNIE DSA causal mask, dense-to-selected transition, sink and inline scales agree");
 }

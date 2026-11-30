@@ -41,7 +41,7 @@ documented whole-model results are omitted.
 |---|---:|---:|---|
 | Qwen3.8 Flash Next Q5, FP8 PLE | 1,323.1 | 28.93 | [2K–64K sweep, MTP 2](docs/performance.md#qwen) |
 | Tencent Hy4-flash MXQ | 1,170.10 | 20.97 | [2K–64K incremental, MQ-Q5-Q8, Q8_0 DFly2 depth 2](docs/performance.md#hy4-flash-mxq) |
-| Baidu ERNIE 5.5 Flash Preview hVQ | 627.93 | 16.26 | [2K–64K incremental, plain target, six frontiers](docs/performance.md#ernie-55-flash-preview-hvq) |
+| Baidu ERNIE 5.5 Flash Preview hVQ | 1,035.10 | 19.02 | [2K–64K incremental, plain target, six frontiers](docs/performance.md#ernie-55-flash-preview-hvq) |
 | Qwen3.8 Uncensored Q5, FP8 PLE | 1,310.8 | 28.96 | [2K–64K sweep, MTP 2](docs/performance.md#qwen-uncensored) |
 | Solar Open2 250B MXQ-v1 | 1,095.61 | 17.43 | [8K + 64, plain](docs/performance.md#solar) |
 | Motif-3 MQ87-88 | 627.19 | 15.06 | [8K + 64, historical C](docs/performance.md#motif) |

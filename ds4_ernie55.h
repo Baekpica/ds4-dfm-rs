@@ -80,13 +80,16 @@ typedef struct ds4_gpu_tensor ds4_gpu_tensor;
     X(draft_head_scale, "model.mtp.mhc_contract.hc_head_scale")                                                \
     X(draft_norm, "model.mtp.norm.weight")
 
+// Prefill streams each routed expert once per chunk: 2,048 rows read the
+// 2.1 GB of a layer's experts once per 2,048 tokens instead of four times
+// (cold 8K 633 -> 785 tok/s) for 1.5 GiB more row workspace.
 enum {
     ERNIE_LAYERS = 43,
     ERNIE_BLOCKS = 46,
     ERNIE_EXPERTS = 512,
     ERNIE_USED = 10,
     ERNIE_CTX = 1048576,
-    ERNIE_PREFILL = 512,
+    ERNIE_PREFILL = 2048,
     ERNIE_MAX_ROWS = 2048
 };
 typedef struct {
@@ -109,12 +112,13 @@ typedef struct {
 
 // One scratch slab shared by banks. Names with two uses describe disjoint
 // stages of the same row, e.g. the dense FFN and the routed expert output.
+enum { ERNIE_MID_FLOATS = 20480 };
 #define ERNIE55_ROWS(X)                                                                                        \
     X(hidden, 16384)                                                                                           \
     X(mixes, 24) X(input, 4096) X(branch, 4096) X(ql, 1024) X(query, 32768) X(kv, 576) X(gate, 16384)          \
         X(attended, 32768) X(mixed, 32768) X(grouped, 8192) X(cmp_k, 512) X(cmp_g, 512) X(idx_q, 8192)         \
             X(idx_k, 128) X(idx_w, 64) X(router0, 512) X(router1, 512) X(ids, 10) X(probs, 10) X(latent, 2048) \
-                X(mid, 20480) X(down, 20480) X(shared_gate, 14336) X(shared_up, 14336) X(selected, 2048)       \
+                X(mid, ERNIE_MID_FLOATS) X(down, 20480) X(shared_gate, 14336) X(shared_up, 14336) X(selected, 2048) \
                     X(packed, 8192) X(aux, 12288)
 #define ERNIE_COLS(field, count) +(count)
 enum { ERNIE_ROW_FLOATS = 0 ERNIE55_ROWS(ERNIE_COLS) };
@@ -148,6 +152,22 @@ static inline uint64_t ernie_score_elems(uint32_t ctx, uint32_t cap) {
     // Scores are reused over query slices; even at 1M a bank uses at most 32 MiB.
     const uint32_t rows = (8u << 20) / ctx;
     return (uint64_t)ctx * (cap < rows ? cap : rows);
+}
+// For GB10, keep the score tile near 18 MiB in its 24 MiB L2. When even
+// twelve rows exceed L2, 32 queries share each streamed block of index keys.
+static inline uint32_t ernie_gb10_score_tile(uint32_t candidates) {
+    if (candidates > (24u << 20) / (12 * sizeof(float))) { return 32; }
+    // Each width contains an integral number of four-query groups per 192-CTA grid.
+    const uint32_t widths[] = {128, 96, 64, 48, 32, 24, 16};
+    for (uint32_t i = 0; i < sizeof(widths) / sizeof(widths[0]); i++) {
+        if (candidates <= (18u << 20) / (widths[i] * sizeof(float))) { return widths[i]; }
+    }
+    return 12;
+}
+// A short prefill cap can make the expert intermediate smaller than one score row.
+static inline uint64_t ernie_mid_score_room(uint32_t cap, uint64_t scores) {
+    const uint64_t mid = (uint64_t)cap * ERNIE_MID_FLOATS;
+    return mid > scores ? mid : 0;
 }
 typedef struct {
     ds4_gpu_tensor *cache[E_CACHE_COUNT];

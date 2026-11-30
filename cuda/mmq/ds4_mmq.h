@@ -1502,6 +1502,18 @@ int ds4_mmq_q8_0_dense_vec(
     int           K,
     cudaStream_t  stream);
 
+/* ds4_mmq_q8_0_dense_vec for `count` matrices sharing X: one Q8_1 pass and
+ * every output rounded to BF16 (non-finite to zero) in the MMVQ write. */
+int ds4_mmq_q8_0_dense_vec_bf16_many(
+    const void  * const * W_q8_0,
+    float       * const * out_f32,
+    const int   * M,
+    int           count,
+    const float * X_f32,
+    int           N,
+    int           K,
+    cudaStream_t  stream);
+
 /* Q4_K MMVQ for decode rows (N <= MMVQ_MAX_BATCH_SIZE, K % 256 == 0). */
 int ds4_mmq_q4_K_dense_vec(
     const void  * W_q4_K,

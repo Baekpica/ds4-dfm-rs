@@ -129,6 +129,8 @@ fn mtp_plain_greedy(model: &Model, prompt: &TokenBuffer, ctx: i32, n: usize) -> 
     Ok(ids)
 }
 
+/// Drafted steps until `ids` holds `n` tokens. A drafted route keeps the
+/// capture's budgets, so a stop short of its `n` ends on a captured step.
 fn mtp_continue(
     s: &mut Session<'_>,
     model: &Model,
@@ -136,13 +138,15 @@ fn mtp_continue(
     eos: i32,
     ids: &mut Vec<i32>,
     counts: &mut Vec<usize>,
+    route: Route,
 ) -> Result<()> {
     while ids.len() < n {
         let token = s.argmax();
         if model.token_is_stop(token) {
             break;
         }
-        let accepted = s.eval_speculative_argmax(token, (n - ids.len()) as i32, eos)?;
+        let budget = route.budget(n - ids.len(), ids.len());
+        let accepted = s.eval_speculative_argmax(token, budget, eos)?;
         if accepted.is_empty() {
             return Err(fail("the speculative step accepted no token"));
         }
@@ -203,16 +207,40 @@ fn mtp_capture(
     })
 }
 
-/// A session whose frontier is `frontier`, reached by plain one-row decode so
-/// the drafter's published hidden row is live (a snapshot restore drops it).
+/// How the gate's replays reach the capture's states.
+#[derive(Clone, Copy)]
+enum Route {
+    /// One-row argmax decode to a frontier; each step's own budget.
+    Plain,
+    /// The capture's own steps and budgets. Hy4 and ERNIE verify rows round
+    /// apart from one-row rows, and a budget cut narrows a verify, so any
+    /// other route can leave the captured stream at a near tie.
+    Drafted { n: usize, eos: i32 },
+}
+
+impl Route {
+    /// A step's token budget: `tokens` on a plain route, the capture's at
+    /// `emitted` on a drafted one, so verify widths match.
+    fn budget(self, tokens: usize, emitted: usize) -> i32 {
+        match self {
+            Route::Plain => tokens as i32,
+            Route::Drafted { n, .. } => (n - emitted) as i32,
+        }
+    }
+}
+
+/// A session whose frontier is `frontier`, reached by `route` so the
+/// drafter's published hidden row is live (a snapshot restore drops it).
 fn mtp_replay<'a>(
     model: &'a Model,
     prompt: &TokenBuffer,
     ctx: i32,
     frontier: i32,
+    route: Route,
 ) -> Result<Session<'a>> {
     let mut s = model.session(ctx)?;
     s.sync(prompt)?;
+    let start = s.pos();
     while s.pos() < frontier {
         let token = s.argmax();
         if model.token_is_stop(token) {
@@ -221,7 +249,14 @@ fn mtp_replay<'a>(
                 s.pos()
             )));
         }
-        s.eval(token)?;
+        let Route::Drafted { eos, .. } = route else {
+            s.eval(token)?;
+            continue;
+        };
+        let budget = route.budget(0, (s.pos() - start) as usize);
+        if s.eval_speculative_argmax(token, budget, eos)?.is_empty() {
+            return Err(fail("the drafted MTP replay accepted no token"));
+        }
     }
     if s.pos() != frontier {
         return Err(fail(format!(
@@ -477,11 +512,16 @@ pub(super) fn sidecar_gate(model: &Model, prompt: &[i32], ctx: i32, n: usize) ->
         )));
     }
 
+    let route = match replay {
+        Some(_) => Route::Drafted { n, eos },
+        None => Route::Plain,
+    };
     let block = match cap.block {
         Some((frontier, tokens)) => {
-            let mut s = mtp_replay(model, &buf, ctx, frontier)?;
+            let budget = route.budget(tokens.len(), frontier as usize - prompt.len());
+            let mut s = mtp_replay(model, &buf, ctx, frontier, route)?;
             let first = s.argmax();
-            let accepted = s.eval_speculative_argmax(first, tokens.len() as i32, eos)?;
+            let accepted = s.eval_speculative_argmax(first, budget, eos)?;
             if accepted != tokens {
                 return Err(fail(format!(
                     "the replayed block differs: {:?} against {:?}",
@@ -497,10 +537,9 @@ pub(super) fn sidecar_gate(model: &Model, prompt: &[i32], ctx: i32, n: usize) ->
             if exact && !payload_equal {
                 return Err(fail("the exact path's block payloads differ"));
             }
-            let mut stop = mtp_replay(model, &buf, ctx, frontier)?;
+            let mut stop = mtp_replay(model, &buf, ctx, frontier, route)?;
             let first = stop.argmax();
-            let stop_accepted =
-                stop.eval_speculative_argmax(first, tokens.len() as i32, tokens[1])?;
+            let stop_accepted = stop.eval_speculative_argmax(first, budget, tokens[1])?;
             if stop_accepted != tokens[..2] {
                 return Err(fail(format!(
                     "the stop round accepted {:?}, want {:?}",
@@ -559,7 +598,7 @@ pub(super) fn sidecar_gate(model: &Model, prompt: &[i32], ctx: i32, n: usize) ->
             s.sync(&buf)?;
             let mut ids = Vec::with_capacity(n);
             let mut _counts = Vec::new();
-            mtp_continue(&mut s, model, n, eos, &mut ids, &mut _counts)?;
+            mtp_continue(&mut s, model, n, eos, &mut ids, &mut _counts, route)?;
             if ids != cap.ids {
                 return Err(fail(
                     "the reused-prefix stream differs from the fresh stream",
@@ -576,16 +615,24 @@ pub(super) fn sidecar_gate(model: &Model, prompt: &[i32], ctx: i32, n: usize) ->
     let half = n / 2;
     let mut head = Vec::new();
     let mut head_counts = Vec::new();
-    mtp_continue(&mut s, model, half, eos, &mut head, &mut head_counts)?;
+    mtp_continue(&mut s, model, half, eos, &mut head, &mut head_counts, route)?;
     let mut snap = SessionSnapshot::new()?;
     s.save_snapshot(&mut snap)?;
     let mut first = head.clone();
     let mut first_counts = head_counts.clone();
-    mtp_continue(&mut s, model, n, eos, &mut first, &mut first_counts)?;
+    mtp_continue(&mut s, model, n, eos, &mut first, &mut first_counts, route)?;
     let mut second = head.clone();
     let mut second_counts = head_counts.clone();
     s.load_snapshot(&snap)?;
-    mtp_continue(&mut s, model, n, eos, &mut second, &mut second_counts)?;
+    mtp_continue(
+        &mut s,
+        model,
+        n,
+        eos,
+        &mut second,
+        &mut second_counts,
+        route,
+    )?;
     if first != second {
         return Err(fail("the restored snapshot stream differs"));
     }

@@ -61,11 +61,11 @@ The published [Qwen3.8 Flash Next Base FP8-PLE measurements](qwen38-ple-fp8.md) 
 
 ## ERNIE 5.5 Flash Preview hVQ
 
-One GB10 processed **627.93 prefill and 16.26 plain decode tok/s**, averaging six frontiers from 2K to 64K. The first 2,048 tokens were cold. Each later step reused the previous story prefix, doubled its length and generated 32 greedy tokens. Across all tokens and elapsed phase time, prefill was 624.19 tok/s. At 64K the final 32K append processed 616.30 tok/s and decode ran at 15.92 tok/s. [Raw CSV](../speed-bench/gb10_spark_ernie55_hvq_48db1fcc.csv) · [Run conditions and command](../speed-bench/gb10_spark_ernie55_hvq_48db1fcc.meta.txt)
+On one GB10, the target averaged **1,035.10 prefill and 19.02 plain decode tok/s** at six frontiers from 2K through 64K. The first 2,048 tokens were cold. Each later step reused the preceding story prefix and generated 32 greedy tokens. The time-weighted prefill rate was 1,043.72 tok/s. At 64K the 32K append ran at 1037.15 tok/s and decode at 18.76 tok/s. [Raw CSV](../speed-bench/gb10_spark_ernie55_hvq_2a407062.csv) · [Run conditions](../speed-bench/gb10_spark_ernie55_hvq_2a407062.meta.txt)
 
-![ERNIE 5.5 hVQ incremental prefill and plain decode on GB10](../speed-bench/gb10_spark_ernie55_hvq_48db1fcc_ts.svg)
+![ERNIE 5.5 hVQ incremental prefill and plain decode on GB10](../speed-bench/gb10_spark_ernie55_hvq_2a407062_ts.svg)
 
-In a separate cold 2K + 64 run on the same story, two DSpark proposals raised decode from 16.45 to 20.20 tok/s. At the native allocation, the serial server retrieved a planted code from a cold 1,048,512-token HTTP prompt at 284.9 prefill tok/s. The dated report compares draft depths, kernels and numerical behavior. [Optimization measurements](ernie55-optimization-2026-11-30.md)
+At 2K with 128 greedy outputs, two DSpark proposals raised decode from 19.23 to 21.27 tok/s. A fresh serial server retrieved the planted code from 1,048,512 uncached HTTP prompt tokens at 566.6 prefill tok/s. [Long-context measurements](ernie55-optimization-2026-11-30-r2.md) · [Initial measurements](ernie55-optimization-2026-11-30.md)
 
 ## Solar
 

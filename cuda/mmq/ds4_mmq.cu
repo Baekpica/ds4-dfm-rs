@@ -670,6 +670,8 @@ int ds4_mmq_dense_many(
             /*stride_sample_x=*/0, /*stride_sample_y=*/s13, /*stride_sample_dst=*/0,
             /*use_stream_k=*/use_stream_k,
             /*ncols_max=*/ne11,
+            /*x_soa=*/nullptr, /*soa_blocks=*/0,
+            /*bf16_dst=*/epilogue == DS4_MMQ_BF16,
         };
 
         mul_mat_q_case<type>(*ctx, args, stream);
@@ -679,11 +681,8 @@ int ds4_mmq_dense_many(
             fprintf(stderr, "%s: mul_mat_q_case launch failed: %s\n", tag, cudaGetErrorString(err));
             return -3;
         }
-        const uint64_t n = (uint64_t)M * (uint64_t)N;
-        if (epilogue == DS4_MMQ_BF16) {
-            ds4_mmq_sanitize_bf16_kernel<<<(unsigned)((n + 255u) / 256u), 256, 0, stream>>>(out_f32, n);
-        } else if (epilogue == DS4_MMQ_F32) {
-            ds4_mmq_sanitize_f32(out_f32, n, stream);
+        if (epilogue == DS4_MMQ_F32) {
+            ds4_mmq_sanitize_f32(out_f32, (uint64_t)M * (uint64_t)N, stream);
         }
     }
     return 0;
@@ -7076,6 +7075,65 @@ extern "C" int ds4_mmq_q8_0_dense_vec(
         int M, int N, int K, cudaStream_t stream) {
     return ds4_mmq_dense_vec_impl<GGML_TYPE_Q8_0>(
         "ds4_mmq_q8_0_dense_vec", W, X, out, M, N, K, stream);
+}
+
+/* ds4_mmq_q8_0_dense_vec for `count` matrices sharing X, rounded to BF16:
+ * one Q8_1 pass, no output memset (MMVQ writes every row), and the
+ * ds4_mmq_sanitize_bf16_kernel boundary inside the MMVQ write instead of a
+ * scrub and a rounding pass per matrix. */
+extern "C" int ds4_mmq_q8_0_dense_vec_bf16_many(
+        const void * const * W, float * const * out, const int * M, int count,
+        const float * X, int N, int K, cudaStream_t stream) {
+    const char * tag = "ds4_mmq_q8_0_dense_vec_bf16_many";
+    if (!W || !out || !M || count <= 0 || !X || N <= 0 || K <= 0 || K % 256 != 0 || N > MMVQ_MAX_BATCH_SIZE) {
+        fprintf(stderr, "%s: bad arguments N=%d K=%d count=%d\n", tag, N, K, count);
+        return -1;
+    }
+    for (int c = 0; c < count; c++) {
+        if (!W[c] || !out[c] || M[c] <= 0) {
+            fprintf(stderr, "%s: bad matrix %d\n", tag, c);
+            return -1;
+        }
+    }
+    ggml_backend_cuda_context * ctx = get_ctx_for_device(ggml_cuda_get_device());
+    if (!ctx) {
+        return -1;
+    }
+    ds4_pool_set_stream(stream);
+    const int64_t ne10_padded = GGML_PAD((int64_t)K, MATRIX_ROW_PADDING);
+    ggml_cuda_pool_alloc<char> src1_q8_1(ctx->pool(), (size_t)N * ne10_padded * sizeof(block_q8_1) / QK8_1);
+    quantize_row_q8_1_cuda(
+        X, /*ids=*/nullptr, (void *)src1_q8_1.get(),
+        GGML_TYPE_Q8_0, /*ne00=*/K,
+        /*s11=*/(int64_t)K, /*s12=*/(int64_t)K * N, /*s13=*/(int64_t)K * N,
+        /*ne0=*/ne10_padded, /*ne1=*/N, /*ne2=*/1, /*ne3=*/1,
+        stream);
+    if (cudaGetLastError() != cudaSuccess) {
+        return -2;
+    }
+    const int s11_y = (int)(ne10_padded / QK8_1);
+    ggml_cuda_mm_fusion_args_device fusion = {};
+    fusion.ds4_bf16_dst = true;
+    for (int c = 0; c < count; c++) {
+        mul_mat_vec_q_switch_type(
+            /*vx=*/W[c], /*type_x=*/GGML_TYPE_Q8_0,
+            /*vy=*/(const void *)src1_q8_1.get(),
+            /*ids=*/nullptr, /*fusion=*/fusion,
+            /*dst=*/out[c],
+            /*ncols_x=*/K, /*nrows_x=*/M[c], /*ncols_dst=*/N,
+            /*stride_row_x=*/K / QK8_0,
+            /*stride_col_y=*/s11_y,
+            /*stride_col_dst=*/M[c],
+            /*nchannels_x=*/1, /*nchannels_y=*/1, /*nchannels_dst=*/1,
+            /*stride_channel_x=*/0, /*stride_channel_y=*/N * s11_y, /*stride_channel_dst=*/0,
+            /*nsamples_x=*/1, /*nsamples_dst=*/1,
+            /*stride_sample_x=*/0, /*stride_sample_y=*/0, /*stride_sample_dst=*/0,
+            /*ids_stride=*/0, stream);
+        if (cudaGetLastError() != cudaSuccess) {
+            return -3;
+        }
+    }
+    return 0;
 }
 
 extern "C" int ds4_mmq_pq2_0_dense_vec(

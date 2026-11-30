@@ -621,6 +621,9 @@ static __global__ void mul_mat_vec_q(
                     }
                 }
             }
+            if (fusion.ds4_bf16_dst) {
+                result = isfinite(result) ? __bfloat162float(__float2bfloat16_rn(result)) : 0.0f;
+            }
             dst[j*stride_col_dst + threadIdx.x] = result;
         }
     }

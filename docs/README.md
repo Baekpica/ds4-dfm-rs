@@ -140,6 +140,7 @@ These reports preserve successful gates, rejected experiments and unresolved lim
   raw clocks, exact output checks and observed repeat ranges.
 - **Ponytail audit:** [October 26 repairs, cleanup and local-model 8K smoke](benchmarks/2026-10-26-ponytail-audit/README.md).
 - [ERNIE 5.5 Flash Preview hVQ on GB10](ernie55-optimization-2026-11-30.md) covers routed prefill, window and sparse attention, decode and DSpark.
+- [ERNIE 5.5 long-context optimization](ernie55-optimization-2026-11-30-r2.md) measures index scoring and selection, compressed-history attention, and the hyper-connection mix at long frontiers.
 - **Qwen:** [September 4 long prefill](qwen38-long-context-prefill-2026-09-04.md),
   [September 6](qwen38-prefill-2026-09-06.md),
   [September 7 prefill](qwen38-prefill-2026-09-07.md),
