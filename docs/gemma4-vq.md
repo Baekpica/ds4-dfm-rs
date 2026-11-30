@@ -262,7 +262,13 @@ reads them through the trunk's split FP8 attention, and a 4,096 MiB expert
 pool leaves the session its 2.07 GiB at a 1,024-row chunk; the
 [128K bench record](benchmarks/gemma4-hvq-4070-fp8-128k-2026-11-29/README.md)
 carries the rates.
-The native 262,144-token context is not qualified on 12 GiB with the drafter.
+The native 262,144-token context is measured on GB10: one process prefills
+exactly 262,144 tokens (chunk 2,048, session 6.41 GiB) at 929.37 tok/s and
+writes a sharp frontier (argmax -1.594, next -2.969) over the full vocabulary;
+[record](benchmarks/gemma4-hvq-spark-native-262k-2026-11-30/README.md).
+Generation at that width is refused by design, because a token does not fit
+inside `G4_CONTEXT`, so decode at 262,144 stays unmeasured. It is not
+qualified on 12 GiB with the drafter.
 
 ```bash
 DS4_GEMMA4_FULL_KV=fp8 DS4_GEMMA4_MOE_CACHE_MIB=4096 DS4_GEMMA4_PREFILL_CHUNK=1024 \
@@ -479,7 +485,10 @@ Set diagnostic switches before starting a fresh process.
   rows 2–8, so the exact-path byte gate does not cover the batched verify.
 - The qualified context is unset: servers booted at 262,144 and answered
   prompts to 137K (GB10) and 126K (12 GiB card), but no gate covers the
-  range past the 64K sweep.
+  range past the 64K sweep. GB10 prefills the whole native 262,144 frontier
+  in one process and yields a sharp last-row distribution
+  ([record](benchmarks/gemma4-hvq-spark-native-262k-2026-11-30/README.md));
+  generation and answer quality at that width remain unmeasured.
 - With `DS4_GEMMA4_MOE_CPU_LAYERS` between 1 and 29, or a slot pool, at ctx
   8,192, a 7,555-token prompt was refused as exceeding the context while
   N = 0 and N = 30 accepted it: the session context is right-sized below the

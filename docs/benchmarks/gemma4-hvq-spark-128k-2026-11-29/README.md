@@ -60,7 +60,9 @@ path.
 The 128K frontier here uses bf16 full-layer raw KV, because the bench arm
 predates the FP8 full-layer drafter read; the server's 128K lane can store
 those rows as E4M3 and return 1.25 GiB to the expert pool. The model's native
-262,144 context was not measured.
+262,144 context is measured separately; the
+[native-width record](../gemma4-hvq-spark-native-262k-2026-11-30/README.md)
+prefills the whole frontier at 929.37 tok/s.
 
 For comparison on the same corpus and build family, the RTX 4070 SUPER
 [2K–16K record](../gemma4-hvq-4070-16k-2026-11-29/README.md) peaks at 109.6

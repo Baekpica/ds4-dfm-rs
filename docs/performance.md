@@ -167,7 +167,9 @@ The server fits 128K with `DS4_GEMMA4_FULL_KV=fp8` (1.65 GiB of full-layer
 rows against 2.89 GiB bf16), a 4,096 MiB pool and a 1,024-row chunk; the
 [128K record](benchmarks/gemma4-hvq-4070-fp8-128k-2026-11-29/README.md) carries
 the rates. The native 262,144 context is not
-qualified on 12 GiB with the drafter.
+qualified on 12 GiB with the drafter; on GB10 it is measured, prefilling the
+whole frontier at 929.37 tok/s
+([record](benchmarks/gemma4-hvq-spark-native-262k-2026-11-30/README.md)).
 
 ![Gemma-4 26B A4B hVQ prefill and decode on one RTX 4070 SUPER](../speed-bench/rtx4070_super_gemma4_hvq_bf16_834d4136_ts.png)
 

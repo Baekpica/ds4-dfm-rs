@@ -64,8 +64,10 @@ arm on this host: 1,540.02 prefill / 44.30 decode median of run means, 62.4 at
 save is irrelevant on a 128 GiB machine, so the Spark should serve bf16 rows
 and this record exists to show what the portable format costs there.
 
-This is one serial text workload at 2K–128K; concurrency, other prompts, the
-native 262,144 context and answer quality are not measured.
+This is one serial text workload at 2K–128K; concurrency, other prompts,
+answer quality and the native 262,144 context are not measured here (the
+[native-width record](../gemma4-hvq-spark-native-262k-2026-11-30/README.md)
+prefills that frontier on bf16 rows).
 
 ## Reproduce
 
