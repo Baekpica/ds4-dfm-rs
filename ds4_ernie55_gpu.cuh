@@ -11,7 +11,7 @@ struct ernie_gpu_layer {
     const ernie_expert *expert;
     float *vha;
     bool tensor_experts, grouped_q8, mla_flash, index_mma, hca_flash, verify_grid, mla_proj, hca_vha,
-        decode_experts, mla_split, score_stride, index_fp8;
+        decode_experts, mla_split, score_stride, hca_split, index_fp8;
 };
 struct ernie_device_model {
     ernie_gpu_layer layer[ERNIE_BLOCKS];
@@ -87,6 +87,7 @@ extern "C" ernie_device_model *ds4_gpu_ernie55_bind(const void *map, uint64_t si
         cudaFuncSetAttribute(ax_score_kernel<4, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                              ax_score_smem<4>()) == cudaSuccess;
     const char *hca = getenv("DS4_ERNIE55_HCA_FLASH"), *vha = getenv("DS4_ERNIE55_HCA_VHA");
+    const char *hca_rows = getenv("DS4_ERNIE55_HCA_SPLIT");
     const bool hca_flash = (!hca || strcmp(hca, "0")) &&
         cudaFuncSetAttribute(ernie_hca_flash<float>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                              ERNIE_HCA_SMEM) == cudaSuccess &&
@@ -118,6 +119,7 @@ extern "C" ernie_device_model *ds4_gpu_ernie55_bind(const void *map, uint64_t si
         l.score_stride = !stride || strcmp(stride, "0");
         l.index_fp8 = index_fp8;
         l.hca_flash = hca_flash;
+        l.hca_split = hca_flash && (!hca_rows || strcmp(hca_rows, "0"));
         l.hca_vha = hca_vha;
         l.decode_experts = decode_experts;
         l.tensor_experts = tensor_experts;
@@ -321,6 +323,8 @@ static bool ernie_hca(ds4_ernie55_graph *g, ernie_work &s, const ernie_gpu_layer
             ernie_compress<<<complete, 256, 0, stream>>>(comp, partial, (const ernie_bf *)l.cmp_norm, pos / 128,
                                                          ring);
         }
+        uint32_t per = 0;
+        const uint32_t splits = l.hca_split ? ernie_hca_splits(pos, n, &per) : 0;
         if (flash) {
             const ernie_hca_rows rows{uint32_t(pos), uint32_t(ring), comp, (const float *)l.sink};
             if (fused) {
@@ -329,6 +333,18 @@ static bool ernie_hca(ds4_ernie55_graph *g, ernie_work &s, const ernie_gpu_layer
             } else {
                 ernie_hca_flash<<<n, GLMVQ_FA_THREADS, ERNIE_HCA_SMEM, stream>>>(
                     s.attended, s.query, (const ernie_bf *)raw, rows);
+            }
+        } else if (splits >= ERNIE_HCA_SPLIT_MIN) {
+            // Long decode and verify rows: the prefill tile with each row's keys
+            // split over the SMs; the expert intermediate holds the splits.
+            float *partial = s.mid, *stats = partial + (size_t)n * splits * GLMVQ_FA_HEADS * GLMVQ_FA_LATENT;
+            const ernie_hca_rows rows{uint32_t(pos), uint32_t(ring), comp, (const float *)l.sink};
+            ernie_hca_flash<<<dim3(n, splits), GLMVQ_FA_THREADS, ERNIE_HCA_SMEM, stream>>>(
+                s.attended, s.query, (const ernie_bf *)raw, rows, splits > 1 ? partial : nullptr, stats,
+                splits > 1 ? per : UINT32_MAX);
+            if (splits > 1) {
+                l31_fa_combine<<<dim3(n, GLMVQ_FA_HEADS), GLMVQ_FA_LATENT / 2, 0, stream>>>(s.attended, partial,
+                                                                                           stats, splits);
             }
         } else {
             ernie_attention<ERNIE_HCA><<<dim3(64, n), 256, 0, stream>>>(s.attended, s.query, nullptr, l.sink,

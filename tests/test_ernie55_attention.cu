@@ -146,7 +146,25 @@ static void check_hca(uint32_t pos) {
         assert(__bfloat162float(packed[i]) == got[i]);
     }
     assert(norm > 0 && error < norm * 1e-4);
-    for (void *p : std::array<void *, 7>{raw, compressed, q, sinks, want, got, packed}) {
+    // Decode-width splits and their combine against the scalar rows.
+    uint32_t per;
+    const uint32_t splits = ernie_hca_splits(pos, rows, &per);
+    float *partial = managed<float>(size_t(rows) * splits * heads * (width + 2));
+    float *stats = partial + size_t(rows) * splits * heads * width;
+    ernie_hca_flash<<<dim3(rows, splits), GLMVQ_FA_THREADS, ERNIE_HCA_SMEM>>>(
+        got, q, raw, {pos, ring, compressed, sinks}, splits > 1 ? partial : nullptr, stats,
+        splits > 1 ? per : UINT32_MAX);
+    if (splits > 1) {
+        l31_fa_combine<<<dim3(rows, heads), width / 2>>>(got, partial, stats, splits);
+    }
+    assert(cudaDeviceSynchronize() == cudaSuccess);
+    error = 0;
+    for (size_t i = 0; i < count; i++) {
+        const double d = got[i] - want[i];
+        error += d * d;
+    }
+    assert(error < norm * 1e-4);
+    for (void *p : std::array<void *, 8>{raw, compressed, q, sinks, want, got, packed, partial}) {
         assert(cudaFree(p) == cudaSuccess);
     }
 }
@@ -159,6 +177,7 @@ int main() {
     check_hca(125);
     check_hca(131);
     check_hca(1278);
+    check_hca(131067);
     std::puts("ERNIE HCA ring and compressor boundaries agree");
     std::puts("ERNIE DSA causal mask, dense-to-selected transition, sink and inline scales agree");
 }
