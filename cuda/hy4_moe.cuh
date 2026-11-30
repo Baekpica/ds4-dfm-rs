@@ -104,11 +104,20 @@ __device__ __forceinline__ uint32_t hy4m_weight(uint32_t v, uint32_t high, const
     return *(const uint32_t *)&w;
 }
 
-// try_wait with CUTLASS's suspend hint parks the warp instead of spinning.
+// try_wait with CUTLASS's suspend hint parks the warp instead of spinning;
+// the four-operand form is sm_90+. Below that the loop tests the barrier each
+// iteration (test_wait, sm_80), the same protocol without the park hint, as
+// glmvq_q4p_wait does (cuda/glm_vq_q4p.cuh:120).
 __device__ __forceinline__ void hy4m_wait(const uint64_t *bar, uint32_t parity) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
     asm volatile("{\n .reg .pred done;\n HY4M_WAIT%=:\n"
         " mbarrier.try_wait.parity.shared::cta.b64 done, [%0], %1, %2;\n"
         " @!done bra HY4M_WAIT%=;\n}" :: "r"(glmvq_q4p_smem(bar)), "r"(parity), "r"(0x989680u) : "memory");
+#else
+    asm volatile("{\n .reg .pred done;\n HY4M_WAIT%=:\n"
+        " mbarrier.test_wait.parity.shared.b64 done, [%0], %1;\n"
+        " @!done bra HY4M_WAIT%=;\n}" :: "r"(glmvq_q4p_smem(bar)), "r"(parity) : "memory");
+#endif
 }
 
 /* out[r][M] for every routed row r: weights [experts][M][K] in `BYTES`-byte
@@ -211,7 +220,13 @@ __global__ void __launch_bounds__(HY4M_THREADS, 1) hy4m_gemm(const uint8_t *weig
                 const uint32_t per = steps / REGIONS, r = kt / per, i = kt % per;
                 const uint32_t piece = (uint32_t)((uint64_t)(HY4M_BM / REGIONS) * row_bytes / per) / 2;
                 const uint8_t *base = tile_row(item, r, 0) + (uint64_t)i * 2 * piece + pl * piece;
+                // A prefetch into L2 is a hint with no architectural effect, so
+                // it is dropped below sm_90 where the instruction does not exist.
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
                 asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" :: "l"(base), "r"(piece) : "memory");
+#else
+                (void)base;
+#endif
             };
             if (it == blockIdx.x) {
                 for (uint32_t kt = 0; kt < steps; kt++) { prefetch_tile(cur, kt); }
