@@ -153,8 +153,121 @@ static void check_qnorm_rope() {
         }
         std::printf("fused head norm and RoPE: %d of %d values identical\n", same, count);
         assert(same * 1000 >= count * 999);
+        // In place over F32 rows, as decode runs it.
+        for (int i = 0; i < count; i++) { got[i] = float(product[i]); }
+        ernie_qnorm_rope<<<rows * 64, 128>>>(got, (const float *)got, pos, yarn);
+        assert(cudaDeviceSynchronize() == cudaSuccess);
+        same = 0;
+        for (int i = 0; i < count; i++) { same += got[i] == want[i]; }
+        assert(same * 1000 >= count * 999);
+    }
+    // Both latent norms and the kv RoPE in one launch against the three kernels.
+    constexpr int n = 5;
+    auto *ql = managed<float>(n * 1024), *kv = managed<float>(n * 512);
+    auto *ql2 = managed<float>(n * 1024), *kv2 = managed<float>(n * 512);
+    auto *qw = managed<ernie_bf>(1024), *kw = managed<ernie_bf>(512);
+    for (int i = 0; i < n * 1024; i++) { ql[i] = ql2[i] = float(int((i * 7919u) % 255) - 127) / 32.f; }
+    for (int i = 0; i < n * 512; i++) { kv[i] = kv2[i] = float(int((i * 104729u) % 251) - 125) / 16.f; }
+    for (int i = 0; i < 1024; i++) { qw[i] = __float2bfloat16(1.f + float(i % 11) / 16.f); }
+    for (int i = 0; i < 512; i++) { kw[i] = __float2bfloat16(1.f - float(i % 7) / 32.f); }
+    for (bool yarn : {false, true}) {
+        const int pos = yarn ? 70001 : 9;
+        ernie_norm<<<n, 256>>>(ql, qw, 1024, 1024);
+        ernie_norm<<<n, 256>>>(kv, kw, 512, 512);
+        ernie_rope<<<dim3(1, n), 32>>>(kv, 512, 1, pos, yarn, false);
+        ernie_qkv_norm<<<2 * n, 256>>>(ql2, qw, kv2, kw, n, pos, yarn);
+        assert(cudaDeviceSynchronize() == cudaSuccess);
+        assert(std::memcmp(ql, ql2, n * 1024 * sizeof(float)) == 0);
+        int same = 0;
+        for (int i = 0; i < n * 512; i++) {
+            assert(fabsf(kv[i] - kv2[i]) <= ldexpf(fabsf(kv[i]), -7));
+            same += kv[i] == kv2[i];
+        }
+        assert(same * 1000 >= n * 512 * 999);
+    }
+    for (void *p : {(void *)ql, (void *)kv, (void *)ql2, (void *)kv2, (void *)qw, (void *)kw}) {
+        assert(cudaFree(p) == cudaSuccess);
     }
     for (void *p : {(void *)product, (void *)want, (void *)got}) {
+        assert(cudaFree(p) == cudaSuccess);
+    }
+}
+
+// grouped_q8_0_a_preq_warp8_kernel's arithmetic for one token per blockIdx.y,
+// its 34-byte blocks read byte by byte as dot_i8x32_dp4a does.
+__global__ void reference_group_q8(float *low, const uint8_t *w, const int8_t *xq, const float *xscale) {
+    const uint32_t row = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x & 31, t = blockIdx.y;
+    const uint32_t xrow = t * 8 + row / 1024;
+    float acc = 0.f;
+    for (uint32_t b = lane; b < 128; b += 32) {
+        const uint8_t *block = w + ((size_t)row * 128 + b) * 34;
+        int dot = 0;
+        for (int i = 0; i < 32; i += 4) {
+            const uint8_t *q = block + 2 + i;
+            const int a = int(uint32_t(q[0]) | uint32_t(q[1]) << 8 | uint32_t(q[2]) << 16 | uint32_t(q[3]) << 24);
+            dot = __dp4a(a, *(const int *)(xq + ((size_t)xrow * 128 + b) * 32 + i), dot);
+        }
+        acc += __half2float(*(const __half *)block) * xscale[xrow * 128 + b] * (float)dot;
+    }
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        acc += __shfl_down_sync(0xffffffffu, acc, offset);
+    }
+    if (!lane) {
+        low[(size_t)t * 8192 + row] = acc;
+    }
+}
+
+// Rows staged by 16-byte copies give the retained kernel's bits at every width,
+// with the inputs read as words or 16-byte vectors.
+static void check_group_rows() {
+    constexpr size_t bytes = size_t(ERNIE_GQ_ROWS) * ERNIE_GQ_ROW;
+    auto *w = managed<uint8_t>(bytes);
+    auto *xq = managed<int8_t>(8 * 8 * 4096);
+    auto *xscale = managed<float>(8 * 8 * 128), *want = managed<float>(8 * 8192), *low = managed<float>(8 * 8192);
+    for (size_t i = 0; i < bytes; i++) { w[i] = uint8_t((i * 2654435761u) >> 13); }
+    for (size_t b = 0; b < bytes / 34; b++) {
+        *(__half *)(w + b * 34) = __float2half(float(int(b % 97) - 48) / 4096.f);
+    }
+    for (int i = 0; i < 8 * 8 * 4096; i++) { xq[i] = int8_t((i * 7919u) >> 5); }
+    for (int i = 0; i < 8 * 8 * 128; i++) { xscale[i] = float(1 + i % 13) / 512.f; }
+    for (int n : {1, 3, 8}) {
+        reference_group_q8<<<dim3(ERNIE_GQ_ROWS / 8, n), 256>>>(want, w, xq, xscale);
+        ernie_group_q8_launch<ERNIE_X_WORDS>(low, w, xq, xscale, n, nullptr);
+        assert(cudaDeviceSynchronize() == cudaSuccess);
+        assert(std::memcmp(want, low, sizeof(float) * n * ERNIE_GQ_ROWS) == 0);
+        ernie_group_q8_launch<ERNIE_X_VECTORS>(low, w, xq, xscale, n, nullptr);
+        assert(cudaDeviceSynchronize() == cudaSuccess);
+        assert(std::memcmp(want, low, sizeof(float) * n * ERNIE_GQ_ROWS) == 0);
+    }
+    for (void *p : {(void *)w, (void *)xq, (void *)xscale, (void *)want, (void *)low}) {
+        assert(cudaFree(p) == cudaSuccess);
+    }
+}
+
+// Staged MLA projections against ernie_absorb and ernie_grouped<true>.
+static void check_mla_rows() {
+    constexpr size_t bytes = size_t(64) * 448 * ERNIE_MLA_ROW;
+    constexpr int most = 3;
+    auto *w = managed<uint8_t>(bytes);
+    auto *q = managed<float>(most * 64 * 256), *x = managed<float>(most * 64 * 512);
+    auto *want = managed<float>(most * 64 * 512), *got = managed<float>(most * 64 * 512);
+    for (size_t i = 0; i < bytes; i++) { w[i] = uint8_t((i * 2654435761u) >> 11); }
+    for (size_t b = 0; b < bytes / 34; b++) {
+        *(__half *)(w + b * 34) = __float2half(float(int(b % 89) - 44) / 2048.f);
+    }
+    for (int i = 0; i < most * 64 * 256; i++) { q[i] = float(int((i * 7919u) % 251) - 125) / 64.f; }
+    for (int i = 0; i < most * 64 * 512; i++) { x[i] = float(int((i * 104729u) % 241) - 120) / 32.f; }
+    for (int rows : {1, most}) {
+        ernie_absorb<<<dim3(64, rows, 4), 128>>>(want, q, w);
+        ernie_absorb_rows<<<dim3(64, 4), 128>>>(got, q, w, rows);
+        assert(cudaDeviceSynchronize() == cudaSuccess);
+        assert(std::memcmp(want, got, sizeof(float) * rows * 64 * 512) == 0);
+        ernie_grouped<true><<<dim3(32, rows, 64), 256>>>(want, x, w);
+        ernie_value_rows<<<dim3(64, 256 / ERNIE_MLA_CHUNK), 256>>>(got, x, w, rows);
+        assert(cudaDeviceSynchronize() == cudaSuccess);
+        assert(std::memcmp(want, got, sizeof(float) * rows * 64 * 256) == 0);
+    }
+    for (void *p : {(void *)w, (void *)q, (void *)x, (void *)want, (void *)got}) {
         assert(cudaFree(p) == cudaSuccess);
     }
 }
@@ -241,6 +354,8 @@ int main() {
     check_hc_mix<4>(handle);
     check_hc_rows();
     check_qnorm_rope();
+    check_group_rows();
+    check_mla_rows();
     assert(cublasDestroy(handle) == CUBLAS_STATUS_SUCCESS);
     std::puts("ERNIE HCA and MLA projections agree across all groups and token rows");
 }

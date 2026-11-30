@@ -33,6 +33,9 @@ static bool g_ernie_hc_dots = true, g_ernie_hc_prefetch = true;
 // eight prefill rows per staged mapping slice and BF16 HCA queries.
 static bool g_ernie_hidden_bf16 = true, g_ernie_mix_pack = true, g_ernie_post_add = true, g_ernie_hc_rows = true,
             g_ernie_query_bf16 = true;
+// Decode and verify paths; each DS4_ERNIE55_* switch at 0 restores its predecessor.
+static bool g_ernie_bf_gemv = true, g_ernie_norm_fuse = true, g_ernie_group_rows = true, g_ernie_mla_rows = true,
+            g_ernie_x_vectors = true;
 
 // Row `row` of the four mHC streams in their storage type.
 static void *ernie_hidden(const ernie_work &s, size_t row) {
@@ -108,6 +111,11 @@ extern "C" ernie_device_model *ds4_gpu_ernie55_bind(const void *map, uint64_t si
     g_ernie_post_add = on("DS4_ERNIE55_POST_ADD");
     g_ernie_hc_rows = on("DS4_ERNIE55_HC_ROWS");
     g_ernie_query_bf16 = on("DS4_ERNIE55_QUERY_BF16");
+    g_ernie_bf_gemv = on("DS4_ERNIE55_BF_GEMV");
+    g_ernie_norm_fuse = on("DS4_ERNIE55_NORM_FUSE");
+    g_ernie_group_rows = on("DS4_ERNIE55_GROUP_ROWS");
+    g_ernie_mla_rows = on("DS4_ERNIE55_MLA_ROWS");
+    g_ernie_x_vectors = on("DS4_ERNIE55_X_VECTORS");
     const char *grid = getenv("DS4_ERNIE55_VERIFY_GRID");
     const bool verify_grid = g_cuda_sm121 && g_cuda_sm_count == 48 && (!grid || strcmp(grid, "0"));
     const char *proj = getenv("DS4_ERNIE55_MLA_PROJ");
@@ -240,6 +248,13 @@ static bool ernie_bf_linear(float *out, const void *w, const float *x, const ern
                             int n, int k, bool round) {
     const float one = 1, zero = 0;
     auto stream = ds4_current_stream();
+    // Decode and verify rows: one pass reads the F32 input in place instead of
+    // a BF16 pack and a cuBLAS GEMV. Every caller's input is BF16-valued (the
+    // mHC split rounds it), so the products match; only FP32 order differs.
+    if (g_ernie_bf_gemv && n <= GLMVQ_DOT_TOKENS && glmvq_bf16_fits(w, x, out, k)) {
+        return cuda_ok(glmvq_bf16_decode(w, x, out, m, k, round ? GLMVQ_DOT_BF16 : GLMVQ_DOT_F32, stream, n),
+                       "ERNIE BF16 rows");
+    }
     if (!packed) {
         ernie_pack<<<(n * k + 255) / 256, 256, 0, stream>>>((ernie_bf *)s.packed, x, n * k);
         packed = (const ernie_bf *)s.packed;
@@ -357,7 +372,11 @@ static bool ernie_group_output(ernie_work &s, const ernie_gpu_layer &l, int n, i
         auto *xq = (int8_t *)s.query;
         float *scales = s.idx_q;
         quantize_q8_0_f32_kernel<<<dim3(128, n * 8), 32, 0, stream>>>(xq, scales, s.mixed, 4096, 128);
-        if (n == 1) {
+        if (g_ernie_group_rows && g_ernie_x_vectors) {
+            ernie_group_q8_launch<ERNIE_X_VECTORS>(s.grouped, w, xq, scales, n, stream);
+        } else if (g_ernie_group_rows) {
+            ernie_group_q8_launch<ERNIE_X_WORDS>(s.grouped, w, xq, scales, n, stream);
+        } else if (n == 1) {
             grouped_q8_0_a_preq_warp8_kernel<<<1024, 256, 0, stream>>>(
                 s.grouped, w, xq, scales, 4096, 1024, 8, 1, 128, 1);
         } else {
@@ -403,8 +422,15 @@ static bool ernie_hca(ds4_ernie55_graph *g, ernie_work &s, const ernie_gpu_layer
     if (!ernie_q8_many(down, down_w, down_m, 2, s.input, n, 4096)) {
         return false;
     }
-    ernie_norm<<<n, 256, 0, stream>>>(s.ql, (const ernie_bf *)l.q_norm, 1024, 1024);
-    ernie_norm<<<n, 256, 0, stream>>>(s.kv, (const ernie_bf *)l.kv_norm, 512, 512);
+    // NORM_FUSE: both latent norms and the kv RoPE in one launch, the query's
+    // head norm and RoPE in another (decode: three fewer launches per layer).
+    if (g_ernie_norm_fuse) {
+        ernie_qkv_norm<<<2 * n, 256, 0, stream>>>(s.ql, (const ernie_bf *)l.q_norm, s.kv,
+                                                  (const ernie_bf *)l.kv_norm, n, pos, !draft);
+    } else {
+        ernie_norm<<<n, 256, 0, stream>>>(s.ql, (const ernie_bf *)l.q_norm, 1024, 1024);
+        ernie_norm<<<n, 256, 0, stream>>>(s.kv, (const ernie_bf *)l.kv_norm, 512, 512);
+    }
     // QUERY_BF16: the tiled attention reads the BF16-valued queries as BF16, half the bytes.
     const bool query_bf16 = flash && g_ernie_query_bf16 && ernie_qup_rows(g, l, n, draft);
     if (ernie_qup_rows(g, l, n, draft)) {
@@ -421,10 +447,16 @@ static bool ernie_hca(ds4_ernie55_graph *g, ernie_work &s, const ernie_gpu_layer
         if (!ernie_q8_many(up, up_w, up_m, 2, s.ql, n, 1024)) {
             return false;
         }
-        ernie_norm<<<n * 64, 128, 0, stream>>>(s.query, nullptr, 512, 512);
-        ernie_rope<<<dim3(64, n), 32, 0, stream>>>(s.query, 512, 64, pos, !draft, false);
+        if (g_ernie_norm_fuse) {
+            ernie_qnorm_rope<<<n * 64, 128, 0, stream>>>(s.query, (const float *)s.query, pos, !draft);
+        } else {
+            ernie_norm<<<n * 64, 128, 0, stream>>>(s.query, nullptr, 512, 512);
+            ernie_rope<<<dim3(64, n), 32, 0, stream>>>(s.query, 512, 64, pos, !draft, false);
+        }
     }
-    ernie_rope<<<dim3(1, n), 32, 0, stream>>>(s.kv, 512, 1, pos, !draft, false);
+    if (!g_ernie_norm_fuse) {
+        ernie_rope<<<dim3(1, n), 32, 0, stream>>>(s.kv, 512, 1, pos, !draft, false);
+    }
     int ring = ernie_ring(g->ctx_cap, g->row_cap);
     if (draft) {
         ernie_attention<ERNIE_DRAFT><<<dim3(64, n), 256, 0, stream>>>(s.attended, s.query, nullptr, l.sink,
@@ -581,7 +613,11 @@ static bool ernie_dsa(ds4_ernie55_graph *g, ernie_work &s, const ernie_gpu_layer
             return false;
         }
     } else {
-        ernie_absorb<<<dim3(64, n, 4), 128, 0, stream>>>(s.mixed, s.query, q8);
+        if (g_ernie_mla_rows) {
+            ernie_absorb_rows<<<dim3(64, 4), 128, 0, stream>>>(s.mixed, s.query, q8, n);
+        } else {
+            ernie_absorb<<<dim3(64, n, 4), 128, 0, stream>>>(s.mixed, s.query, q8);
+        }
     }
     if (l.mla_flash && n >= 32) {
         const ernie_fa_cache cache{latent, (const ernie_bf *)l.mla_sink};
@@ -613,7 +649,11 @@ static bool ernie_dsa(ds4_ernie55_graph *g, ernie_work &s, const ernie_gpu_layer
             return false;
         }
     } else {
-        ernie_grouped<true><<<dim3(32, n, 64), 256, 0, stream>>>(s.query, s.attended, q8);
+        if (g_ernie_mla_rows) {
+            ernie_value_rows<<<dim3(64, 256 / ERNIE_MLA_CHUNK), 256, 0, stream>>>(s.query, s.attended, q8, n);
+        } else {
+            ernie_grouped<true><<<dim3(32, n, 64), 256, 0, stream>>>(s.query, s.attended, q8);
+        }
     }
     if (!ernie_vha(s.mixed, s.query, l.vha, 256, n, false)) {
         return false;
