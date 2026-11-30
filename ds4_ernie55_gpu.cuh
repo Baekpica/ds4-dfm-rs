@@ -36,7 +36,7 @@ static bool g_ernie_hidden_bf16 = true, g_ernie_mix_pack = true, g_ernie_post_ad
 // Decode and verify paths; each DS4_ERNIE55_* switch at 0 restores its predecessor.
 static bool g_ernie_bf_gemv = true, g_ernie_norm_fuse = true, g_ernie_group_rows = true, g_ernie_mla_rows = true,
             g_ernie_x_vectors = true, g_ernie_markov_rows = true;
-static bool g_ernie_q8_pdl = true, g_ernie_q8_rows = true;
+static bool g_ernie_q8_pdl = true, g_ernie_q8_rows = true, g_ernie_expert_prefetch = true;
 
 // Row `row` of the four mHC streams in their storage type.
 static void *ernie_hidden(const ernie_work &s, size_t row) {
@@ -120,6 +120,7 @@ extern "C" ernie_device_model *ds4_gpu_ernie55_bind(const void *map, uint64_t si
     g_ernie_markov_rows = on("DS4_ERNIE55_MARKOV_ROWS");
     g_ernie_q8_pdl = on("DS4_ERNIE55_Q8_PDL");
     g_ernie_q8_rows = on("DS4_ERNIE55_Q8_ROWS");
+    g_ernie_expert_prefetch = on("DS4_ERNIE55_EXPERT_PREFETCH");
     const char *grid = getenv("DS4_ERNIE55_VERIFY_GRID");
     const bool verify_grid = g_cuda_sm121 && g_cuda_sm_count == 48 && (!grid || strcmp(grid, "0"));
     const char *proj = getenv("DS4_ERNIE55_MLA_PROJ");
@@ -722,10 +723,15 @@ static bool ernie_ffn(ernie_work &s, const ernie_gpu_layer &l, int n, bool dense
         }
     } else if (l.decode_experts && n <= ERNIE_DEC_ROWS) {
         const unsigned grid = ernie_decode_grid(n, g_cuda_sm_count);
+        // Two or three rows (DSpark-2's proposal and verify) interleave experts,
+        // so each task opens new DRAM pages: asking L2 for the next task's rows
+        // hides that latency (+0.5%). One row streams each expert in order and
+        // only pays for the requests; four rows measured -0.4%.
+        const uint32_t ahead = g_ernie_expert_prefetch && n > 1 && n <= 3 ? 1 : 0;
         ernie_decode_gu<<<grid, ERNIE_DEC_WARPS * 32, ERNIE_DEC_GU_SMEM, stream>>>(
-            l.expert, (const int *)s.ids, s.latent, s.mid, (const uint4 *)l.book, (const uint4 *)l.book8, n);
+            l.expert, (const int *)s.ids, s.latent, s.mid, (const uint4 *)l.book, (const uint4 *)l.book8, n, ahead);
         ernie_decode_down<<<grid, ERNIE_DEC_WARPS * 32, ERNIE_DEC_DOWN_SMEM, stream>>>(
-            l.expert, (const int *)s.ids, s.mid, s.down, (const uint4 *)l.book, (const uint4 *)l.book8, n);
+            l.expert, (const int *)s.ids, s.mid, s.down, (const uint4 *)l.book, (const uint4 *)l.book8, n, ahead);
         ernie_reduce<<<dim3(n, 8), 256, 0, stream>>>(s.latent, s.down, s.probs);
     } else {
         dim3 grid(ernie_expert_tiles(n, l.verify_grid), n * ERNIE_USED);
