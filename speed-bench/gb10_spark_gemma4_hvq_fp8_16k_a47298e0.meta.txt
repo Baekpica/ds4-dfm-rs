@@ -1,0 +1,36 @@
+Gemma-4 26B A4B hVQ record, one DGX Spark / GB10, 2026-11-30
+Source: the submission's binary; ds4-bench SHA256
+a47298e07278828ce31d65982ff69c8df8d44e4fcaa4dfbb1901dc25c3804222,
+built by make cuda-spark at f9bce303.
+Artifact $MODEL_DIR (the hVQ release directory), recipe gemma-4-26b-a4b-hvq,
+format 1, 7.29 GiB in three parts; part hashes are in the release's
+release.json and model card.
+Corpus speed-bench/promessi_sposi.txt SHA256
+f53e0d80cb2d4492d24ebd63c7000c397b16ae70f9bf09b3763e5d8323ec209f.
+Host: one DGX Spark / GB10, 121 GiB unified memory, sm_121; 300-2200 MHz clock
+policy active. This short campaign did not run its own clock sampler; the same
+host read a 2,190 MHz busy median in the native-262,144 record earlier the
+same day.
+Protocol: full prompt per request, one fresh ds4-bench process per frontier,
+so every request prefills its whole prompt and no prompt token is reused.
+Exact prompt lengths (prefill_tokens equals ctx_tokens), 128 forced greedy
+tokens, MTP draft 2 from device. DS4_GEMMA4_FULL_KV=fp8,
+DS4_GEMMA4_PREFILL_CHUNK=2048, DS4_GEMMA4_Q8_DOWN_TOK=32,
+DS4_GEMMA4_DRAFTER_DEVICE=1; whole release resident; no expert pool and no
+--ssd-streaming flag.
+Each row:
+  DS4_... ./ds4-bench --cuda -m $MODEL_DIR --prompt-file speed-bench/promessi_sposi.txt
+    --ctx-start N --ctx-max N --gen-tokens 128 --mtp $MODEL_DIR/gemma4-hvq8-mtp.gguf
+    --mtp-draft 2 --csv <row>.csv
+Three complete passes; all requests returned 128 tokens and zero cached
+prompt tokens.
+Run means and medians: 1,554.92 prefill / 52.80 decode (median of the three
+run means).
+Frontier medians, prefill/decode:
+2048: 1399.8/53.4
+4096: 1589.5/60.6
+8192: 1647.5/43.9
+16384: 1587.8/53.3
+Limits: The E4M3 rows have no NLL gate. This is the short range of the E4M3
+lane; the 2K-128K FP8 record carries 32K-128K and reads 1,354.26/44.06 over
+the whole sweep. The 4070 FP8 test remains the max 128K lane.

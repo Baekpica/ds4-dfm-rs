@@ -144,7 +144,10 @@ With E4M3 full-layer rows the same Spark sweep reads **1,354.26 prefill /
 ([record](benchmarks/gemma4-hvq-spark-fp8-128k-2026-11-29/README.md)). The
 rows save 1.34 GB at 128K over bf16 (1.98 against 3.32 GB) and cost prefill
 against it (128K 1,236.9), so the Spark serves bf16 rows; E4M3 is the 12 GiB
-enabler.
+enabler. A dedicated 2K–16K E4M3 campaign reads **1,554.92 / 52.80** with
+peaks of 1,647.5 at 8K and 60.6 at 4K
+([record](benchmarks/gemma4-hvq-spark-fp8-16k-2026-11-30/README.md)); it is
+the short-range view of the same lane.
 
 ![Gemma-4 26B A4B hVQ 2K-128K with E4M3 full-layer KV on one DGX Spark](../speed-bench/gb10_spark_gemma4_hvq_fp8_e583f87f_ts.png)
 

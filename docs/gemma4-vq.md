@@ -320,6 +320,14 @@ runs the same 2K–128K sweep with E4M3 full-layer rows: **1,354.26 prefill /
 128K (1.98 against 3.32 GB) and cost prefill against bf16 (128K 1,236.9), so
 the Spark serves bf16 rows and E4M3 remains the 12 GiB enabler.
 
+A dedicated 2K–16K campaign on the same binary and knobs reads **1,554.92
+prefill / 52.80 decode** median of run means, with peaks of **1,647.5 at 8K**
+and **60.6 at 4K**
+([record](benchmarks/gemma4-hvq-spark-fp8-16k-2026-11-30/README.md)). It costs
+about 2.7 % prefill against the bf16 2K–16K subset (1,597.99) and its decode
+median is within acceptance noise; the 2K–128K record remains the long-range
+arm.
+
 ![Gemma-4 26B A4B hVQ 2K-128K with E4M3 full-layer KV on one DGX Spark](../speed-bench/gb10_spark_gemma4_hvq_fp8_e583f87f_ts.png)
 
 The [2K–64K sweep](../speed-bench/gb10_spark_gemma4_1a8c5199.csv) (server
