@@ -27,11 +27,12 @@ static constexpr uint32_t ERNIE_HCA_SMEM =
     2 * GLMVQ_FA_TILE + L31_FA_EXCHANGE + 2 * GLMVQ_FA_KEYS * sizeof(uint32_t);
 
 // OUT = __nv_bfloat16 stores the rounding the F32 rows take, for a BF16 consumer.
+// Q = __nv_bfloat16 reads BF16-valued queries as the A fragments they become.
 // With `partial`, CTA (row, split) leaves `per` tiles' unnormalized O and
 // stats for l31_fa_combine.
-template <typename OUT>
+template <typename OUT, typename Q = float>
 __global__ void __launch_bounds__(GLMVQ_FA_THREADS, 1) ernie_hca_flash(
-        OUT *out, const float *q, const __nv_bfloat16 *raw, ernie_hca_rows rows, float *partial = nullptr,
+        OUT *out, const Q *q, const __nv_bfloat16 *raw, ernie_hca_rows rows, float *partial = nullptr,
         float *stats = nullptr, uint32_t per = UINT32_MAX) {
     l31_fa_tile<false>(out, partial, stats, nullptr, q, raw, nullptr, nullptr, rows, per, .04419417382415922f);
 }

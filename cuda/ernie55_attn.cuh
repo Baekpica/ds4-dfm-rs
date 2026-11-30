@@ -22,6 +22,31 @@ __global__ void ernie_rope(float *x, int width, int heads, int pos, bool yarn, b
     x[0] = glmvq_round(a * c - b * s);
     x[1] = glmvq_round(a * s + b * c);
 }
+// ernie_norm<<<n * 64, 128>>> (no weight) and the query's ernie_rope in one
+// pass, from BF16 q_up rows into F32 or BF16 queries. Block = (row, head) as
+// in the norm; dims 448-511 are x[3] of threads 64-127, each pair in adjacent lanes.
+template <typename IN, typename OUT = float>
+__global__ void __launch_bounds__(128) ernie_qnorm_rope(OUT *query, const IN *product, int pos, bool yarn) {
+    const size_t base = (size_t)blockIdx.x * 512;
+    float x[4], ss = 0.f;
+    for (int i = 0; i < 4; i++) {
+        x[i] = float(product[base + threadIdx.x + i * 128]);
+        ss = fmaf(x[i], x[i], ss);
+    }
+    const float gain = rsqrtf(ernie_sum(ss) / 512 + 1e-6f);
+    for (int i = 0; i < 4; i++) {
+        x[i] = glmvq_round(x[i] * gain * 1.f);
+    }
+    const float other = __shfl_xor_sync(0xffffffffu, x[3], 1);
+    if (threadIdx.x >= 64) {
+        float s, c;
+        ernie_angle((threadIdx.x - 64) / 2, pos + blockIdx.x / 64, yarn, s, c);
+        x[3] = threadIdx.x & 1 ? glmvq_round(other * s + x[3] * c) : glmvq_round(x[3] * c - other * s);
+    }
+    for (int i = 0; i < 4; i++) {
+        query[base + threadIdx.x + i * 128] = glmvq_cast<OUT>(x[i]);
+    }
+}
 __global__ void ernie_hca_write(ernie_bf *raw, float *partial, const float *kv, const float *keys,
                                 const float *scores, const float *ape, int pos, int ring) {
     int t = blockIdx.x, d = blockIdx.y * blockDim.x + threadIdx.x;

@@ -19,11 +19,13 @@ __device__ __forceinline__ float ernie_sum(float v) {
     __syncthreads();
     return v;
 }
-__global__ void ernie_broadcast(float *hidden, const ernie_bf *embedding) {
+// The four mHC streams stay BF16-valued (the embedding, then ernie_hc_post's
+// rounding): H = ernie_bf holds them exactly in half the bytes of float.
+template <typename H> __global__ void ernie_broadcast(H *hidden, const ernie_bf *embedding) {
     const int t = blockIdx.x, d = blockIdx.y * blockDim.x + threadIdx.x;
     float x = float(embedding[t * 4096 + d]);
     for (int h = 0; h < 4; h++) {
-        hidden[(t * 4 + h) * 4096 + d] = x;
+        hidden[(t * 4 + h) * 4096 + d] = glmvq_cast<H>(x);
     }
 }
 __global__ void ernie_pack(ernie_bf *out, const float *in, int n) {
@@ -88,11 +90,11 @@ __global__ void ernie_hc_pre(float *out, const float *h, const float *mix, int m
  * weights and applies ernie_hc_pre and ernie_norm with their operation
  * order, a thread's 16 dims held in registers. */
 enum { ERNIE_HC_SPLITS = 32, ERNIE_HC_SLICE = 16384 / ERNIE_HC_SPLITS, ERNIE_HC_WARPS = 8 };
-template <int COLS>
+template <int COLS, typename H = float>
 __global__ void __launch_bounds__(ERNIE_HC_WARPS * 32)
-    ernie_hc_dots(float *part, const float *h, const float *matrix, int rows) {
+    ernie_hc_dots(float *part, const H *h, const float *matrix, int rows, int per = 1) {
     __shared__ float w[COLS * ERNIE_HC_SLICE];
-    const int s = blockIdx.x, lane = threadIdx.x & 31, t = blockIdx.y * ERNIE_HC_WARPS + threadIdx.x / 32;
+    const int s = blockIdx.x, lane = threadIdx.x & 31;
     const auto *src = (const float4 *)(matrix + (size_t)s * ERNIE_HC_SLICE * COLS);
     for (int i = threadIdx.x; i < ERNIE_HC_SLICE * COLS / 4; i += blockDim.x) {
         const float4 v = src[i];
@@ -103,40 +105,47 @@ __global__ void __launch_bounds__(ERNIE_HC_WARPS * 32)
         w[(c + 3) * ERNIE_HC_SLICE + k] = v.w;
     }
     __syncthreads();
-    if (t >= rows) {
-        return;
-    }
-    const float *x = h + (size_t)t * 16384 + s * ERNIE_HC_SLICE;
-    float acc[COLS + 1] = {};
-#pragma unroll 4
-    for (int k = lane; k < ERNIE_HC_SLICE; k += 32) {
-        const float v = x[k];
-        acc[COLS] = fmaf(v, v, acc[COLS]);
-#pragma unroll
-        for (int c = 0; c < COLS; c++) {
-            acc[c] = fmaf(w[c * ERNIE_HC_SLICE + k], v, acc[c]);
+    // Each warp takes `per` rows ERNIE_HC_WARPS apart, so one staged slice
+    // serves per * ERNIE_HC_WARPS rows; every row's arithmetic is unchanged.
+    for (int j = 0; j < per; j++) {
+        const int t = (blockIdx.y * per + j) * ERNIE_HC_WARPS + threadIdx.x / 32;
+        if (t >= rows) {
+            return;
         }
-    }
-    float *out = part + ((size_t)s * rows + t) * (COLS + 1);
+        const H *x = h + (size_t)t * 16384 + s * ERNIE_HC_SLICE;
+        float acc[COLS + 1] = {};
+#pragma unroll 4
+        for (int k = lane; k < ERNIE_HC_SLICE; k += 32) {
+            const float v = float(x[k]);
+            acc[COLS] = fmaf(v, v, acc[COLS]);
 #pragma unroll
-    for (int c = 0; c <= COLS; c++) {
-        const float v = ernie_wsum(acc[c]);
-        if (!lane) {
-            out[c] = v;
+            for (int c = 0; c < COLS; c++) {
+                acc[c] = fmaf(w[c * ERNIE_HC_SLICE + k], v, acc[c]);
+            }
+        }
+        float *out = part + ((size_t)s * rows + t) * (COLS + 1);
+#pragma unroll
+        for (int c = 0; c <= COLS; c++) {
+            const float v = ernie_wsum(acc[c]);
+            if (!lane) {
+                out[c] = v;
+            }
         }
     }
 }
-template <int COLS, bool PREFETCH = false>
+// `packed` also receives the input's BF16 copy, the operand of its cuBLAS consumers.
+template <int COLS, bool PREFETCH = false, typename H = float>
 __global__ void __launch_bounds__(256)
-    ernie_hc_split(float *mixes, float *input, const float *part, const float *h, const float *base,
-                   const float *pre, const float *post, const float *res, const ernie_bf *norm, int rows) {
+    ernie_hc_split(float *mixes, float *input, const float *part, const H *h, const float *base,
+                   const float *pre, const float *post, const float *res, const ernie_bf *norm, int rows,
+                   ernie_bf *packed = nullptr) {
     constexpr bool head = COLS == 4;
     const int t = blockIdx.x;
     __shared__ float sums[COLS + 1], scaled[COLS], scale[3];
     __shared__ float local[PREFETCH ? COLS : 1];
     float *mix = mixes + t * COLS;
     float *coeff = PREFETCH ? local : mix;
-    const float *row = h + (size_t)t * 16384;
+    const H *row = h + (size_t)t * 16384;
     float hidden[16][4], weight[16];
     // Narrow rows leave the SM free to hold the inputs while the mix weights are computed.
     if constexpr (PREFETCH) {
@@ -144,7 +153,7 @@ __global__ void __launch_bounds__(256)
         for (int j = 0; j < 16; j++) {
             const int d = j * 256 + threadIdx.x;
 #pragma unroll
-            for (int i = 0; i < 4; i++) { hidden[j][i] = row[i * 4096 + d]; }
+            for (int i = 0; i < 4; i++) { hidden[j][i] = float(row[i * 4096 + d]); }
             weight[j] = float(norm[d]);
         }
     }
@@ -184,7 +193,7 @@ __global__ void __launch_bounds__(256)
         const int d = j * 256 + threadIdx.x;
         float v = 0.f;
         for (int i = 0; i < 4; i++) {
-            v = fmaf(coeff[i], PREFETCH ? hidden[j][i] : row[i * 4096 + d], v);
+            v = fmaf(coeff[i], PREFETCH ? hidden[j][i] : float(row[i * 4096 + d]), v);
         }
         x[j] = glmvq_round(v);
         squares = fmaf(x[j], x[j], squares);
@@ -193,23 +202,34 @@ __global__ void __launch_bounds__(256)
 #pragma unroll
     for (int j = 0; j < 16; j++) {
         const int d = j * 256 + threadIdx.x;
-        input[(size_t)t * 4096 + d] = glmvq_round(x[j] * gain * (PREFETCH ? weight[j] : float(norm[d])));
+        const float value = glmvq_round(x[j] * gain * (PREFETCH ? weight[j] : float(norm[d])));
+        input[(size_t)t * 4096 + d] = value;
+        if (packed) {
+            packed[(size_t)t * 4096 + d] = __float2bfloat16_rn(value);
+        }
     }
 }
-__global__ void ernie_hc_post(float *h, const float *f, const float *mix) {
+// `shared`: the MoE branch still owes the shared expert's output, added and
+// rounded here as ernie_add did in its own pass.
+template <typename H>
+__global__ void ernie_hc_post(H *h, const float *f, const float *mix, const float *shared = nullptr) {
     const int t = blockIdx.x, d = blockIdx.y * blockDim.x + threadIdx.x;
     float old[4];
     h += t * 16384 + d;
     mix += t * 24;
     for (int i = 0; i < 4; i++) {
-        old[i] = h[i * 4096];
+        old[i] = float(h[i * 4096]);
+    }
+    float branch = f[t * 4096 + d];
+    if (shared) {
+        branch = glmvq_round(branch + shared[t * 4096 + d]);
     }
     for (int j = 0; j < 4; j++) {
-        float v = mix[4 + j] * f[t * 4096 + d];
+        float v = mix[4 + j] * branch;
         for (int i = 0; i < 4; i++) {
             v = fmaf(old[i], mix[8 + i * 4 + j], v);
         }
-        h[j * 4096] = glmvq_round(v);
+        h[j * 4096] = glmvq_cast<H>(glmvq_round(v));
     }
 }
 // ROUND: the gated value is a projection still to be rounded to BF16.
@@ -463,11 +483,11 @@ __global__ void ernie_multimax(float *logit, const ernie_bf *ranges, const ernie
                float(ts[1]) * fmaxf(x - float(ranges[1]), 0.f) + float(ts[2]) * lo * lo +
                float(ts[3]) * hi * hi;
 }
-__global__ void ernie_aux(float *aux, const float *h, int slot) {
+template <typename H> __global__ void ernie_aux(float *aux, const H *h, int slot) {
     int t = blockIdx.x, d = blockIdx.y * blockDim.x + threadIdx.x;
     float v = 0.f;
     for (int i = 0; i < 4; i++) {
-        v += h[(t * 4 + i) * 4096 + d];
+        v += float(h[(t * 4 + i) * 4096 + d]);
     }
     aux[(t * 3 + slot) * 4096 + d] = glmvq_round(v * .25f);
 }

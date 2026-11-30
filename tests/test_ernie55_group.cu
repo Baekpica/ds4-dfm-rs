@@ -59,6 +59,104 @@ template <int COLS> static void check_hc_mix(cublasHandle_t handle) {
         assert(std::memcmp(mix, mix2, rows * COLS * sizeof(float)) == 0);
         assert(std::memcmp(in, in2, rows * 4096 * sizeof(float)) == 0);
     }
+    // BF16 streams hold these BF16-valued rows exactly: same mix and input,
+    // and the packed operand is the input's BF16 copy.
+    auto *hb = managed<ernie_bf>(rows * 16384), *packed = managed<ernie_bf>(rows * 4096);
+    for (int i = 0; i < rows * 16384; i++) {
+        hb[i] = __float2bfloat16(h[i]);
+        assert(float(hb[i]) == h[i]);
+    }
+    for (bool prefetch : {false, true}) {
+        assert(cudaMemset(mix, 0xff, rows * COLS * sizeof(float)) == cudaSuccess);
+        assert(cudaMemset(in, 0xff, rows * 4096 * sizeof(float)) == cudaSuccess);
+        ernie_hc_dots<COLS><<<dim3(ERNIE_HC_SPLITS, 1), ERNIE_HC_WARPS * 32>>>(part, hb, matrix, rows);
+        if (prefetch && COLS == 24) {
+            ernie_hc_split<COLS, true><<<rows, 256>>>(mix, in, part, hb, base, scales, post, res, weight, rows, packed);
+        } else {
+            ernie_hc_split<COLS><<<rows, 256>>>(mix, in, part, hb, base, scales, post, res, weight, rows, packed);
+        }
+        assert(cudaDeviceSynchronize() == cudaSuccess);
+        assert(std::memcmp(mix, mix2, rows * COLS * sizeof(float)) == 0);
+        assert(std::memcmp(in, in2, rows * 4096 * sizeof(float)) == 0);
+        for (int i = 0; i < rows * 4096; i++) {
+            assert(float(packed[i]) == in2[i]);
+        }
+    }
+    if constexpr (COLS == 24) {
+        // ernie_add, then ernie_hc_post, against the post that adds the shared
+        // expert itself, on F32 and BF16 streams.
+        auto *branch = managed<float>(rows * 4096), *shared = managed<float>(rows * 4096);
+        auto *added = managed<float>(rows * 4096), *want = managed<float>(rows * 16384);
+        for (int i = 0; i < rows * 4096; i++) {
+            branch[i] = float(int((i * 31u) % 211) - 105) / 64.f;
+            shared[i] = float(int((i * 53u) % 197) - 98) / 128.f;
+        }
+        std::memcpy(added, branch, rows * 4096 * sizeof(float));
+        std::memcpy(want, h, rows * 16384 * sizeof(float));
+        ernie_add<<<16 * rows, 256>>>(added, shared, rows * 4096);
+        ernie_hc_post<<<dim3(rows, 16), 256>>>(want, added, mix2);
+        ernie_hc_post<<<dim3(rows, 16), 256>>>(h, branch, mix2, shared);
+        ernie_hc_post<<<dim3(rows, 16), 256>>>(hb, branch, mix2, shared);
+        assert(cudaDeviceSynchronize() == cudaSuccess);
+        assert(std::memcmp(want, h, rows * 16384 * sizeof(float)) == 0);
+        for (int i = 0; i < rows * 16384; i++) {
+            assert(float(hb[i]) == want[i]);
+        }
+        for (void *p : {(void *)branch, (void *)shared, (void *)added, (void *)want}) {
+            assert(cudaFree(p) == cudaSuccess);
+        }
+    }
+    for (void *p : {(void *)hb, (void *)packed}) {
+        assert(cudaFree(p) == cudaSuccess);
+    }
+}
+
+// Warps that take several prefill rows write the same slice dots per row.
+static void check_hc_rows() {
+    constexpr int rows = 37, per = 4, span = ERNIE_HC_WARPS * per;
+    auto *h = managed<ernie_bf>(rows * 16384);
+    auto *matrix = managed<float>(16384 * 24);
+    auto *want = managed<float>(ERNIE_HC_SPLITS * rows * 25), *got = managed<float>(ERNIE_HC_SPLITS * rows * 25);
+    for (int i = 0; i < rows * 16384; i++) { h[i] = __float2bfloat16(float(int((i * 7919u) % 255) - 127) / 32.f); }
+    for (int i = 0; i < 16384 * 24; i++) { matrix[i] = float(int((i * 104729u) % 2001) - 1000) / 4e5f; }
+    ernie_hc_dots<24><<<dim3(ERNIE_HC_SPLITS, (rows + ERNIE_HC_WARPS - 1) / ERNIE_HC_WARPS), ERNIE_HC_WARPS * 32>>>(
+        want, h, matrix, rows);
+    ernie_hc_dots<24><<<dim3(ERNIE_HC_SPLITS, (rows + span - 1) / span), ERNIE_HC_WARPS * 32>>>(got, h, matrix, rows,
+                                                                                                 per);
+    assert(cudaDeviceSynchronize() == cudaSuccess);
+    assert(std::memcmp(want, got, ERNIE_HC_SPLITS * rows * 25 * sizeof(float)) == 0);
+    for (void *p : {(void *)h, (void *)matrix, (void *)want, (void *)got}) {
+        assert(cudaFree(p) == cudaSuccess);
+    }
+}
+
+// The fused head norm and RoPE against ernie_norm, then ernie_rope, on the
+// same BF16 q_up rows, at a plain and a YaRN position.
+static void check_qnorm_rope() {
+    constexpr int rows = 3, count = rows * 32768;
+    auto *product = managed<ernie_bf>(count);
+    auto *want = managed<float>(count), *got = managed<float>(count);
+    for (int i = 0; i < count; i++) {
+        product[i] = __float2bfloat16(float(int(((unsigned)i * 2654435761u) >> 21) - 1024) / 256.f);
+    }
+    for (bool yarn : {false, true}) {
+        const int pos = yarn ? 70001 : 9;
+        for (int i = 0; i < count; i++) { want[i] = float(product[i]); }
+        ernie_norm<<<rows * 64, 128>>>(want, nullptr, 512, 512);
+        ernie_rope<<<dim3(64, rows), 32>>>(want, 512, 64, pos, yarn, false);
+        ernie_qnorm_rope<<<rows * 64, 128>>>(got, product, pos, yarn);
+        assert(cudaDeviceSynchronize() == cudaSuccess);
+        int same = 0;
+        for (int i = 0; i < count; i++) {
+            assert(fabsf(got[i] - want[i]) <= ldexpf(fabsf(want[i]), -7));
+            same += got[i] == want[i];
+        }
+        std::printf("fused head norm and RoPE: %d of %d values identical\n", same, count);
+        assert(same * 1000 >= count * 999);
+    }
+    for (void *p : {(void *)product, (void *)want, (void *)got}) {
+        assert(cudaFree(p) == cudaSuccess);
+    }
 }
 
 int main() {
@@ -141,6 +239,8 @@ int main() {
     }
     check_hc_mix<24>(handle);
     check_hc_mix<4>(handle);
+    check_hc_rows();
+    check_qnorm_rope();
     assert(cublasDestroy(handle) == CUBLAS_STATUS_SUCCESS);
     std::puts("ERNIE HCA and MLA projections agree across all groups and token rows");
 }
