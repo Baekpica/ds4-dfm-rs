@@ -16,7 +16,8 @@ for exact provenance. Historical entries retain their original scope.
   17.93–17.95 to 18.12–18.14 tok/s in the same two comparisons.
   Across six 2K–64K frontiers, mean prefill rose from 629.38 to
   1,035.10 tok/s and plain decode from 16.24 to 19.02 tok/s.
-  [Long-context measurements](docs/ernie55-optimization-2026-11-30-r2.md).
+  [Long-context measurements](docs/ernie55-optimization-2026-11-30-r2.md) ·
+  [PR #165](https://github.com/Baekpica/ds4-dfm-rs/pull/165).
 - Added Baekpica's ERNIE 5.5 Flash Preview hVQ release to the Rust CUDA hosts.
   The target averaged 627.93 tok/s for incremental prefill and 16.26 tok/s
   for plain decode at six 2K–64K frontiers on GB10. The serial server's
