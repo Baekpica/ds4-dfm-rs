@@ -1,5 +1,7 @@
 # DSpark speculative decoding on Apple Silicon (Metal)
 
+This July 2026 record covers the Entrpi Metal branch. For drafting in the Rust hosts, see [target sampling and family coverage](docs/serving/speculative-sampling.md).
+
 This branch makes the **DSpark block drafter** run end-to-end on the Metal
 backend for DeepSeek‑V4‑Flash. It combines two pieces:
 

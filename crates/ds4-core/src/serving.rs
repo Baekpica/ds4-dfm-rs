@@ -1067,7 +1067,7 @@ pub fn serving_caps(family: ModelFamily, variant: Variant) -> ServingCaps {
             // executes on the serial lane only: the bank driver has no
             // draft/verify round for this family. Present, not qualified:
             // tests/gemma4_mtp_gate holds the token stream, but draft 6
-            // loses to plain decode at 13K (docs/gemma4-vq.md), so drafting
+            // loses to plain decode at 13K (docs/models/gemma4-vq.md), so drafting
             // stays opt-in with `--mtp-mode on`.
             mtp: MtpKind::Sidecar,
             mtp_support: Support::Present,

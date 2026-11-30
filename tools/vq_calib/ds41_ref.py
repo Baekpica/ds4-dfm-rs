@@ -386,7 +386,7 @@ class Teacher:
 # ----------------------------------------------------------------------------- statistics
 
 class Stats:
-    """FP64 sums for one MoE layer (docs/vq-calibration.md, Statistics)."""
+    """FP64 sums for one MoE layer (docs/knowledge/quantization/calibration.md, Statistics)."""
 
     def __init__(self, a, device):
         z = lambda *s: torch.zeros(s, dtype=torch.float64, device=device)

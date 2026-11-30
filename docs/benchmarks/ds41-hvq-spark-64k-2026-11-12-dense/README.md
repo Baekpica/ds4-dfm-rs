@@ -3,8 +3,8 @@
 Fresh `ds4-server` sweeps of
 [DeepSeek-V4.1-Flash-1017 hVQ](https://huggingface.co/Baekpica/DeepSeek-V4.1-Flash-1017-hVQ-GGUF/tree/2f91f992dda543814725e4c25b954b4d9a502a55)
 before the November 12 prefill rounds and on `main` after both of them:
-[rounds 1–3](../../deepseek41-optimization-2026-11-12.md) and
-[the dense chain](../../deepseek41-optimization-2026-11-12-dense.md). The
+[rounds 1–3](../../evidence/campaigns/2026-11/deepseek41-optimization-2026-11-12.md) and
+[the dense chain](../../evidence/campaigns/2026-11/deepseek41-optimization-2026-11-12-dense.md). The
 before runs are the [first record](../ds41-hvq-spark-64k-2026-11-12/README.md)'s.
 Every request prefills its whole prompt and generates up to 128 greedy tokens
 with automatic MTP. Rates are the server's own prefill and decode timers.
@@ -71,7 +71,7 @@ Cells are per-frontier medians.
 `ds4 --serving-check` on the build after passes ([output](serving-check.txt)):
 prefix reuse, continue and disk KV each reproduce 16 of 16 tokens. Behind the
 server one request per surface answers as in the
-[hVQ evaluation](../../deepseek41-hvq-evaluation-2026-11-11.md): chat,
+[hVQ evaluation](../../evidence/experiments/deepseek41-hvq-evaluation-2026-11-11.md): chat,
 thinking, stream, a tool call and its follow-up, a base64 image, prefix
 reuse, `/v1/messages`, `/v1/responses`, `/v1/completions` and a 24K-token
 recall. Its seeded set at temperature 1.0: `think correct 24/24 closed 24 stop 24 | tools valid 12/12 | chat stop 8/8`.

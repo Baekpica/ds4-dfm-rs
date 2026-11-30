@@ -72,7 +72,7 @@ def plot_variant(variant):
              f"MTP autoquench: BF16 {quenched['bf16']}/3 runs, FP8 {quenched['fp8']}/3 runs; all runs retained.",
              ha="center", va="center", fontsize=9, color="#4b5563", linespacing=1.6)
     fig.subplots_adjust(top=0.87, bottom=0.17, left=0.1, right=0.97, hspace=0.3)
-    fig.savefig(DATA.parent.parent / f"qwen38-ple-fp8-{variant}.png", dpi=180)
+    fig.savefig(DATA.parent / "qwen38" / f"qwen38-ple-fp8-{variant}.png", dpi=180)
     plt.close(fig)
     return summary
 

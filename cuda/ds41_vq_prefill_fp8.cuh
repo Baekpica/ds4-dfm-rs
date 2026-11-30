@@ -18,7 +18,7 @@
  * gain multiplies the f32 sum and outputs round to bf16 as before; SwiGLU is
  * the official form (glmvq_swiglu_value<GLMVQ_CLAMP_BOTH>); the reduce keeps
  * vqp_reduce_kernel's pick order.  The gate is teacher-forced NLL and KL
- * against a chunk-size change (docs/deepseek41-optimization-2026-11-12.md).
+ * against a chunk-size change (docs/evidence/campaigns/2026-11/deepseek41-optimization-2026-11-12.md).
  *
  * A 12-bit layer rides the same 13-bit kernels: its 4,096-word book is
  * zero-padded to 8,192 and its plane is zeros.

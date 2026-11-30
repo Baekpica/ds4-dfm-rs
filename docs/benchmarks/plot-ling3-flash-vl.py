@@ -12,7 +12,7 @@ import matplotlib.pyplot as plt
 
 
 DATA = Path(__file__).with_name("ling3-flash-vl-2026-09-17")
-OUT = DATA.parent.parent / "ling3-flash-vl-2k-64k-throughput.png"
+OUT = DATA.parent / "ling3" / "ling3-flash-vl-2k-64k-throughput.png"
 # Two #48 runs (a third was cut short); three runs each of #49 and #50.
 REPEATS = {"base": 2, "new": 3, "r2": 3}
 COLORS = {"base": "#687789", "new": "#b4532a", "r2": "#087f8c"}

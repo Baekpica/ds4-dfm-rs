@@ -132,7 +132,7 @@ static int ds41_graph_pdl_edges(cudaGraph_t graph) {
 /* Node-level dump for the decode-capture diff (DS41_GRAPH_NODE_DUMP=<prefix>):
  * one line per captured node -- sequence, kind, kernel name, launch geometry --
  * so the port's verify capture can be diffed against the engine's node by node
- * (docs/ds41-perf-2026-10-11.md, "The decode regime, resolved": 1788-1792
+ * (docs/evidence/campaigns/2026-10/ds41-perf-2026-10-11.md, "The decode regime, resolved": 1788-1792
  * against 1460-1464).  Debug only: nothing is written unless the variable is
  * set, and captures are one-off per bucket. */
 static void ds41_graph_node_dump(cudaGraph_t graph, const char *prefix) {

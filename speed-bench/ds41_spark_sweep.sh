@@ -14,7 +14,7 @@
 # reads, clocks sampled across every request.  Rates are the server's own
 # timings, never a wall-clock computation.
 #
-# Protocol (speed-bench README + docs/qwen38-perf-2026-09-14.md): the pinned
+# Protocol (speed-bench README + docs/evidence/campaigns/2026-09/qwen38-perf-2026-09-14.md): the pinned
 # speed-bench/promessi_sposi.txt fixture (sha256 recorded), temperature 0,
 # reasoning_effort none, 128 generated tokens per frontier, contexts
 # 2048..65536 step 2048 by default.  The prompt at each frontier is the same

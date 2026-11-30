@@ -1,7 +1,7 @@
 # MiMo-V2.6-Flash VQ on one DGX Spark: 2K–64K, 2026-10-31
 
 Three fresh Rust `ds4-bench` processes per variant measured code
-`2fa8c08e` after the [October 31 rounds](../../mimo2-vq-optimization-2026-10-31.md)
+`2fa8c08e` after the [October 31 rounds](../../evidence/campaigns/2026-10/mimo2-vq-optimization-2026-10-31.md)
 (MTP blocks that see the prompt, E4M3 full-layer prefill scores), on the
 [UNCENSORED VQ release](https://huggingface.co/Baekpica/MiMo-V2.6-Flash-RL-UNCENSORED-VQ-GGUF)
 `f1cd8523`. Each frontier prefills 2,048 new tokens over the cached prefix,
@@ -67,5 +67,5 @@ python3 docs/benchmarks/plot-mimo2-vq-64k.py docs/benchmarks/mimo2-vq-spark-64k-
 ```
 
 This is a text throughput measurement. The novel's forced continuation does
-not establish output quality; the [family page](../../mimo2-vq.md#quality)
+not establish output quality; the [family page](../../models/mimo2-vq.md#quality)
 records the quality gates.

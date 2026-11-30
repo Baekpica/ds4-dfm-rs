@@ -1,6 +1,6 @@
 # Contributing
 
-Read [AGENTS.md](AGENTS.md) and the [architecture](docs/rust-migration/ARCHITECTURE.md).
+Read [AGENTS.md](AGENTS.md), the [documentation index](docs/README.md) and the [architecture](docs/architecture/runtime.md).
 Rust owns the production host; CUDA/MMQ/VMM remains native. Keep each change
 scoped and report the exact commands, commit/build, hardware, model artifact,
 workload and failures. The [v0.1.0 ledger](docs/releases/v0.1.0.md) defines the
@@ -75,8 +75,8 @@ and `make test-mmq-parity`, according to the affected path. `make test` and
 `ds4_test` retain native regression coverage; `ds4_test --server` exercises
 the deprecated C server and is no gate for the Rust server. DeepSeek-specific tests
 require their documented DeepSeek fixtures, not an arbitrary supported GGUF.
-See the [baseline/proof protocols](docs/rust-migration/BASELINE.md),
-[parity matrix](docs/rust-migration/PARITY_MATRIX.md), and
+See the [baseline/proof protocols](docs/evidence/migration/BASELINE.md),
+[parity matrix](docs/evidence/migration/PARITY_MATRIX.md), and
 [current family scope](README.md#supported-model-families).
 
 Start tool verification with a short, single-frontier GPU smoke. Run production,
@@ -86,11 +86,13 @@ cache and MTP settings. A short smoke does not substitute for those gates.
 
 ## Performance and profiling
 
+Start with the [phase guide](docs/README.md#by-phase) and the
+[mechanisms](docs/knowledge/README.md) that match the tensor and state layout.
 Use `ds4-bench` for throughput. Its sweep rows measure the newly computed
 prefill suffix at each frontier; a cold single-frontier workload is a different
 protocol. Reuse the original fixture and protocol for every comparison.
 
-The [profiling guide](docs/ds4-perf.md)
+The [profiling guide](docs/playbooks/profiling.md)
 shows `inspect` / `scout` / `compare` / `optimize` and
 `make ds4-bench-perf` build. NVTX uses the optional official Rust SDK in the
 benchmark host; native inference ABI changes are not needed for annotations.
@@ -105,7 +107,7 @@ ignored `scratch/`; publish only scoped summaries and intended fixtures.
 Inspect existing GPU processes before loading a model. Keep intended weight
 owners resident across bounded workers; do not co-reside an independent model
 copy or unrestricted NCU replay with a large owner. Follow
-[host-memory-guard.md](docs/host-memory-guard.md), including its known limits.
+[host-memory-guard.md](docs/serving/host-memory-guard.md), including its known limits.
 
 ## Model families and large contributions
 
@@ -119,7 +121,8 @@ review had to fix; meet it before opening the PR, not after.
   scripts and scratch measurements stay outside the tree. A program enters
   only as a gate: a Makefile target that `gate-<family>`, CI or a documented
   fixture runs. Record what an experiment measured (numbers, command,
-  commit, host) in the family's dated optimization log instead.
+  commit, artifact, host and workload) in the dated [evidence record](docs/evidence/README.md).
+  Link each reusable result or rejection from the owning mechanism page.
 - **Host-specific scripts and paths.** No `run-<family>.sh`, launcher,
   advisor or per-machine tool: every family serves through the common
   `ds4-server`, `ds4` and `ds4-bench` commands, and its page documents the
@@ -143,12 +146,12 @@ review had to fix; meet it before opening the PR, not after.
 **Input.** For Jinja-backed checkpoints, render the official template
 (`chat_template.jinja`, the artifact's `tokenizer.chat_template` or
 `tokenizer_config.json`) through the shared Jinja engine
-([chat templates](docs/chat-templates.md)). No
+([chat templates](docs/serving/chat-templates.md)). No
 imperative renderer, no hand-built prompt and no prompt traces. Check in
 reference renders (`tests/fixtures/<family>/`) and a test that reproduces
 them. DeepSeek V4 and ERNIE 5.5 Flash Preview publish their protocol as
 Python encoders. Their adapters preserve the pinned encoder's text and
-control boundaries and check the resulting token IDs. [Encoder references](docs/chat-templates.md)
+control boundaries and check the resulting token IDs. [Encoder references](docs/serving/chat-templates.md)
 
 **Tokenizer.** Match the reference tokenizer, not a plausible BPE:
 tokenizers' `merge_all` ranks a pair a merge creates at once, and a round
@@ -177,8 +180,8 @@ recorded on the family page; implemented but unqualified is `Present`.
 is given, so a drafter that loses to plain decode stays `Present`. The
 context defaults to the native maximum (`native_ctx_default`); a small card
 lowers `-c`, the family does not. Regenerate
-[serving-capabilities.md](docs/serving-capabilities.md) with
-`cargo run -q -p ds4-core --example serving_docs`.
+[capability matrix](docs/serving/capabilities.md) with
+`cargo run -q -p ds4-core --example serving_docs > docs/serving/capabilities.md`.
 
 **State and reuse.** A serial rewind or a bank fork resumes only where the
 shared ring rule holds (the ring, counted from the newest row written, still
@@ -199,7 +202,7 @@ family-neutrally and gate every new branch on the family: an early return
 added for one family must not skip another family's error path. Deprecated C
 host logic (`vocab_load`, token text, the C sampler, the C hosts) takes no
 features; a family gets at most the early return that keeps it out of the
-other families' code ([C continuation](docs/rust-migration/C_CONTINUATION.md)).
+other families' code ([C continuation](docs/architecture/native-backend.md)).
 
 **Build hygiene.** Every header an object includes is on that object's
 Makefile rule (`ds4.o` for `ds4_<family>_*.inc`, `ds4_cuda.o` and each CUDA
@@ -221,14 +224,20 @@ check --all-targets` on the touched crates).
 
 ### Family documentation
 
-- `docs/<family>.md` in the sibling form ([A.X-K2 VQ](docs/axk2-vq.md),
-  [Beam VQ](docs/beam-vq.md)): model and format, execution, output protocol,
+- `docs/models/<family>.md` in the sibling form ([A.X-K2 VQ](docs/models/axk2-vq.md),
+  [Beam VQ](docs/models/beam-vq.md)): model and format, execution, output protocol,
   serving with the common commands, performance, quality, switches, limits.
   Operational facts only; rounds and their history go in
-  `docs/<family>-optimization-<date>.md`.
+  `docs/evidence/campaigns/YYYY-MM/<family>-optimization-YYYY-MM-DD.md`.
+  Keep all rounds, including rejections, in the same report. Use
+  `docs/evidence/experiments/` for individual experiments.
+- Link the family to its mechanisms in the [model index](docs/models/README.md).
+  Each measured adoption or rejection updates the owning
+  [mechanism page](docs/knowledge/README.md) with its applicability, cost,
+  numerical gate and original record. Add a phase route when needed.
 - A row in the [README family table](README.md#supported-model-families),
-  the [documentation index](docs/README.md) and
-  [model families](docs/ds4-dfm-model-families.md), and a `CHANGELOG.md`
+  the [model index](docs/models/README.md) and the
+  [family contracts](docs/models/families.md), and a `CHANGELOG.md`
   Unreleased entry naming the contributor and the PR.
 
 ### Before opening the PR
@@ -253,12 +262,26 @@ reproducible inputs and exclude credentials from shared logs.
 
 ## Documentation changes
 
-Use the [documentation index](docs/README.md) to choose the owning guide.
-Keep operational instructions separate from dated evidence; retain the exact
-artifact, workload and qualification boundaries when summarizing a result.
+Choose the owner by what the reader needs to do. The [documentation index](docs/README.md)
+provides the routes between these pages.
 
-For Markdown-only edits, check local links and heading anchors, review tables,
-images and code fences, and run `git diff --check`. Inference builds and live
-model gates are unnecessary for prose-only changes. The
-[serving capability table](docs/serving-capabilities.md) is generated; preserve
-its generator/check contract rather than editing its cells by hand.
+| What changed | Where it belongs |
+|---|---|
+| A reusable attention, recurrence, MoE, memory, quantization, speculation, kernel or media technique | [Mechanism guide](docs/knowledge/README.md#updating-a-mechanism). Give the layout and shape predicate, phase, measured gain or rejection cost, numerical gate, hardware bound, implementing code, test and original evidence. |
+| A family’s tensors, cache layout, release parts, default or qualified limit | [Model contract and model index](docs/models/README.md). Link its mechanisms. |
+| A repeatable porting, diagnosis or validation procedure | [Porting and phase playbooks](docs/README.md#by-phase). Point to the mechanism for implementation details. |
+| Runtime ownership, native ABI or a hardware limit | [Architecture](docs/architecture/runtime.md) or [hardware measurements](docs/hardware/gb10.md). |
+| A common operator control or HTTP contract | [Serving contract](docs/serving/contract.md), [API matrix](docs/serving/api.md) or [generated capabilities](docs/serving/capabilities.md). |
+| A particular build, artifact, host and workload | [Evidence](docs/evidence/README.md). Preserve the whole report and link its [benchmark data](docs/benchmarks/) or [sweep](speed-bench/README.md). Release qualification belongs in the [release ledger](docs/README.md#release-ledgers). |
+
+For example, ERNIE's routed-expert batching and grouped HCA projection share
+one [2K comparison](docs/evidence/campaigns/2026-11/ernie55-optimization-2026-11-30.md#cold-prefill-and-plain-decode).
+Their transfer conditions belong on [expert batching](docs/knowledge/moe/expert-batching.md)
+and [HCA](docs/knowledge/attention/hca.md). Both pages cite the same comparison.
+
+When moving a page, check incoming references throughout the repository,
+including root guides, PR templates, tests, fixtures, plotting scripts and
+document generators. Rebase its outgoing links and images, check heading
+anchors, tables and code fences, then run `git diff --check`. For a moved
+generated page, run its owning generator or equality test. Prose changes
+can be checked without building the inference engine or loading a model.

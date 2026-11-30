@@ -129,8 +129,8 @@ RECIPES = {
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument('--plan-gib', type=float, default=117.58, help='A.X-K2 --check-config device total (docs/axk2-vq.md)')
-    p.add_argument('--headroom-gib', type=float, default=6.0, help='quote floor: host floor 4 + burst 2 (serving-contract.md)')
+    p.add_argument('--plan-gib', type=float, default=117.58, help='A.X-K2 --check-config device total (docs/models/axk2-vq.md)')
+    p.add_argument('--headroom-gib', type=float, default=6.0, help='quote floor: host floor 4 + burst 2 (docs/serving/contract.md)')
     p.add_argument('--scratch-gib', type=float, default=2.5, help='estimate: 2,048-row graph (A.X-K2 1.81, MiniMax 1.86) + attn-res block states')
     p.add_argument('--vision-transient-gib', type=float, default=0.5, help='estimate: MiniMax still-image transient 0.42-0.90')
     p.add_argument('--chunk', type=int, default=2048)

@@ -392,10 +392,8 @@ def long_contexts():
     readme = Path(ROOT, 'README.md').read_text()
     a = readme[readme.index('## Key Features'):readme.index('### Think-Fusion')]
     a = re.sub(r'<[^>]+>', '', a)
-    beam = (Path(__file__).resolve().parents[2] / 'docs/beam-vq.md').read_text()
-    b = beam[beam.index('## Execution on GB10'):beam.index('## Output protocol')] + \
-        beam[beam.index('## Performance'):beam.index('## Quality')]
-    b = re.sub(r'!\[[^\]]*\]\([^)]*\)', '', b)
+    # Freeze the measured Beam excerpt, including link text, across documentation moves.
+    b = (TOOLS.parents[1] / 'tests/fixtures/axk2/beam-long-context.txt').read_text()
     return a.strip(), b.strip()
 
 

@@ -3,7 +3,7 @@
 The [README sweep](../../../speed-bench/README.md) on the
 [MiniMax-M3.1-Flash VQ release](https://huggingface.co/Baekpica/MiniMax-M3.1-Flash-VQ-GGUF)
 (`74e5a9fd`) at `ff430197`, which gates DSpark drafting on measured rates
-([MiniMax page](../../minimax-vq.md#dspark-drafting)): three fresh `ds4-bench`
+([MiniMax page](../../models/minimax-vq.md#dspark-drafting)): three fresh `ds4-bench`
 processes, the DSpark draft head proposing three tokens per step. The session
 allocates a 524,288-token context, as a 512K server does, so the K/V pages live
 in the SSD tier (an unlinked `O_DIRECT` file and a 0.66 GiB pinned pool; the
@@ -55,7 +55,7 @@ of the three runs, not a confidence interval. [All samples](tables.md) and the
   boundaries.
 - Clock annotation (2026-10-27): those historical readings have no archived
   per-sample clock CSV. The operator recalls a 300–2200 MHz policy too;
-  the discrepancy remains [unreconciled](../../gb10-hardware.md#clock-policy-and-measurement-stability).
+  the discrepancy remains [unreconciled](../../hardware/gb10.md#clock-policy-and-measurement-stability).
   Missing metadata does not establish an uncapped run.
 - `ds4-bench` built from `ff430197` (SHA256
   `3704f24b9a7cf40000ca9a2525f21ae1647e81d6981b97f5648fc4bd7f92cf9d`).

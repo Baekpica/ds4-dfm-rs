@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Capture the DeepSeek V4.1 golden set from the shipped engine binaries.
 #
-# P0 of docs/deepseek41-port-plan.md: the C engine's own behaviour on a fixed
+# P0 of docs/architecture/proposals/deepseek41-port-plan.md: the C engine's own behaviour on a fixed
 # prompt set at temperature 0 is the port's correctness oracle, and it has to
 # be frozen before any forward work starts. Runs on the DGX Spark, where the
 # artifact lives.

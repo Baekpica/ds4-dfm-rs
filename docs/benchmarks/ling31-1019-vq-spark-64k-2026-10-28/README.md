@@ -41,7 +41,7 @@ of the three runs, not a confidence interval. [All samples](tables.md) and the
 - The runtime: 4,096-row prefill chunks, Beam's warp-specialized experts,
   the router on tensor cores, BF16 norm rows at prefill, one launch for
   KDA's five decode projections and the KDA state held in registers across
-  MTP verify rows. The [round](../../ling31-optimization-2026-10-28.md)
+  MTP verify rows. The [round](../../evidence/campaigns/2026-10/ling31-optimization-2026-10-28.md)
   records each change and its evidence.
 
 ## Conditions

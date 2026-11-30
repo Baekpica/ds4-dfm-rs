@@ -58,4 +58,4 @@ of the run means over 32 frontiers (the MTP-off row is one run), as in the
   is the plain reference.
 - The workload is incremental. A cold full-prompt prefill uses 4,096-row
   chunks and measures higher (920 tok/s at 8K, see
-  [GLM VQ](../../glm53-vq.md#optimization-log-2026-10-16)).
+  [GLM VQ](../../models/glm53-vq.md#optimization-log-2026-10-16)).

@@ -16,7 +16,7 @@ extern "C" {
  *
  * Freeze: do not add new ds4_bridge_* except create / load / session /
  * prefill / decode / KV / destroy.  Existing extras stay; do not mass-delete.
- * Policy: docs/rust-migration/FFI_CONTRACT.md */
+ * Policy: docs/architecture/ffi-contract.md */
 
 typedef struct ds4_bridge_model ds4_bridge_model;
 typedef struct ds4_bridge_session ds4_bridge_session;

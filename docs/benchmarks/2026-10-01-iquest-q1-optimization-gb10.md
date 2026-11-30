@@ -33,7 +33,7 @@ Synthetic resident attention medians improve 1.452→0.884 ms (row 1) and 29.043
 
 The retained whole-workload profile totals 20.954 s prefill/6.995 s decode kernel time; attention remains 9.486 s (45.27%)/4.771 s (68.20%). Subsequent rounds start from this profile.
 
-[Compact evidence and hashes](2026-10-01-iquest-q1-optimization-gb10.json). Shard hashes are release-manifest-derived with sizes/mtimes checked, not a fresh 88 GB hash pass. Existing [family limits](../iquest-q1.md) remain: no new 512K or corpus-wide quality qualification. The initial 2K state proof does not cross the SWA ring; the separate 8K proof above covers committed state after wrapped prefill.
+[Compact evidence and hashes](2026-10-01-iquest-q1-optimization-gb10.json). Shard hashes are release-manifest-derived with sizes/mtimes checked, not a fresh 88 GB hash pass. Existing [family limits](../models/iquest-q1.md) remain: no new 512K or corpus-wide quality qualification. The initial 2K state proof does not cross the SWA ring; the separate 8K proof above covers committed state after wrapped prefill.
 
 P2 assigns four independent head warps per CTA at rows128/full or SWA4096. It preserves the product/tree/recurrence/BF16 contract; tails, decode and MTP retain P1. Three fresh samples per arm give prefill **97.05 (97.05–97.29)→128.38 (128.25–128.52) tok/s, +32.28%**; decode medians are both 4.49. All 12 workers retain exact logits/tokens; ordinary prefill/final payloads and four restore checks are exact. The 64 long attention cases plus Reference13 pass three-way full-output parity, including F32 sinks and permuted positions.
 

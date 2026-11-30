@@ -3,7 +3,7 @@
 //! Three routes, taken from the official repository's local clients
 //! (`/data/MiniMax-H3/scripts/readme/*.sh`): `POST /v1/videos`,
 //! `GET /v1/videos/{id}` and `GET /v1/videos/{id}/content`. The contract page
-//! is `docs/minimax-h3/local-v1-contract.md`.
+//! is `docs/models/minimax-h3/local-v1-contract.md`.
 //!
 //! Two generation backends: `--model-dir` runs the port's own engine in
 //! process with the reference's session reuse (`h3.h:180-184`), and
@@ -58,7 +58,7 @@ Usage: h3-server-rs [options]
   --timeout-secs N       external renderer timeout in seconds (default 3600)
   --help                 this text
 
-Routes (docs/minimax-h3/local-v1-contract.md):
+Routes (docs/models/minimax-h3/local-v1-contract.md):
 
   POST /v1/videos               the SGLang body -> {\"id\": \"<id>\"}
   GET  /v1/videos/{id}          the task record, whose \"status\" is polled

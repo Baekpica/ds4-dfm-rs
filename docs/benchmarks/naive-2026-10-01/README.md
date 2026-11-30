@@ -12,7 +12,7 @@ Documentation layout follows main `4ea49fbb` (PR71).
 
 GB10, driver 615.71.09, CUDA 13.3, `sm_121a`, clock range 300–2200 MHz;
 observed clocks 2184–2197 MHz. MQ87 source/artifact pins are unchanged from
-[the family contract](../../naive-n05-flash.md). One resident VMM owner shares the
+[the family contract](../../models/naive-n05-flash.md). One resident VMM owner shares the
 main weights; no serving worker or competing GPU workload runs during samples.
 
 Primary workload: `promessi_sposi.txt`, 8192 input tokens, prefill chunk 2048,

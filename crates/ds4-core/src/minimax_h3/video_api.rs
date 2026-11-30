@@ -1,6 +1,6 @@
 //! Task state for the h3 family's local v1 surface.
 //!
-//! The served contract is `docs/minimax-h3/local-v1-contract.md`. The create
+//! The served contract is `docs/models/minimax-h3/local-v1-contract.md`. The create
 //! body and its mapping onto the engine live in `local_api.rs`; HTTP lives in
 //! `ds4-server`. This module owns only what sits between them: the task
 //! record, its four states and the bounded in-memory store.

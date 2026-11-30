@@ -1,0 +1,21 @@
+# Multi-head latent attention (MLA)
+
+## Applicability and state
+
+Identify the shared latent rank, rotary-key slice, cache scales and per-head expansion matrices. Absorb the non-rotary key projection into Q, attend to compact latents, then expand the latent output per head. Ling-3.0 has a rank-512 latent, 64 rotary dimensions and 32 heads. ERNIE's sparse layers use a 656-byte latent/rotary row plus separate index rows. [Ling layout](../../models/ling3-flash-vl.md) · [ERNIE layout](../../models/ernie55-vq.md)
+
+## Prefill and decode
+
+When both key absorption and value expansion use slices of one Q8 matrix, decode its weights once into existing scratch for the wide grouped GEMMs. Tile the attention walk over the selected latents. At verify/decode width, split the selected keys across SMs when a per-head walk leaves the device underfilled. Check the split's combine cost at the short frontier.
+
+## Validated and rejected techniques
+
+In ERNIE's 512-row layer-seven replay, key and value projections dropped from 6.31–7.99 and 25.67–27.25 ms to 1.25–1.31 and 1.11–1.19 ms. The cold 8K pair rose from 516.04 to 626.05 prefill tok/s. Each scalar CTA's repeated weight loads had produced 97.2% L2 hits yet poor issue utilization. For fewer than 32 rows, commit `c650bec0` split the MLA tile. Its six sparse layers' decode attention fell from 2.06 to 0.21 ms/token. [Projection and tile evidence](../../evidence/campaigns/2026-11/ernie55-optimization-2026-11-30.md) · [Decode split and long-prefix checks](../../evidence/campaigns/2026-11/ernie55-optimization-2026-11-30-r2.md)
+
+## Numerical constraints and performance bound
+
+The layer's two 512-row projections require 15.03 GFLOP, about 0.14 ms at GB10's 108 BF16 TFLOP/s before packing and dispatch. BF16 rounding of the value input moved replay RMS by 0.00148 relative. Check paired NLL and top-1 on long prefixes when rounding Q or probabilities or changing the merge order. Preserve the rotary slice exactly through cache layout conversions.
+
+## Implementation and evidence
+
+[ERNIE attention and grouped GEMM](../../../cuda/ernie55_attn.cuh) · [Attention comparison](../../../tests/test_ernie55_attention.cu) · [Grouped projection fixture](../../../tests/test_ernie55_group.cu) · [Sparse index selection](dsa.md)

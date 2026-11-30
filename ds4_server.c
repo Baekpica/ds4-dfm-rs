@@ -34566,7 +34566,7 @@ static void test_cont_budget_cut_toolcall_keeps_length(void) {
 /* Contract record: the HTTP reader parses Content-Length,
  * Transfer-Encoding (v0.6.3), and Accept; an Idempotency-Key header is
  * accepted and silently discarded, so a retry is a NEW generation with
- * new IDs.  Documented unsupported in docs/ds4-api-surface-matrix.md. */
+ * new IDs.  Documented unsupported in docs/serving/api.md. */
 static void test_idempotency_key_header_is_ignored(void) {
     int sv[2];
     TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);

@@ -1,5 +1,7 @@
 # Responses API Continuation Plan
 
+This May 2026 plan and its test results describe the original native host. See the [Rust HTTP API matrix](../docs/serving/api.md) for the current Responses contract.
+
 This note tracks the design for fixing `/v1/responses` tool-call continuation
 and the KV-cache behavior around it.
 

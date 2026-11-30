@@ -5,7 +5,7 @@ Default mode (no --engine-csv): the fork series is the frontier sweep CSV and
 the engine appears as its MEASURED CELLS only -- the engine's curve has never
 been swept, so drawing a line for it would invent data.
 
-When the engine sweep lands (see docs/ds41-speed-bench-2026-10-12.md,
+When the engine sweep lands (see docs/evidence/campaigns/2026-10/ds41-speed-bench-2026-10-12.md,
 "Open: the engine curve"), pass --engine-csv with a CSV in the same column
 shape and both series become lines.
 

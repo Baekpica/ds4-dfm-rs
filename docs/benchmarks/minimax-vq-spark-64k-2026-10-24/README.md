@@ -46,7 +46,7 @@ of the three runs, not a confidence interval. [All samples](tables.md) and the
   routed experts row by row, so a frontier whose proposals are mostly
   rejected decodes below plain decoding, which measures 20.2 tok/s at 8K and
   19.0 at 124K (cold single frontiers,
-  [MiniMax page](../../minimax-vq.md#performance)).
+  [MiniMax page](../../models/minimax-vq.md#performance)).
 
 ## Conditions
 
@@ -55,7 +55,7 @@ of the three runs, not a confidence interval. [All samples](tables.md) and the
   boundaries.
 - Clock annotation (2026-10-27): those historical readings have no archived
   per-sample clock CSV. The operator recalls a 300–2200 MHz policy too;
-  see the [clock-policy uncertainty](../../gb10-hardware.md#clock-policy-and-measurement-stability).
+  see the [clock-policy uncertainty](../../hardware/gb10.md#clock-policy-and-measurement-stability).
   Missing metadata does not establish an uncapped run.
 - `ds4-bench` built from `152fa899` (SHA256
   `2ee7fb4310bb25556e092ffe4b9d718a5a1de2923602e5e3846997eabecef416`).

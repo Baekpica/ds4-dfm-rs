@@ -1,7 +1,7 @@
 # MiniMax-H3 reference tools
 
 These probes compare the Rust port with the pinned
-[h3.c reference](../../docs/minimax-h3/README.md#source-and-ownership).
+[h3.c reference](../../docs/models/minimax-h3/README.md#source-and-ownership).
 They are not linked into production hosts.
 
 | Tool | Purpose |
@@ -29,7 +29,7 @@ cc -O2 -std=c11 -D_POSIX_C_SOURCE=200809L -I "$REFERENCE_DIR" \
 The media gate takes `--binary`, `--model`, `--out`, `--clip` and `--image`.
 Use `--case NAME` to limit work and `--compare DIR` to compare a prior run.
 It performs full 20-step renders; put the invocation under the
-[memory guard](../../docs/host-memory-guard.md), and run the two engines
+[memory guard](../../docs/serving/host-memory-guard.md), and run the two engines
 sequentially. Supply the same input bytes, seed, workload and build target.
 Comparison gates decoded video/audio hashes and geometry; elapsed time and
 MP4 bytes remain diagnostics. `python3 tests/h3/test_ref_gate.py` checks the

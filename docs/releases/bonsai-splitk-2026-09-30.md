@@ -40,7 +40,7 @@ the token-tile kernel was never selected, and two documents repeated it.
   and the escape hatch.  It is the one thing here the reference does not have.
 - tests/test_qwen35_session.c: the long-prompt pass now decodes the same prompt
   twice, with the split forced off and with it on, and requires identical ids.
-- docs/BONSAI.md and docs/releases/bonsai-session-2026-09-30.md: the token-tile
+- docs/models/BONSAI.md and docs/releases/bonsai-session-2026-09-30.md: the token-tile
   claim is corrected with the measurement that contradicts it.
 
 ## Evidence

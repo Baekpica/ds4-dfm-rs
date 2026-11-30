@@ -1,0 +1,21 @@
+# Partial prefix reuse
+
+## Applicability and state
+
+Compute the longest common token prefix and ask the state owner which positions remain resumable. Full KV rows can outlive overwritten sliding windows. Recurrent layers require the state at the cut. A drafter may need its own recent hidden rows. A text match alone cannot supply these bytes.
+
+## Prefill and decode
+
+A checkpoint at or below the shared prefix restores otherwise lost state. Replay from that checkpoint to the requested frontier. During decode, retain enough history for a re-rendered follow-up or record a restorable cut before ring displacement. Track the newest row written, including rows produced before any rewind.
+
+## Validated and rejected techniques
+
+Motif-3 stored only the 39 SWA layers' 128-row windows (5.48 MiB per slot) and copied full-attention prefix rows from the source bank on fork. Its wrapped-window test compared restored results with cold generation. MiMo's extend-only serial path missed re-rendered answers. It now rebuilds drafter state below the reusable frontier while the live SWA window permits it.
+
+## Numerical constraints and performance bound
+
+Compare reused and cold next-token results, restore payloads and cached/computed token counts. Test identical resends and actual client continuations. A recurrent snapshot containing only its final state can accelerate a prompt extending that history. Bound net TTFT savings by skipped prefill minus restore, copy and replay time.
+
+## Implementation and evidence
+
+[Serial sync regression](../../../tests/test_mimo2_sync_keep.py) · [MiMo session](../../../ds4_mimo2_session.inc) · [Motif fork test](../../../tests/test_motif3_batch.c) · [Motif campaign at cf817c7](../../evidence/campaigns/2026-08/motif3-partial-reuse-2026-08-22.md) · [MiMo reuse limits](../../models/mimo2-vq.md) · [Serving contract](../../serving/contract.md)

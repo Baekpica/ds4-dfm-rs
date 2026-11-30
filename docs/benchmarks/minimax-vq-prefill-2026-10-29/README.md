@@ -1,6 +1,6 @@
 # MiniMax VQ October 29 receipts
 
-See the [campaign report](../../minimax-vq-optimization-2026-10-29.md).
+See the [campaign report](../../evidence/campaigns/2026-10/minimax-vq-optimization-2026-10-29.md).
 P1, P2 and P3 are new Prefill adoptions; this folder does not count historical rounds.
 
 - `p1-performance.json`, six `p1-{off,on}*.csv`: fresh 8K/64K suffix

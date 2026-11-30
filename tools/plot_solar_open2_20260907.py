@@ -10,10 +10,10 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 ROOT = Path(__file__).resolve().parents[1]
-DOCS = ROOT / "docs"
-with (DOCS / "solar-open2-2026-09-07-rounds.csv").open() as f:
+DATA = ROOT / "docs" / "benchmarks" / "solar-open2"
+with (DATA / "solar-open2-2026-09-07-rounds.csv").open() as f:
     cold = list(csv.DictReader(f))
-with (DOCS / "solar-open2-2026-09-07-baseline-sweep.csv").open() as f:
+with (DATA / "solar-open2-2026-09-07-baseline-sweep.csv").open() as f:
     sweep = list(csv.DictReader(f))
 assert len(cold) == 12 and {r["round"] for r in cold} == {"P1"}
 assert [int(r["ctx_tokens"]) for r in sweep] == list(range(2048, 65537, 2048))
@@ -60,4 +60,4 @@ fig.text(.5, .035, "Top: independent cold requests, 64 output tokens. Bottom: on
          "No optimized 2K–64K sweep was completed; do not infer its speedup from the baseline curves.",
          ha="center", fontsize=10, color="#475569")
 fig.subplots_adjust(top=.86, bottom=.13, hspace=.48, wspace=.22)
-fig.savefig(DOCS / "solar-open2-2026-09-07-throughput.png", dpi=160)
+fig.savefig(DATA / "solar-open2-2026-09-07-throughput.png", dpi=160)

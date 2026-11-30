@@ -1,0 +1,21 @@
+# Multi-token prediction (MTP)
+
+## Applicability and state
+
+Use when the artifact supplies prediction blocks and the selected lane supports them. Record which target hidden row and token each block consumes, its attention window, positions and cache lifetime. On MiMo VQ, each depth consumes target rows and an offset token. GLM, Ling and separate Step/Inkling predictors have their own contracts. [Lane and family coverage](../../serving/speculative-sampling.md#coverage)
+
+## Prefill and decode
+
+A draft block trained with context needs its prompt history. MiMo retains the last 256 trunk rows and tokens and fills each block's missing 128-position window. During decode, propose from an anchor, run the target on the candidate rows and commit the matching prefix. Track the next pending token through a stop, rejection or snapshot. [MiMo VQ campaign](../../evidence/campaigns/2026-10/mimo2-vq-optimization-2026-10-31.md)
+
+## Validated and rejected techniques
+
+On the UNCENSORED release, two drafts and 512 greedy tokens, supplying the window raised the code case from 2.667 to 2.813 tokens per cycle and 34.26 to 35.96 tok/s. Changing the tap to the final-normalized hidden row lowered acceptance on all four tested workloads. The corpus and starting frontier affect whether faster verification pays. [Prompt, release and measurements](../../evidence/campaigns/2026-10/mimo2-vq-optimization-2026-10-31.md)
+
+## Numerical constraints and performance bound
+
+Match proposals to target draws under the request sampler. Spend the trial draws and test stop/control cuts and the following continuation. Compare verifier arithmetic at matched width when batched reductions differ. For mean kept tokens per trial `k`, drafting pays when total trial time divided by `k` is below ordinary step time. Measure draft, target verify, sampling and commit separately. [Policy and distribution checks](../../serving/speculative-sampling.md)
+
+## Implementation and evidence
+
+[MiMo native MTP](../../../ds4_mimo2_mtp.inc) · [Rust sampler](../../../crates/ds4-core/src/sample.rs) · [Ling MTP gate](../../../crates/ds4-cli/examples/ling31_mtp_gate.rs) · [MiMo campaign, baseline 446951cc](../../evidence/campaigns/2026-10/mimo2-vq-optimization-2026-10-31.md)

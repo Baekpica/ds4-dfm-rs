@@ -18,6 +18,9 @@ See [CONTRIBUTING.md](../CONTRIBUTING.md#model-families-and-large-contributions)
       family page
 - [ ] `serving_caps` declarations, defaults, README rows and docs match the
       recorded evidence; generated docs regenerated
+- [ ] New family contracts link their mechanisms in the [model index](../docs/models/README.md).
+      Porting and optimization results update the applicable [mechanism pages](../docs/knowledge/README.md)
+      with measured adoptions, rejections and the complete [evidence record](../docs/evidence/README.md).
 - [ ] Bug fixes come with a test that failed before the fix
 - [ ] `make ci-lint`, `make ci-rust` and the family gate pass; no new
       compiler warnings against main

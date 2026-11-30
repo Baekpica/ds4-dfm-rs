@@ -79,8 +79,8 @@ It emits a prompt string. Turning that into token IDs stays the caller's job (`t
 
 ## Verified compatibility
 
-These models render byte-identical to `transformers` in CI. See
-[`COMPATIBILITY.md`](COMPATIBILITY.md) and the [corpus](tests/corpus/).
+These models render byte-identical to `transformers` in upstream CI. See
+[`COMPATIBILITY.md`](COMPATIBILITY.md) and the [upstream corpus][corpus].
 
 | Model | Notes |
 |---|---|
@@ -203,7 +203,9 @@ date.
 
 Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
 
-Files under `tests/corpus/` are trimmed excerpts of upstream model configs, redistributed under
-each model's own license. See `tests/corpus/README.md`.
+The upstream corpus contains trimmed excerpts of model configs, redistributed under
+each model's own license. See the [corpus provenance][corpus].
+
+[corpus]: https://github.com/GregoryBolshakov/hf-chat-template/blob/8608f4a381eb7768f38258ab566e478c2fea04e5/tests/corpus/README.md
 
 [`RenderInput`]: https://docs.rs/hf-chat-template/latest/hf_chat_template/struct.RenderInput.html

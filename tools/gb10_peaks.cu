@@ -1,4 +1,4 @@
-/* GB10 peak probes for docs/gb10-hardware.md: mma.sync throughput per input
+/* GB10 peak probes for docs/hardware/gb10.md: mma.sync throughput per input
  * type (eight independent accumulators per warp, 32 warps per SM), the E4M3
  * rate of one warp per scheduler against its independent accumulator chains
  * (a kernel with one MMA warp per SMSP), streaming DRAM reads, a device copy

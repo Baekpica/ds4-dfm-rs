@@ -75,8 +75,8 @@ plus the fixture: the same −3.7%, so the Q4_K nonexperts keep the gain.
 **Served answers.** `ds4-server` at `94d776ac`, 32K context, two MTP drafts,
 server default sampling (thinking, effort low). One request per seed
 (11, 22, …, 110): an English system prompt (the first 62,000 characters of
-this repo's `AGENTS.md`, `CONTRIBUTING.md`, `docs/glm53-vq.md` and
-`docs/performance.md` at `94d776ac`; 16,985 prompt tokens) and a Korean
+this repo's `AGENTS.md`, `CONTRIBUTING.md`, `docs/models/glm53-vq.md` and
+`docs/benchmarks/performance.md` at `94d776ac`; 16,985 prompt tokens) and a Korean
 question whose answer is five short bullets, at most 1,500 tokens.
 
 | | 19 layers | 14 layers |

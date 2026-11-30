@@ -509,7 +509,7 @@ fn parse_dsml_generated(text: &[u8], require_thinking_closed: bool) -> Option<Pa
 ///
 /// The V4.1 artifact decorates the wrapper and invoke opens with U+FF5C
 /// (｜, EF BD 9C) but leaves the parameter tags plain inside the same block
-/// (measured 2026-10-10; docs/deepseek41-port-plan.md 6.23), so the strict
+/// (measured 2026-10-10; docs/architecture/proposals/deepseek41-port-plan.md 6.23), so the strict
 /// one-style parse rejects a call the model considers complete.  The six
 /// replacements mirror the tool shim's `normalize`
 /// (`~/youngai/tool-shim/shim.py:53-58`), written against this artifact's
@@ -558,7 +558,7 @@ fn dsml_clean_name(raw: &[u8]) -> String {
         .to_string()
 }
 
-/// Tolerant DSML scan for the V4.1 route (docs/deepseek41-port-plan.md 6.23).
+/// Tolerant DSML scan for the V4.1 route (docs/architecture/proposals/deepseek41-port-plan.md 6.23).
 ///
 /// Mirrors the tool shim's scanner (`~/youngai/tool-shim/shim.py:44-190`),
 /// built against this artifact's live output: normalize the decorated

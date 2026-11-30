@@ -1,8 +1,10 @@
 # Anthropic Live Tool Continuation
 
+This May 2026 design record describes the original native host. The [Rust HTTP API matrix](../docs/serving/api.md) documents current Messages support.
+
 ## Lessons To Reuse
 
-From `misc/SIMPLIFIED_NO_CANONICALIZATION_MODEL.md`:
+The original design assumed the following KV behavior.
 
 - The sampled KV state is the most faithful state DS4 has.
 - Client-visible protocol objects should select that sampled state; they should
@@ -13,7 +15,7 @@ From `misc/SIMPLIFIED_NO_CANONICALIZATION_MODEL.md`:
 tool_use_id -> exact sampled DSML/KV frontier
 ```
 
-From `misc/RESPONSE_API.md`:
+The companion [Responses design record](RESPONSE_API.md) made these assumptions.
 
 - Protocol IDs exist to avoid proving that an already-known prefix tokenizes the
   same way again.

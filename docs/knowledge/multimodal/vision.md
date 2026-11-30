@@ -1,0 +1,21 @@
+# Vision encoders and media prefill
+
+## Applicability and state
+
+For each artifact record the processor, patch ordering, merge ratio, per-image or per-frame segments, feature width, and where projected rows replace prompt placeholders. Bind cached state to the media identity and layout. Refer to each family's media forms and lane limits. [Qwen input specification](../../evidence/experiments/qwen38-image-input-spec.md) · [MiMo VQ parts](../../models/mimo2-vq.md) · [API matrix](../../serving/api.md)
+
+## Prefill and decode
+
+Time image preprocessing, the vision tower, projected-row prefill and first token separately. Preserve segment boundaries and positional indices across multiple images and frames. Compare a cold encode to an exact repeated request, a changed image and a restored prefix. Measure text decode after prefill as a control.
+
+## Validated and rejected techniques
+
+For Darwin on GB10, 16 heads × 72 dimensions, packing shared K/V reduced shared-load instructions from 226.5M to 75.5M at 3,072 rows. Four-image TTFT fell from 5.569 to 5.092 s. In a separate MiMo mixed-quant/BF16 projector campaign, padded coalesced key tiles helped 512–3,072 rows. Larger shapes regressed and kept the previous path. [Darwin counter and HTTP comparisons](../../evidence/campaigns/2026-10/qwen-vision-followup-2026-10-02.md) · [MiMo video round](../../benchmarks/mimo2-media-2026-09-26/README.md)
+
+## Numerical constraints and performance bound
+
+Compare processor output geometry and positions, projected rows, logits and task responses on the identical bytes. Include segment-crossing tiles, multiple inputs, a cache hit and a changed-pixel miss. At Darwin's measured shape, baseline LSU utilization was 92.78% with few bank conflicts. The gain came from fewer shared-load instructions; apply this result only after profiling the actual tile. [Darwin source 7d5ba917 plus recorded diff and gates](../../evidence/campaigns/2026-10/qwen-vision-followup-2026-10-02.md)
+
+## Implementation and evidence
+
+[Qwen attention tests](../../../tests/test_qwen_vision_attention.c) · [MiMo media kernels](../../../cuda/mimo2_media.cuh) · [MiMo window test](../../../tests/mimo2_vision_window.cu) · [Model-free and HTTP evidence](../../benchmarks/mimo2-media-2026-09-26/README.md)

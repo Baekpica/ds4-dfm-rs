@@ -461,7 +461,7 @@ static ds4_gemma4_graph *gemma4_graph_create(ds4_model *m, ds4_weights *w,
     /* The row format selects the kernel, so the cost is not just bytes:
      * bf16 rows take the tensor-core MMA kernel, E4M3 rows take the scalar
      * g4_attn_fp8_kernel unless the tensor-core E4M3 paths are on
-     * (docs/gemma4-vq.md, "The full-layer KV lane"). Measured on the GB10 at
+     * (docs/models/gemma4-vq.md, "The full-layer KV lane"). Measured on the GB10 at
      * 32,768 tokens: the scalar E4M3 lane is 9.6x slower at prefill and 61x
      * at decode than the bf16 lane. Say it at boot so the choice is loud. */
     if (g->full_fp8) {

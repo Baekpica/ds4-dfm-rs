@@ -5,7 +5,7 @@ calibration corpus drive the Lloyd codebook training, the vector assignment
 and the row gains of a YoungAi-style shared-codebook VQ (8-dimensional
 vectors, E4M3 codebooks per MoE layer, F16 row gains), and the importance
 of every non-expert Q4_K tensor. The method, the statistics and the
-measurements are in [docs/vq-calibration.md](../../docs/vq-calibration.md).
+measurements are in [docs/knowledge/quantization/calibration.md](../../docs/knowledge/quantization/calibration.md).
 
 These are the tools that produced
 [Baekpica/A.X-K2-VQ-GGUF](https://huggingface.co/Baekpica/A.X-K2-VQ-GGUF)
@@ -37,6 +37,9 @@ container and the release tools are family independent.
 | `generate_compare.py`, `cuda/gen_vq.cu`, `gen_report.py` | greedy/sampled generation from release parts (GPU-resident VQ indices, KV cache, layers pipelined over GPUs) and a side-by-side report |
 | `verify_source.py` | every source file against the Hub (LFS SHA-256 or git blob id) |
 | `tests/` | `test_axk2_vq_format.py`, `test_run_guards.py` (CPU), `test_axk2_vq_gpu.py` (one GPU), `fake_stats.py` (stand-in statistics for pipeline tests) |
+
+The A.X-K2 generation comparison uses a [fixed Beam excerpt](../../tests/fixtures/axk2/beam-long-context.txt).
+Its Markdown and link bytes come from `docs/beam-vq.md` at `02b121a9` and form part of the measured prompt.
 
 ## Pipeline
 
@@ -123,7 +126,7 @@ same K, offsets and sizes, so ds4-dfm-rs's `ds41` path loads the result unchange
 | `ds41_vq_student.py` | VQ experts for the forward, decoded on the GPU from a GGUF or blob directory |
 | `score_ds41.py`, `score_regions_ds41.py`, `report_ds41.py` | KL / top-1 / NLL per case; generated (raw text, assistant turns) vs prompt positions, overall and per domain; family tables, route overlap, final-state cosine |
 | `measure_ds41.py` | per-layer routed-output error of students on the original's own inputs and routes (energy-weighted and per token) |
-| `--stats-norm token`, `build_calib_ds41.py --mix v2` | the two follow-up levers measured in docs/vq-calibration.md (per-token-normalized statistics `x2n`/`a2n`; a rebalanced multilingual calibration mix); neither changed the result |
+| `--stats-norm token`, `build_calib_ds41.py --mix v2` | the two follow-up levers measured in docs/knowledge/quantization/calibration.md (per-token-normalized statistics `x2n`/`a2n`; a rebalanced multilingual calibration mix); neither changed the result |
 
 ```sh
 SRC=/models/deepseek-ai/DeepSeek-V4.1-Flash-1017  W=/work/ivq
@@ -142,7 +145,7 @@ On 8× A100 80GB: statistics for 3.65M tokens ~16 min (14–16 s per layer per r
 This model is not batch-invariant in BF16 (GEMM rounding depends on the row count and
 near-tied routes amplify it), and its prompt positions are untrained; measure the
 reference's own floor and use `score_regions_ds41.py` before reading small differences
-(docs/vq-calibration.md).
+(docs/knowledge/quantization/calibration.md).
 
 ## DeepSeek-V4.1-Flash hVQ (error feedback through the input correlation)
 
@@ -151,7 +154,7 @@ These produced
 the iVQ release with the indices and row gains of its 40 routed-expert blobs refitted by
 GPTQ-style error feedback through each expert's input second moment. Codebooks, K, offsets
 and sizes are the iVQ release's, so the `ds41` path loads it unchanged. The definition and
-the measurements are in [docs/vq-calibration.md](../../docs/vq-calibration.md).
+the measurements are in [docs/knowledge/quantization/calibration.md](../../docs/knowledge/quantization/calibration.md).
 
 | File | Role |
 |---|---|
