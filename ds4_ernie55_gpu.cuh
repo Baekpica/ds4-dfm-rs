@@ -27,7 +27,7 @@ struct ernie_work {
 
 #include "cuda/ernie55_moe.cuh"
 
-static bool g_ernie_hc_dots = true; // DS4_ERNIE55_HC_DOTS, set at bind
+static bool g_ernie_hc_dots = true, g_ernie_hc_prefetch = true;
 
 // Decode and verify rows with 48K or more candidates split each top-k over
 // CTAs: one row took 34 against 70 us at 131K and 65 against 494 at 1M.
@@ -82,6 +82,8 @@ extern "C" ernie_device_model *ds4_gpu_ernie55_bind(const void *map, uint64_t si
     const char *group = getenv("DS4_ERNIE55_GROUP_Q8"), *dots = getenv("DS4_ERNIE55_HC_DOTS");
     const bool grouped_q8 = !group || strcmp(group, "0");
     g_ernie_hc_dots = !dots || strcmp(dots, "0");
+    const char *prefetch = getenv("DS4_ERNIE55_HC_PREFETCH");
+    g_ernie_hc_prefetch = !prefetch || strcmp(prefetch, "0");
     const char *grid = getenv("DS4_ERNIE55_VERIFY_GRID");
     const bool verify_grid = g_cuda_sm121 && g_cuda_sm_count == 48 && (!grid || strcmp(grid, "0"));
     const char *proj = getenv("DS4_ERNIE55_MLA_PROJ");
@@ -231,8 +233,13 @@ static bool ernie_mix(ernie_work &s, const float *hidden, int rows, const void *
         const auto *p = (const float *)pre, *q = (const float *)post, *r = (const float *)res;
         if (post) {
             ernie_hc_dots<24><<<grid, ERNIE_HC_WARPS * 32, 0, stream>>>(s.mid, hidden, w, rows);
-            ernie_hc_split<24><<<rows, 256, 0, stream>>>(s.mixes, s.input, s.mid, hidden, b, p, q, r,
-                                                          (const ernie_bf *)norm, rows);
+            if (g_ernie_hc_prefetch && rows <= ERNIE_DEC_ROWS) {
+                ernie_hc_split<24, true><<<rows, 256, 0, stream>>>(s.mixes, s.input, s.mid, hidden, b, p, q, r,
+                                                                   (const ernie_bf *)norm, rows);
+            } else {
+                ernie_hc_split<24><<<rows, 256, 0, stream>>>(s.mixes, s.input, s.mid, hidden, b, p, q, r,
+                                                            (const ernie_bf *)norm, rows);
+            }
         } else {
             ernie_hc_dots<4><<<grid, ERNIE_HC_WARPS * 32, 0, stream>>>(s.mid, hidden, w, rows);
             ernie_hc_split<4><<<rows, 256, 0, stream>>>(s.mixes, s.input, s.mid, hidden, b, p, q, r,

@@ -51,6 +51,14 @@ template <int COLS> static void check_hc_mix(cublasHandle_t handle) {
         same += in[i] == in2[i];
     }
     assert(same * 100 >= rows * 4096 * 99);
+    if constexpr (COLS == 24) {
+        assert(cudaMemset(mix, 0xff, rows * COLS * sizeof(float)) == cudaSuccess);
+        assert(cudaMemset(in, 0xff, rows * 4096 * sizeof(float)) == cudaSuccess);
+        ernie_hc_split<COLS, true><<<rows, 256>>>(mix, in, part, h, base, scales, post, res, weight, rows);
+        assert(cudaDeviceSynchronize() == cudaSuccess);
+        assert(std::memcmp(mix, mix2, rows * COLS * sizeof(float)) == 0);
+        assert(std::memcmp(in, in2, rows * 4096 * sizeof(float)) == 0);
+    }
 }
 
 int main() {

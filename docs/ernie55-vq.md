@@ -79,5 +79,6 @@ At 1,048,576 tokens the one-bank plan with DSpark quotes 98.089 GiB shared, 5.29
 | `DS4_ERNIE55_VERIFY_GRID` | Chooses the measured expert grid for rows 1–8 on the 48-SM GB10. `0` restores the previous grid. |
 | `DS4_ERNIE55_DECODE_EXPERTS` | Runs decode and verify rows 1–8 on persistent expert kernels with bit-identical outputs. `0` selects the per-pair kernels. |
 | `DS4_ERNIE55_HC_DOTS` | Forms the hyper-connection mix in two launches: split FP32 dots, then each row's weights, combined stream and RMSNorm. `0` restores the BLAS projection and the three following kernels. |
+| `DS4_ERNIE55_HC_PREFETCH` | Loads the hidden row and RMSNorm weights while computing the block mix for 1–8 query rows. `0` uses the ordinary block mix at every width. |
 
 The dated report includes the cold and incremental benchmarks, draft-depth measurements and numerical comparisons. [GB10 measurements](ernie55-optimization-2026-11-30.md)

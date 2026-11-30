@@ -1,5 +1,4 @@
-/* ERNIE source boundaries (tools/ernie55_ref.py): block mixing and routers
- * accumulate in FP32. RMS, the projections and SiTU return BF16. */
+/* Block mixing and routers accumulate in FP32. RMS, the projections and SiTU return BF16. */
 #include "../ds4_ernie55.h"
 using ernie_bf = __nv_bfloat16;
 __device__ __forceinline__ float ernie_wsum(float v) {
@@ -127,13 +126,28 @@ __global__ void __launch_bounds__(ERNIE_HC_WARPS * 32)
         }
     }
 }
-template <int COLS>
+template <int COLS, bool PREFETCH = false>
 __global__ void __launch_bounds__(256)
     ernie_hc_split(float *mixes, float *input, const float *part, const float *h, const float *base,
                    const float *pre, const float *post, const float *res, const ernie_bf *norm, int rows) {
     constexpr bool head = COLS == 4;
     const int t = blockIdx.x;
     __shared__ float sums[COLS + 1], scaled[COLS], scale[3];
+    __shared__ float local[PREFETCH ? COLS : 1];
+    float *mix = mixes + t * COLS;
+    float *coeff = PREFETCH ? local : mix;
+    const float *row = h + (size_t)t * 16384;
+    float hidden[16][4], weight[16];
+    // Narrow rows leave the SM free to hold the inputs while the mix weights are computed.
+    if constexpr (PREFETCH) {
+#pragma unroll
+        for (int j = 0; j < 16; j++) {
+            const int d = j * 256 + threadIdx.x;
+#pragma unroll
+            for (int i = 0; i < 4; i++) { hidden[j][i] = row[i * 4096 + d]; }
+            weight[j] = float(norm[d]);
+        }
+    }
     if (threadIdx.x <= COLS) {
         float v = 0.f;
         for (int s = 0; s < ERNIE_HC_SPLITS; s++) {
@@ -153,23 +167,24 @@ __global__ void __launch_bounds__(256)
         scaled[threadIdx.x] = sums[threadIdx.x] * inv;
     }
     __syncthreads();
-    float *mix = mixes + t * COLS;
     if (head) {
         if (threadIdx.x < 4) {
-            mix[threadIdx.x] = glmvq_sigmoid(scaled[threadIdx.x] * scale[0] + base[threadIdx.x]) + 1e-6f;
+            coeff[threadIdx.x] = glmvq_sigmoid(scaled[threadIdx.x] * scale[0] + base[threadIdx.x]) + 1e-6f;
         }
     } else if (threadIdx.x < 32) {
-        glmvq_hc_weights_warp(mix, scaled, scale, base, 20, 1e-6f);
+        glmvq_hc_weights_warp(coeff, scaled, scale, base, 20, 1e-6f);
     }
     __syncthreads();
-    const float *row = h + (size_t)t * 16384;
+    if constexpr (PREFETCH) {
+        if (threadIdx.x < COLS) { mix[threadIdx.x] = coeff[threadIdx.x]; }
+    }
     float x[16], squares = 0.f;
 #pragma unroll
     for (int j = 0; j < 16; j++) {
         const int d = j * 256 + threadIdx.x;
         float v = 0.f;
         for (int i = 0; i < 4; i++) {
-            v = fmaf(mix[i], row[i * 4096 + d], v);
+            v = fmaf(coeff[i], PREFETCH ? hidden[j][i] : row[i * 4096 + d], v);
         }
         x[j] = glmvq_round(v);
         squares = fmaf(x[j], x[j], squares);
@@ -178,7 +193,7 @@ __global__ void __launch_bounds__(256)
 #pragma unroll
     for (int j = 0; j < 16; j++) {
         const int d = j * 256 + threadIdx.x;
-        input[(size_t)t * 4096 + d] = glmvq_round(x[j] * gain * float(norm[d]));
+        input[(size_t)t * 4096 + d] = glmvq_round(x[j] * gain * (PREFETCH ? weight[j] : float(norm[d])));
     }
 }
 __global__ void ernie_hc_post(float *h, const float *f, const float *mix) {
