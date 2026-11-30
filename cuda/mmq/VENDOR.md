@@ -27,7 +27,7 @@ keeps ds4 self-contained at the cost of a periodic re-sync.
 
 | File                  | Origin in llama.cpp                          | Status                                                                   | Lines |
 |-----------------------|----------------------------------------------|--------------------------------------------------------------------------|-------|
-| `mmq.cuh`             | `ggml/src/ggml-cuda/mmq.cuh`                 | verbatim                                                                 |  4176 |
+| `mmq.cuh`             | `ggml/src/ggml-cuda/mmq.cuh`                 | patched: inline `ds4` hooks (aligned-SoA tiles, S1.1a clamps, BF16 `dst` boundary in the write-back and stream-k fixup) |  4176 |
 | `mma.cuh`             | `ggml/src/ggml-cuda/mma.cuh`                 | verbatim                                                                 |  1456 |
 | `vecdotq.cuh`         | `ggml/src/ggml-cuda/vecdotq.cuh`             | verbatim                                                                 |  1317 |
 | `quantize.cuh`        | `ggml/src/ggml-cuda/quantize.cuh`            | verbatim                                                                 |    41 |

@@ -1,0 +1,21 @@
+# Batching expert assignments across tokens
+
+## Applicability and state
+
+Count token/expert pairs, their histogram and the number of distinct matrices touched. ERNIE routes ten assignments per token across 512 experts in each of its 42 MoE layers. Build a worklist with token rows and inverse slot indices, run batched gate/up/down on the selected weights, then combine in the model's slot order. [ERNIE shapes](../../models/ernie55-vq.md)
+
+## Prefill and decode
+
+Wide prefill amortizes each streamed expert over many rows. For decode or short verify, use a separate schedule that stages the codebooks once per persistent CTA. Let the groups processing different rows advance through expert slots in the same order so weights for common routes meet in L2. Price larger prefill chunks against their added workspace and per-bank ring storage.
+
+## Validated and rejected techniques
+
+On ERNIE's 2,048-token fixture, routed projections accounted for 19.06 of 27.86 s. Batching them on FP8 tensor cores raised prefill from 73.00–73.21 to 206.49–207.37 tok/s. A layer-one replay with real routes and synthetic activations took 9.20 ms vs 117.74 ms. The later 418.82–419.97 tok/s comparison also changed the HCA projection. For decode, persistent CTAs (`c4cde402`) took the experts from 12.9 to 8.94 ms per token. In a separate Step 3.7 verify trial, forcing 32 Q4 assignments onto vector kernels lowered MTP decode from 22.43 to 20.34 tok/s. Small row count alone is insufficient to choose vector dispatch. [ERNIE prefill](../../evidence/campaigns/2026-11/ernie55-optimization-2026-11-30.md) · [ERNIE decode](../../evidence/campaigns/2026-11/ernie55-optimization-2026-11-30-r2.md) · [Step rejected trial](../../evidence/campaigns/2026-09/step37-optimization-2026-09-13-r2.md)
+
+## Numerical constraints and performance bound
+
+The 1.739 GB of ERNIE selected codes and gains per one-row decode step have a 7.4 ms streaming floor at 235 GB/s. The persistent layout reached 195 GB/s with unchanged frontier logits and greedy IDs. The prefill MMA path changes arithmetic. Use real route traces, branch-specific gates and held-out NLL to distinguish those two changes. [Initial held-out comparison](../../evidence/campaigns/2026-11/ernie55-optimization-2026-11-30.md)
+
+## Implementation and evidence
+
+[Items, inverse map and gather](../../../cuda/ernie55_moe.cuh) · [Family CUDA dispatch](../../../ds4_ernie55_gpu.cuh) · [Routing fixture](../../../tests/test_ernie55_routes.cu) · [Grouped GEMM](grouped-gemm.md)

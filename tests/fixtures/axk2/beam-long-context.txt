@@ -1,0 +1,59 @@
+## Execution on GB10
+
+**Decode (one row).** Routing stays on the device: F32 router logits from
+cuBLAS (`CUBLAS_COMPUTE_32F_PEDANTIC`, never TF32), then the group-limited
+top-8 in one warp per row. The GVQ decode kernels stream the eight selected
+experts with the layer book in shared memory; 13-bit layers stage four
+experts' mid rows per down pass to fit GB10's 99 KiB block. The q/k/v/gate
+Q4_K projections of a token run as one launch. Sliding layers keep f16
+`[K | V]` rings of 512 + one prefill chunk; the full layers keep Solar's FP8
+rows (E4M3 K and V plus one f16 scale per KV head, 2,080 bytes per token and
+layer; 18.28 GiB at 1M). Both attend with Beam's split-key decode kernel
+(about 48 key chunks per KV head, its six query heads together); on sm_90+
+the FP8 rows stream in with one bulk copy per key and QK/PV run on f16 MMAs.
+
+**Prefill (2,048-row chunks).** Q4_K projections run the FP16 tensor-core q4p
+kernel. Routed experts run on E4M3 codewords after host grouping (rows ≥ 5):
+12-bit layers on the warp-specialized tokens × weights^T kernels of
+`cuda/beam_mma8w.cuh` (128-token items), 13-bit layers on
+`glmvq_mma8_kernel`; 2–4 rows (verify widths) take one pass over the rows'
+expert union with the one-row kernel's arithmetic. The full layers' attention
+takes the warp-specialized FP8 walk (byte-identical to the GQA-pair kernel),
+the sliding layers the HMMA pair kernel. RoPE rows are computed once per
+forward, and the next chunk's embedding rows are read ahead.
+`DS4_BEAM_PREFILL_CHUNK` selects up to 4,096 rows.
+
+**Numerics.** Every kernel rounds where the source has a BF16 tensor
+(transformers `models/beam`, the handoff's `beam_ref.py`): RMSNorm as weight ×
+F32-normalized row rounded once, depth-scaled sandwich residuals at the BF16
+boundary, sigmoid router scores in double. The router's group scores sit near
+37.5 with 4th/5th-group margins around 3e-4, so any accumulation-order change
+flips near-tied routes; parity is judged against that floor (below).
+
+## Performance
+
+The [2K–64K sweep](benchmarks/beam-vq-spark-64k-2026-10-21-tuned/README.md) at
+`391b0bf1`: three fresh `ds4-bench` processes per variant, 2,048-token
+incremental prefill and 128 forced greedy tokens per frontier on the raw
+`promessi_sposi.txt` prompt. The dashed line is the
+[same sweep at `dab8bd75`](benchmarks/beam-vq-spark-64k-2026-10-21/README.md),
+before the [October 21 optimization round](beam-vq-optimization-2026-10-21.md).
+
+| Configuration (median of three run means) | Prefill tok/s | Decode tok/s |
+|---|---:|---:|
+| MTP off, 2K–64K | 1,241.2 | 25.23 |
+| MTP off, 2K–32K | 1,326.0 | 26.03 |
+| DFlash2 (draft 7, margin 2), 2K–64K | 1,225.7 | 24.73 |
+
+
+
+A decoded token reads about 7.24 GB of weights (the eight selected experts of
+49 layers 2.94 GB, Q4_K attention 3.07 GB, dense FFN 0.53 GB, head 0.44 GB,
+F32 routers 0.26 GB): 29.4 ms at 246 GB/s against 37.6 ms measured at 2K.
+Decode falls 11% from 2K (26.61) to 64K (23.67) as the full layers' FP8 rows
+grow (1.23 GB per token at 64K, read at about 229 GB/s); before the round it
+halved. Prefill peaks at 1,413.7 tok/s at 4K and is 23% lower at 64K, where the
+nine full layers' attention over the prefix runs at 60% of the F16 peak. On
+this raw prose DFlash2 costs 2.0% of decode (most blocks are doubtful; each
+attempt still drafts) and 1.3% of prefill (the tap projections); on chat it
+gains 22% (above).

@@ -2,7 +2,7 @@
 
 The [README sweep](../../../speed-bench/README.md) protocol on the
 [mixed IQ2_XXS/IQ2_XS/Q2_K artifact](https://huggingface.co/Baekpica/GLM-5.3-Flash-Uncensored-Mixed-Quant-GGUF)
-before and after the [November 2 rounds](../../glm53-mixed-optimization-2026-11-02.md):
+before and after the [November 2 rounds](../../evidence/campaigns/2026-11/glm53-mixed-optimization-2026-11-02.md):
 fresh `ds4-bench-perf` processes against one raw VMM weight owner, MTP off. Every
 frontier prefills 2,048 new tokens on top of the cached prefix and generates 128
 greedy tokens; the session restores the prompt snapshot before the next frontier.

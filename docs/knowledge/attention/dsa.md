@@ -1,0 +1,21 @@
+# DSA index scoring and selection
+
+## Applicability and state
+
+Separate selector state from the latent KV rows consumed by attention. ERNIE uses 64 index heads, a 132-byte index row and up to 2,048 older positions plus recent keys. GLM and A.X-K2 share radix selection with different K values. Check the layout, causal cutoff, tie order and recent window before sharing a selector. [ERNIE](../../models/ernie55-vq.md) · [A.X-K2](../../models/axk2-vq.md)
+
+## Prefill and decode
+
+Wide appends reuse index keys across many queries. Stride the temporary score matrix by live candidate count and tile query rows so top-k can still find its inputs in L2. At long contexts where even small tiles exceed L2, widen again to amortize streamed keys. For one to eight queries, split a long radix histogram over CTAs and place winners in the original order.
+
+## Validated and rejected techniques
+
+At 64 queries × 131,072 candidates, ERNIE's FP8 score tile (`b410bc9c`) used packed codes directly and applied the power-of-two scales after the dot. Replay fell from 3.52 to 0.82 ms. Allowing score tiles to fill all available scratch instead lowered a real 270K append from 745.70 to 728.03 tok/s. At 270,208 candidates, shortening the reproducer tile from 155 to 16 rows raised the selector L2 hit rate from 7.7% to 80.4%. At 1M candidates split selection reduced one row from 494.6 to 64.6 µs. [Long-context score and select campaign](../../evidence/campaigns/2026-11/ernie55-optimization-2026-11-30-r2.md)
+
+## Numerical constraints and performance bound
+
+FP8 scoring reached 168 TFLOP/s, about 78% of this host's measured-clock FP8 peak. Compare the resulting model at lengths where sparse scoring runs. At 32K/64K, FP8 scoring moved paired absolute NLL by 0.080/0.152 vs 0.131/0.166 for the accepted projection switch. Independently compare ordered IDs with a CPU selector on ties, padding and masked candidates when changing only scheduling. [Controls and shared K=512/2048 checks](../../evidence/campaigns/2026-11/ernie55-optimization-2026-11-30-r2.md)
+
+## Implementation and evidence
+
+[Scoring and attention](../../../cuda/ernie55_attn.cuh) · [Attention fixture](../../../tests/test_ernie55_attention.cu) · [GLM scoring fixture](../../../tests/test_glm_vq_index.cu) · [CPU comparison for ordered top-k](../../../tests/test_axk2_topk.cu) · [Consumer of selected latents](mla.md)

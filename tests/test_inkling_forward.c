@@ -8,7 +8,7 @@ typedef struct { unsigned char *data; size_t bytes; } inkling_snapshot;
  * reordering to about 0.1 (a one-ulp change in the exact kernel's output
  * rounding gives 0.06-0.10 prefill/decode deviation), so this bound only
  * catches gross errors; the greedy token must match. See
- * docs/inkling-optimization-2026-09-12-r25.md. */
+ * docs/evidence/campaigns/2026-09/inkling-optimization-2026-09-12-r25.md. */
 #define INKLING_HMMA_REL_RMS_MAX 0.5
 
 static void check_seed(const ds4_inkling_graph *g, const ds4_model *m,

@@ -7,7 +7,7 @@
 #include <unistd.h>
 
 /* Gemma-4 switches are DS4_GEMMA4_* environment variables read where they
- * are used, as every family's kernel switches are (docs/gemma4-vq.md,
+ * are used, as every family's kernel switches are (docs/models/gemma4-vq.md,
  * Diagnostic switches). A switch is on for 1, true or on. */
 static inline int ds4_gemma4_knob_bool(const char *env) {
     const char *v = getenv(env);

@@ -11,10 +11,10 @@
 #     family runs on --gen-ids <file> (raw token ids; its chat rendering is not
 #     ported yet)" (crates/ds4-cli/src/lib.rs:680-692) -- so --prompt-file with
 #     --ctx-start/--ctx-max/--step-incr has no ds41 path behind it, and the
-#     V4.1 route has no --ctx at all (docs/serving-capabilities.md:69).
+#     V4.1 route has no --ctx at all (docs/serving/capabilities.md:69).
 #   - ds4-perf serving grades serving contracts (declared reuse_kind, family
 #     match, resolved plan) and measures HTTP latency; it states that it does
-#     not measure token-level decode throughput (docs/ds4-perf.md, the serving
+#     not measure token-level decode throughput (docs/playbooks/profiling.md, the serving
 #     section), and the V4.1 path has no reuse to grade.
 #   So the deployed server's own timings block is the only source that reports
 #   prefill, decode, ttft and tokens/step on this route
@@ -25,7 +25,7 @@
 # One boot per (side, context) step, because the main GGUF is ~113 GB: the two
 # sides cannot be resident together, and the recorded protocol asks for a fresh
 # process per run with the clocks logged beside every number
-# (docs/qwen38-benchmark-reference.md:56-84 -- independent frontiers, 128 greedy
+# (docs/benchmarks/qwen38-benchmark-reference.md:56-84 -- independent frontiers, 128 greedy
 # outputs, interleaved runs, medians).
 #
 # --v41-prof IS A PREFILL-ONLY INSTRUMENT (learned the hard way, 2026-10-12):
@@ -52,7 +52,7 @@
 #      prefill_cached_tokens ~= the turn-1 context while a side that does not
 #      re-prefills the whole thing.  That difference, not the per-token rate,
 #      is what an agent session feels.  The PORT's V4.1 route has neither
-#      prefix reuse nor disk KV (docs/serving-capabilities.md:69); the engine
+#      prefix reuse nor disk KV (docs/serving/capabilities.md:69); the engine
 #      oracle gained prefix reuse 2026-10-12 (a8e878a, core_v41_kvreuse.c) and
 #      reports it in its usage block, while disk KV stays unimplemented on
 #      both (/data/YoungAi/src/server/server_generate_v41.c:8).

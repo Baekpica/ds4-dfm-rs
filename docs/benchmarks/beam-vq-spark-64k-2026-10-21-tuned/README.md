@@ -3,7 +3,7 @@
 The [README sweep](../../../speed-bench/README.md) on the
 [Beam-1.0-501B-A23B VQ release](https://huggingface.co/Baekpica/Beam-1.0-501B-A23B-VQ-GGUF)
 (`faf8f1b0`) at `391b0bf1`, the end of the
-[optimization round](../../beam-vq-optimization-2026-10-21.md): three fresh
+[optimization round](../../evidence/campaigns/2026-10/beam-vq-optimization-2026-10-21.md): three fresh
 `ds4-bench` processes per variant, interleaved. Every frontier prefills 2,048
 new tokens on top of the cached prefix and generates 128 forced greedy tokens;
 the session then restores the prompt snapshot before the next frontier. The

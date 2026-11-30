@@ -1417,7 +1417,7 @@ test-qwen35-rust-host: ds4 ds4-c
 
 # The Bonsai session path, diffed against the in-process CPU reference on both
 # backends.  The CUDA run needs the card (and DS4_CUDA_COPY_MODEL, see
-# docs/BONSAI.md); the CPU run needs no card but pays the reference's ~3 s per
+# docs/models/BONSAI.md); the CPU run needs no card but pays the reference's ~3 s per
 # forward, so it runs fewer steps and skips the long-prompt pass.
 tests/test_qwen35_session.o: tests/test_qwen35_session.c ds4.h
 	$(CC) $(CFLAGS) -Wno-unused-function -DDS4_TEST_HOOKS -I. -I$(CUDA_HOME)/include $(DEPFLAGS) -c -o $@ $<
@@ -2248,7 +2248,7 @@ tests/test_glm_vq_verify: tests/test_glm_vq_verify.cu cuda/glm_vq_linear.cuh cud
 test-glm-vq-verify: tests/test_glm_vq_verify
 	./tests/test_glm_vq_verify
 
-# GB10 peak probes behind docs/gb10-hardware.md (no model; run on an idle GPU).
+# GB10 peak probes behind docs/hardware/gb10.md (no model; run on an idle GPU).
 tools/gb10_peaks: tools/gb10_peaks.cu
 	$(NVCC) $(NVCCFLAGS) -o $@ $<
 
@@ -2256,10 +2256,10 @@ tools/gb10_peaks: tools/gb10_peaks.cu
 tests/test_minimax_mma8w: tests/test_minimax_mma8w.cu cuda/minimax_mma8w.cuh cuda/beam_mma8w.cuh cuda/glm_vq_mma8.cuh cuda/glm_vq_mma.cuh cuda/glm_vq_linear.cuh cuda/glm_vq_ops.cuh cuda/glm_vq.cuh
 	$(NVCC) $(NVCCFLAGS) -std=c++17 -I. -o $@ $< -lcublas
 
-tests/test_ernie55_group: tests/test_ernie55_group.cu cuda/ernie55_attn.cuh cuda/ernie55_math.cuh cuda/glm_vq_decode.cuh cuda/glm_vq_ops.cuh cuda/glm_vq.cuh
+tests/test_ernie55_group: tests/test_ernie55_group.cu ds4_ernie55.h cuda/ernie55_attn.cuh cuda/ernie55_math.cuh cuda/glm_vq_decode.cuh cuda/glm_vq_ops.cuh cuda/glm_vq.cuh
 	$(NVCC) $(NVCCFLAGS) -std=c++17 -I. -o $@ $< -lcublas
 
-tests/test_ernie55_attention: tests/test_ernie55_attention.cu cuda/ernie55_hca.cuh cuda/axk2_index.cuh cuda/axk2_flash.cuh cuda/l31_flash.cuh cuda/l31_latent.cuh cuda/glm_vq_flash.cuh ds4_axk2.h cuda/ernie55_attn.cuh cuda/ernie55_math.cuh cuda/glm_vq_decode.cuh cuda/glm_vq_ops.cuh cuda/glm_vq.cuh
+tests/test_ernie55_attention: tests/test_ernie55_attention.cu ds4_ernie55.h cuda/ernie55_hca.cuh cuda/axk2_index.cuh cuda/axk2_flash.cuh cuda/l31_flash.cuh cuda/l31_latent.cuh cuda/glm_vq_flash.cuh ds4_axk2.h cuda/ernie55_attn.cuh cuda/ernie55_math.cuh cuda/glm_vq_decode.cuh cuda/glm_vq_ops.cuh cuda/glm_vq.cuh
 	$(NVCC) $(NVCCFLAGS) -std=c++17 -I. -o $@ $< -lcublas
 
 tests/test_ernie55_routes: tests/test_ernie55_routes.cu ds4_ernie55.h cuda/ernie55_moe.cuh cuda/ernie55_math.cuh cuda/minimax_mma8w.cuh cuda/glm_vq_decode.cuh cuda/glm_vq_linear.cuh cuda/glm_vq_ops.cuh cuda/glm_vq.cuh

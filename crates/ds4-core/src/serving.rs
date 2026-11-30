@@ -35,7 +35,7 @@ const INKLING2_CTX_MAX: u32 = 1_048_576;
 const AXK2_CTX_MAX: u32 = 262_144;
 /// K2-Horizon's max_position_embeddings (no RoPE scaling).
 const K2H_CTX_MAX: u32 = 524_288;
-const ERNIE55_QUALIFIED_CHUNK: u32 = 512;
+const ERNIE55_QUALIFIED_CHUNK: u32 = 2048;
 const GLM_QUALIFIED_CTX: u32 = 2048;
 const GLM_PREFILL_MAX: u32 = 2048;
 const GIB: u64 = 1 << 30;
@@ -1020,7 +1020,7 @@ pub fn serving_caps(family: ModelFamily, variant: Variant) -> ServingCaps {
             ctx_max: Some(1_048_576),
             qualified_ctx: Some(4096),
             qualified_banks: Some(2),
-            qualified_prompt: Some(852),
+            qualified_prompt: Some(2750),
             media_serial: false,
         },
         // K2-Horizon keeps position-indexed full GQA pages in every layer.
@@ -1067,7 +1067,7 @@ pub fn serving_caps(family: ModelFamily, variant: Variant) -> ServingCaps {
             // executes on the serial lane only: the bank driver has no
             // draft/verify round for this family. Present, not qualified:
             // tests/gemma4_mtp_gate holds the token stream, but draft 6
-            // loses to plain decode at 13K (docs/gemma4-vq.md), so drafting
+            // loses to plain decode at 13K (docs/models/gemma4-vq.md), so drafting
             // stays opt-in with `--mtp-mode on`.
             mtp: MtpKind::Sidecar,
             mtp_support: Support::Present,
@@ -2926,7 +2926,7 @@ fn measured_limits(
 
 fn qualified_note(caps: ServingCaps) -> &'static str {
     match caps.variant {
-        Variant::Ernie55FlashPreviewVq => "at native 1M and 512-row chunks, cold serial HTTP retrieval passed at 1,048,512 tokens with two DSpark proposals and 65,536 with the target alone. Disk-backed turns reached 391 tokens with two target banks and 359 with three serial proposals. The 4K checklist covers an 852-token prompt and width-matched greedy and sampled trials at depths two and three. Depths four through seven ran the 2K story benchmark",
+        Variant::Ernie55FlashPreviewVq => "at native 1M and 2,048-row chunks, cold serial HTTP retrieval passed at 1,048,512 tokens with two DSpark proposals and 65,536 with the target alone. Disk-backed turns reached 391 tokens with two target banks and 359 with three serial proposals. The 4K checklist covers a 2,750-token prompt and width-matched greedy and sampled trials at depths two and three. The earlier 512-row build also measured depths four through seven on the 2K story",
         Variant::Hy4FlashMxq => {
             "8K with two text banks and Q8_0 DFly2 at depth 2 passed HTTP reuse, serial image/video and tool turns. The 4K checklist covers snapshot, disk and fork. The source context is 1M"
         }
@@ -4342,7 +4342,7 @@ mod tests {
         let variant = Variant::Ernie55FlashPreviewVq;
         let base = ServingRequest {
             ctx: 1_048_576,
-            native_chunk: Some(512),
+            native_chunk: Some(ERNIE55_QUALIFIED_CHUNK),
             ..Default::default()
         };
         for (banks, mode, draft, disk, expected) in [
@@ -4353,7 +4353,7 @@ mod tests {
                 false,
                 (Some(1_048_576), Some(1_048_512)),
             ),
-            (1, MtpMode::On, Some(2), true, (Some(4096), Some(852))),
+            (1, MtpMode::On, Some(2), true, (Some(4096), Some(2750))),
             (
                 1,
                 MtpMode::Off,
@@ -4363,7 +4363,7 @@ mod tests {
             ),
             (2, MtpMode::Auto, None, true, (Some(1_048_576), Some(391))),
             (1, MtpMode::On, Some(3), true, (Some(1_048_576), Some(359))),
-            (1, MtpMode::On, Some(3), false, (Some(4096), Some(852))),
+            (1, MtpMode::On, Some(3), false, (Some(4096), Some(2750))),
             (1, MtpMode::On, Some(7), false, (None, None)),
             (3, MtpMode::Off, None, true, (None, None)),
         ] {
@@ -4377,7 +4377,10 @@ mod tests {
             let p = plan(req, family, variant);
             assert_eq!((p.qualified.ctx, p.qualified.prompt), expected);
             assert_eq!(p.qualified.banks_n, expected.0.map(|_| banks));
-            assert_eq!(p.qualified.native_chunk, expected.0.map(|_| 512));
+            assert_eq!(
+                p.qualified.native_chunk,
+                expected.0.map(|_| ERNIE55_QUALIFIED_CHUNK)
+            );
             if draft == Some(7) {
                 assert_eq!(p.qualified.mtp, Support::Present);
             }

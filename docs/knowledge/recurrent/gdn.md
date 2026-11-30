@@ -1,0 +1,21 @@
+# Gated DeltaNet (GDN)
+
+## Applicability and state
+
+Use this path for layers that update one carried delta-rule matrix per value head at each token. Record the key width, value columns, convolution tails and precision before choosing a lane mapping. Qwen3.8 uses 36 GDN layers alongside sparse attention. Its per-layer state has 48 matrices of 128 × 128 values and a four-slot convolution cache. The kernel specializes the 128-wide key dimension. [Qwen GDN campaign](../../evidence/campaigns/2026-09/qwen38-long-context-prefill-2026-09-04.md)
+
+## Prefill and decode
+
+Parallelize independent state columns while traversing tokens in order. Keep the same column's state in registers across the chunk. Assign a warp eight columns, distribute the key rows across four eight-lane groups, reduce with shuffles and prepare the next token's operands and decay one iteration ahead. Compare decode and verify separately since they have little or no token loop to amortize setup.
+
+## Validated and rejected techniques
+
+Keeping 32 state rows per thread in registers halved an 8,025-row replay from 33.1 to 16.7 ms (`9829286f`). Replacing block-wide barriers with warp-local reductions cut the next comparison from 16.55 to 7.12 ms. Cold 65,536-token Qwen MQ-Q5 prefill rose from 1,204.8–1,207.0 to 1,269.6–1,274.4 tok/s. Decode stayed at 24.0 tok/s on that frontier. Two columns per lane was an untested idea in this campaign.
+
+## Numerical constraints and performance bound
+
+Hiding state traffic exposed the serial instruction path, about 230 instructions per lane and 0.9 µs per token in the replay. Once the state is resident in registers, extrapolating from peak DRAM bandwidth misses this dependency. The new reduction order gave fixture maximum error 1.5e-8 against CPU. Test chunk boundaries, split/unsplit state, and two-row verify plus rollback.
+
+## Implementation and evidence
+
+[`qwen4exp_gdn_recurrent_kernel`](../../../ds4_cuda.cu) · [State, convolution and CPU comparisons](../../../tests/test_qwen4exp_gdn.c) · [Verify state gate](../../../tests/test_qwen4exp_verify.c) · [Round 4 results](../../evidence/campaigns/2026-09/qwen38-long-context-prefill-2026-09-04.md) · [State management](state-management.md)

@@ -5883,7 +5883,7 @@ mod disk_sync_tests {
         assert_eq!(io.reuse, ReuseTaken::Exact);
     }
 
-    /// Candidate refusal reasons from `docs/serving-contract.md`, each from the
+    /// Candidate refusal reasons from `docs/serving/contract.md`, each from the
     /// decision that produced it.
     #[test]
     fn a_refused_candidate_says_why() {
@@ -7765,7 +7765,7 @@ mod mimo_prepare {
     }
 }
 
-/// Exact sampled DSML replay (docs/ds41-dsml-conformance.md TP-15, TP-16).
+/// Exact sampled DSML replay (docs/evidence/experiments/ds41-dsml-conformance.md TP-15, TP-16).
 ///
 /// The reference keeps the sampled block per tool-call id and puts those bytes
 /// back into the messages before rendering (`tool_memory_attach_to_messages`,

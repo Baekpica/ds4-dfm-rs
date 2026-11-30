@@ -16,9 +16,9 @@ so no new user turn found its bank:
 
 | Defect | Key | Next render |
 |---|---|---|
-| `<|user|>`/`<|observation|>` end a reply as host stop tokens, not the engine EOS, so retirement saw an unfinished turn | no key with the reasoning | `<think>R</think>A` |
-| A thinking-off key stripped the prompt's trailing pair | `<|assistant|>A` | `<|assistant|><think></think>A` |
-| A visible key used DeepSeek's lone close | `<|assistant|></think>A` | `<|assistant|><think></think>A` |
+| `<\|user\|>`/`<\|observation\|>` end a reply as host stop tokens, not the engine EOS, so retirement saw an unfinished turn | no key with the reasoning | `<think>R</think>A` |
+| A thinking-off key stripped the prompt's trailing pair | `<\|assistant\|>A` | `<\|assistant\|><think></think>A` |
+| A visible key used DeepSeek's lone close | `<\|assistant\|></think>A` | `<\|assistant\|><think></think>A` |
 
 Two more kept the remaining paths off. `auto` resolved to exact reuse
 because VQ partial reuse was unqualified, and that cannot serve a client

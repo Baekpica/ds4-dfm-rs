@@ -12,7 +12,7 @@
 //! `tests/ds41_ref/ref_drive.py` does, and it refuses any other revision.
 //! The fixtures therefore pin bytes we did not author.
 //!
-//! Coverage is traced in `docs/ds41-dsml-reference-matrix.md`: every CTR
+//! Coverage is traced in `docs/models/ds41-dsml-reference-matrix.md`: every CTR
 //! requirement and every inventory gap names the case that exercises it, and
 //! a case that does not yet hold is marked OPEN there rather than dropped.
 
@@ -249,7 +249,7 @@ fn unparsable_arguments_match_official_encoding() {
 ///
 /// Measured 2026-10-20 on both cases: the two prompts carry the same pieces in
 /// the same order and differ by that one separator, which is what these cases
-/// pin.  Recorded as an open row in docs/ds41-dsml-function-map.md row
+/// pin.  Recorded as an open row in docs/models/ds41-dsml-function-map.md row
 /// `process_image_messages`; the fix is a render/parse join gated to the V4.1
 /// head, and it is the operator's call because it moves every image-bearing
 /// prompt.

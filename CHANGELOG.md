@@ -3,24 +3,34 @@
 This records the independent `ds4-dfm-rs` releases and inherited DFM/Entrpi
 history. The lineage runs from [antirez/ds4](https://github.com/antirez/ds4)
 through [Entrpi/ds4](https://github.com/Entrpi/ds4) and Baekpica DFM; the
-Entrpi fork point was `e16ead1` (2026-05-29). See [LINEAGE.md](docs/LINEAGE.md)
+Entrpi fork point was `e16ead1` (2026-05-29). See [project lineage](docs/architecture/lineage.md)
 for exact provenance. Historical entries retain their original scope.
 
 ## Unreleased
 
+- ERNIE 5.5 Flash Preview hVQ retrieved the same code from 1,048,512
+  uncached tokens at 566.6 prefill tok/s on one GB10, up from 284.9.
+  With 262,144 story tokens resident, cache-sized sparse score tiles
+  raised the next 8,192-token prefill from 738–749 to 794–796 tok/s.
+  Splitting top-k across CTAs raised plain decode at 270,336 tokens from
+  17.93–17.95 to 18.12–18.14 tok/s in the same two comparisons.
+  Across six 2K–64K frontiers, mean prefill rose from 629.38 to
+  1,035.10 tok/s and plain decode from 16.24 to 19.02 tok/s.
+  [Long-context measurements](docs/evidence/campaigns/2026-11/ernie55-optimization-2026-11-30-r2.md) ·
+  [PR #165](https://github.com/Baekpica/ds4-dfm-rs/pull/165).
 - Added Baekpica's ERNIE 5.5 Flash Preview hVQ release to the Rust CUDA hosts.
   The target averaged 627.93 tok/s for incremental prefill and 16.26 tok/s
   for plain decode at six 2K–64K frontiers on GB10. The serial server's
   two DSpark proposals raised the mean decode rate on four short chats
   from 16.83 to 22.13 tok/s. On one Spark it retrieved the planted code
   from a cold 1,048,512-token prompt at 284.9 tok/s. Two target banks support
-  partial reuse, session snapshots and disk KV. [Family guide](docs/ernie55-vq.md) ·
-  [GB10 measurements](docs/ernie55-optimization-2026-11-30.md) ·
+  partial reuse, session snapshots and disk KV. [Family guide](docs/models/ernie55-vq.md) ·
+  [GB10 measurements](docs/evidence/campaigns/2026-11/ernie55-optimization-2026-11-30.md) ·
   [PR #162](https://github.com/Baekpica/ds4-dfm-rs/pull/162).
 - Gemma-4 26B A4B hVQ is accepted under format version 1. The container is
   the plain 13-bit payload with the routed experts' indices and row gains
   refitted, so the loader, kernels and tensor inventory are unchanged and
-  only `gemma4_vq.recipe_id` distinguishes it. [Family guide](docs/gemma4-vq.md).
+  only `gemma4_vq.recipe_id` distinguishes it. [Family guide](docs/models/gemma4-vq.md).
   (JLFN)
 - Gemma-4 26B A4B hVQ's MTP drafter now beats plain decode on an RTX 4070
   SUPER: draft 2 decodes 109.20 tok/s at 8K against 63.47 plain (2.72 kept
@@ -28,13 +38,13 @@ for exact provenance. Historical entries retain their original scope.
   device memory by default. Rows 1–8 take multi-row split attention,
   persistent MoE and Q4_K kernels, a fused head argmax and a device-side
   drafter token chain; the MTP lossless gate passes. The Q4_K decode stays
-  opt-in (acceptance 2.42, 13 percent slower). [Family guide](docs/gemma4-vq.md).
+  opt-in (acceptance 2.42, 13 percent slower). [Family guide](docs/models/gemma4-vq.md).
   (JLFN)
 - Gemma-4's dense FFN down runs through a Q8_0 twin that fixes the dot width
   at compile time: 1,942.9 to 2,515.6 tok/s prefill at 8K on an RTX 4070
   SUPER (bit-identical at tile 4), 2,676.6 at the opt-in tile 32, and the
   GB10 2K–64K median rises from 1,056.6 to 1,223.4 tok/s.
-  [Family guide](docs/gemma4-vq.md) ·
+  [Family guide](docs/models/gemma4-vq.md) ·
   [4070 record](speed-bench/rtx4070_super_gemma4_hvq_72e0a0fc.meta.txt). (JLFN)
 - Inkling-2-Small hVQ improved from 1,239.9 to 1,428.9 tok/s for incremental
   prefill and from 29.72 to 31.53 tok/s for plain decode across 2K–64K, and
@@ -44,7 +54,7 @@ for exact provenance. Historical entries retain their original scope.
   bias from its rank-16 factors, and resident prefill runs 4,096-row
   chunks. Two DSpark drafts add 9.5% to the mean of five greedy requests;
   raw prose loses 2–5% against plain decoding.
-  [Report](docs/inkling2-optimization-2026-11-25.md) · [PR #161](https://github.com/Baekpica/ds4-dfm-rs/pull/161).
+  [Report](docs/evidence/campaigns/2026-11/inkling2-optimization-2026-11-25.md) · [PR #161](https://github.com/Baekpica/ds4-dfm-rs/pull/161).
 - Added K2-Horizon-375B-A23B hVQ to the Rust hosts on CUDA: 13-bit GVQ1
   experts on GLM VQ's decode and MiniMax's prefill kernels, a Q8_0 trunk
   and NVFP4 K/V, with partial reuse, disk KV, snapshots and banks.
@@ -53,11 +63,11 @@ for exact provenance. Historical entries retain their original scope.
   644.78 / 13.34. One 128 GB Spark serves 425,984 tokens (a 417,942-token
   prompt retrieved both planted codes); the native 524,288 do not fit
   beside the host's memory. Baekpica published the release.
-  [Family guide](docs/k2h-vq.md) · [optimization](docs/k2h-vq-optimization-2026-11-25.md) · [PR #160](https://github.com/Baekpica/ds4-dfm-rs/pull/160).
+  [Family guide](docs/models/k2h-vq.md) · [optimization](docs/evidence/campaigns/2026-11/k2h-vq-optimization-2026-11-25.md) · [PR #160](https://github.com/Baekpica/ds4-dfm-rs/pull/160).
 - Added Tencent Hy4-flash MXQ to the Rust hosts on CUDA. The release keeps
   its 98.91 GiB trunk resident, gathers Engram and embedding rows from SSD,
   and supports image/video input, grouped tool calls and DFly2. Baekpica
-  published the mixed-quant artifact. [Family and serving checks](docs/hy4-flash-mxq.md) · [PR #158](https://github.com/Baekpica/ds4-dfm-rs/pull/158).
+  published the mixed-quant artifact. [Family and serving checks](docs/models/hy4-flash-mxq.md) · [PR #158](https://github.com/Baekpica/ds4-dfm-rs/pull/158).
 
 ## v0.1.6 — 2026-11-18
 
@@ -65,7 +75,7 @@ for exact provenance. Historical entries retain their original scope.
 
 - Inkling-2-Small hVQ improved from 979.9 to 1,248.1 tok/s for incremental
   prefill and from 23.41 to 29.79 tok/s for plain decode across 2K–64K.
-  [Six-round report](docs/inkling2-optimization-2026-11-14.md).
+  [Six-round report](docs/evidence/campaigns/2026-11/inkling2-optimization-2026-11-14.md).
 - GLM-5.3 Flash Uncensored mixed quant improved from 183.2 to 784.7 tok/s
   for incremental prefill and from 15.09 to 18.92 tok/s for plain decode
   over 2K–64K, with one baseline run and three final runs.
@@ -76,14 +86,14 @@ for exact provenance. Historical entries retain their original scope.
   `/v1/completions`. Sage and Swift served at native 1M with automatic
   lane selection, 2,048-row chunks and a 4 GiB floor. Sage retrieved a
   planted identifier in a 900,068-token HTTP request.
-  [Family page](docs/glm53-vq.md#images-and-projected-prompts).
+  [Family page](docs/models/glm53-vq.md#images-and-projected-prompts).
 - On Sage hVQ, the 2K–64K sweep improved from 1,098.0 to 1,230.3 tok/s
   for incremental prefill and from 29.94 to 32.51 tok/s for decode. The
   last increment at 1,040,384 tokens improved from 556.61 to 856.73 tok/s.
-  [Four prefill and three decode rounds](docs/glm53-vq-optimization-2026-11-18.md).
+  [Four prefill and three decode rounds](docs/evidence/campaigns/2026-11/glm53-vq-optimization-2026-11-18.md).
 - Pins Rust 1.100.0 (was 1.98.0) in `rust-toolchain.toml`, the host-parity
   workflow and the README, and clears the three warnings new on it.
-- Adds [Inkling-2-Small VQ](docs/inkling2-vq.md) (`inkling2_vq`), contributed
+- Adds [Inkling-2-Small VQ](docs/models/inkling2-vq.md) (`inkling2_vq`), contributed
   by Baekpica (PR #151): the 12-bit hVQ release directory, NVFP4 full-layer
   K/V with an SSD tier past 262,144 positions for the native 1M context, the
   DSpark drafter behind `--mtp-mode on`, image input over the model card's
@@ -97,7 +107,7 @@ for exact provenance. Historical entries retain their original scope.
   entry, and the MoE tail is one pass. Weights round to F16 (a named
   deviation; teacher-forced KL and NLL to the original stay inside their
   intervals). `DS4_DS41_Q4P=0` restores cuBLAS.
-  [Rounds](docs/deepseek41-optimization-2026-11-12-dense.md).
+  [Rounds](docs/evidence/campaigns/2026-11/deepseek41-optimization-2026-11-12-dense.md).
 - DeepSeek V4.1 prefill is 17% (2K) to 75% (64K) faster on DGX Spark,
   measured on the 1017 hVQ artifact: 956.2 / 1,032.4 / 861.7 tok/s at 2K /
   8K / 64K become 1,122.2 / 1,414.7 / 1,508.7. The Engram prefetch buffer
@@ -111,7 +121,7 @@ for exact provenance. Historical entries retain their original scope.
   greedy continuations. The shared warp-specialized expert kernel
   mis-indexed its 13th-bit plane ring on inputs of 4n + 2 stages; MiniMax
   and MiMo shapes were not affected.
-  [Rounds](docs/deepseek41-optimization-2026-11-12.md),
+  [Rounds](docs/evidence/campaigns/2026-11/deepseek41-optimization-2026-11-12.md),
   [sweep](docs/benchmarks/ds41-hvq-spark-64k-2026-11-12/README.md).
 - Adds hVQ to `tools/vq_calib/` (PR #146): the DeepSeek-V4.1-Flash-1017 iVQ
   codes reassigned by 8-column error feedback through each expert's input
@@ -119,13 +129,13 @@ for exact provenance. Historical entries retain their original scope.
   [Baekpica/DeepSeek-V4.1-Flash-1017-hVQ-GGUF](https://huggingface.co/Baekpica/DeepSeek-V4.1-Flash-1017-hVQ-GGUF).
   Against iVQ the released GGUF on DGX Spark moves generated-position KL to
   the original from 0.296 to 0.247 and top-1 agreement from 81.9% to 84.0%.
-  [VQ calibration](docs/vq-calibration.md) gains the method, its prior work
+  [VQ calibration](docs/knowledge/quantization/calibration.md) gains the method, its prior work
   and the measurements.
 - Adds Gemma-4 26B A4B VQ (`gemma4_vq`), contributed by jlFN (PR #141):
   the R13+8 release directory, sliding and full GQA with optional E4M3
   full-layer rows, banks, partial reuse, disk KV and snapshots qualified by
   `--serving-check`, the assistant drafter behind `--mtp-mode on`, and
-  expert placement for 12 GiB cards ([family page](docs/gemma4-vq.md)).
+  expert placement for 12 GiB cards ([family page](docs/models/gemma4-vq.md)).
 - Removes the built-in coding agent (`ds4-agent`, `ds4-agent-c`, the
   `ds4-web` crate and their parity oracles). ds4 is a serving engine:
   agents and tool frameworks connect over HTTP and own their tool loop.
@@ -213,10 +223,10 @@ for exact provenance. Historical entries retain their original scope.
 
 [Release ledger](docs/releases/v0.1.5.md).
 
-- Adds [MiMo-V2.6-Flash VQ](docs/mimo2-vq.md) (RL and UNCENSORED): GVQ1
+- Adds [MiMo-V2.6-Flash VQ](docs/models/mimo2-vq.md) (RL and UNCENSORED): GVQ1
   experts, FP8 full-layer KV, embedded MTP or DFlash, native 1M on the
   serial lane; MTP context fill from the target ring and E4M3 long prefill.
-- Adds [Ling-3.1-flash-1019 VQ](docs/ling31-flash-vq.md) with 1M YaRN
+- Adds [Ling-3.1-flash-1019 VQ](docs/models/ling31-flash-vq.md) with 1M YaRN
   serving, plus Ling-3.1 prefill and MTP decode work.
 - MiniMax-M3.1 VQ prefill and decode work; tool arguments stream and tool
   projections are validated (issues #116/#117).
@@ -252,23 +262,23 @@ for exact provenance. Historical entries retain their original scope.
   drafters' 1,024-row window below the prefix while the SWA ring still holds
   it; greedy text matches a cold prefill.
 - Drafts verify against the request's own sampler in every drafting family
-  ([sampled speculation](docs/speculative-sampling.md)): sampled, thinking
+  ([sampled speculation](docs/serving/speculative-sampling.md)): sampled, thinking
   and tool-result requests speculate on the serial and bank lanes instead of
   decoding one token at a time. A forced position ends a draft prefix before
   commit; MiMo keeps the request's sampler while it thinks. Sampling moves to
   Rust and sorts only the head of the distribution for top-p: MiMo VQ decodes
   a sampled code answer at 32.7 tok/s with two drafts, from 18.4.
-- Adds [A.X-K2 VQ](docs/axk2-vq.md) (SK Telecom A.X K2 with 9/10-bit GVQ1
+- Adds [A.X-K2 VQ](docs/models/axk2-vq.md) (SK Telecom A.X K2 with 9/10-bit GVQ1
   experts): MLA with the DSA sparse indexer over FP8 latent and key rows,
   gated RMSNorm, the native 262,144-token context in one bank, Hermes tool
   calls and think spans. Banks, partial reuse, disk KV and snapshots are
   present and unqualified; the release has no drafter. The engine matches a
   GB10 rerun of the handoff's reference within its bands.
-- Adds experimental [MiniMax-H3](docs/minimax-h3/README.md) BF16 video/audio
+- Adds experimental [MiniMax-H3](docs/models/minimax-h3/README.md) BF16 video/audio
   generation through separate Rust CLI and local API binaries. Supports text,
   frame anchors and ordered image/video/audio references. GB10 validation
   records three byte-identical h3.c comparisons and a completed native API
-  request; [measured costs and limits](docs/minimax-h3/validation-2026-10-26.md)
+  request; [measured costs and limits](docs/evidence/campaigns/2026-10/minimax-h3-validation-2026-10-26.md)
   remain separate from LLM serving qualification.
 
 ## v0.1.4 — 2026-10-27
@@ -279,8 +289,8 @@ for exact provenance. Historical entries retain their original scope.
   published Swift source pin. See the [Model Zoo](README.md#model-zoo).
 - Adds the DeepSeek V4.1 Flash port by JLFN, including its recorded
   text/vision, DSML carriage and conversation-reuse work. The
-  [family guide](docs/deepseek41-flash.md) and
-  [DSML reference matrix](docs/ds41-dsml-reference-matrix.md) retain the
+  [family guide](docs/models/deepseek41-flash.md) and
+  [DSML reference matrix](docs/models/ds41-dsml-reference-matrix.md) retain the
   reference, deviations and qualification boundaries.
 - Adds GLM-5.3 Flash Uncensored mixed quant and GLM VQ, Ling-3.1 VQ,
   Beam-1.0 VQ and MiniMax-M3.1 Flash VQ. Their guides specify artifact
@@ -295,7 +305,7 @@ for exact provenance. Historical entries retain their original scope.
   long-context or quality result.
 - Includes measured Inkling, MiMo, Naive, IQuest, Qwen vision, GLM, Ling,
   Beam, MiniMax and DeepSeek V4.1 optimization campaigns. The
-  [performance guide](docs/performance.md) preserves workload, numerical
+  [performance guide](docs/benchmarks/performance.md) preserves workload, numerical
   and memory tradeoffs; these results are not one cumulative speedup.
 - Preserves valid UTF-8 in buffered and streamed output, Completion stop
   lookahead and terminal bytes, Responses continuation with instructions,
@@ -322,7 +332,7 @@ for exact provenance. Historical entries retain their original scope.
   projection). Adds the byte-major 9/10-bit GVQ v2 container and Q4_K
   non-experts with per-column importance. At equal bytes the release's
   imatrix weighting lowers the held-out KL against the FP8 original from
-  0.859 to 0.788. See [VQ calibration](docs/vq-calibration.md).
+  0.859 to 0.788. See [VQ calibration](docs/knowledge/quantization/calibration.md).
 - Adds the DeepSeek-V4.1-Flash family to `tools/vq_calib/`: a plain-PyTorch
   reference forward of DeepSeek's prefill path, a calibration builder that renders
   with the model's own encoding, and an in-place converter for YoungAi's DQVL v3
@@ -345,7 +355,7 @@ A.X-K2 runtime family. MiniMax-H3 video/audio generation (PR #111) is excluded.
 - Common serving controls expose requested, effective and qualified behavior
   through `--print-plan`, `--check-config`, `/v1/stats` and request traces.
   Memory admission covers bank, MTP, checkpoint and media state; scheduler
-  chunks stay within native capacity. See the [serving contract](docs/serving-contract.md).
+  chunks stay within native capacity. See the [serving contract](docs/serving/contract.md).
 - Adds Step/Motif history-frontier checkpoints, EXAONE partial checkpoints,
   Inkling text snapshots and dots3 text banks plus separate serial MTP.
   Disk KV requires artifact/runtime identity; K2 edits replay from zero,
@@ -362,18 +372,18 @@ A.X-K2 runtime family. MiniMax-H3 video/audio generation (PR #111) is excluded.
   See the [scoped P4 proof](docs/benchmarks/serving-v013-2026-09-17/qwen-p4.json)
   and [release ledger](docs/releases/v0.1.3.md).
 - Adds Step 3.7 Flash MQ83 with image input, Q8 MTP, disk KV and opt-in
-  text banks. See the [artifact and serving scope](docs/step37-serving-2026-09-13.md).
+  text banks. See the [artifact and serving scope](docs/evidence/campaigns/2026-09/step37-serving-2026-09-13.md).
 - Includes measured Inkling/Step prefill and Qwen MTP changes with their
   recorded numerical and workload limits; rejected candidates stay excluded.
   See the [recorded evidence](docs/README.md#recorded-evidence).
 - Ling YaRN: `-c 262144 --max-seqs 2` uses the official factor-2 recipe.
   Contexts through 131,072 retain their original table; disk KV rejects
-  restores across YaRN factors. See [serving](docs/ling3-flash-vl.md#yarn-256k).
+  restores across YaRN factors. See [serving](docs/models/ling3-flash-vl.md#yarn-256k).
 - Adds Ling-3.0-flash-VL (`bailingmoe3`) as the eleventh family: the MQ-Q5
   three-shard artifact plus its BF16 mmproj, 35 recurrent KDA blocks and 7
   latent MLA blocks over 512 group-limited sigmoid experts, still-image input
   through the Qwen3-VL tower, persistent banks, full and partial fork, and
-  disk KV. See [the family contract](docs/ling3-flash-vl.md).
+  disk KV. See [the family contract](docs/models/ling3-flash-vl.md).
 - Solar Open2: disk-KV restart reuse and HTTP partial fork on one-bank
   workers; stride-walk prefill checkpoints so a final wide chunk still
   captures 4,096-token boundaries.
@@ -382,7 +392,7 @@ A.X-K2 runtime family. MiniMax-H3 video/audio generation (PR #111) is excluded.
   Skip redundant Q3 handoff down sanitize
   (`DS4_CUDA_MOE_HANDOFF_SANITIZE=1` restores it). Clock-capped 64K cold
   prefill 731.24 → 927.50 → 943.18 tok/s. See
-  [14 September campaign](docs/solar-open2-optimization-2026-09-14.md).
+  [14 September campaign](docs/evidence/campaigns/2026-09/solar-open2-optimization-2026-09-14.md).
 
 ## v0.1.2 — 2026-09-10
 
@@ -391,10 +401,10 @@ A.X-K2 runtime family. MiniMax-H3 video/audio generation (PR #111) is excluded.
   embedded metadata. DeepSeek V4 retains its explicit encoder exception.
 - Uses structured messages for all three chat APIs and CLI/REPL. Preserves
   tool history and validates complete rendered token prefixes before KV reuse.
-  See [template setup and boundaries](docs/chat-templates.md).
+  See [template setup and boundaries](docs/serving/chat-templates.md).
 - Recognizes GLM's official user/observation stop tokens to prevent role
   delimiter leakage after generation.
-- Includes [Inkling Small MQ85GB / MTP](docs/inkling-small.md), with scoped
+- Includes [Inkling Small MQ85GB / MTP](docs/models/inkling-small.md), with scoped
   text, image, audio and serial tool checks. Numerical, modality and runtime
   limits remain artifact-specific; see the [release ledger](docs/releases/v0.1.2.md).
 
@@ -402,7 +412,7 @@ A.X-K2 runtime family. MiniMax-H3 video/audio generation (PR #111) is excluded.
 
 - Adds `ds4-perf inspect --calibrate`, scout fit/NCU/direct CUPTI collection,
   matched correctness/performance comparison, and bounded automatic runtime
-  experiments. The [workflow guide](docs/ds4-perf.md) defines commands and limits.
+  experiments. The [workflow guide](docs/playbooks/profiling.md) defines commands and limits.
 - Records typed, versioned artifacts with transitive SHA-256 evidence checks,
   raw profiler outputs, explicit partial status, and reproducible controls.
 - Keeps the inference ABI and optional official Rust NVTX integration intact;
@@ -413,7 +423,7 @@ A.X-K2 runtime family. MiniMax-H3 video/audio generation (PR #111) is excluded.
   and selected-sidecar input pinning in `ds4-perf`.
 - Publishes paired base/Uncensored Q5 2K–64K sweeps and FP8 compatibility
   checks, including the existing Uncensored BF16 partial-fork failure. See
-  the [FP8 guide and evidence](docs/qwen38-ple-fp8.md) for numerical and
+  the [FP8 guide and evidence](docs/models/qwen38-ple-fp8.md) for numerical and
   workload limits.
 
 ## v0.1.0 — 2026-09-07
@@ -782,12 +792,12 @@ and resolved identically to llama.cpp.
   the source bank, and replays only the gap. Live 64K A/B: branches at
   7.1K/14.1K of a 16.8K source cached 4,096/12,288 tokens for 2.18x /
   6.50x TTFT, byte-identical output, +0.23% source capture cost
-  (`docs/motif3-partial-reuse-2026-08-22.md`). EXAONE keeps
+  (`docs/evidence/campaigns/2026-08/motif3-partial-reuse-2026-08-22.md`). EXAONE keeps
   exact-frontier reuse only.
 - Solar partial prefix reuse: 32-slot shared KDA checkpoint pool with
   request-boundary and periodic capture; live 64K A/B measured 2.85x /
   4.62x TTFT on 6K/10K branches with byte-identical output
-  (`docs/solar-partial-reuse-2026-08-21.md`).
+  (`docs/evidence/campaigns/2026-08/solar-partial-reuse-2026-08-21.md`).
 - Per-family session graph memory estimates: the session lane now
   quotes Solar/EXAONE/Motif-3/dots3 graph planners instead of the
   DeepSeek metal-graph formula; covered by a no-model plan gate in

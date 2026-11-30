@@ -1494,4 +1494,6 @@ struct ggml_cuda_mm_fusion_args_device {
     const void * gate = nullptr;
     const void * gate_bias = nullptr;
     ggml_glu_op glu_op;
+    // ds4: round dst to BF16 (non-finite to zero) in the MMVQ write.
+    bool ds4_bf16_dst = false;
 };

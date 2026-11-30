@@ -1,0 +1,8 @@
+# Diagnose time to first token
+
+Measure HTTP time to the first streamed token with fixed request bytes, renderer, lane and sampling settings. Record setup separately. Inspect request timings and `/v1/stats` for the effective lane, reuse decision and computed versus cached tokens. [Serving trace](../serving/contract.md#request-trace) · [ds4-perf serving workloads](profiling.md#serving-workloads)
+
+1. Establish a cold, empty-cache control and a warm identical resend. Repeat with a re-rendered follow-up and a restarted worker against the same disk store. Match the cold reference to each prompt. Record whether prefill, restore, or encode was skipped and where the first generated token arrived.
+2. For a miss, inspect template bytes, native rewind limits, restore thresholds and cache identity. Recurrent payloads can require a next turn extending the saved history. Follow [partial reuse](../knowledge/memory/partial-reuse.md), [disk KV](../knowledge/memory/disk-kv.md) and [state management](../knowledge/recurrent/state-management.md).
+3. Attribute the remaining time to queue/admission, render/tokenization, media encoding, checkpoint I/O, computed prompt rows and first decode. For a compute-heavy cold prompt, follow [prefill](prefill.md). For images or speech, time [vision](../knowledge/multimodal/vision.md) or [audio](../knowledge/multimodal/audio.md) with the exact bytes and patch/frame counts.
+4. Recheck first-token latency and end-to-end wall time, generated output and cache behavior. Keep cold and warm measurements separate. The [Darwin multi-image campaign](../evidence/campaigns/2026-10/qwen-vision-followup-2026-10-02.md) records both a cold encoder comparison and a follow-up that skips the encoder.

@@ -2,7 +2,7 @@
 
 Three fresh Rust `ds4-bench` processes measured code
 [`8bb463ed`](https://github.com/Baekpica/ds4-dfm-rs/commit/8bb463ed51ce597f4d1eb8379092bb8e06230bd8)
-after [three prefill and three decode adoptions](../../axk2-optimization-2026-10-29.md).
+after [three prefill and three decode adoptions](../../evidence/campaigns/2026-10/axk2-optimization-2026-10-29.md).
 Each frontier prefills 2,048 new tokens over the cached prefix, generates
 128 forced greedy tokens, then restores the prompt snapshot before the
 next frontier. There is no extra warmup; each process's 2K point includes

@@ -1,5 +1,7 @@
 # DS4 Agent Context Compaction
 
+This May 2026 note describes the retired in-tree `ds4-agent` client. External clients own their conversation state in the current [Rust host architecture](../docs/architecture/runtime.md).
+
 The agent should compact context before long sessions become brittle, and also
 when a tool result would otherwise not fit.
 

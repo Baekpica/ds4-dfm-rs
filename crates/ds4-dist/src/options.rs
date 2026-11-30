@@ -324,7 +324,7 @@ pub fn prepare_engine_options(opt: &Options) -> Result<(), String> {
 /// `--dist-replay-check` only ever ran in the C CLI's one-shot coordinator;
 /// Rust hosts took it and did nothing, so they reject it now.
 const ERR_REPLAY_CHECK_DEPRECATED: &str = "--dist-replay-check is deprecated: Rust hosts never \
-     ran it (see docs/rust-migration/C_CONTINUATION.md)";
+     ran it (see docs/architecture/native-backend.md)";
 
 pub const USAGE: &str = "\
   --role ROLE\n\

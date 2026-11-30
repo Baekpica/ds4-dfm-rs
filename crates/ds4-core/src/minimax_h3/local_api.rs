@@ -3,7 +3,7 @@
 //! Authority: the official repository's own local clients at
 //! `/data/MiniMax-H3/scripts/readme/*.sh`. Every route, field and value below
 //! is one of those scripts sends; nothing is added. The contract page is
-//! `docs/minimax-h3/local-v1-contract.md`.
+//! `docs/models/minimax-h3/local-v1-contract.md`.
 //!
 //! ```text
 //! POST /v1/videos               -> {"id": "<id>"}

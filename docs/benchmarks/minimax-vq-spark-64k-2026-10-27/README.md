@@ -1,7 +1,7 @@
 # MiniMax-M3.1-Flash VQ: fresh 2K–64K sweep, 2026-10-27
 
 Three fresh Rust benchmark processes after the [three prefill and three decode
-rounds](../../minimax-vq-optimization-2026-10-27.md), on the unchanged
+rounds](../../evidence/campaigns/2026-10/minimax-vq-optimization-2026-10-27.md), on the unchanged
 [MiniMax-M3.1-Flash VQ release](https://huggingface.co/Baekpica/MiniMax-M3.1-Flash-VQ-GGUF).
 Native source matches `84960118`; the qualified frozen binary was built before
 that commit from `6c186d36` plus its D3 patch (SHA-256 below).
@@ -73,7 +73,7 @@ collection was absent from the October 24 card command.
   Raw 1 Hz clocks are [run 1](clocks-1.csv), [run 2](clocks-2.csv),
   [run 3](clocks-3.csv); maximum sampled temperatures 72 / 72 / 73 C.
   Boot identity and confirmation are in `conditions.json`; agents did not
-  change clocks. Follow the [operator/reboot policy](../../gb10-hardware.md#clock-policy-and-measurement-stability).
+  change clocks. Follow the [operator/reboot policy](../../hardware/gb10.md#clock-policy-and-measurement-stability).
 - One model at a time, cleared freed-driver/page cache before each process.
   Guard reserve/trip 2 GiB, PSI full abort threshold 20%, 1,200 s deadline;
   all payload/guard exits 0, full-run PSI 0. Minimum available host RAM

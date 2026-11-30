@@ -10,8 +10,8 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 ROOT = Path(__file__).resolve().parents[1]
-DOCS = ROOT / "docs"
-with (DOCS / "solar-open2-2026-09-14-rounds.csv").open() as f:
+DATA = ROOT / "docs" / "benchmarks" / "solar-open2"
+with (DATA / "solar-open2-2026-09-14-rounds.csv").open() as f:
     all_rows = list(csv.DictReader(f))
 cold = [r for r in all_rows if r["round"] == "R1"]
 assert len(cold) == 12
@@ -52,4 +52,4 @@ fig.text(.5, .035,
          "Not HTTP, not the uncapped Sept 7/12 campaigns. Do not mix those numbers onto this graph.",
          ha="center", fontsize=10, color="#475569")
 fig.subplots_adjust(top=.80, bottom=.18, wspace=.28)
-fig.savefig(DOCS / "solar-open2-2026-09-14-throughput.png", dpi=160)
+fig.savefig(DATA / "solar-open2-2026-09-14-throughput.png", dpi=160)

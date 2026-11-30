@@ -1,0 +1,21 @@
+# Fusing dequantization with matrix products
+
+## Applicability and state
+
+Use a packed source tensor and the consumer's operand layout to avoid an expanded copy in device memory. GLM's wide Q4_K projection stages FP16 fragments in shared memory. Separate producer warps decode each weight once and consumer warps load the fragments directly for MMA.
+
+## Prefill and decode
+
+For wide GEMMs, overlap unpacking with compute across stages. GLM uses this path from 256 tokens and retains MMQ below that width. In one-token VQ decode, fusing lookup, gain and dot saves an entire restored expert write/read even when the dot runs on SIMT. Measure both widths on the target matrices.
+
+## Validated and rejected techniques
+
+For GLM's 8,192 × 4,096 × 4,096 projection, the packed FP16 path reduced time from 4.48 to 3.37 ms. The MMQ baseline spent 74% of its instructions on per-k32 scales. A fourth pipeline stage ran 3–5% slower than three. Prefetching raw rows two stages ahead cost 2% relative to one ahead.
+
+## Numerical constraints and performance bound
+
+Switching from Q8_1 activations to FP16 changes values. Check scale range, intermediate rounding and accumulation against the reference. On four long prompts (76 teacher-forced targets), KL vs BF16-restored Q4_K weights was 0.0024 for fused FP16 vs 0.0045 for MMQ. Wide kernels reached 82–84 TFLOPS of GB10's 107.8 TFLOPS F16 peak at 2.19 GHz.
+
+## Implementation and evidence
+
+[Q4_K producer and consumers](../../../cuda/glm_vq_q4p.cuh) · [Arithmetic fixture](../../../tests/test_glm_vq_q4p.cu) · [GLM measurements and rejected pipeline depths](../../models/glm53-vq.md) · [One-row direct VQ decode](../../evidence/experiments/glm53-vq-decode-2026-10-16.md)

@@ -2,7 +2,7 @@
 //! every VQ family in this tree uses: a release.json directory of GGUF parts
 //! whose routed experts are GVQ1 matrices linked to shared GVBC codebook
 //! tensors, under a per-family metadata namespace
-//! (docs/ds4-dfm-model-families.md "Design contract").
+//! (docs/models/families.md "Design contract").
 //!
 //! The artifact this module is written from is the family release the toolkit
 //! emits: a trunk part (11520 GVQ1 matrices over 60 K8192 books, plus 175

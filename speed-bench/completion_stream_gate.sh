@@ -5,7 +5,7 @@
 # The cont lane used to project completion streams through the chat delta
 # machine (chat.completion.chunk objects with delta framing on a
 # text_completion route — the Inc 0a negative fixture, recorded in
-# docs/ds4-api-surface-matrix.md).  This gate boots zero-config, streams one
+# docs/serving/api.md).  This gate boots zero-config, streams one
 # completion, and asserts:
 #
 #   schema:     every SSE data record is "object":"text_completion" with

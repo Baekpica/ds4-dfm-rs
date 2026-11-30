@@ -92,7 +92,7 @@ SERVER_BIN="${DS4_BONSAI_SERVER_BIN:-$ROOT/ds4-server}"
 SERVER_PORT="${DS4_BONSAI_SERVER_PORT:-8899}"
 # The serving context and the memory floor that fits it on this host, measured
 # against this card's free device memory; see the sizing note in the header and
-# docs/BONSAI.md.
+# docs/models/BONSAI.md.
 SERVER_CTX="${DS4_BONSAI_CTX:-45056}"
 MEM_FLOOR="${DS4_BONSAI_MEM_FLOOR:-1}"
 # A served answer needs ~35 tokens: the reasoning block alone runs about 33

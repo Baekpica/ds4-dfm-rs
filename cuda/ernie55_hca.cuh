@@ -1,6 +1,9 @@
 #ifndef DS4_ERNIE55_HCA_CUH
 #define DS4_ERNIE55_HCA_CUH
+#include "../ds4_axk2.h"
+#include "../ds4_ernie55.h"
 #include "l31_flash.cuh"
+#include <algorithm>
 
 // HCA has already applied RoPE to its 512-wide Q and K. A row sees the latest
 // 128 ring positions and every complete 128-token compressor block through it.
@@ -23,8 +26,37 @@ struct ernie_hca_rows {
 static constexpr uint32_t ERNIE_HCA_SMEM =
     2 * GLMVQ_FA_TILE + L31_FA_EXCHANGE + 2 * GLMVQ_FA_KEYS * sizeof(uint32_t);
 
+// OUT = __nv_bfloat16 stores the rounding the F32 rows take, for a BF16 consumer.
+// With `partial`, CTA (row, split) leaves `per` tiles' unnormalized O and
+// stats for l31_fa_combine.
+template <typename OUT>
 __global__ void __launch_bounds__(GLMVQ_FA_THREADS, 1) ernie_hca_flash(
-        float *out, const float *q, const __nv_bfloat16 *raw, ernie_hca_rows rows) {
-    l31_fa_tile<false>(out, nullptr, nullptr, nullptr, q, raw, nullptr, nullptr, rows, UINT32_MAX, .04419417382415922f);
+        OUT *out, const float *q, const __nv_bfloat16 *raw, ernie_hca_rows rows, float *partial = nullptr,
+        float *stats = nullptr, uint32_t per = UINT32_MAX) {
+    l31_fa_tile<false>(out, partial, stats, nullptr, q, raw, nullptr, nullptr, rows, per, .04419417382415922f);
+}
+
+// Both attention paths keep each split's output, max and sum in the expert
+// intermediate. A single split writes the output directly and needs no scratch.
+static inline uint32_t ernie_flash_splits(uint32_t slots, uint32_t rows, uint32_t cap, uint32_t *per) {
+    constexpr uint32_t floats_per_split = GLMVQ_FA_HEADS * (GLMVQ_FA_LATENT + 2);
+    const uint32_t budget = std::min<uint64_t>(L31_FA_SPLITS, uint64_t(cap) * ERNIE_MID_FLOATS / floats_per_split);
+    const uint32_t tiles = (slots + GLMVQ_FA_KEYS - 1) / GLMVQ_FA_KEYS;
+    const uint32_t splits = std::max(1u, std::min(tiles, budget / rows));
+    *per = (tiles + splits - 1) / splits;
+    return splits;
+}
+
+static inline uint32_t ernie_fa_splits(uint32_t pos, uint32_t rows, uint32_t cap, uint32_t *per) {
+    const uint32_t last = pos + rows, recent = std::min(last, 128u);
+    return ernie_flash_splits(recent + std::min<uint32_t>(last - recent, DS4_AXK2_TOPK), rows, cap, per);
+}
+
+// Below six key tiles (about 8K positions) the scalar rows are faster: one
+// row took 11.7 us against 13.9 at 2K, 71.5 against 20.1 at 131K.
+enum { ERNIE_HCA_SPLIT_MIN = 6 };
+static inline uint32_t ernie_hca_splits(uint32_t pos, uint32_t rows, uint32_t cap, uint32_t *per) {
+    const uint32_t last = pos + rows;
+    return ernie_flash_splits(std::min(last, 128u) + last / 128, rows, cap, per);
 }
 #endif

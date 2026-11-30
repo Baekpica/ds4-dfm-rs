@@ -135,6 +135,10 @@ const INKLING2_PREFILL_CHUNK_ENV: &str = "DS4_INKLING2_PREFILL_CHUNK";
 const INKLING2_NATIVE_DEFAULT: u32 = 4096;
 const INKLING2_NATIVE_MAX: u32 = 4096;
 const INKLING2_NATIVE_MIN: u32 = 2048;
+// C ERNIE_PREFILL / ERNIE_MAX_ROWS (ds4_ernie55.h).
+const ERNIE55_PREFILL_CHUNK_ENV: &str = "DS4_ERNIE55_PREFILL_CHUNK";
+const ERNIE55_NATIVE_DEFAULT: u32 = 2048;
+const ERNIE55_NATIVE_MAX: u32 = 2048;
 // C inkling2_resident_ctx: the largest context whose full-layer K/V stays
 // resident.
 const INKLING2_RESIDENT_CTX_ENV: &str = "DS4_INKLING2_KV_RESIDENT_CTX";
@@ -1631,7 +1635,7 @@ fn family_native_limit(caps: ServingCaps) -> u32 {
         ModelFamily::BeamVq => BEAM_NATIVE_MAX,
         ModelFamily::MinimaxVq => MINIMAX_NATIVE_MAX,
         ModelFamily::Inkling2Vq => INKLING2_NATIVE_MAX,
-        ModelFamily::Ernie55Vq => 2048,
+        ModelFamily::Ernie55Vq => ERNIE55_NATIVE_MAX,
         ModelFamily::Axk2Vq => AXK2_NATIVE_MAX,
         ModelFamily::K2hVq => K2H_NATIVE_MAX,
         ModelFamily::Gemma4Vq => GEMMA4_NATIVE_MAX,
@@ -1743,7 +1747,12 @@ fn family_native_chunk(caps: ServingCaps, ctx: u32) -> u32 {
             1,
             INKLING2_NATIVE_MAX,
         ),
-        ModelFamily::Ernie55Vq => env_u32("DS4_ERNIE55_PREFILL_CHUNK", 512, 1, 2048),
+        ModelFamily::Ernie55Vq => env_u32(
+            ERNIE55_PREFILL_CHUNK_ENV,
+            ERNIE55_NATIVE_DEFAULT,
+            1,
+            ERNIE55_NATIVE_MAX,
+        ),
         ModelFamily::Axk2Vq => env_u32(
             AXK2_PREFILL_CHUNK_ENV,
             AXK2_NATIVE_DEFAULT,

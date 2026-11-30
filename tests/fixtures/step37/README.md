@@ -56,7 +56,7 @@ checkout. For diagnostics, `STEP37_NO_FA=1` disables FA. The optional
 `oracle-f32-attn.patch` (apply with `git apply --unidiff-zero`), together with `STEP37_NO_FA=1 STEP37_F32_ATTN=1
 NVIDIA_TF32_OVERRIDE=0`, retains F16 KV but evaluates attention in F32.
 Keep the unmodified FA run as a separate control. The strict comparator
-still fails cross-engine rows; see [the measured status](../../../docs/step37-initial.md).
+still fails cross-engine rows; see [the measured status](../../../docs/evidence/experiments/step37-initial.md).
 
 `STEP37_TRACE=DIR` records prefill intermediates in either driver.
 `STEP37_REPLAY=REFERENCE_DIR` in the native trace driver supplies the same
