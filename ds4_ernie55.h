@@ -106,6 +106,7 @@ typedef struct {
     ernie_layer_spans layer[ERNIE_BLOCKS];
     ERNIE55_HEAD_WEIGHTS(ERNIE_SPAN)
     ernie_device_model *device;
+    uint8_t *embed; // resident copy of the input embedding, or NULL: rows come from the mapped part
     bool draft;
 } ds4_ernie55_weights;
 #undef ERNIE_SPAN

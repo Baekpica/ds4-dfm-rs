@@ -95,10 +95,12 @@ pub(crate) fn drafting(draft: i32) -> bool {
     draft > 1 && std::env::var_os("DS4_MTP_SPEC_DISABLE").is_none()
 }
 
+/// The trunk, the input embedding (native copies it at bind so no row faults
+/// on the SSD part) and, when drafting, the drafter.
 pub(crate) fn resident_bytes(root: &Path, draft: bool) -> Result<u64> {
     Ok(parts(root)?
         .iter()
-        .filter(|p| p.role == "trunk" || (draft && p.role == "drafter"))
+        .filter(|p| p.role == "trunk" || p.role == "embedding" || (draft && p.role == "drafter"))
         .map(|p| p.bytes)
         .sum())
 }

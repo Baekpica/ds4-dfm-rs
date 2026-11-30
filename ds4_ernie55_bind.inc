@@ -55,6 +55,21 @@ static void ernie_bind(ds4_weights *w, const ds4_model *m) {
     }
 }
 
+/* One 1.65 GB copy keeps every embedding row resident: rows read from the
+ * SSD part faulted in on first use (DSpark-2: ~1.7 ms in 9 of 32 cycles).
+ * Called after the CUDA weight binding. */
+static void ernie_embed_resident(ds4_weights *w, const ds4_model *m) {
+    const char *resident = getenv("DS4_ERNIE55_EMBED_RESIDENT");
+    if (resident && !strcmp(resident, "0")) {
+        return;
+    }
+    const uint8_t *table = m->map + w->token_embd->abs_offset;
+    (void)madvise((void *)((uintptr_t)table & ~(uintptr_t)4095), w->token_embd->bytes + 4096, MADV_SEQUENTIAL);
+    if ((w->ernie->embed = malloc(w->token_embd->bytes))) {
+        memcpy(w->ernie->embed, table, w->token_embd->bytes);
+    }
+}
+
 static uint32_t ernie_prefill_cap(uint32_t ctx) {
     uint32_t cap = ERNIE_PREFILL;
     const char *s = getenv("DS4_ERNIE55_PREFILL_CHUNK");
