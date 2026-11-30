@@ -4,6 +4,7 @@
 #include "cuda/ernie55_math.cuh"
 #include "cuda/ernie55_attn.cuh"
 #include <cassert>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -14,6 +15,42 @@ template <class T> static T *managed(size_t count) {
         std::abort();
     }
     return p;
+}
+
+// The two-launch mHC mix against the FP32 BLAS projection and the three
+// kernels it replaces, for the 24-weight block mix and the 4-weight head.
+template <int COLS> static void check_hc_mix(cublasHandle_t handle) {
+    constexpr int rows = 5;
+    auto *h = managed<float>(rows * 16384), *matrix = managed<float>(16384 * COLS), *base = managed<float>(COLS);
+    auto *mix = managed<float>(rows * COLS), *mix2 = managed<float>(rows * COLS);
+    auto *in = managed<float>(rows * 4096), *in2 = managed<float>(rows * 4096);
+    auto *part = managed<float>(ERNIE_HC_SPLITS * rows * (COLS + 1)), *scales = managed<float>(3);
+    auto *weight = managed<ernie_bf>(4096);
+    for (int i = 0; i < rows * 16384; i++) { h[i] = float(int((i * 7919u) % 255) - 127) / 32.f; }
+    for (int i = 0; i < 16384 * COLS; i++) { matrix[i] = float(int((i * 104729u) % 2001) - 1000) / 4e5f; }
+    for (int i = 0; i < COLS; i++) { base[i] = float(i % 7 - 3) / 4.f; }
+    for (int i = 0; i < 4096; i++) { weight[i] = __float2bfloat16(1.f + float(i % 13) / 16.f); }
+    scales[0] = .5f, scales[1] = .75f, scales[2] = 1.25f;
+    const float *post = COLS == 24 ? scales + 1 : nullptr, *res = COLS == 24 ? scales + 2 : nullptr;
+    const float one = 1, zero = 0;
+    assert(cublasSgemm(handle, CUBLAS_OP_N, CUBLAS_OP_N, COLS, rows, 16384, &one, matrix, COLS, h, 16384, &zero,
+                       mix, COLS) == CUBLAS_STATUS_SUCCESS);
+    ernie_hc_mix<<<rows, 256>>>(mix, h, base, scales, post, res, COLS == 4);
+    ernie_hc_pre<<<dim3(rows, 16), 256>>>(in, h, mix, COLS);
+    ernie_norm<<<rows, 256>>>(in, weight, 4096, 4096);
+    ernie_hc_dots<COLS><<<dim3(ERNIE_HC_SPLITS, 1), ERNIE_HC_WARPS * 32>>>(part, h, matrix, rows);
+    ernie_hc_split<COLS><<<rows, 256>>>(mix2, in2, part, h, base, scales, post, res, weight, rows);
+    assert(cudaDeviceSynchronize() == cudaSuccess);
+    for (int i = 0; i < rows * COLS; i++) {
+        assert(fabsf(mix2[i] - mix[i]) <= 1e-5f * fmaxf(1.f, fabsf(mix[i])));
+    }
+    int same = 0;
+    for (int i = 0; i < rows * 4096; i++) {
+        const ernie_bf a = __float2bfloat16(in[i]), b = __float2bfloat16(in2[i]);
+        assert(abs(int(*(const uint16_t *)&a) - int(*(const uint16_t *)&b)) <= 1);
+        same += in[i] == in2[i];
+    }
+    assert(same * 100 >= rows * 4096 * 99);
 }
 
 int main() {
@@ -94,6 +131,8 @@ int main() {
         }
         assert(same * 100 >= hn * 32768 * 99);
     }
+    check_hc_mix<24>(handle);
+    check_hc_mix<4>(handle);
     assert(cublasDestroy(handle) == CUBLAS_STATUS_SUCCESS);
     std::puts("ERNIE HCA and MLA projections agree across all groups and token rows");
 }

@@ -27,6 +27,8 @@ struct ernie_work {
 
 #include "cuda/ernie55_moe.cuh"
 
+static bool g_ernie_hc_dots = true; // DS4_ERNIE55_HC_DOTS, set at bind
+
 extern "C" void ds4_gpu_ernie55_unbind(ernie_device_model *m) {
     if (!m) {
         return;
@@ -66,8 +68,9 @@ extern "C" ernie_device_model *ds4_gpu_ernie55_bind(const void *map, uint64_t si
 #define ERNIE_HEAD_BIND(field, name) m->field = resolve(w->field);
     ERNIE55_HEAD_WEIGHTS(ERNIE_HEAD_BIND)
 #undef ERNIE_HEAD_BIND
-    const char *group = getenv("DS4_ERNIE55_GROUP_Q8");
+    const char *group = getenv("DS4_ERNIE55_GROUP_Q8"), *dots = getenv("DS4_ERNIE55_HC_DOTS");
     const bool grouped_q8 = !group || strcmp(group, "0");
+    g_ernie_hc_dots = !dots || strcmp(dots, "0");
     const char *grid = getenv("DS4_ERNIE55_VERIFY_GRID");
     const bool verify_grid = g_cuda_sm121 && g_cuda_sm_count == 48 && (!grid || strcmp(grid, "0"));
     const char *proj = getenv("DS4_ERNIE55_MLA_PROJ");
@@ -199,6 +202,22 @@ static bool ernie_mix(ernie_work &s, const float *hidden, int rows, const void *
     const int cols = post ? 24 : 4;
     const float one = 1, zero = 0;
     auto stream = ds4_current_stream();
+    if (g_ernie_hc_dots) {
+        // The expert intermediate is free at both mixes of a block and at the head.
+        const dim3 grid(ERNIE_HC_SPLITS, (rows + ERNIE_HC_WARPS - 1) / ERNIE_HC_WARPS);
+        const auto *w = (const float *)matrix, *b = (const float *)bias;
+        const auto *p = (const float *)pre, *q = (const float *)post, *r = (const float *)res;
+        if (post) {
+            ernie_hc_dots<24><<<grid, ERNIE_HC_WARPS * 32, 0, stream>>>(s.mid, hidden, w, rows);
+            ernie_hc_split<24><<<rows, 256, 0, stream>>>(s.mixes, s.input, s.mid, hidden, b, p, q, r,
+                                                          (const ernie_bf *)norm, rows);
+        } else {
+            ernie_hc_dots<4><<<grid, ERNIE_HC_WARPS * 32, 0, stream>>>(s.mid, hidden, w, rows);
+            ernie_hc_split<4><<<rows, 256, 0, stream>>>(s.mixes, s.input, s.mid, hidden, b, p, q, r,
+                                                         (const ernie_bf *)norm, rows);
+        }
+        return cuda_ok(cudaGetLastError(), "ERNIE mHC mix");
+    }
     if (!cublas_ok(cublasSgemm(g_cublas, CUBLAS_OP_N, CUBLAS_OP_N, cols, rows, 16384, &one,
                                (const float *)matrix, cols, hidden, 16384, &zero, s.mixes, cols),
                    "ERNIE mHC projection")) {
