@@ -409,7 +409,8 @@ static __device__ __forceinline__ void mmvq_prefetch_l2(const void * p) {
 }
 #endif
 
-template <ggml_type type, int ncols_dst, bool has_fusion, bool small_k = false>
+template <ggml_type type, int ncols_dst, bool has_fusion, bool small_k = false, bool ds4_pdl = false,
+          bool ds4_row = false>
 __launch_bounds__(calc_nwarps(type, ncols_dst, get_device_table_id())*ggml_cuda_get_physical_warp_size(), 1)
 static __global__ void mul_mat_vec_q(
         const void * __restrict__ vx, const void * __restrict__ vy, const int32_t * __restrict__ ids, const ggml_cuda_mm_fusion_args_device fusion, float * __restrict__ dst,
@@ -424,7 +425,7 @@ static __global__ void mul_mat_vec_q(
     constexpr int vdr = get_vdr_mmvq(type);
     constexpr mmvq_parameter_table_id table_id = get_device_table_id();
     constexpr int nwarps = calc_nwarps(type, ncols_dst, table_id);
-    constexpr int rows_per_cuda_block = calc_rows_per_block(ncols_dst, table_id, small_k, nwarps);
+    constexpr int rows_per_cuda_block = ds4_row ? 1 : calc_rows_per_block(ncols_dst, table_id, small_k, nwarps);
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
 
     constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda(type);
@@ -506,6 +507,26 @@ static __global__ void mul_mat_vec_q(
 
     const block_q8_1 * y = ((const block_q8_1 *) vy) + sample_y*stride_sample_y + channel_y*stride_channel_y;
     const int kbx_offset = sample_x*stride_sample_x + channel_x*stride_channel_x + row0*stride_row_x;
+
+    // ds4: under programmatic dependent launch the first two iterations'
+    // weight blocks head for L2 while the predecessor drains; y and dst are
+    // touched only after the wait.
+    if constexpr (ds4_pdl) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+        for (int it = 0; it < 2; ++it) {
+            const int kbx_pf = tid / (qi/vdr) + it*blocks_per_iter;
+            if (kbx_pf < blocks_per_row_x) {
+#pragma unroll
+                for (int i = 0; i < rows_per_cuda_block; ++i) {
+                    asm volatile("prefetch.global.L2 [%0];" :: "l"((const char *) vx +
+                        (size_t) (kbx_offset + i*stride_row_x + kbx_pf) * sizeof(block_q8_0)));
+                }
+            }
+        }
+        asm volatile("griddepcontrol.launch_dependents;");
+        asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+    }
 
     for (int kbx = tid / (qi/vdr); !invalid_id && kbx < blocks_per_row_x; kbx += blocks_per_iter) {
         const int kby = kbx * (qk/QK8_1); // y block index that aligns with kbx
@@ -704,12 +725,20 @@ static __global__ void mul_mat_vec_q_moe(
     }
 }
 
+// ds4: one row per CTA for Q8_0 at 2-4 columns. Each row keeps the two-row
+// CTA's lane and warp split, so its sum is bit-identical; the grid doubles.
+template<ggml_type type>
+static bool ds4_mmvq_row(int ncols_dst, const ggml_cuda_mm_fusion_args_device & fusion, const int32_t * ids) {
+    return type == GGML_TYPE_Q8_0 && fusion.ds4_row && !ids && ncols_dst >= 2 && ncols_dst <= 4;
+}
+
 template<ggml_type type>
 static std::pair<dim3, dim3> calc_launch_params(
         const int ncols_dst, const int nrows_x, const int nchannels_dst, const int nsamples_or_ntokens,
-        const int warp_size, const mmvq_parameter_table_id table_id, const bool small_k = false) {
+        const int warp_size, const mmvq_parameter_table_id table_id, const bool small_k = false,
+        const bool ds4_row = false) {
     const int nwarps = calc_nwarps(type, ncols_dst, table_id);
-    const int rpb = calc_rows_per_block(ncols_dst, table_id, small_k, nwarps);
+    const int rpb = ds4_row ? 1 : calc_rows_per_block(ncols_dst, table_id, small_k, nwarps);
     const int64_t nblocks = (nrows_x + rpb - 1) / rpb;
     const dim3 block_nums(nblocks, nchannels_dst, nsamples_or_ntokens);
     const dim3 block_dims(warp_size, nwarps, 1);
@@ -738,6 +767,42 @@ static void mul_mat_vec_q_switch_fusion(
     }
 
     GGML_ASSERT(!has_fusion && "fusion only supported for ncols_dst=1");
+
+    // ds4: Q8_0 decode chains launch with programmatic dependence, and verify
+    // widths take one row per CTA on the caller's grid (ERNIE).
+    if constexpr (type == GGML_TYPE_Q8_0) {
+        const bool row = ds4_mmvq_row<type>(c_ncols_dst, fusion, ids);
+        if ((fusion.ds4_pdl || row) && !ids) {
+            const auto launch = [&](auto kernel) {
+                cudaLaunchConfig_t config = {};
+                config.gridDim = block_nums;
+                config.blockDim = block_dims;
+                config.dynamicSmemBytes = nbytes_shared;
+                config.stream = stream;
+                cudaLaunchAttribute attribute = {};
+                attribute.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+                attribute.val.programmaticStreamSerializationAllowed = 1;
+                config.attrs = &attribute;
+                config.numAttrs = fusion.ds4_pdl ? 1 : 0;
+                CUDA_CHECK(cudaLaunchKernelEx(&config, kernel,
+                    vx, vy, ids, fusion, dst, ncols_x, nchannels_y, stride_row_x, stride_col_y, stride_col_dst,
+                    channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
+                    sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride));
+            };
+            if constexpr (c_ncols_dst >= 2 && c_ncols_dst <= 4) {
+                if (row && fusion.ds4_pdl) {
+                    launch(mul_mat_vec_q<type, c_ncols_dst, false, small_k, true, true>);
+                    return;
+                }
+                if (row) {
+                    launch(mul_mat_vec_q<type, c_ncols_dst, false, small_k, false, true>);
+                    return;
+                }
+            }
+            launch(mul_mat_vec_q<type, c_ncols_dst, false, small_k, true>);
+            return;
+        }
+    }
 
     mul_mat_vec_q<type, c_ncols_dst, false, small_k><<<block_nums, block_dims, nbytes_shared, stream>>>
         (vx, vy, ids, fusion, dst, ncols_x, nchannels_y, stride_row_x, stride_col_y, stride_col_dst,
@@ -869,7 +934,8 @@ static void mul_mat_vec_q_switch_ncols_dst(
         } break;
         case 2: {
             constexpr int c_ncols_dst = 2;
-            std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id);
+            std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id,
+                                                                  false, ds4_mmvq_row<type>(c_ncols_dst, fusion, ids));
             mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
                  channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
                  sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
@@ -877,7 +943,8 @@ static void mul_mat_vec_q_switch_ncols_dst(
         } break;
         case 3: {
             constexpr int c_ncols_dst = 3;
-            std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id);
+            std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id,
+                                                                  false, ds4_mmvq_row<type>(c_ncols_dst, fusion, ids));
             mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
                  channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
                  sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
@@ -885,7 +952,8 @@ static void mul_mat_vec_q_switch_ncols_dst(
         } break;
         case 4: {
             constexpr int c_ncols_dst = 4;
-            std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id);
+            std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id,
+                                                                  false, ds4_mmvq_row<type>(c_ncols_dst, fusion, ids));
             mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
                  channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
                  sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,

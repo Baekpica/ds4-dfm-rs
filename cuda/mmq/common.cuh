@@ -1496,4 +1496,8 @@ struct ggml_cuda_mm_fusion_args_device {
     ggml_glu_op glu_op;
     // ds4: round dst to BF16 (non-finite to zero) in the MMVQ write.
     bool ds4_bf16_dst = false;
+    // ds4: launch Q8_0 MMVQ with programmatic dependence (no ids, no fusion).
+    bool ds4_pdl = false;
+    // ds4: Q8_0 MMVQ for 2-4 columns gives each CTA one row (no ids, no fusion).
+    bool ds4_row = false;
 };

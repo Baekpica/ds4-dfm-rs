@@ -36,6 +36,7 @@ static bool g_ernie_hidden_bf16 = true, g_ernie_mix_pack = true, g_ernie_post_ad
 // Decode and verify paths; each DS4_ERNIE55_* switch at 0 restores its predecessor.
 static bool g_ernie_bf_gemv = true, g_ernie_norm_fuse = true, g_ernie_group_rows = true, g_ernie_mla_rows = true,
             g_ernie_x_vectors = true;
+static bool g_ernie_q8_pdl = true, g_ernie_q8_rows = true;
 
 // Row `row` of the four mHC streams in their storage type.
 static void *ernie_hidden(const ernie_work &s, size_t row) {
@@ -116,6 +117,8 @@ extern "C" ernie_device_model *ds4_gpu_ernie55_bind(const void *map, uint64_t si
     g_ernie_group_rows = on("DS4_ERNIE55_GROUP_ROWS");
     g_ernie_mla_rows = on("DS4_ERNIE55_MLA_ROWS");
     g_ernie_x_vectors = on("DS4_ERNIE55_X_VECTORS");
+    g_ernie_q8_pdl = on("DS4_ERNIE55_Q8_PDL");
+    g_ernie_q8_rows = on("DS4_ERNIE55_Q8_ROWS");
     const char *grid = getenv("DS4_ERNIE55_VERIFY_GRID");
     const bool verify_grid = g_cuda_sm121 && g_cuda_sm_count == 48 && (!grid || strcmp(grid, "0"));
     const char *proj = getenv("DS4_ERNIE55_MLA_PROJ");
@@ -232,8 +235,12 @@ static uint8_t *ernie_cache(ds4_ernie55_graph *g, ernie_cache_kind kind, int lay
 static bool ernie_q8_many(float *const *out, const void *const *w, const int *m, int count, const float *x, int n,
                           int k) {
     auto stream = ds4_current_stream();
+    // Decode: each MMVQ's first weight blocks load while its predecessor drains.
+    // Verify: one row per CTA keeps the grid of a one-row decode.
+    const auto launch = g_ernie_q8_pdl ? DS4_MMQ_LAUNCH_PDL : DS4_MMQ_LAUNCH_PLAIN;
+    const auto rows = g_ernie_q8_rows ? DS4_MMQ_ROWS_ONE : DS4_MMQ_ROWS_PAIR;
     return n > 4 ? !ds4_mmq_q8_0_dense_bf16_many(w, out, m, count, x, n, k, stream)
-                 : !ds4_mmq_q8_0_dense_vec_bf16_many(w, out, m, count, x, n, k, stream);
+                 : !ds4_mmq_q8_0_dense_vec_bf16_many(w, out, m, count, x, n, k, stream, launch, rows);
 }
 static bool ernie_q8(float *out, const void *w, const float *x, int m, int n, int k, bool round = true) {
     if (round) {
