@@ -5,7 +5,7 @@ This release serves text, reasoning and function calls. The CUDA runtime accepts
 | Part | Placement and use |
 |---|---|
 | `body-nonexpert.gguf`, `layer-01-experts.gguf` through `layer-42-experts.gguf` | GPU-resident trunk. Layer 0 has a dense feed-forward block. Each of the other 42 layers routes to 10 of 512 experts with a 2,048-wide latent. Each expert dot uses its 13-bit codebook, 8-bit residual and row gain. |
-| `embed-tokens-bf16.gguf` | The host reads the selected 8 KiB rows for prefill, decode and draft input. |
+| `embed-tokens-bf16.gguf` | The engine copies the table to host memory after binding the CUDA weights and gathers the selected 8 KiB rows for prefill, decode and draft input. |
 | `dspark-q8_0.gguf`, `layer-43-experts.gguf` through `layer-45-experts.gguf` | The optional three-block DSpark drafter runs on the GPU and shares the target's input embedding and language-model head. |
 
 ## Running the model
@@ -18,7 +18,7 @@ model=ERNIE-5.5-Flash-Preview-VQ-GGUF
 
 Set `-c` to choose a context length. The default follows the checkpoint at 1,048,576 tokens. At the 2,048-row native chunk, one bank's cache is about 5.30 GiB at that capacity. The 37 HCA layers retain a sliding window and a BF16 row per 128 positions. The six DSA layers retain 656 bytes of latent and rotary state and 132 bytes of index state per position and layer. DSA scores the 64 index heads and selects up to 2,048 older positions in addition to the recent window. Score workspace is bounded separately from the per-position cache. Use the [host memory guard](../serving/host-memory-guard.md) for resident GPU runs.
 
-On one serial lane, the server's automatic mode selects two DSpark proposals. That depth increased decode from 20.16 to 23.46 tok/s for 128 greedy outputs after a 2K story prefix; three proposals reached 21.35. It also led on four short chats in the initial qualification. Set `--mtp-mode off` for plain decode or use `--mtp-mode on --mtp-draft N --max-seqs 1` for an explicit depth. The CLI and benchmark select DSpark with `--mtp-draft N` for two through seven proposals. Two server banks use the target alone.
+On one serial lane, the server's automatic mode selects two DSpark proposals. That depth increased decode from 20.18 to 23.67 tok/s for 128 greedy outputs after a 2K story prefix; three proposals reached 21.35 on the previous build. It also led on four short chats in the initial qualification. Set `--mtp-mode off` for plain decode or use `--mtp-mode on --mtp-draft N --max-seqs 1` for an explicit depth. The CLI and benchmark select DSpark with `--mtp-draft N` for two through seven proposals. Two server banks use the target alone.
 
 The draft consumes the target features produced after layers 39–41. Its three blocks attend to recent committed context and the noncausal query block. A rank-256 Markov head conditions each proposal on its predecessor. The host verifies at the configured width and commits the accepted target prefix, observing stop tokens and the remaining generation budget. The release includes a confidence head for adaptive depth. This implementation uses a fixed proposal count.
 
@@ -58,7 +58,7 @@ The teacher-forcing example accepts `tests/ernie55_quality "$model" cases.json r
 
 ## Memory and runtime controls
 
-At 1,048,576 tokens the one-bank DSpark plan quotes 98.089 GiB of shared weights, 5.295 GiB per target bank, 0.011 GiB of draft state and 1.999 GiB of scratch. With the 2 GiB memory floor the total is 107.394 GiB. Under the same floor the plain target quotes 100.760 GiB for one bank and 108.055 GiB for two banks with partial reuse and disk KV. Two target banks with partial reuse and disk KV use `--max-seqs 2 --prefix-reuse partial --kv-disk-dir "$cache" --kv-disk-space-mb 1024`. The dedicated DSpark lane uses `--max-seqs 1`. The host gathers BF16 embedding rows from the separate file. Target and draft weights and the active KV reside in GPU-accessible memory, while disk KV holds restorable session snapshots.
+At 1,048,576 tokens the one-bank DSpark plan quotes 99.624 GiB of shared weights, including the 1.535 GiB resident input embedding, 5.295 GiB per target bank, 0.011 GiB of draft state and 1.999 GiB of scratch. With the 2 GiB memory floor the total is 108.929 GiB. Under the same floor the plain target quotes 102.295 GiB for one bank and 109.590 GiB for two banks with partial reuse and disk KV. Two target banks with partial reuse and disk KV use `--max-seqs 2 --prefix-reuse partial --kv-disk-dir "$cache" --kv-disk-space-mb 1024`. The dedicated DSpark lane uses `--max-seqs 1`. The host gathers BF16 embedding rows from a resident copy of the separate file. Target and draft weights and the active KV reside in GPU-accessible memory, while disk KV holds restorable session snapshots.
 
 | Variable | Default and effect |
 |---|---|
@@ -96,5 +96,7 @@ At 1,048,576 tokens the one-bank DSpark plan quotes 98.089 GiB of shared weights
 | `DS4_ERNIE55_X_VECTORS` | The staged grouped projection reads each token's quantized inputs in 16-byte loads. `0` reads 4-byte words. |
 | `DS4_ERNIE55_MLA_ROWS` | Decode and verify MLA key absorption and value expansion stage each weight slice once for every row; sums are bit-identical. `0` restores the per-row kernels. |
 | `DS4_ERNIE55_MARKOV_ROWS` | DSpark's Markov head stages eight vocabulary rows per CTA with 16-byte copies; logits are bit-identical. `0` restores byte loads. |
+| `DS4_ERNIE55_EXPERT_PREFETCH` | At two and three decode rows each expert task asks L2 for the next task's rows; values are unchanged. `0` keeps the previous kernels at every width. |
+| `DS4_ERNIE55_EMBED_RESIDENT` | Keeps a 1.65 GB host copy of the input embedding, made after the CUDA weight binding. `0` reads each row from the mapped part. |
 
 The reports cover the cold and incremental workloads, draft depths, and numerical comparisons. [Prefill, decode and DSpark rounds](../evidence/campaigns/2026-11/ernie55-optimization-2026-11-30-r3.md) · [Long-context measurements](../evidence/campaigns/2026-11/ernie55-optimization-2026-11-30-r2.md) · [Initial GB10 measurements](../evidence/campaigns/2026-11/ernie55-optimization-2026-11-30.md)

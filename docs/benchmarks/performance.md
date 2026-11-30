@@ -65,7 +65,7 @@ On one GB10, the target averaged **1,173.73 prefill and 19.92 plain decode tok/s
 
 ![ERNIE 5.5 hVQ incremental prefill and plain decode on GB10](../../speed-bench/gb10_spark_ernie55_hvq_02d451e4_ts.svg)
 
-At 2K with 128 greedy outputs, two DSpark proposals raised decode from 20.16 to 23.46 tok/s. [Prefill, decode and DSpark rounds](../evidence/campaigns/2026-11/ernie55-optimization-2026-11-30-r3.md) A fresh serial server retrieved the planted code from 1,048,512 uncached HTTP prompt tokens at 566.6 prefill tok/s. [Long-context measurements](../evidence/campaigns/2026-11/ernie55-optimization-2026-11-30-r2.md) · [Initial measurements](../evidence/campaigns/2026-11/ernie55-optimization-2026-11-30.md)
+At 2K with 128 greedy outputs, two DSpark proposals raised decode from 20.18 to 23.67 tok/s. With two proposals the same 2K–64K sweep averaged 1,169.98 prefill and 22.96 decode tok/s, each frontier's rate following its acceptance. [DSpark sweep CSV](../../speed-bench/gb10_spark_ernie55_hvq_0b44e7d8_dspark2.csv) · [Verify and host-gap levers](../evidence/campaigns/2026-11/ernie55-optimization-2026-11-30-r4.md) · [Prefill, decode and DSpark rounds](../evidence/campaigns/2026-11/ernie55-optimization-2026-11-30-r3.md) A fresh serial server retrieved the planted code from 1,048,512 uncached HTTP prompt tokens at 566.6 prefill tok/s. [Long-context measurements](../evidence/campaigns/2026-11/ernie55-optimization-2026-11-30-r2.md) · [Initial measurements](../evidence/campaigns/2026-11/ernie55-optimization-2026-11-30.md)
 
 ## Solar
 

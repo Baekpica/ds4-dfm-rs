@@ -8,6 +8,11 @@ for exact provenance. Historical entries retain their original scope.
 
 ## Unreleased
 
+- ERNIE 5.5 Flash Preview hVQ: two DSpark proposals decoded a 2K story at
+  23.66–23.67 instead of 23.37–23.40 tok/s on one GB10 and rose at every
+  frontier of the 2K–64K sweep (mean 22.70 to 22.96 tok/s). Verify rows ask
+  L2 for the next expert task's rows, and the 1.65 GB input embedding stays
+  resident (+1.535 GiB in the memory plan). [Verify and host-gap levers](docs/evidence/campaigns/2026-11/ernie55-optimization-2026-11-30-r4.md).
 - ERNIE 5.5 Flash Preview hVQ: across six 2K–64K frontiers on one GB10,
   mean prefill rose from 1,029.67 to 1,173.73 tok/s and plain decode from
   19.04 to 19.92 tok/s. Two DSpark proposals decoded a 2K story at 23.46
