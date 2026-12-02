@@ -41,3 +41,5 @@ In wide short prefixes with at least 50% key density, a per-query selection bitm
 Read per-head K and V from their projection layout and share the rotary suffix. Eliminating the split copies saved 121.57 ms in the 4K trace. [Xing campaign](../../evidence/campaigns/2026-12/xing41-optimization.md#joined-short-prefix-projections)
 
 On Xing’s 512-channel latent at 64K, swapping the PV operands cost 0.09–0.28 ms per 2,048 queries. Keeping the whole latent in each eight-head warp or splitting the work among 16 warps cost 3.5–6.3 ms on the common-scale tile. The reference maps a 16-head group to two warps, each holding half the latent. [Tile shapes and replay receipts](../../evidence/campaigns/2026-12/xing41-optimization.md#sparse-attention-tile-comparisons)
+
+On 128 heads selecting 2,048 keys, count the 512-channel E4M3 QK and PV and the 64-channel BF16 rotary QK on the same tensor pipe. Across 45 layers, the GB10 arithmetic floor was 258.18 ms per 2,048 queries. The 64K trace took 549.67 ms. [Xing arithmetic and counters](../../evidence/campaigns/2026-12/xing41-optimization.md#sparse-mla-and-index-work-at-64k)
