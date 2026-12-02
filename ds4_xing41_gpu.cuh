@@ -7,6 +7,7 @@
 #include <cerrno>
 #include <cmath>
 #include <fcntl.h>
+#include <mutex>
 #include <sys/vfs.h>
 #include <linux/magic.h>
 #include <unistd.h>
@@ -27,6 +28,8 @@ struct xing_gpu_weights {
     const uint8_t *lm;
     const xing41::bf *norm;
     uint32_t lm_quant;
+    mutable std::once_flag q4p_once;
+    mutable bool q4p_fit;
 };
 extern "C" void ds4_gpu_xing41_unbind(xing_gpu_weights *w) {
     if (w) {

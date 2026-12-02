@@ -448,13 +448,7 @@ static bool xing_batch_predict(xing_gpu_graph *g, const xing_gpu_weights *w, con
 // glmvq_q4p folds 64 d sc and 64 dmin m into FP16; one scan of every trunk
 // Q4_K matrix keeps MMQ when any leaves that range (DS4_XING41_Q4P=0: MMQ).
 static bool xing_q4p_scan(const xing_gpu_weights *w, cudaStream_t st) {
-    static const xing_gpu_weights *scanned;
-    static bool fit;
-    static const bool enabled = !ax_env_off("DS4_XING41_Q4P");
-    if (!enabled || !g_cuda_sm121) { return false; }
-    if (scanned == w) { return fit; }
-    scanned = w;
-    fit = false;
+    if (!g_cuda_sm121 || w->layer[0].quant != XING_Q4_K) { return false; }
     auto *bad = ds4_gpu_tensor_alloc(sizeof(uint32_t));
     if (!bad || glmvq_q4p_init() != cudaSuccess || glmvq_q4p_init_tail() != cudaSuccess ||
         cudaMemsetAsync(bad->ptr, 0, sizeof(uint32_t), st) != cudaSuccess) {
@@ -480,9 +474,8 @@ static bool xing_q4p_scan(const xing_gpu_weights *w, cudaStream_t st) {
     uint32_t flag = 1;
     ok = ok && cudaStreamSynchronize(st) == cudaSuccess && ds4_gpu_tensor_read(bad, 0, &flag, sizeof(flag));
     ds4_gpu_tensor_free(bad);
-    fit = ok && !flag;
     if (ok && flag) { fprintf(stderr, "ds4: Xing Q4_K prefill keeps MMQ (scale range)\n"); }
-    return fit;
+    return ok && !flag;
 }
 
 extern "C" bool ds4_gpu_xing41_prefill(xing_gpu_graph *g, const xing_gpu_weights *w, uint32_t pos, const int *ids,
@@ -501,7 +494,9 @@ extern "C" bool ds4_gpu_xing41_prefill(xing_gpu_graph *g, const xing_gpu_weights
     auto *s = (xing_work *)g->work->ptr;
     auto b = xing_batch_view(g);
     g->mtp_frontier = 0;
-    g->q4p = xing_q4p_scan(w, st);
+    static const bool q4p = !ax_env_off("DS4_XING41_Q4P");
+    if (q4p) { std::call_once(w->q4p_once, [&] { w->q4p_fit = xing_q4p_scan(w, st); }); }
+    g->q4p = q4p && w->q4p_fit;
     if (!xing_batch_embed(g, b, b.h, n, st)) { return false; }
     const auto *phases = xing_prepare_phases(b, pos, n, st);
     for (unsigned il = 0; il < XING_LAYERS; il++) {
