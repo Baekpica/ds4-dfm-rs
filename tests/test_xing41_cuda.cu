@@ -47,6 +47,7 @@ extern "C" int ds4_cuda_q8_fold_take_q81(const void *, uint64_t, void *) { retur
 #include "../ds4_xing41_gpu.cuh"
 #include "../cuda/xing41_fa8.cuh"
 #include "../cuda/xing41_spill.cuh"
+#include "../cuda/xing41_s8.cuh"
 #ifdef DS4_CUDA_HAVE_MXF4
 #include "../cuda/xing41_index4.cuh"
 #endif
@@ -242,6 +243,68 @@ static int check_q4k_linear() {
 }
 
 // Sliced Q4_K absorb/value kernels match the per-weight reference up to summation order.
+static int check_s8_output() {
+    constexpr unsigned m = 32, n = 17, k = 256;
+    std::vector<uint8_t> weights(m * DS4_Q4_K_BYTES);
+    std::vector<float> x(n * k);
+    for (unsigned r = 0; r < m; r++) {
+        uint8_t *block = weights.data() + r * DS4_Q4_K_BYTES;
+        const float step = r % 2 ? .0625f : .03125f;
+        const __half d = __float2half(step), min = __float2half(8.f * step);
+        memcpy(block, &d, 2); memcpy(block + 2, &min, 2);
+        memset(block + 4, 1, 8); memset(block + 12, 0x11, 4);
+        for (unsigned j = 16; j < DS4_Q4_K_BYTES; j++) { block[j] = uint8_t(23 * j + r * 41); }
+    }
+    for (unsigned i = k; i < x.size(); ++i) { x[i] = (int(i * 17 % 255) - 127) * .03125f; }
+    const size_t scratch = (m + n) * (k + sizeof(float));
+    auto *buf = ds4_gpu_tensor_alloc(scratch), *wd = ds4_gpu_tensor_alloc(weights.size());
+    auto *xd = ds4_gpu_tensor_alloc(x.size() * sizeof(float)), *raw = ds4_gpu_tensor_alloc(n * m * sizeof(int32_t));
+    CHECK(buf && wd && xd && raw && send((uint8_t *)wd->ptr, weights) && send((float *)xd->ptr, x));
+    cublasHandle_t blas;
+    CHECK(cublasCreate(&blas) == CUBLAS_STATUS_SUCCESS);
+    float *ws, *xs;
+    CHECK(xing_s8::project(blas, buf->ptr, (int32_t *)raw->ptr, (const uint8_t *)wd->ptr,
+                          (const float *)xd->ptr, m, n, k, ws, xs, nullptr) == CUBLAS_STATUS_SUCCESS);
+    std::vector<float> wu(m), xu(n);
+    std::vector<int32_t> got(n * m);
+    CHECK(cudaMemcpy(wu.data(), ws, m * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+    CHECK(cudaMemcpy(xu.data(), xs, n * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+    CHECK(cudaMemcpy(got.data(), raw->ptr, got.size() * sizeof(int32_t), cudaMemcpyDeviceToHost) == cudaSuccess);
+    for (unsigned row = 0; row < n; ++row) {
+        for (unsigned col = 0; col < m; ++col) {
+            int sum = 0;
+            for (unsigned j = 0; j < k; ++j) {
+                const unsigned g = j / 32;
+                const auto packed = weights[col * DS4_Q4_K_BYTES + 16 + (g / 2) * 32 + j % 32];
+                const float v = (int(g % 2 ? packed >> 4 : packed & 15) - 8) * (col % 2 ? .0625f : .03125f);
+                sum += int(std::nearbyint(v * (1.f / wu[col]))) * int(std::nearbyint(x[row * k + j] * (1.f / xu[row])));
+            }
+            CHECK(got[row * m + col] == sum);
+        }
+    }
+    // One nonzero row and one zero row exercise the wide O packing and its unit fallback.
+    constexpr unsigned quads = 128 * 128 / 4, rows = 2;
+    std::vector<float> wide(rows * quads * 4);
+    for (unsigned i = 0; i < quads * 4; ++i) { wide[i] = float(int(i % 255) - 127); }
+    auto *src = ds4_gpu_tensor_alloc(wide.size() * sizeof(float));
+    auto *packed = ds4_gpu_tensor_alloc(rows * (quads + 1) * sizeof(uint32_t));
+    CHECK(src && packed && send((float *)src->ptr, wide));
+    auto *words = (uint32_t *)packed->ptr;
+    float *unit = (float *)(words + rows * quads);
+    xing_s8::inputs<quads / xing_s8::THREADS><<<rows, xing_s8::THREADS>>>(words, unit, (const float4 *)src->ptr, quads);
+    std::vector<int8_t> bytes(wide.size());
+    float scale[rows];
+    CHECK(cudaMemcpy(bytes.data(), words, bytes.size(), cudaMemcpyDeviceToHost) == cudaSuccess);
+    CHECK(cudaMemcpy(scale, unit, sizeof(scale), cudaMemcpyDeviceToHost) == cudaSuccess);
+    for (unsigned i = 0; i < wide.size(); ++i) { CHECK(bytes[i] == int(wide[i])); }
+    CHECK(scale[0] == 1.f && scale[1] == 1.f);
+    ds4_gpu_tensor_free(packed); ds4_gpu_tensor_free(src);
+    cublasDestroy(blas);
+    ds4_gpu_tensor_free(raw); ds4_gpu_tensor_free(xd); ds4_gpu_tensor_free(wd); ds4_gpu_tensor_free(buf);
+    puts("Xing S8 output PASS on signed weights and a zero activation row");
+    return 0;
+}
+
 static int check_q4k_mla() {
     const size_t blocks = size_t(128) * 256 * 512 / DS4_Q4_K_BLOCK;
     std::vector<uint8_t> w(blocks * DS4_Q4_K_BYTES);
@@ -550,6 +613,7 @@ int main(int argc, char **argv) {
 #endif
     CHECK(check_q4k_linear() == 0);
     CHECK(check_q4k_mla() == 0);
+    CHECK(check_s8_output() == 0);
     CHECK(check_index_rope() == 0);
     CHECK(check_fa8() == 0);
     CHECK(check_spill(argv[1]) == 0);

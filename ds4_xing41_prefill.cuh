@@ -7,6 +7,7 @@
 #endif
 #include "native/mapped_rows.h"
 #include "cuda/glm_vq_q4p.cuh"
+#include "cuda/xing41_s8.cuh"
 #include "cuda/minimax_rows.cuh"
 
 // Index-score bytes a top-k tile keeps in GB10's 24 MiB L2 beside the keys.
@@ -89,9 +90,10 @@ static bool xing_rows(xing_gpu_graph *g, float *out, const uint8_t *w, uint32_t 
 // the row also lands as q4p's prepared input, which saved glmvq_q4p_prep's
 // pass re-reading each F32 row (72 ms per 2,048 rows at 64K); with xb, as
 // BF16 for the index projections (ax_bf16_rows' pass).
-template <unsigned COLS>
+template <unsigned COLS, bool S8 = false>
 __global__ void __launch_bounds__(MM_ROW_THREADS) xing_rms_q4p(float *out, float *h, const float *branch,
-        const xing41::bf *weight, float eps, glmvq_q4p_input prep, xing41::bf *xb) {
+        const xing41::bf *weight, float eps, glmvq_q4p_input prep, xing41::bf *xb,
+        const float *ws = nullptr, const float *xs = nullptr) {
     constexpr unsigned V = COLS / MM_ROW_THREADS;
     __shared__ float sum[MM_ROW_THREADS];
     const unsigned i = threadIdx.x;
@@ -102,7 +104,8 @@ __global__ void __launch_bounds__(MM_ROW_THREADS) xing_rms_q4p(float *out, float
         const size_t at = base + i + j * MM_ROW_THREADS;
         x[j] = h[at];
         if (branch) {
-            x[j] += branch[at];
+            if constexpr (S8) { x[j] += float(((const int32_t *)branch)[at]) * (ws[i + j * MM_ROW_THREADS] * xs[blockIdx.x]); }
+            else { x[j] += branch[at]; }
             h[at] = x[j];
         }
         a = fmaf(x[j], x[j], a);
@@ -446,8 +449,21 @@ static bool xing_batch_block(xing_gpu_graph *g, const xing_gpu_layer &w, unsigne
         if (!xing_attend_row(g, w, il, pos + r, s, row, st, form)) { return false; }
     }
 
-    if (!xing_rows(g, b.branch, w.o, w.quant, b.values, XING_H, n, 16384, st)) { return false; }
-    xing_rms_q4p<XING_H><<<n, MM_ROW_THREADS, 0, st>>>(b.x, b.h, b.branch, (const bf *)w.fn, 1e-5f, hidden, nullptr);
+    // The integer result lands directly in the residual input. Its scales stay above the next FP16 prep.
+    static const bool s8_output = !ax_env_off("DS4_XING41_S8_OUTPUT");
+    const unsigned cols = 128 * 128;
+    const size_t s8_bytes = (size_t)(XING_H + n) * (cols + sizeof(float));
+    const bool use_s8 = s8_output && fused && n >= 2048 && s8_bytes <= (size_t)(b.values - b.att) * sizeof(float);
+    float *ws = nullptr, *xs = nullptr;
+    if (use_s8 && !cublas_ok(xing_s8::project(g_cublas, b.att, (int32_t *)b.branch, w.o, b.values,
+                                             XING_H, n, cols, ws, xs, st), "Xing S8 output")) { return false; }
+    if (use_s8) {
+        xing_rms_q4p<XING_H, true><<<n, MM_ROW_THREADS, 0, st>>>(b.x, b.h, b.branch, (const bf *)w.fn,
+                                                                 1e-5f, hidden, nullptr, ws, xs);
+    } else {
+        if (!xing_rows(g, b.branch, w.o, w.quant, b.values, XING_H, n, cols, st)) { return false; }
+        xing_rms_q4p<XING_H><<<n, MM_ROW_THREADS, 0, st>>>(b.x, b.h, b.branch, (const bf *)w.fn, 1e-5f, hidden, nullptr);
+    }
     const unsigned width = il < 3 ? 18432 : 2048;
     const uint8_t *ffn_w[] = {il < 3 ? w.gate : w.shared_gate, il < 3 ? w.up : w.shared_up};
     float *ffn_out[] = {b.gate, b.up};
