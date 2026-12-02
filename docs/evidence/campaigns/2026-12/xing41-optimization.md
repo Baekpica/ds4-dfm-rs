@@ -11,3 +11,7 @@ At 512 real queries against 65,536 layer-zero keys the packed BF16 path took 8.8
 ## Narrow decode
 
 With 256 experts, eight routed slots and the R13+8 books, layer-three scalar decode took 1.36–1.39 ms on four real inputs. Persistent decode took 0.429–0.501 ms with relative RMS 0.00233–0.00318. A 64K layer-zero query took 0.3131 ms in single-partition attention and 0.0344 ms in 16 partitions. At 32 partitions it took 0.0570 ms. The tiny-width operator checks exercise the scalar and persistent paths.
+
+## Dense causal prefix
+
+For a 2,048-row layer-zero append every causal key is selected. Expanding the per-head K/V projections once and running 192/128 BF16 attention took 5.8541 ms versus 14.529 ms for the absorbed path, with relative RMS 0.00149. The 2,048-row layer-three F32 router GEMM took 0.4563 ms versus 5.1973 ms for scalar dots and retained all 16,384 routed slots. Narrow and sparsely selected prefixes retain their separate dispatch.

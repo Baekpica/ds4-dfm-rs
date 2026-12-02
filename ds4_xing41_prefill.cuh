@@ -73,6 +73,33 @@ static bool xing_mla_ready() {
     return ready;
 }
 
+__global__ void xing_split_heads(xing41::bf *key, xing41::bf *value, const xing41::bf *joined,
+                                 const xing41::bf *latent) {
+    const unsigned r = blockIdx.y, h = blockIdx.x, d = threadIdx.x;
+    const size_t head = (size_t)r * 128 + h;
+    const auto *src = joined + head * 256;
+    if (d < 128) { value[head * 128 + d] = src[128 + d]; }
+    key[head * 192 + d] = d < 128 ? src[d] : latent[(size_t)r * 576 + 512 + d - 128];
+}
+
+// Inside the dense causal prefix the same expanded K/V tiles serve every query.
+static bool xing_dense_prefix(const xing_batch &b, const xing41::bf *weights, const uint8_t *lat,
+                              unsigned cap, unsigned pos, unsigned n, cudaStream_t st) {
+    using namespace xing41;
+    const unsigned keys = pos + n;
+    auto *packed = (bf *)b.x, *joined = packed + (size_t)cap * 576;
+    auto *k = (bf *)b.att, *v = k + (size_t)cap * 128 * 192;
+    xing_expand_latent<<<keys, 32, 0, st>>>((byte *)packed, lat);
+    const float one = 1.f, zero = 0.f;
+    if (!cublas_ok(cublasGemmEx(g_cublas, CUBLAS_OP_T, CUBLAS_OP_N, 128 * 256, keys, 512,
+            &one, weights, CUDA_R_16BF, 512, packed, CUDA_R_16BF, 576,
+            &zero, joined, CUDA_R_16BF, 128 * 256, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+            "Xing dense KV projection")) { return false; }
+    xing_split_heads<<<dim3(128, keys), 192, 0, st>>>(k, v, joined, packed);
+    return ds4_mmq_ling31_prefill_attn_pipe(b.values, nullptr, b.q, k, v, n, pos, keys, 0,
+                                             128, 192, 128, mla_scale, 0, st) == 0;
+}
+
 // Wkv_b stores [128 heads][128 key + 128 value][512 latent] in Q8_0.
 static bool xing_mla_rows(xing_gpu_graph *g, const xing_gpu_layer &w, const xing_batch &b,
                           unsigned il, unsigned pos, unsigned n, cudaStream_t st) {
@@ -88,7 +115,8 @@ static bool xing_mla_rows(xing_gpu_graph *g, const xing_gpu_layer &w, const xing
         index_pack<true><<<dim3(64, n), 128, 0, st>>>(codes, b.iq, b.iw);
         const unsigned stride = pos + n;
         // Score tiles borrow FFN scratch, bounded independently of the context.
-        const unsigned tile = std::max(1u, g->cap * 18432 / stride);
+        const unsigned room = std::max(1u, g->cap * 18432 / stride);
+        const unsigned tile = stride >= 16384 && stride <= 131072 ? std::min(room, 32u) : room;
         for (unsigned t = pos < XING_TOPK ? XING_TOPK - pos : 0; t < n; t += tile) {
             const unsigned count = std::min(tile, n - t), candidates = pos + t + count;
             auto rc = ernie_score_launch<4>(b.up, codes + (size_t)t * 8192, b.iw + t * 64,
@@ -101,6 +129,10 @@ static bool xing_mla_rows(xing_gpu_graph *g, const xing_gpu_layer &w, const xing
 
     auto *weights = (bf *)b.up, *qb = (bf *)b.values;
     ernie_group_weights<<<XING_MLA_WEIGHTS / 256, 256, 0, st>>>(weights, w.kb, XING_MLA_WEIGHTS);
+    static const bool dense = !ax_env_off("DS4_XING41_DENSE_PREFIX");
+    if (dense && n >= 512 && pos + n <= XING_TOPK && pos + n <= g->cap) {
+        return xing_dense_prefix(b, weights, latent, g->cap, pos, n, st);
+    }
     ax_bf16_rows<<<n * 64, 256, 0, st>>>(qb, b.q, 128, 192, (uint64_t)n * 128 * 128);
     static const bool expand = !ax_env_off("DS4_XING41_MLA_EXPAND");
     // The live residual, Q, absorbed Q and selected rows sit outside [x, phases).
@@ -155,13 +187,29 @@ static bool xing_batch_block(xing_gpu_graph *g, const xing_gpu_layer &w, unsigne
     if (!xing_q8_rows(g, b.q, w.qb, b.qa, 128 * 192, n, 1536, st)) { return false; }
     rope<<<dim3(128, n), 32, 0, st>>>(b.q + 128, 192, pos, false, 128 * 192, phases);
     rope<<<dim3(1, n), 32, 0, st>>>(b.kv + 512, 64, pos, false, 576, phases);
-    matvec<<<dim3(16, n), 256, 0, st>>>(b.ik, (const bf *)w.ik, b.x, 128, XING_H);
+    static const bool matrix = !ax_env_off("DS4_XING41_BATCH_LINEAR");
+    const bool wide = matrix && n >= 128;
+    const float one = 1.f, zero = 0.f;
+    auto *bx = (bf *)b.values;
+    auto index_proj = [&](float *out, const uint8_t *weight, unsigned rows) {
+        if (!wide) {
+            matvec<<<dim3(rows / 8, n), 256, 0, st>>>(out, (const bf *)weight, b.x, rows, XING_H);
+            return cudaGetLastError() == cudaSuccess;
+        }
+        return cublas_ok(cublasGemmEx(g_cublas, CUBLAS_OP_T, CUBLAS_OP_N, rows, n, XING_H,
+            &one, weight, CUDA_R_16BF, XING_H, bx, CUDA_R_16BF, XING_H, &zero, out, CUDA_R_32F, rows,
+            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP), "Xing index projection") != 0;
+    };
+    if (wide) {
+        ax_bf16_rows<<<n * XING_H / 256, 256, 0, st>>>(bx, b.x, XING_H, XING_H, (uint64_t)n * XING_H);
+    }
+    if (!index_proj(b.ik, w.ik, 128)) { return false; }
     index_norm<<<n, 128, 0, st>>>(b.ik, (const float *)w.in, (const float *)w.ib);
     rope<<<dim3(1, n), 32, 0, st>>>(b.ik, 128, pos, true, 128, phases);
     if (pos + n > XING_TOPK) {
         if (!xing_q8_rows(g, b.iq, w.iq, b.qa, 64 * 128, n, 1536, st)) { return false; }
         rope<<<dim3(64, n), 32, 0, st>>>(b.iq, 128, pos, true, 64 * 128, phases);
-        matvec<<<dim3(8, n), 256, 0, st>>>(b.iw, (const bf *)w.iw, b.x, 64, XING_H);
+        if (!index_proj(b.iw, w.iw, 64)) { return false; }
     }
     if (g->batch_mla && n >= XING_MLA_MIN_ROWS && pos + n <= g->hot && xing_mla_ready()) {
         if (!xing_mla_rows(g, w, b, il, pos, n, st)) { return false; }
@@ -182,7 +230,13 @@ static bool xing_batch_block(xing_gpu_graph *g, const xing_gpu_layer &w, unsigne
     if (il < 3) {
         add<<<n * XING_H / 256, 256, 0, st>>>(b.h, b.branch, n * XING_H);
     } else {
-        matvec<<<dim3(32, n), 256, 0, st>>>(b.router, (const float *)w.router, b.x, XING_EXPERTS, XING_H);
+        if (wide) {
+            if (!cublas_ok(cublasGemmEx(g_cublas, CUBLAS_OP_T, CUBLAS_OP_N, XING_EXPERTS, n, XING_H,
+                &one, w.router, CUDA_R_32F, XING_H, b.x, CUDA_R_32F, XING_H, &zero, b.router, CUDA_R_32F,
+                XING_EXPERTS, CUBLAS_COMPUTE_32F_PEDANTIC, CUBLAS_GEMM_DEFAULT), "Xing router")) { return false; }
+        } else {
+            matvec<<<dim3(32, n), 256, 0, st>>>(b.router, (const float *)w.router, b.x, XING_EXPERTS, XING_H);
+        }
         if (g->batch_moe && n >= 2 && xing_moe_ready()) { return xing_moe_rows(w, b, n, st); }
         for (unsigned r = 0; r < n; r++) {
             xing_expert_row(w, s, b.x + r * XING_H, b.h + r * XING_H, b.branch + r * XING_H,

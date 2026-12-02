@@ -296,7 +296,7 @@ static bool xing_attend_row(xing_gpu_graph *g, const xing_gpu_layer &w, unsigned
     absorb<<<dim3(4, 128), 128, 0, stream>>>(s->qlat, row.q, w.kb);
     if (form == xing_cache_form::indexed) {
         const unsigned tiles = (n + GLMVQ_FA_KEYS - 1) / GLMVQ_FA_KEYS;
-        const unsigned per = std::max(1u, (tiles + 31) / 32), splits = (tiles + per - 1) / per;
+        const unsigned per = std::max(1u, (tiles + 15) / 16), splits = (tiles + per - 1) / per;
         auto *part = splits > 1 ? xing_batch_view(g).up : nullptr;
         auto *stats = part ? part + (size_t)splits * 128 * 512 : nullptr;
         auto *pool = (const byte *)g->pool->ptr + (size_t)il * g->hot * XING_LATENT;
