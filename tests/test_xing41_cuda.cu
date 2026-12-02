@@ -1,0 +1,168 @@
+/* Standalone Xing primitives. No model or Rust host required. Build on a CUDA
+ * host; running the binary needs one GPU and a writable local scratch dir.
+ * The wrappers only provide allocation and the stream used by the real graph. */
+#include <cuda_runtime.h>
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <new>
+#include <string>
+#include <vector>
+#include <cstdint>
+struct ds4_gpu_tensor {
+    void *ptr;
+};
+static ds4_gpu_tensor *ds4_gpu_tensor_alloc(uint64_t bytes) {
+    auto *t = new ds4_gpu_tensor{};
+    if (cudaMalloc(&t->ptr, bytes) != cudaSuccess) {
+        delete t;
+        return nullptr;
+    }
+    return t;
+}
+static void ds4_gpu_tensor_free(ds4_gpu_tensor *t) {
+    if (t) {
+        cudaFree(t->ptr);
+        delete t;
+    }
+}
+static bool ds4_gpu_tensor_write(ds4_gpu_tensor *t, uint64_t off, const void *src, uint64_t bytes) {
+    return cudaMemcpy((uint8_t *)t->ptr + off, src, bytes, cudaMemcpyHostToDevice) == cudaSuccess;
+}
+static const void *cuda_model_range_ptr(const void *p, uint64_t offset, uint64_t, const char *) {
+    return (const uint8_t *)p + offset;
+}
+static cudaStream_t ds4_current_stream() { return nullptr; }
+#include "../ds4_xing41_gpu.cuh"
+
+#define CHECK(x)                                                                                                       \
+    do {                                                                                                               \
+        if (!(x)) {                                                                                                    \
+            fprintf(stderr, "failed at line %d: %s (%s)\n", __LINE__, #x, cudaGetErrorString(cudaGetLastError()));     \
+            return 1;                                                                                                  \
+        }                                                                                                              \
+    } while (0)
+template <typename T> static bool send(T *dst, const std::vector<T> &src) {
+    return cudaMemcpy(dst, src.data(), src.size() * sizeof(T), cudaMemcpyHostToDevice) == cudaSuccess;
+}
+
+int main(int argc, char **argv) {
+    using namespace xing41;
+    if (argc != 2) {
+        fprintf(stderr, "usage: %s LOCAL_SCRATCH_DIR\n", argv[0]);
+        return 2;
+    }
+    auto *g = new xing_gpu_graph{};
+    const unsigned pos = 2050;
+    g->ctx = pos + 1;
+    g->hot = 2;
+    std::string name = std::string(argv[1]) + "/xing-test-XXXXXX";
+    g->fd = mkstemp(name.data());
+    CHECK(g->fd != -1 && !unlink(name.c_str()));
+    g->work = ds4_gpu_tensor_alloc(sizeof(xing_work));
+    g->scores = ds4_gpu_tensor_alloc(g->ctx * sizeof(float));
+    g->keys = ds4_gpu_tensor_alloc(g->ctx * XING_KEY);
+    g->pool = ds4_gpu_tensor_alloc(2 * XING_LATENT);
+    CHECK(g->work && g->scores && g->keys && g->pool);
+    auto *s = (xing_work *)g->work->ptr;
+    CHECK(cudaMemset(s, 0, sizeof(*s)) == cudaSuccess);
+    std::vector<byte> keys(g->ctx * XING_KEY), rows(g->ctx * XING_LATENT);
+    for (unsigned t = 0; t < pos; ++t) {
+        byte *k = keys.data() + t * XING_KEY;
+        // A single positive input component becomes a constant after the normalized Hadamard.
+        memset(k, 0x7e, 128);
+        float scale = (t + 1 == pos ? 4000.f : float(3000 - t)) * (1.f / std::sqrt(128.f)) / 448.f;
+        memcpy(k + 128, &scale, 4);
+        for (unsigned j = 0; j < XING_LATENT; ++j)
+            rows[t * XING_LATENT + j] = byte(t * 17 + j * 31 + t / 256);
+    }
+    CHECK(send((byte *)g->keys->ptr, keys));
+    CHECK(xing_io(g->fd, true, rows.data(), (pos - 2) * XING_LATENT, 0));
+    CHECK(cudaMemcpy(g->pool->ptr, rows.data() + (pos - 2) * XING_LATENT, 2 * XING_LATENT, cudaMemcpyHostToDevice) ==
+          cudaSuccess);
+    // Last hot row and newly appended row outrank the cold prefix.
+    std::vector<float> q(64 * 128), k(128), weight(64), kv(576);
+    q[0] = 1;
+    k[0] = 5000;
+    weight[0] = 1;
+    CHECK(send(s->iq, q) && send(s->ik, k) && send(s->iw, weight) && send(s->kv, kv));
+    CHECK(xing_cache(g, 0, pos, s, nullptr));
+    CHECK(cudaDeviceSynchronize() == cudaSuccess);
+    std::vector<unsigned> selected(XING_TOPK);
+    std::vector<byte> gathered(XING_TOPK * XING_LATENT);
+    CHECK(cudaMemcpy(selected.data(), s->selected, selected.size() * 4, cudaMemcpyDeviceToHost) == cudaSuccess);
+    CHECK(cudaMemcpy(gathered.data(), s->rows, gathered.size(), cudaMemcpyDeviceToHost) == cudaSuccess);
+    byte *current = rows.data() + pos * XING_LATENT;
+    const float minimum_scale = 1e-4f / 448.f;
+    for (unsigned b = 0; b < 4; ++b)
+        memcpy(current + 512 + 4 * b, &minimum_scale, 4);
+    for (unsigned j = 0; j < XING_TOPK; ++j) {
+        unsigned t = selected[j];
+        CHECK(t <= pos && !memcmp(gathered.data() + j * XING_LATENT, rows.data() + t * XING_LATENT, 512));
+        CHECK(!memcmp(gathered.data() + j * XING_LATENT + 528, rows.data() + t * XING_LATENT + 528, 128));
+        if (t != pos)
+            CHECK(!memcmp(gathered.data() + j * XING_LATENT + 512, rows.data() + t * XING_LATENT + 512, 16));
+        else {
+            for (unsigned b = 0; b < 4; ++b) {
+                float actual;
+                memcpy(&actual, gathered.data() + j * XING_LATENT + 512 + b * 4, 4);
+                CHECK(fabsf(actual - minimum_scale) < 1e-12f);
+            }
+        }
+    }
+    std::sort(selected.begin(), selected.end());
+    for (unsigned i = 0; i < 2046; ++i)
+        CHECK(selected[i] == i);
+    CHECK(selected[2046] == 2049 && selected[2047] == 2050 && g->evicted_rows == 1 &&
+          g->cold_bytes == 2046 * XING_LATENT);
+    byte victim[XING_LATENT];
+    CHECK(xing_io(g->fd, false, victim, sizeof(victim), (pos - 2) * XING_LATENT));
+    CHECK(!memcmp(victim, rows.data() + (pos - 2) * XING_LATENT, sizeof(victim)));
+
+    // Gate rows alternate two different low-12 codes, high-plane bits and residual codes.
+    constexpr unsigned nr = 2048, nc = 4096, ng = nc / 8, lowstart = 128 + nr * 2,
+                       histart = lowstart + nr * nc * 3 / 16;
+    std::vector<byte> base(histart + nr * nc / 64), res(128 + nr * ng), book(8192 * 8), rb(256 * 8);
+    for (unsigned r = 0; r < 8; ++r) {
+        uint16_t half = 0x3800;
+        memcpy(base.data() + 128 + 2 * r, &half, 2); // FP16 0.5
+        for (unsigned j = 0; j < ng; j += 2) {
+            unsigned off = lowstart + (r * ng + j) / 2 * 3;
+            base[off] = 0xff;
+            base[off + 1] = 0x1f; // 4095, then low ID 1
+            base[histart + (r * ng + j) / 8] |= byte(1u << ((j + 1) % 8));
+            res[128 + r * ng + j] = 217;
+            res[128 + r * ng + j + 1] = 3;
+        }
+    }
+    memset(book.data() + 4095 * 8, 0x38, 8);
+    memset(book.data() + 4097 * 8, 0x40, 8); // 1,2
+    memset(rb.data() + 217 * 8, 0x40, 8);
+    memset(rb.data() + 3 * 8, 0x48, 8); // 2,4
+    ds4_gpu_tensor *packed[] = {ds4_gpu_tensor_alloc(base.size()), ds4_gpu_tensor_alloc(res.size()),
+                                ds4_gpu_tensor_alloc(book.size()), ds4_gpu_tensor_alloc(rb.size()),
+                                ds4_gpu_tensor_alloc(sizeof(expert))};
+    for (auto *t : packed)
+        CHECK(t);
+    CHECK(send((byte *)packed[0]->ptr, base) && send((byte *)packed[1]->ptr, res));
+    CHECK(send((byte *)packed[2]->ptr, book) && send((byte *)packed[3]->ptr, rb));
+    expert e{};
+    e.base[0] = (byte *)packed[0]->ptr;
+    e.res[0] = (byte *)packed[1]->ptr;
+    CHECK(ds4_gpu_tensor_write(packed[4], 0, &e, sizeof(e)));
+    CHECK(send(s->x, std::vector<float>(4096, 1.f)));
+    vq_dot<0>
+        <<<1, 256>>>(s->gate, s->x, (expert *)packed[4]->ptr, s->ids, (byte *)packed[2]->ptr, (byte *)packed[3]->ptr);
+    float gate[8];
+    CHECK(cudaMemcpy(gate, s->gate, sizeof(gate), cudaMemcpyDeviceToHost) == cudaSuccess);
+    for (float a : gate)
+        CHECK(a == 9216.f);
+    printf("Xing CUDA PASS, selected=%u cold_bytes=%llu evicted=%llu R13+8 gate=%g\n", XING_TOPK,
+           (unsigned long long)g->cold_bytes, (unsigned long long)g->evicted_rows, gate[0]);
+    for (auto *t : packed)
+        ds4_gpu_tensor_free(t);
+    ds4_gpu_xing41_free(g);
+    return 0;
+}

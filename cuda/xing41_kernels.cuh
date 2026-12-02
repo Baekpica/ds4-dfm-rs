@@ -1,0 +1,334 @@
+#ifndef DS4_XING41_KERNELS_CUH
+#define DS4_XING41_KERNELS_CUH
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <cuda_fp8.h>
+#include <cuda_runtime.h>
+#include <type_traits>
+#include "../ds4_xing41.h"
+
+namespace xing41 {
+using byte = uint8_t;
+using bf = __nv_bfloat16;
+
+__device__ inline float warp_sum(float x) {
+    for (int s = 16; s; s /= 2)
+        x += __shfl_down_sync(0xffffffff, x, s);
+    return x;
+}
+
+// One 256-thread CTA for each independent norm. Supports out==input.
+__global__ void rms(float *out, const float *input, const bf *weight, unsigned n, float eps) {
+    __shared__ float sum[256];
+    const unsigned i = threadIdx.x;
+    float a = 0;
+    for (unsigned j = i; j < n; j += 256)
+        a = fmaf(input[j], input[j], a);
+    sum[i] = a;
+    __syncthreads();
+    for (unsigned d = 128; d; d /= 2) {
+        if (i < d)
+            sum[i] += sum[i + d];
+        __syncthreads();
+    }
+    const float inv = rsqrtf(sum[0] / n + eps);
+    for (unsigned j = i; j < n; j += 256)
+        out[j] = input[j] * inv * float(weight[j]);
+}
+
+__device__ inline float q8(const byte *w, size_t i) {
+    const byte *block = w + i / 32 * 34;
+    return __half2float(*reinterpret_cast<const __half *>(block)) *
+           float(reinterpret_cast<const int8_t *>(block + 2)[i % 32]);
+}
+
+// Typed weight reads, FP32 accumulator and residual path as in the portable oracle.
+template <typename W> __global__ void matvec(float *out, const W *w, const float *x, unsigned m, unsigned k) {
+    const unsigned lane = threadIdx.x % 32, row = blockIdx.x * 8 + threadIdx.x / 32;
+    if (row >= m)
+        return;
+    float acc = 0;
+    for (unsigned j = lane; j < k; j += 32) {
+        const size_t slot = size_t(row) * k + j;
+        float value;
+        if constexpr (std::is_same<W, byte>::value)
+            value = q8(w, slot);
+        else
+            value = float(w[slot]);
+        acc = fmaf(x[j], value, acc);
+    }
+    acc = warp_sum(acc);
+    if (!lane)
+        out[row] = acc;
+}
+__global__ void embed(float *x, const bf *w) {
+    const unsigned j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j < XING_H)
+        x[j] = float(w[j]);
+}
+__global__ void add(float *x, const float *y, unsigned n) {
+    const unsigned j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j < n)
+        x[j] += y[j];
+}
+__global__ void swiglu(float *gate, const float *up, unsigned n) {
+    const unsigned j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j < n)
+        gate[j] = (gate[j] / (1.f + expf(-gate[j]))) * up[j];
+}
+
+// config.json YaRN x32: correction dimensions floor(14.1575), ceil(23.7905).
+// Every head rotates 64 dimensions. Indexer uses two halves, the MLA branch interleaves adjacent pairs.
+__global__ void rope(float *x, unsigned stride, unsigned pos, bool half_split) {
+    const unsigned j = threadIdx.x;
+    x += size_t(blockIdx.x) * stride;
+    const unsigned l = half_split ? j : 2 * j, r = half_split ? j + 32 : 2 * j + 1;
+    const double ramp = fmin(1., fmax(0., (double(j) - 14.) / 10.));
+    const double f = pow(100000., -double(j) / 32.) * (1. - ramp + ramp / 32.);
+    double sine, cosine;
+    sincos(f * pos, &sine, &cosine);
+    const float a = x[l], b = x[r];
+    x[l] = a * float(cosine) - b * float(sine);
+    x[r] = a * float(sine) + b * float(cosine);
+}
+
+__global__ void index_norm(float *key, const float *w, const float *b) {
+    __shared__ float v[128];
+    const unsigned i = threadIdx.x;
+    const float x = key[i];
+    v[i] = x;
+    __syncthreads();
+    for (int d = 64; d; d /= 2) {
+        if (i < (unsigned)d)
+            v[i] += v[i + d];
+        __syncthreads();
+    }
+    const float z = x - v[0] / 128.f;
+    __syncthreads();
+    v[i] = z * z;
+    __syncthreads();
+    for (int d = 64; d; d /= 2) {
+        if (i < (unsigned)d)
+            v[i] += v[i + d];
+        __syncthreads();
+    }
+    key[i] = z * rsqrtf(v[0] / 128.f + 1e-6f) * w[i] + b[i];
+}
+
+__device__ inline float block_scale(float x, float *work) {
+    const unsigned i = threadIdx.x;
+    work[i] = fabsf(x);
+    __syncthreads();
+    for (int d = 64; d; d /= 2) {
+        if (i < (unsigned)d)
+            work[i] = fmaxf(work[i], work[i + d]);
+        __syncthreads();
+    }
+    return fmaxf(work[0], 1e-4f) / 448.f;
+}
+
+// 128 E4M3FN codes plus one exact float scale (key). For queries the same scaled codes
+// can be unpacked in registers; no change of scale convention at the scoring boundary.
+__global__ void index_pack(byte *out, const float *input) {
+    __shared__ float v[128];
+    const unsigned i = threadIdx.x;
+    float x = input[blockIdx.x * 128 + i];
+    for (int d = 1; d < 128; d *= 2) {
+        v[i] = x;
+        __syncthreads();
+        const float other = v[i ^ d];
+        __syncthreads();
+        x = (i & d) ? other - x : x + other;
+    }
+    x *= 0.08838834764831845f;
+    const float s = block_scale(x, v);
+    out += blockIdx.x * 132;
+    out[i] = __nv_fp8_e4m3(x / s).__x;
+    if (!i)
+        *reinterpret_cast<float *>(out + 128) = s;
+}
+
+__global__ void latent_pack(byte *out, const float *kv) {
+    __shared__ float v[128];
+    const unsigned i = threadIdx.x, group = blockIdx.x;
+    const float x = kv[group * 128 + i], s = block_scale(x, v);
+    out[group * 128 + i] = __nv_fp8_e4m3(x / s).__x;
+    if (!i)
+        reinterpret_cast<float *>(out + 512)[group] = s;
+    if (!group && i < 64)
+        reinterpret_cast<bf *>(out + 528)[i] = __float2bfloat16_rn(kv[512 + i]);
+}
+__device__ inline float f8(byte u) {
+    __nv_fp8_e4m3 t;
+    t.__x = u;
+    return float(t);
+}
+__device__ inline float latent(const byte *p, unsigned k) {
+    return f8(p[k]) * reinterpret_cast<const float *>(p + 512)[k / 128];
+}
+__global__ void index_scores(float *scores, const byte *query, const byte *keys, const float *weights, unsigned n) {
+    // One warp scores one key against 64 index heads. FP32 ReLU precedes the signed head weight.
+    const unsigned key = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x % 32;
+    if (key >= n)
+        return;
+    const byte *k = keys + size_t(key) * 132;
+    float a = 0;
+    for (unsigned h = 0; h < 64; ++h) {
+        const byte *q = query + h * 132;
+        float s = 0;
+        for (unsigned j = lane; j < 128; j += 32)
+            s = fmaf(f8(k[j]), f8(q[j]), s);
+        s = warp_sum(s);
+        if (!lane)
+            a += fmaxf(0, s) * (*reinterpret_cast<const float *>(q + 128)) * weights[h];
+    }
+    if (!lane)
+        scores[key] = a * (*reinterpret_cast<const float *>(k + 128)) * (1.f / sqrtf(64.f * 128.f));
+}
+
+__global__ void consecutive(uint32_t *ids, unsigned n) {
+    const unsigned i = blockDim.x * blockIdx.x + threadIdx.x;
+    if (i < n)
+        ids[i] = i;
+}
+// Wkv_b [heads,128+128,512]. Consume its K projection transposed and V projection as stored.
+__global__ void absorb(float *lat, const float *q, const byte *w) {
+    const unsigned h = blockIdx.y, k = blockIdx.x * 128 + threadIdx.x;
+    float sum = 0;
+    for (unsigned j = 0; j < 128; ++j)
+        sum = fmaf(q8(w, (size_t(h) * 256 + j) * 512 + k), q[h * 192 + j], sum);
+    lat[h * 512 + k] = sum;
+}
+__global__ void value_proj(float *v, const float *lat, const byte *w) {
+    const unsigned h = blockIdx.y, r = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x % 32;
+    float sum = 0;
+    for (unsigned k = lane; k < 512; k += 32)
+        sum = fmaf(q8(w, (size_t(h) * 256 + 128 + r) * 512 + k), lat[h * 512 + k], sum);
+    sum = warp_sum(sum);
+    if (!lane)
+        v[h * 128 + r] = sum;
+}
+__global__ void gather(byte *rows, const byte *pool, const uint32_t *ids, unsigned hot, unsigned oldest) {
+    unsigned i = blockIdx.x, t = ids[i];
+    if (t < oldest)
+        return; // the caller populated this row in the staging buffer
+    const uint32_t *p = reinterpret_cast<const uint32_t *>(pool) + size_t(t % hot) * 164;
+    uint32_t *o = reinterpret_cast<uint32_t *>(rows) + size_t(i) * 164;
+    for (unsigned j = threadIdx.x; j < 164; j += blockDim.x)
+        o[j] = p[j];
+}
+__global__ void mla_scores(float *scores, const byte *rows, const float *ql, const float *q, unsigned n) {
+    const unsigned i = blockIdx.x * 8 + threadIdx.x / 32, h = blockIdx.y, lane = threadIdx.x % 32;
+    if (i >= n)
+        return;
+    const byte *row = rows + size_t(i) * 656;
+    float s = 0;
+    for (unsigned k = lane; k < 512; k += 32)
+        s = fmaf(ql[h * 512 + k], latent(row, k), s);
+    for (unsigned k = lane; k < 64; k += 32)
+        s = fmaf(q[h * 192 + 128 + k], float(reinterpret_cast<const bf *>(row + 528)[k]), s);
+    s = warp_sum(s);
+    if (!lane)
+        scores[h * n + i] = s * (1.f / sqrtf(192.f)) * powf(1.f + 0.1f * logf(32.f), 2.f);
+}
+__global__ void softmax(float *scores, unsigned n) {
+    scores += size_t(blockIdx.x) * n;
+    const unsigned t = threadIdx.x;
+    __shared__ float v[256];
+    float maximum = -INFINITY;
+    for (unsigned i = t; i < n; i += 256)
+        maximum = fmaxf(maximum, scores[i]);
+    v[t] = maximum;
+    __syncthreads();
+    for (int k = 128; k; k /= 2) {
+        if (t < (unsigned)k)
+            v[t] = fmaxf(v[t], v[t + k]);
+        __syncthreads();
+    }
+    maximum = v[0];
+    __syncthreads();
+    float sum = 0;
+    for (unsigned i = t; i < n; i += 256) {
+        scores[i] = expf(scores[i] - maximum);
+        sum += scores[i];
+    }
+    v[t] = sum;
+    __syncthreads();
+    for (int k = 128; k; k /= 2) {
+        if (t < (unsigned)k)
+            v[t] += v[t + k];
+        __syncthreads();
+    }
+    for (unsigned i = t; i < n; i += 256)
+        scores[i] /= v[0];
+}
+__global__ void attend(float *out, const byte *rows, const float *scores, unsigned n) {
+    const unsigned h = blockIdx.y, k = blockIdx.x * 128 + threadIdx.x;
+    float sum = 0;
+    for (unsigned i = 0; i < n; ++i)
+        sum = fmaf(scores[h * n + i], latent(rows + size_t(i) * 656, k), sum);
+    out[h * 512 + k] = sum;
+}
+
+__global__ void route(uint32_t *ids, float *weight, const float *logits, const float *bias) {
+    // 256 source sigmoid scores. The correction bias selects IDs only.
+    __shared__ float s[256], rank[256];
+    const unsigned i = threadIdx.x;
+    s[i] = 1.f / (1.f + expf(-logits[i]));
+    rank[i] = s[i] + bias[i];
+    __syncthreads();
+    if (!i) {
+        float total = 0;
+        for (unsigned k = 0; k < 8; ++k) {
+            unsigned best = 0;
+            for (unsigned j = 1; j < 256; ++j)
+                if (rank[j] > rank[best])
+                    best = j;
+            rank[best] = -INFINITY;
+            ids[k] = best;
+            weight[k] = s[best];
+            total += s[best];
+        }
+        for (unsigned k = 0; k < 8; ++k)
+            weight[k] *= 2.5f / (total + 1e-20f);
+    }
+}
+struct expert {
+    const byte *base[3], *res[3];
+};
+template <unsigned P>
+__global__ void vq_dot(float *out, const float *x, const expert *table, const uint32_t *ids, const byte *book,
+                       const byte *rbook) {
+    constexpr unsigned cols = P == 2 ? 2048 : 4096, rows = P == 2 ? 4096 : 2048;
+    const unsigned r = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x % 32, slot = blockIdx.y;
+    const expert &e = table[ids[slot]];
+    const byte *b = e.base[P], *res = e.res[P] + 128;
+    // The Rust reader and native binder require canonical R13 geometry.
+    constexpr unsigned header = 128, gain_bytes = 2 * rows, low_bytes = rows * cols * 3 / 16;
+    const float gain = float(reinterpret_cast<const __half *>(b + header)[r]);
+    const byte *low = b + header + gain_bytes, *hi = low + low_bytes;
+    x += P == 2 ? slot * cols : 0;
+    float sum = 0;
+    for (unsigned j = lane; j < cols / 8; j += 32) {
+        const unsigned k = r * (cols / 8) + j;
+        const byte *p = low + 3 * (k / 2);
+        unsigned id = (k & 1) ? (unsigned(p[1]) >> 4 | unsigned(p[2]) << 4) : (p[0] | (p[1] & 15) << 8);
+        id |= unsigned((hi[k / 8] >> (k % 8)) & 1) << 12;
+        for (unsigned v = 0; v < 8; ++v) {
+            const float value = gain * (f8(book[id * 8 + v]) + f8(rbook[unsigned(res[k]) * 8 + v]));
+            sum = fmaf(x[j * 8 + v], value, sum);
+        }
+    }
+    sum = warp_sum(sum);
+    if (!lane)
+        out[slot * rows + r] = sum;
+}
+__global__ void combine(float *h, const float *shared, const float *parts, const float *p) {
+    unsigned i = blockIdx.x * 256 + threadIdx.x;
+    float v = 0;
+    for (unsigned k = 0; k < 8; ++k)
+        v = fmaf(p[k], parts[k * 4096 + i], v);
+    h[i] += v + shared[i];
+}
+} // namespace xing41
+#endif

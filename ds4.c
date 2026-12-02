@@ -77,6 +77,7 @@
 #include "ds4_inkling2.h"
 #include "ds4_axk2.h"
 #include "ds4_ernie55.h"
+#include "ds4_xing41.h"
 #include "ds4_k2h.h"
 #include "ds4_hy4.h"
 #include "ds4_mimo2vq.h"
@@ -402,6 +403,7 @@ typedef enum {
     DS4_MODEL_FAMILY_HY4         = 21,
     DS4_MODEL_FAMILY_K2H_VQ      = 22,
     DS4_MODEL_FAMILY_ERNIE55_VQ  = 23,
+    DS4_MODEL_FAMILY_XING41_VQ   = 24,
 } ds4_model_family;
 
 typedef enum {
@@ -438,6 +440,7 @@ typedef enum {
     /* Mirrors the Rust Variant::K2HorizonVq. */
     DS4_VARIANT_K2H_VQ          = 26,
     DS4_VARIANT_ERNIE55_VQ      = 27,
+    DS4_VARIANT_XING41_VQ       = 28,
 } ds4_variant;
 
 typedef struct {
@@ -826,6 +829,17 @@ static const ds4_shape DS4_SHAPE_AXK2_VQ = {
     .rope_freq_base = 1000000.0f, .rope_scale_factor = 2.0f,
     .rope_yarn_beta_fast = 32.0f, .rope_yarn_beta_slow = 1.0f,
     .rope_orig_ctx = UINT64_C(131072),
+};
+
+static const ds4_shape DS4_SHAPE_XING41_VQ = {
+    .name="Xing4.1-Preview-VQ", .family=DS4_MODEL_FAMILY_XING41_VQ, .variant=DS4_VARIANT_XING41_VQ,
+    .n_layer=45, .n_embd=4096, .n_vocab=131072, .n_head=128, .n_head_kv=1,
+    .n_head_dim=576, .n_value_dim=128, .n_rot=64, .n_lora_q=1536, .n_kv_lora=512,
+    .n_key_mla=192, .n_value_mla=128, .n_expert=256, .n_expert_used=8, .n_expert_shared=1,
+    .n_ff_exp=2048, .n_ff_dense=18432, .n_ff_shexp=2048, .n_indexer_head=64,
+    .n_indexer_head_dim=128, .n_indexer_top_k=2048, .n_full_attn_count=45, .n_leading_dense=3,
+    .use_rope=true, .rms_eps=1e-5f, .expert_weight_scale=2.5f, .rope_freq_base=100000.f,
+    .rope_scale_factor=32.f, .rope_yarn_beta_fast=32.f, .rope_yarn_beta_slow=1.f, .rope_orig_ctx=32768,
 };
 
 static const ds4_shape DS4_SHAPE_ERNIE55_VQ = {
@@ -3119,6 +3133,9 @@ static void model_apply_host_shape(void) {
         break;
     case DS4_VARIANT_AXK2_VQ:
         g_ds4_shape = DS4_SHAPE_AXK2_VQ;
+        break;
+    case DS4_VARIANT_XING41_VQ:
+        g_ds4_shape = DS4_SHAPE_XING41_VQ;
         break;
     case DS4_VARIANT_ERNIE55_VQ:
         g_ds4_shape = DS4_SHAPE_ERNIE55_VQ;
@@ -5905,6 +5922,7 @@ typedef struct {
     ds4_minimax_draft *minimax_draft; /* MiniMax DSpark, when its part is mapped. */
     ds4_inkling2_weights *inkling2; /* Inkling-2 VQ: all 48 layers, experts included. */
     ds4_inkling2_draft *inkling2_draft; /* Inkling-2 DSpark drafter, when its part is mapped. */
+    xing_weights *xing;
     ds4_ernie55_weights *ernie;
     ds4_axk2_layer *axk2;       /* A.X-K2 VQ: gated-norm gates and layers 1-60's experts. */
     ds4_k2h_layer *k2h;         /* K2-Horizon hVQ: layers 3-60's books and experts. */
@@ -10197,6 +10215,7 @@ static void weights_bind_glm53(ds4_weights *w, const ds4_model *m) {
 #include "ds4_minimax_bind.inc"
 #include "ds4_inkling2_bind.inc"
 #include "ds4_axk2_bind.inc"
+#include "ds4_xing41_bind.inc"
 #include "ds4_ernie55_bind.inc"
 #include "ds4_k2h_bind.inc"
 #include "ds4_hy4_bind.inc"
@@ -10741,6 +10760,10 @@ static void weights_bind(
     }
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_AXK2_VQ) {
         axk2_bind(w, m);
+        return;
+    }
+    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_XING41_VQ) {
+        xing_bind(w, m);
         return;
     }
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_ERNIE55_VQ) {
@@ -11363,9 +11386,11 @@ int ds4_dspark_validate(const char *path) {
 static void weights_free(ds4_weights *w) {
 #if !defined(DS4_NO_GPU) && !defined(__APPLE__)
     ds4_gpu_gvq_unbind(w->glmvq_gpu);
+    if (w->xing) ds4_gpu_xing41_unbind(w->xing->device);
     if (w->ernie) ds4_gpu_ernie55_unbind(w->ernie->device);
 #endif
     if (w->ernie) free(w->ernie->embed);
+    free(w->xing);
     free(w->ernie);
     free(w->glmvq);
     free(w->ling31);
@@ -37523,6 +37548,9 @@ ds4_context_memory ds4_context_memory_estimate(ds4_backend backend, int ctx_size
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_HY4) {
         return backend == DS4_BACKEND_CUDA && ctx_size > 0 ? hy4_memory(ctx, hy4_prefill_cap(ctx)) : m;
     }
+    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_XING41_VQ) {
+        return backend == DS4_BACKEND_CUDA && ctx_size > 0 ? xing_memory(ctx) : m;
+    }
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_ERNIE55_VQ) {
         return backend == DS4_BACKEND_CUDA && ctx_size > 0 ? ernie_memory(ctx, ernie_prefill_cap(ctx), false) : m;
     }
@@ -45984,6 +46012,9 @@ ds4_context_memory ds4_context_memory_estimate(ds4_backend backend, int ctx_size
         const uint32_t ctx = ctx_size > 0 ? (uint32_t)ctx_size : 0;
         return hy4_memory(ctx, hy4_prefill_cap(ctx));
     }
+    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_XING41_VQ) {
+        return xing_memory(ctx_size>0 ? (uint32_t)ctx_size : 0);
+    }
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_ERNIE55_VQ) {
         const uint32_t ctx = ctx_size > 0 ? (uint32_t)ctx_size : 0;
         return ernie_memory(ctx, ernie_prefill_cap(ctx), false);
@@ -48584,6 +48615,7 @@ struct ds4_session {
     ds4_inkling2_graph inkling2_graph;
     bool inkling2_graph_ready;
     ds4_hy4_graph hy4_graph;
+    xing_gpu_graph *xing;
     ds4_ernie55_graph ernie;
     ds4_axk2_graph axk2_graph;
     bool axk2_graph_ready;
@@ -54187,6 +54219,10 @@ static bool ds4_session_is_hy4(const ds4_session *s) {
     return s && s->engine && DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_HY4;
 }
 
+static bool ds4_session_is_xing(const ds4_session *s) {
+    return s && s->engine && DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_XING41_VQ;
+}
+
 static bool ds4_session_is_ernie(const ds4_session *s) {
     return s && s->engine && DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_ERNIE55_VQ;
 }
@@ -54299,7 +54335,7 @@ uint64_t ds4_session_layer_payload_bytes(ds4_session *s,
         ds4_session_is_step37(s) || ds4_session_is_ling3vl(s) ||
         ds4_session_is_mimo2(s) || ds4_session_is_qwen35(s) || ds4_session_is_naive(s) || ds4_session_is_iquest(s) ||
         ds4_session_is_ling31(s) || ds4_session_is_beam(s) || ds4_session_is_minimax(s) ||
-        ds4_session_is_inkling2(s) || ds4_session_is_hy4(s) || ds4_session_is_axk2(s) || ds4_session_is_ernie(s) || ds4_session_is_gemma4(s) ||
+        ds4_session_is_inkling2(s) || ds4_session_is_hy4(s) || ds4_session_is_axk2(s) || ds4_session_is_xing(s) || ds4_session_is_ernie(s) || ds4_session_is_gemma4(s) ||
         ds4_session_is_k2h(s)) {
         return 0;
     }
@@ -54773,7 +54809,7 @@ int ds4_session_save_layer_payload(ds4_session *s, FILE *fp,
         ds4_session_is_step37(s) || ds4_session_is_ling3vl(s) ||
         ds4_session_is_mimo2(s) || ds4_session_is_qwen35(s) || ds4_session_is_naive(s) || ds4_session_is_iquest(s) ||
         ds4_session_is_ling31(s) || ds4_session_is_beam(s) || ds4_session_is_minimax(s) ||
-        ds4_session_is_inkling2(s) || ds4_session_is_hy4(s) || ds4_session_is_axk2(s) || ds4_session_is_ernie(s) || ds4_session_is_gemma4(s) ||
+        ds4_session_is_inkling2(s) || ds4_session_is_hy4(s) || ds4_session_is_axk2(s) || ds4_session_is_xing(s) || ds4_session_is_ernie(s) || ds4_session_is_gemma4(s) ||
         ds4_session_is_k2h(s)) {
         payload_set_err(err, errlen,
                         "this model family does not support distributed layer payloads");
@@ -54981,7 +55017,7 @@ int ds4_session_load_layer_payload(ds4_session *s, FILE *fp,
         ds4_session_is_step37(s) || ds4_session_is_ling3vl(s) ||
         ds4_session_is_mimo2(s) || ds4_session_is_qwen35(s) || ds4_session_is_naive(s) || ds4_session_is_iquest(s) ||
         ds4_session_is_ling31(s) || ds4_session_is_beam(s) || ds4_session_is_minimax(s) ||
-        ds4_session_is_inkling2(s) || ds4_session_is_hy4(s) || ds4_session_is_axk2(s) || ds4_session_is_ernie(s) || ds4_session_is_gemma4(s) ||
+        ds4_session_is_inkling2(s) || ds4_session_is_hy4(s) || ds4_session_is_axk2(s) || ds4_session_is_xing(s) || ds4_session_is_ernie(s) || ds4_session_is_gemma4(s) ||
         ds4_session_is_k2h(s)) {
         payload_set_err(err, errlen,
                         "this model family does not support distributed layer payloads");
@@ -55268,6 +55304,7 @@ bool ds4_engine_has_mtp(ds4_engine *e) {
     if (!e || e->backend == DS4_BACKEND_CPU ||
         e->distributed.role != DS4_DISTRIBUTED_NONE) return false;
     if (ds4_model_is_glm()) { return e->glm53_mtp; }
+    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_XING41_VQ) return false;
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_DOTS3_NOTE) {
         const char *enable = getenv("DS4_DOTS3_MTP");
         return e->backend == DS4_BACKEND_CUDA && enable && !strcmp(enable, "1") &&
@@ -56595,6 +56632,7 @@ uint64_t ds4_session_payload_bytes(ds4_session *s) {
         return s->checkpoint_valid && s->axk2_graph_ready
             ? axk2_payload_bytes(&s->axk2_graph, (uint32_t)s->checkpoint.len) : 0;
     }
+    if (ds4_session_is_xing(s)) return 0;
     if (ds4_session_is_ernie(s)) {
         return s->checkpoint_valid && s->ernie.ready
             ? ernie_payload_bytes(&s->ernie, (uint32_t)s->checkpoint.len) : 0;
@@ -56813,6 +56851,7 @@ int ds4_session_stage_payload(ds4_session *s, ds4_session_payload_file *out,
 }
 
 int ds4_session_save_payload(ds4_session *s, FILE *fp, char *err, size_t errlen) {
+    if (ds4_session_is_xing(s)) { payload_set_err(err,errlen,"Xing snapshot support is unavailable"); return 1; }
 #ifndef DS4_NO_GPU
     if (ds4_session_is_gemma4(s)) {
         if (!ds4_session_payload_bytes(s)) {
@@ -57357,6 +57396,7 @@ static int session_solar_load_payload(ds4_session *s,
 #endif
 
 int ds4_session_load_payload(ds4_session *s, FILE *fp, uint64_t payload_bytes, char *err, size_t errlen) {
+    if (ds4_session_is_xing(s)) { payload_set_err(err,errlen,"Xing snapshot support is unavailable"); return 1; }
     if (!s || !fp) {
         payload_set_err(err, errlen, "invalid session payload load");
         return 1;
@@ -57520,7 +57560,7 @@ int ds4_session_load_payload(ds4_session *s, FILE *fp, uint64_t payload_bytes, c
         ds4_session_is_exaone(s) || ds4_session_is_dots3(s) ||
         ds4_session_is_step37(s) || ds4_session_is_ling3vl(s) || ds4_session_is_mimo2(s) || ds4_session_is_naive(s) || ds4_session_is_iquest(s) ||
         ds4_session_is_ling31(s) || ds4_session_is_beam(s) || ds4_session_is_minimax(s) ||
-        ds4_session_is_axk2(s) || ds4_session_is_ernie(s) || ds4_session_is_hy4(s) || ds4_session_is_gemma4(s) || ds4_session_is_inkling2(s) ||
+        ds4_session_is_axk2(s) || ds4_session_is_xing(s) || ds4_session_is_ernie(s) || ds4_session_is_hy4(s) || ds4_session_is_gemma4(s) || ds4_session_is_inkling2(s) ||
         ds4_session_is_k2h(s)) {
         if (ds4_session_ensure_graph(s, err, errlen) != 0) return 1;
         float *new_logits = xmalloc(
@@ -61422,6 +61462,9 @@ uint64_t ds4_engine_session_graph_bytes_estimate(ds4_engine *e, int ctx) {
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_HY4) {
         return e->backend == DS4_BACKEND_CUDA
             ? hy4_memory((uint32_t)ctx, hy4_prefill_cap((uint32_t)ctx)).total_bytes : 0;
+    }
+    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_XING41_VQ) {
+        return e->backend == DS4_BACKEND_CUDA ? xing_memory((uint32_t)ctx).total_bytes : 0;
     }
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_ERNIE55_VQ) {
         return e->backend == DS4_BACKEND_CUDA
@@ -74045,7 +74088,7 @@ void ds4_engine_boot_prewarm(ds4_engine *e) {
     // VQ owns its source graph scratch; generic DeepSeek prewarm is unrelated.
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_GLM53_VQ || DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_LING31_VQ ||
         DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_BEAM_VQ || DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_AXK2_VQ ||
-        DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_ERNIE55_VQ ||
+        DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_ERNIE55_VQ || DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_XING41_VQ ||
         DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_GEMMA4 || DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_INKLING2_VQ ||
         DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_K2H_VQ) { return; }
     /* MiniMax's first prefill paid ~0.13 s of first-use module loads (MMQ,
@@ -74330,6 +74373,15 @@ int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt) {
         *out = NULL;
         return 1;
     }
+    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_XING41_VQ &&
+        (!g_host_tensor_dir || !g_host_tensor_dir->n_shards || (!opt->inspect_only &&
+         (e->backend != DS4_BACKEND_CUDA || load_slice || opt->ssd_streaming ||
+          opt->distributed.role != DS4_DISTRIBUTED_NONE || (opt->dspark_path && opt->dspark_path[0]) ||
+          (opt->mtp_path && opt->mtp_path[0]) || (e->directional_steering_file && e->directional_steering_file[0]) ||
+          e->directional_steering_attn_scale != 0.0f || e->directional_steering_ffn_scale != 0.0f)))) {
+        fprintf(stderr, "ds4: Xing requires the validated Rust release directory and a serial CUDA target\n");
+        ds4_engine_close(e); *out=NULL; return 1;
+    }
     // The A.X-K2 and K2-Horizon releases have no drafter, MTP layer or vision tower.
     if (!opt->inspect_only &&
         (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_AXK2_VQ || DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_ERNIE55_VQ || DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_K2H_VQ) &&
@@ -74462,6 +74514,10 @@ int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt) {
                  load_layer_end,
                  load_output,
                  false);
+    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_XING41_VQ && !e->weights.xing->valid) {
+        fprintf(stderr,"ds4: invalid Xing target tensor directory\n");
+        ds4_engine_close(e); *out=NULL; return 1;
+    }
     if (ds4_model_is_glm()) {
         const char *disable = getenv("DS4_MTP_SPEC_DISABLE");
         const char *enable = getenv(DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_GLM53_VQ
@@ -74859,7 +74915,7 @@ int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt) {
         if ((DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_GLM53_VQ || DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_LING31_VQ ||
              DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_BEAM_VQ || DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_MINIMAX_VQ ||
              DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_AXK2_VQ || DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_GEMMA4 ||
-        DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_ERNIE55_VQ ||
+        DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_ERNIE55_VQ || DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_XING41_VQ ||
              DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_INKLING2_VQ || DS4_MODEL_VARIANT == DS4_VARIANT_MIMO26_FLASH_VQ ||
              DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_K2H_VQ) &&
             res_pol[0] != DS4_RESIDENCY_EAGER_DEVICE) {
@@ -74924,7 +74980,7 @@ int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt) {
             // MiMo VQ's and K2-Horizon hVQ's memory plans have no additive Q8
             // replica of their bodies (K2's would double its 10.6 GB of Q8_0).
             if (!load_slice && !opt->ssd_streaming && DS4_MODEL_VARIANT != DS4_VARIANT_MIMO26_FLASH_VQ &&
-                DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_K2H_VQ && DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_ERNIE55_VQ) {
+                DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_K2H_VQ && DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_ERNIE55_VQ && DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_XING41_VQ) {
                 int built = 0;
                 if ((e->model.split_count > 1u || DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_MINIMAX_VQ) &&
                     e->model.n_tensors <= UINT32_MAX) {
@@ -75339,7 +75395,7 @@ int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt) {
                                     DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_MINIMAX_VQ ||
                                     DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_INKLING2_VQ ||
                                     DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_AXK2_VQ ||
-                    DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_ERNIE55_VQ ||
+                    DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_ERNIE55_VQ || DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_XING41_VQ ||
                                     DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_K2H_VQ ||
                                     DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_HY4 ||
                                     DS4_MODEL_VARIANT == DS4_VARIANT_MIMO26_FLASH_VQ ||
@@ -75385,7 +75441,7 @@ int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt) {
                     DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_MINIMAX_VQ ||
                     DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_INKLING2_VQ ||
                     DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_AXK2_VQ ||
-                    DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_ERNIE55_VQ ||
+                    DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_ERNIE55_VQ || DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_XING41_VQ ||
                     DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_K2H_VQ ||
                     DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_HY4 ||
                     DS4_MODEL_VARIANT == DS4_VARIANT_MIMO26_FLASH_VQ;
@@ -75514,6 +75570,11 @@ int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt) {
             ds4_engine_close(e);
             *out = NULL;
             return 1;
+        }
+        if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_XING41_VQ &&
+            !(e->weights.xing->device=ds4_gpu_xing41_bind(e->model.map,e->model.size,e->weights.xing))) {
+            fprintf(stderr,"ds4: Xing CUDA weight binding failed\n");
+            ds4_engine_close(e); *out=NULL; return 1;
         }
         if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_ERNIE55_VQ &&
             !(e->weights.ernie->device = ds4_gpu_ernie55_bind(e->model.map, e->model.size, e->weights.ernie))) {
@@ -75753,7 +75814,8 @@ uint32_t ds4_engine_layer_compress_ratio(ds4_engine *e, uint32_t layer) {
 
 uint64_t ds4_engine_hidden_f32_values(ds4_engine *e) {
     (void)e;
-    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_SOLAR_OPEN2 ||
+    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_XING41_VQ ||
+        DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_SOLAR_OPEN2 ||
         DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_EXAONE_MOE ||
         DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_QWEN4EXP ||
         DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_INKLING ||
@@ -75776,7 +75838,8 @@ uint64_t ds4_engine_hidden_f32_values(ds4_engine *e) {
 
 int ds4_engine_n_hc(ds4_engine *e) {
     (void)e;
-    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_SOLAR_OPEN2 ||
+    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_XING41_VQ ||
+        DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_SOLAR_OPEN2 ||
         DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_EXAONE_MOE ||
         DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_QWEN4EXP ||
         DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_INKLING ||
@@ -75815,6 +75878,7 @@ bool ds4_engine_supports_batching(ds4_engine *e) {
         const char *enabled = getenv("DS4_INKLING2_BATCH");
         return e && e->backend == DS4_BACKEND_CUDA && !inkling2_drafting(e) && enabled && strcmp(enabled, "1") == 0;
     }
+    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_XING41_VQ) return false;
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_ERNIE55_VQ) {
         const char *enabled = getenv("DS4_ERNIE55_BATCH");
         /* Banks use the target graph. A serial session on the same model can use DSpark. */
@@ -76627,6 +76691,21 @@ static int ds4_session_alloc_graph(ds4_session *s) {
         ds4_gov_publish_use(DS4_GOVC_SERIAL_SESSION, s->graph_alloc_bytes, s->graph_alloc_bytes);
         return 0;
     }
+#ifndef __APPLE__
+    if (ds4_session_is_xing(s)) {
+        uint32_t ctx=(uint32_t)s->ctx_size;
+        uint64_t estimate=xing_memory(ctx).total_bytes;
+        char dir[PATH_MAX]={0};
+        if (ctx>XING_HOT && minimax_kv_dir(dir,sizeof(dir))) return 1;
+        ds4_gov_publish_use(DS4_GOVC_SERIAL_SESSION,estimate,0);
+        ds4_gpu_mem_scope_begin(DS4_MEMC_SESSION_TENSORS);
+        if (estimate && session_cuda_fit_bytes(e,estimate,NULL)) s->xing=ds4_gpu_xing41_create(ctx,dir);
+        ds4_gpu_mem_scope_end();
+        s->graph_alloc_bytes=s->xing ? estimate : 0;
+        ds4_gov_publish_use(DS4_GOVC_SERIAL_SESSION,s->graph_alloc_bytes,s->graph_alloc_bytes);
+        return s->xing ? 0 : 1;
+    }
+#endif
     if (ds4_session_is_ernie(s)) {
         const uint32_t ctx = (uint32_t)s->ctx_size;
         const bool draft = e->weights.ernie->draft;
@@ -77222,6 +77301,10 @@ int ds4_engine_session_graph_fit_quote(ds4_engine *e, int ctx_size,
         const uint32_t ctx = (uint32_t)ctx_size;
         return session_cuda_fit_bytes(e, hy4_memory(ctx, hy4_prefill_cap(ctx)).total_bytes, q);
     }
+    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_XING41_VQ) {
+        uint64_t bytes=xing_memory((uint32_t)ctx_size).total_bytes;
+        return bytes && session_cuda_fit_bytes(e,bytes,q);
+    }
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_ERNIE55_VQ) {
         const uint32_t ctx = (uint32_t)ctx_size;
         return session_cuda_fit_bytes(e, ernie_memory(ctx, ernie_prefill_cap(ctx), e->weights.ernie->draft).total_bytes, q);
@@ -77322,6 +77405,21 @@ int ds4_engine_session_graph_fit_quote(ds4_engine *e, int ctx_size,
 
 int ds4_session_create(ds4_session **out, ds4_engine *e, int ctx_size) {
     if (!out || !e || ctx_size <= 0) return 1;
+    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_XING41_VQ) {
+#if defined(DS4_NO_GPU) || defined(__APPLE__)
+        return 1;
+#else
+        if ((uint32_t)ctx_size>XING_CTX || e->backend!=DS4_BACKEND_CUDA || !e->metal_ready ||
+            !e->weights.xing || !e->weights.xing->device) return 1;
+        ds4_session *s=xcalloc(1,sizeof(*s));
+        s->engine=e; s->ctx_size=ctx_size; s->generation=1; s->prefill_cap=1;
+        s->logits=xmalloc(XING_VOCAB*sizeof(float));
+        if (ds4_session_lazy_graph_enabled()) s->graph_pending=true;
+        else if (ds4_session_alloc_graph(s)) {free(s->logits); free(s); return 1;}
+        *out=s;
+        return 0;
+#endif
+    }
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_AXK2_VQ || DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_ERNIE55_VQ || DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_HY4 ||
         DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_K2H_VQ) {
 #ifdef DS4_NO_GPU
@@ -77862,6 +77960,11 @@ void ds4_session_free(ds4_session *s) {
             ds4_gov_publish_use(DS4_GOVC_SERIAL_SESSION, 0, 0);
         } else if (ds4_session_is_hy4(s)) {
             hy4_graph_free(&s->hy4_graph);
+#ifndef __APPLE__
+        } else if (ds4_session_is_xing(s)) {
+            ds4_gpu_xing41_free(s->xing);
+            ds4_gov_publish_use(DS4_GOVC_SERIAL_SESSION,0,0);
+#endif
         } else if (ds4_session_is_ernie(s)) {
             ernie_graph_free(&s->ernie);
         } else if (ds4_session_is_axk2(s)) {
@@ -77977,7 +78080,7 @@ int ds4_session_set_power(ds4_session *s, int power_percent) {
         !ds4_session_is_inkling(s) && !ds4_session_is_step37(s) &&
         !ds4_session_is_ling3vl(s) && !ds4_session_is_mimo2(s) && !ds4_session_is_naive(s) && !ds4_session_is_iquest(s) &&
         !ds4_session_is_ling31(s) && !ds4_session_is_beam(s) && !ds4_session_is_minimax(s) &&
-        !ds4_session_is_inkling2(s) && !ds4_session_is_hy4(s) && !ds4_session_is_axk2(s) && !ds4_session_is_ernie(s) &&
+        !ds4_session_is_inkling2(s) && !ds4_session_is_hy4(s) && !ds4_session_is_axk2(s) && !ds4_session_is_xing(s) && !ds4_session_is_ernie(s) &&
         !ds4_session_is_k2h(s)) {
         s->graph.power_percent = (uint32_t)power_percent;
     }
@@ -78013,7 +78116,7 @@ int ds4_session_layer_slice_reset(ds4_session *s, char *err, size_t errlen) {
         ds4_session_is_inkling(s) || ds4_session_is_step37(s) ||
         ds4_session_is_ling3vl(s) || ds4_session_is_mimo2(s) || ds4_session_is_naive(s) || ds4_session_is_iquest(s) ||
         ds4_session_is_ling31(s) || ds4_session_is_beam(s) || ds4_session_is_minimax(s) ||
-        ds4_session_is_inkling2(s) || ds4_session_is_hy4(s) || ds4_session_is_axk2(s) || ds4_session_is_ernie(s) || ds4_session_is_gemma4(s) ||
+        ds4_session_is_inkling2(s) || ds4_session_is_hy4(s) || ds4_session_is_axk2(s) || ds4_session_is_xing(s) || ds4_session_is_ernie(s) || ds4_session_is_gemma4(s) ||
         ds4_session_is_k2h(s)) {
         if (errlen) snprintf(err, errlen,
                              "layer-slice sessions do not support this model family");
@@ -78053,7 +78156,7 @@ int ds4_session_eval_output_head_from_hc(ds4_session *s,
         ds4_session_is_inkling(s) || ds4_session_is_step37(s) ||
         ds4_session_is_ling3vl(s) || ds4_session_is_mimo2(s) || ds4_session_is_naive(s) || ds4_session_is_iquest(s) ||
         ds4_session_is_ling31(s) || ds4_session_is_beam(s) || ds4_session_is_minimax(s) ||
-        ds4_session_is_inkling2(s) || ds4_session_is_hy4(s) || ds4_session_is_axk2(s) || ds4_session_is_ernie(s) || ds4_session_is_gemma4(s) ||
+        ds4_session_is_inkling2(s) || ds4_session_is_hy4(s) || ds4_session_is_axk2(s) || ds4_session_is_xing(s) || ds4_session_is_ernie(s) || ds4_session_is_gemma4(s) ||
         ds4_session_is_k2h(s)) {
         if (errlen) snprintf(err, errlen,
                              "this model family does not expose the DeepSeek HC output-head ABI");
@@ -78160,7 +78263,7 @@ int ds4_session_eval_layer_slice(ds4_session *s,
         ds4_session_is_inkling(s) || ds4_session_is_step37(s) ||
         ds4_session_is_ling3vl(s) || ds4_session_is_mimo2(s) || ds4_session_is_naive(s) || ds4_session_is_iquest(s) ||
         ds4_session_is_ling31(s) || ds4_session_is_beam(s) || ds4_session_is_minimax(s) ||
-        ds4_session_is_inkling2(s) || ds4_session_is_hy4(s) || ds4_session_is_axk2(s) || ds4_session_is_ernie(s) || ds4_session_is_gemma4(s) ||
+        ds4_session_is_inkling2(s) || ds4_session_is_hy4(s) || ds4_session_is_axk2(s) || ds4_session_is_xing(s) || ds4_session_is_ernie(s) || ds4_session_is_gemma4(s) ||
         ds4_session_is_k2h(s)) {
         if (errlen) snprintf(err, errlen,
                              "this model family does not support layer-slice execution");
@@ -78888,6 +78991,7 @@ static int ling3vl_session_eval(ds4_session *s, int token, char *err,
 #include "ds4_minimax_session.inc"
 #include "ds4_inkling2_session.inc"
 #include "ds4_axk2_session.inc"
+#include "ds4_xing41_session.inc"
 #include "ds4_ernie55_session.inc"
 #include "ds4_k2h_session.inc"
 #include "ds4_hy4_session.inc"
@@ -79555,6 +79659,7 @@ int ds4_session_sync_keep(ds4_session *s, const int *tokens, int n_tokens) {
         return s->mimo2_graph_ready ? (int)mimo2_sync_keep(s, &s->mimo2_graph, &prompt) : 0;
     }
     if (ds4_session_is_hy4(s)) { return s->hy4_graph.media_count ? 0 : (int)hy4_sync_keep(s, &prompt); }
+    if (ds4_session_is_xing(s)) return xing_sync_keep(s,&prompt);
     if (ds4_session_is_ernie(s)) { return (int)ernie_sync_keep(s, &prompt); }
     if (ds4_session_is_axk2(s)) { return s->axk2_graph_ready ? (int)axk2_sync_keep(s, &prompt) : 0; }
     if (ds4_session_is_k2h(s)) { return s->k2h_graph_ready ? (int)k2h_sync_keep(s, &prompt) : 0; }
@@ -79590,6 +79695,7 @@ int ds4_session_sync(ds4_session *s, const ds4_tokens *prompt, char *err, size_t
     if (ds4_session_is_minimax(s)) { return minimax_session_sync(s, prompt, err, errlen); }
     if (ds4_session_is_inkling2(s)) { return inkling2_session_sync(s, prompt, err, errlen); }
     if (ds4_session_is_hy4(s)) { return hy4_session_sync(s, prompt, err, errlen); }
+    if (ds4_session_is_xing(s)) return xing_session_sync(s,prompt,err,errlen);
     if (ds4_session_is_ernie(s)) { return ernie_session_sync(s, prompt, err, errlen); }
     if (ds4_session_is_axk2(s)) { return axk2_session_sync(s, prompt, err, errlen); }
     if (ds4_session_is_k2h(s)) { return k2h_session_sync(s, prompt, err, errlen); }
@@ -80498,6 +80604,7 @@ static bool session_logits_unready(const ds4_session *s) {
         return !s->checkpoint_valid || !s->hy4_graph.ready || s->hy4_graph.failed ||
             s->hy4_graph.position != (uint32_t)s->checkpoint.len;
     }
+    if (ds4_session_is_xing(s)) return !s->checkpoint_valid || !s->xing;
     if (ds4_session_is_ernie(s)) {
         return !s->checkpoint_valid || !s->ernie.ready || s->ernie.failed || s->ernie.position != (uint32_t)s->checkpoint.len;
     }
@@ -80677,6 +80784,7 @@ static int ds4_session_eval_internal(ds4_session *s, int token, bool probe_mtp,
     if (ds4_session_is_minimax(s)) { return minimax_session_eval(s, token, err, errlen); }
     if (ds4_session_is_inkling2(s)) { return inkling2_session_eval(s, token, err, errlen); }
     if (ds4_session_is_hy4(s)) { return hy4_session_eval(s, token, err, errlen); }
+    if (ds4_session_is_xing(s)) return xing_session_eval(s,token,err,errlen);
     if (ds4_session_is_ernie(s)) { return ernie_session_eval(s, token, err, errlen); }
     if (ds4_session_is_axk2(s)) { return axk2_session_eval(s, token, err, errlen); }
     if (ds4_session_is_k2h(s)) { return k2h_session_eval(s, token, err, errlen); }
@@ -81453,7 +81561,7 @@ int ds4_session_eval_speculative_argmax(ds4_session *s, int first_token,
     if (ds4_session_is_inkling(s) || ds4_session_is_step37(s) ||
         ds4_session_is_ling3vl(s) || ds4_session_is_mimo2(s) ||
         ds4_session_is_qwen35(s) || ds4_session_is_naive(s) || ds4_session_is_iquest(s) ||
-        ds4_session_is_beam(s) || ds4_session_is_minimax(s) || ds4_session_is_hy4(s) || ds4_session_is_axk2(s) || ds4_session_is_ernie(s) ||
+        ds4_session_is_beam(s) || ds4_session_is_minimax(s) || ds4_session_is_hy4(s) || ds4_session_is_axk2(s) || ds4_session_is_xing(s) || ds4_session_is_ernie(s) ||
         ds4_session_is_inkling2(s) || ds4_session_is_k2h(s)) {
         if (ds4_session_eval(s, first_token, err, errlen) != 0) {
             return -1;
@@ -82722,6 +82830,8 @@ void ds4_session_invalidate(ds4_session *s) {
         (void)inkling2_graph_reset(&s->inkling2_graph);
     } else if (ds4_session_is_hy4(s) && s->hy4_graph.ready) {
         hy4_reset(&s->hy4_graph);
+    } else if (ds4_session_is_xing(s)) {
+        return;  // position zero overwrites the ring and SSD history on replay
     } else if (ds4_session_is_ernie(s) && s->ernie.ready) {
         ernie_graph_reset(&s->ernie);
     } else if (ds4_session_is_axk2(s) && s->axk2_graph_ready) {
@@ -82808,6 +82918,8 @@ void ds4_session_rewind(ds4_session *s, int pos) {
     } else if (ds4_session_is_hy4(s) && pos != old_pos) {
         s->checkpoint_valid = false;
         if (s->hy4_graph.ready) hy4_reset(&s->hy4_graph);
+    } else if (ds4_session_is_xing(s) && pos != old_pos) {
+        s->checkpoint_valid=false;
     } else if (ds4_session_is_ernie(s) && pos != old_pos) {
         s->checkpoint_valid = false;
         if (s->ernie.ready) ernie_graph_reset(&s->ernie);
