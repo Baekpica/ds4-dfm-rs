@@ -92,7 +92,7 @@ typedef struct xing_gpu_graph {
     uint32_t ctx, hot, cap, position, mtp_frontier;
     uint64_t cold_reads, cold_bytes, evicted_rows;
     int fd;
-    bool trace, resume_mtp, batch_q8, borrowed_work, batch_moe, batch_mla;
+    bool trace, resume_mtp, batch_q8, borrowed_work, batch_moe, batch_mla, decode_mla;
     uint32_t selected[XING_TOPK];
     uint8_t packed[XING_TOPK * XING_LATENT];
 } xing_gpu_graph;

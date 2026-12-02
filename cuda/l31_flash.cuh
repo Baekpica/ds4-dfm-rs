@@ -340,19 +340,19 @@ __global__ void l31_fa_combine(float *out, const float *partial, const float *st
     const uint32_t row = blockIdx.x, head = blockIdx.y, col = threadIdx.x * 2;
     float peak = -INFINITY;
     for (uint32_t s = 0; s < splits; s++) {
-        peak = fmaxf(peak, stats[(((uint64_t)row * splits + s) * GLMVQ_FA_HEADS + head) * 2]);
+        peak = fmaxf(peak, stats[(((uint64_t)row * splits + s) * gridDim.y + head) * 2]);
     }
     const float ref = peak == -INFINITY ? 0.0f : peak;
     float sum = 0.0f, a = 0.0f, b = 0.0f;
     for (uint32_t s = 0; s < splits; s++) {
-        const uint64_t at = ((uint64_t)row * splits + s) * GLMVQ_FA_HEADS + head;
+        const uint64_t at = ((uint64_t)row * splits + s) * gridDim.y + head;
         const float w = exp2f(stats[at * 2] - ref);
         sum += w * stats[at * 2 + 1];
         const float2 v = *(const float2 *)(partial + at * GLMVQ_FA_LATENT + col);
         a += w * v.x; b += w * v.y;
     }
     const float inv = sum > 0.0f ? 1.0f / sum : 0.0f;
-    *(float2 *)(out + ((uint64_t)row * GLMVQ_FA_HEADS + head) * GLMVQ_FA_LATENT + col) = make_float2(a * inv, b * inv);
+    *(float2 *)(out + ((uint64_t)row * gridDim.y + head) * GLMVQ_FA_LATENT + col) = make_float2(a * inv, b * inv);
 }
 
 /* Decode and verify rows (1-4) split their keys over GLM's 48 CTAs. Scratch

@@ -1,6 +1,7 @@
 /* Included by ds4_cuda.cu. Scalar-width CUDA target bring-up, using the
  * pinned PyTorch checkpoint's FP32 forward as the arithmetic reference. */
 #include "cuda/xing41_kernels.cuh"
+#include "cuda/mmq/ds4_mmq.h"
 #include "ds4_xing41_io.h"
 #include "cuda/axk2_topk.cuh"
 #include <cerrno>
@@ -93,6 +94,20 @@ struct xing_mtp_work {
     float last_hidden[XING_H];
     float joined[2 * XING_H];
 };
+struct xing_batch {
+#define XING_PTR(field, cols) float *field;
+    XING_BATCH_FLOATS(XING_PTR)
+#undef XING_PTR
+};
+static xing_batch xing_batch_view(xing_gpu_graph *g) {
+    xing_batch b{};
+    float *p = (float *)g->batch->ptr;
+#define XING_SLICE(field, cols) b.field = p; p += (size_t)g->cap * (cols);
+    XING_BATCH_FLOATS(XING_SLICE)
+#undef XING_SLICE
+    return b;
+}
+
 static_assert(sizeof(xing_work) + sizeof(xing_gpu_graph) < 8 * 1048576, "update xing_memory scratch");
 extern "C" void ds4_gpu_xing41_free(xing_gpu_graph *g) {
     if (!g)
@@ -133,6 +148,8 @@ extern "C" xing_gpu_graph *ds4_gpu_xing41_create(uint32_t ctx, uint32_t cap, con
     g->batch_moe = !moe || strcmp(moe, "0");
     const char *mla = getenv("DS4_XING41_MLA");
     g->batch_mla = !mla || strcmp(mla, "0");
+    const char *split = getenv("DS4_XING41_DECODE_MLA");
+    g->decode_mla = g_cuda_sm121 && (!split || strcmp(split, "0"));
     if (owner) {
         if (owner->ctx != ctx || owner->cap != cap || mtp) { delete g; return nullptr; }
         g->borrowed_work = true;
@@ -194,8 +211,9 @@ extern "C" xing_gpu_graph *ds4_gpu_xing41_create(uint32_t ctx, uint32_t cap, con
 struct xing_attn_row {
     float *q, *kv, *iq, *ik, *iw, *values;
 };
+enum class xing_cache_form { gathered, indexed };
 static bool xing_cache(xing_gpu_graph *g, unsigned il, unsigned pos, xing_work *s, const xing_attn_row &row,
-                       cudaStream_t stream) {
+                       cudaStream_t stream, xing_cache_form form = xing_cache_form::gathered) {
     using namespace xing41;
     auto *keys = (byte *)g->keys->ptr + size_t(il) * g->ctx * XING_KEY;
     auto *pool = (byte *)g->pool->ptr + size_t(il) * g->hot * XING_LATENT;
@@ -213,13 +231,27 @@ static bool xing_cache(xing_gpu_graph *g, unsigned il, unsigned pos, xing_work *
     }
     latent_pack<<<4, 128, 0, stream>>>(slot, row.kv);
     index_pack<<<1, 128, 0, stream>>>(keys + size_t(pos) * XING_KEY, row.ik);
-    if (pos + 1 <= XING_TOPK)
-        consecutive<<<(n + 255) / 256, 256, 0, stream>>>(s->selected, n);
-    else {
+    if (pos + 1 <= XING_TOPK) {
+        if (form == xing_cache_form::gathered) { consecutive<<<(n + 255) / 256, 256, 0, stream>>>(s->selected, n); }
+    } else if (form == xing_cache_form::indexed) {
+        index_pack<true><<<64, 128, 0, stream>>>(s->query, row.iq, row.iw);
+        if (ernie_score_launch<1>(scores, s->query, row.iw, keys, 1, pos, pos + 1, pos + 1, g_cuda_sm_count, stream) !=
+            cudaSuccess) { return false; }
+        if (pos + 1 >= 32768) {
+            // The serialized selector finishes before the flash kernel borrows its scratch.
+            auto *scratch = (uint32_t *)s->attention_scores;
+            if (axk2_topk_wide<XING_TOPK>(s->selected, scores, 1, pos + 1, pos + 1, scratch, 32, stream) != cudaSuccess) {
+                return false;
+            }
+        } else {
+            axk2_topk_kernel<XING_TOPK><<<1, AXK2_TOPK_THREADS, 0, stream>>>(s->selected, scores, pos + 1, pos + 1);
+        }
+    } else {
         index_pack<<<64, 128, 0, stream>>>(s->query, row.iq);
         index_scores<<<(pos + 8) / 8, 256, 0, stream>>>(scores, s->query, keys, row.iw, pos + 1);
-        axk2_topk_kernel<2048><<<1, AXK2_TOPK_THREADS, 0, stream>>>(s->selected, scores, pos + 1, pos + 1);
+        axk2_topk_kernel<XING_TOPK><<<1, AXK2_TOPK_THREADS, 0, stream>>>(s->selected, scores, pos + 1, pos + 1);
     }
+    if (form == xing_cache_form::indexed) { return cudaGetLastError() == cudaSuccess; }
     const unsigned oldest = pos + 1 > g->hot ? pos + 1 - g->hot : 0;
     if (oldest) {
         if (cudaMemcpyAsync(g->selected, s->selected, n * sizeof(uint32_t), cudaMemcpyDeviceToHost, stream) !=
@@ -255,62 +287,124 @@ static bool xing_cache(xing_gpu_graph *g, unsigned il, unsigned pos, xing_work *
     return cudaGetLastError() == cudaSuccess;
 }
 static bool xing_attend_row(xing_gpu_graph *g, const xing_gpu_layer &w, unsigned il, unsigned pos,
-                            xing_work *s, const xing_attn_row &row, cudaStream_t stream) {
+                            xing_work *s, const xing_attn_row &row, cudaStream_t stream,
+                            xing_cache_form form = xing_cache_form::gathered) {
     using namespace xing41;
-    if (!xing_cache(g, il, pos, s, row, stream))
+    if (!xing_cache(g, il, pos, s, row, stream, form))
         return false;
     unsigned n = std::min<unsigned>(pos + 1, XING_TOPK);
     absorb<<<dim3(4, 128), 128, 0, stream>>>(s->qlat, row.q, w.kb);
-    mla_scores<<<dim3((n + 7) / 8, 128), 256, 0, stream>>>(s->attention_scores, s->rows, s->qlat, row.q, n);
-    softmax<<<128, 256, 0, stream>>>(s->attention_scores, n);
-    attend<<<dim3(4, 128), 128, 0, stream>>>(s->att, s->rows, s->attention_scores, n);
+    if (form == xing_cache_form::indexed) {
+        const unsigned tiles = (n + GLMVQ_FA_KEYS - 1) / GLMVQ_FA_KEYS;
+        const unsigned per = std::max(1u, (tiles + 31) / 32), splits = (tiles + per - 1) / per;
+        auto *part = splits > 1 ? xing_batch_view(g).up : nullptr;
+        auto *stats = part ? part + (size_t)splits * 128 * 512 : nullptr;
+        auto *pool = (const byte *)g->pool->ptr + (size_t)il * g->hot * XING_LATENT;
+        ax_fa_kernel<float, ax_fa_keys::xing><<<dim3(1, splits, 2), GLMVQ_FA_THREADS, ERNIE_FA_SMEM, stream>>>(
+            s->att, part, stats, row.q, s->qlat, {pool, nullptr}, nullptr, nullptr, s->selected, pos, per, mla_scale);
+        if (part) { l31_fa_combine<<<dim3(1, 128), 256, 0, stream>>>(s->att, part, stats, splits); }
+    } else {
+        mla_scores<<<dim3((n + 7) / 8, 128), 256, 0, stream>>>(s->attention_scores, s->rows, s->qlat, row.q, n);
+        softmax<<<128, 256, 0, stream>>>(s->attention_scores, n);
+        attend<<<dim3(4, 128), 128, 0, stream>>>(s->att, s->rows, s->attention_scores, n);
+    }
     value_proj<<<dim3(16, 128), 256, 0, stream>>>(row.values, s->att, w.kb);
     return cudaGetLastError() == cudaSuccess;
+}
+
+__global__ void xing_decode_items(glmvq_decode_item *items, const xing41::expert *table, const uint32_t *ids) {
+    const unsigned e = threadIdx.x;
+    const xing41::expert expert = table[ids[e]];
+    auto matrix = [&](unsigned m) {
+        unsigned rows = m == 2 ? XING_H : 2048, cols = m == 2 ? 2048 : XING_H;
+        const uint8_t *p = expert.slot[m] + 128, *low = p + rows * sizeof(__half);
+        return glmvq_matrix{low, low + (size_t)rows * cols * 3 / 16, nullptr, (const __half *)p,
+                            rows, cols, GLMVQ_E4M3, expert.slot[m + 3] + 128, nullptr};
+    };
+    items[e] = {matrix(0), matrix(1), matrix(2), e};
+}
+
+static bool xing_persist_ready() {
+    constexpr unsigned book = glmvq_decode_books<13, true>();
+    static const bool ready =
+        cudaFuncSetAttribute(glmvq_decode_gu<13, 8, GLMVQ_DEC_NORMAL, GLMVQ_GAIN_DOT, 2048, GLMVQ_CLAMP_SILU, true>,
+                             cudaFuncAttributeMaxDynamicSharedMemorySize, book + XING_H * 2) == cudaSuccess &&
+        cudaFuncSetAttribute(glmvq_decode_down<13, 8, GLMVQ_GAIN_DOT, 2048, true>,
+                             cudaFuncAttributeMaxDynamicSharedMemorySize, book + XING_USED * 2048 * 2) == cudaSuccess;
+    return ready;
+}
+static void xing_persist(const xing_gpu_layer &w, xing_work *s, const float *x, unsigned sms, cudaStream_t st) {
+    constexpr unsigned book = glmvq_decode_books<13, true>();
+    static_assert(offsetof(xing_work, attention_scores) % alignof(glmvq_decode_item) == 0);
+    auto *items = (glmvq_decode_item *)s->attention_scores;
+    auto *mid = (xing41::bf *)s->gate;
+    xing_decode_items<<<1, XING_USED, 0, st>>>(items, w.expert, s->ids);
+    glmvq_decode_gu<13, 8, GLMVQ_DEC_NORMAL, GLMVQ_GAIN_DOT, 2048, GLMVQ_CLAMP_SILU, true>
+        <<<sms, 256, book + XING_H * 2, st>>>(items, (const uint4 *)w.book, x, mid, INFINITY, nullptr, nullptr,
+                                               (const uint4 *)w.resbook);
+    glmvq_decode_down<13, 8, GLMVQ_GAIN_DOT, 2048, true><<<sms, 256, book + XING_USED * 2048 * 2, st>>>(
+        items, (const uint4 *)w.book, mid, s->parts, (const uint4 *)w.resbook);
 }
 
 static void xing_expert_row(const xing_gpu_layer &w, xing_work *s, const float *input, float *h, const float *shared,
                             const float *router, cudaStream_t stream) {
     using namespace xing41;
     route<<<1, 256, 0, stream>>>(s->ids, s->weight, router, (const float *)w.bias);
-    vq_dot<0><<<dim3(256, 8), 256, 0, stream>>>(s->gate, input, w.expert, s->ids, w.book, w.resbook);
-    vq_dot<1><<<dim3(256, 8), 256, 0, stream>>>(s->up, input, w.expert, s->ids, w.book, w.resbook);
-    swiglu<<<64, 256, 0, stream>>>(s->gate, s->up, 8 * 2048);
-    vq_dot<2><<<dim3(512, 8), 256, 0, stream>>>(s->parts, s->gate, w.expert, s->ids, w.book, w.resbook);
+    static const bool enabled = [] { const char *v = getenv("DS4_XING41_DECODE_EXPERT"); return !v || strcmp(v, "0"); }();
+    if (enabled && g_cuda_sm121 && xing_persist_ready()) {
+        xing_persist(w, s, input, g_cuda_sm_count, stream);
+    } else {
+        vq_dot<0><<<dim3(256, 8), 256, 0, stream>>>(s->gate, input, w.expert, s->ids, w.book, w.resbook);
+        vq_dot<1><<<dim3(256, 8), 256, 0, stream>>>(s->up, input, w.expert, s->ids, w.book, w.resbook);
+        swiglu<<<64, 256, 0, stream>>>(s->gate, s->up, 8 * 2048);
+        vq_dot<2><<<dim3(512, 8), 256, 0, stream>>>(s->parts, s->gate, w.expert, s->ids, w.book, w.resbook);
+    }
     combine<<<16, 256, 0, stream>>>(h, shared, s->parts, s->weight);
 }
 
+static bool xing_linear(float *out, const uint8_t *w, const float *x, unsigned m, unsigned k, cudaStream_t st) {
+    static const bool enabled = [] { const char *v = getenv("DS4_XING41_DECODE_Q8"); return !v || strcmp(v, "0"); }();
+    if (enabled && g_cuda_sm121) { return ds4_mmq_q8_0_dense_vec(w, x, out, m, 1, k, st) == 0; }
+    xing41::matvec<<<(m + 7) / 8, 256, 0, st>>>(out, w, x, m, k);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+static bool xing_split_ready() {
+    static const bool ready = cudaFuncSetAttribute(ax_fa_kernel<float, ax_fa_keys::xing>,
+                                cudaFuncAttributeMaxDynamicSharedMemorySize, ERNIE_FA_SMEM) == cudaSuccess;
+    return ready;
+}
 static bool xing_block(xing_gpu_graph *g, const xing_gpu_layer &w, unsigned il, unsigned pos, xing_work *s,
                        cudaStream_t stream) {
     using namespace xing41;
-    auto linear = [&](float *out, const byte *wt, const float *x, unsigned m, unsigned k) {
-        matvec<<<(m + 7) / 8, 256, 0, stream>>>(out, wt, x, m, k);
-    };
     rms<<<1, 256, 0, stream>>>(s->x, s->h, (const bf *)w.an, 4096, 1e-5f);
-    linear(s->qa, w.qa, s->x, 1536, 4096);
+    if (!xing_linear(s->qa, w.qa, s->x, 1536, 4096, stream)) { return false; }
     rms<<<1, 256, 0, stream>>>(s->qa, s->qa, (const bf *)w.qn, 1536, 1e-6f);
-    linear(s->kv, w.ka, s->x, 576, 4096);
+    if (!xing_linear(s->kv, w.ka, s->x, 576, 4096, stream)) { return false; }
     rms<<<1, 256, 0, stream>>>(s->kv, s->kv, (const bf *)w.kn, 512, 1e-6f);
-    linear(s->q, w.qb, s->qa, 24576, 1536);
+    if (!xing_linear(s->q, w.qb, s->qa, 24576, 1536, stream)) { return false; }
     rope<<<128, 32, 0, stream>>>(s->q + 128, 192, pos, false);
     rope<<<1, 32, 0, stream>>>(s->kv + 512, 64, pos, false);
     matvec<<<16, 256, 0, stream>>>(s->ik, (const bf *)w.ik, s->x, 128, 4096);
     index_norm<<<1, 128, 0, stream>>>(s->ik, (const float *)w.in, (const float *)w.ib);
     rope<<<1, 32, 0, stream>>>(s->ik, 128, pos, true);
     if (pos + 1 > XING_TOPK) {
-        linear(s->iq, w.iq, s->qa, 8192, 1536);
+        if (!xing_linear(s->iq, w.iq, s->qa, 8192, 1536, stream)) { return false; }
         rope<<<64, 32, 0, stream>>>(s->iq, 128, pos, true);
         matvec<<<8, 256, 0, stream>>>(s->iw, (const bf *)w.iw, s->x, 64, 4096);
     }
     xing_attn_row row{s->q, s->kv, s->iq, s->ik, s->iw, s->values};
-    if (!xing_attend_row(g, w, il, pos, s, row, stream)) { return false; }
-    linear(s->branch, w.o, s->values, 4096, 16384);
+    const auto form = g->decode_mla && g->batch && pos < g->hot && xing_split_ready()
+        ? xing_cache_form::indexed : xing_cache_form::gathered;
+    if (!xing_attend_row(g, w, il, pos, s, row, stream, form)) { return false; }
+    if (!xing_linear(s->branch, w.o, s->values, 4096, 16384, stream)) { return false; }
     add<<<16, 256, 0, stream>>>(s->h, s->branch, 4096);
     rms<<<1, 256, 0, stream>>>(s->x, s->h, (const bf *)w.fn, 4096, 1e-5f);
     unsigned width = il < 3 ? 18432 : 2048;
-    linear(s->gate, il < 3 ? w.gate : w.shared_gate, s->x, width, 4096);
-    linear(s->up, il < 3 ? w.up : w.shared_up, s->x, width, 4096);
+    if (!xing_linear(s->gate, il < 3 ? w.gate : w.shared_gate, s->x, width, 4096, stream)) { return false; }
+    if (!xing_linear(s->up, il < 3 ? w.up : w.shared_up, s->x, width, 4096, stream)) { return false; }
     swiglu<<<width / 256, 256, 0, stream>>>(s->gate, s->up, width);
-    linear(s->branch, il < 3 ? w.down : w.shared_down, s->gate, 4096, width);
+    if (!xing_linear(s->branch, il < 3 ? w.down : w.shared_down, s->gate, 4096, width, stream)) { return false; }
     if (il < 3)
         add<<<16, 256, 0, stream>>>(s->h, s->branch, 4096);
     else {
@@ -320,15 +414,15 @@ static bool xing_block(xing_gpu_graph *g, const xing_gpu_layer &w, unsigned il, 
     return cudaGetLastError() == cudaSuccess;
 }
 static bool xing_output(xing_work *s, const xing_gpu_weights *w, const float *hidden, float *out, cudaStream_t stream) {
-    xing41::matvec<<<XING_VOCAB / 8, 256, 0, stream>>>(s->logits, w->lm, hidden, XING_VOCAB, XING_H);
+    if (!xing_linear(s->logits, w->lm, hidden, XING_VOCAB, XING_H, stream)) { return false; }
     return cudaMemcpyAsync(out, s->logits, XING_VOCAB * sizeof(float), cudaMemcpyDeviceToHost, stream) == cudaSuccess;
 }
 
-static void xing_mtp_input(xing_work *s, xing_mtp_work *m, const xing_gpu_layer &l, cudaStream_t stream) {
+static bool xing_mtp_input(xing_work *s, xing_mtp_work *m, const xing_gpu_layer &l, cudaStream_t stream) {
     using namespace xing41;
     rms<<<1, 256, 0, stream>>>(m->joined, s->h, (const float *)l.enorm, XING_H, 1e-5f);
     rms<<<1, 256, 0, stream>>>(m->joined + XING_H, m->last_hidden, (const float *)l.hnorm, XING_H, 1e-5f);
-    matvec<<<XING_H / 8, 256, 0, stream>>>(s->h, l.eh, m->joined, XING_H, 2 * XING_H);
+    return xing_linear(s->h, l.eh, m->joined, XING_H, 2 * XING_H, stream);
 }
 
 // At main token t (t>0), the predictor consumes [enorm(embed[t]),hnorm(final_hidden[t-1])].
@@ -338,7 +432,7 @@ static bool xing_mtp_pair(xing_gpu_graph *g, const xing_gpu_weights *w, xing_wor
     using namespace xing41;
     auto *m = (xing_mtp_work *)g->mtp_work->ptr;
     const auto &l = w->layer[XING_LAYERS];
-    xing_mtp_input(s, m, l, stream);
+    if (!xing_mtp_input(s, m, l, stream)) { return false; }
     if (!xing_block(g, l, XING_LAYERS, t - 1, s, stream))
         return false;
     if (!read_logits)

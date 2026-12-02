@@ -7,3 +7,7 @@ The incremental workload appends `speed-bench/promessi_sposi.txt` through 2K, 4K
 ## Expanded latent rows
 
 At 512 real queries against 65,536 layer-zero keys the packed BF16 path took 8.8408 ms. Expanding each canonical row once took 0.5023 ms and the attention took 5.7163 ms. The BF16 output matched across the replay. Expand when the reused activation scratch holds the whole prefix. The canonical 656-byte cache still serves snapshots and decode. `DS4_XING41_MLA_EXPAND=0` selects direct unpacking.
+
+## Narrow decode
+
+With 256 experts, eight routed slots and the R13+8 books, layer-three scalar decode took 1.36–1.39 ms on four real inputs. Persistent decode took 0.429–0.501 ms with relative RMS 0.00233–0.00318. A 64K layer-zero query took 0.3131 ms in single-partition attention and 0.0344 ms in 16 partitions. At 32 partitions it took 0.0570 ms. The tiny-width operator checks exercise the scalar and persistent paths.

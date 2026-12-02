@@ -21,3 +21,5 @@ The 1.739 GB of ERNIE selected codes and gains per one-row decode step have a 7.
 ## Implementation and evidence
 
 [Worklist and inverse map](../../../cuda/minimax_mma8w.cuh) · [ERNIE gather](../../../cuda/ernie55_moe.cuh) · [Family CUDA dispatch](../../../ds4_ernie55_gpu.cuh) · [Routing fixture](../../../tests/test_ernie55_routes.cu) · [Grouped GEMM](grouped-gemm.md)
+
+Four real expert rows take 0.429–0.501 ms versus 1.36–1.39 ms. [Xing narrow decode](../../evidence/campaigns/2026-12/xing41-optimization.md#narrow-decode)

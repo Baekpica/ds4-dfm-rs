@@ -1,19 +1,5 @@
 /* Xing layer-major prefill. Q8_0 weights feed the shared MMQ backend. Keys and
  * latent rows are appended chronologically to preserve causality across chunks. */
-struct xing_batch {
-#define XING_PTR(field, cols) float *field;
-    XING_BATCH_FLOATS(XING_PTR)
-#undef XING_PTR
-};
-static xing_batch xing_batch_view(xing_gpu_graph *g) {
-    xing_batch b{};
-    float *p = (float *)g->batch->ptr;
-#define XING_SLICE(field, cols) b.field = p; p += (size_t)g->cap * (cols);
-    XING_BATCH_FLOATS(XING_SLICE)
-#undef XING_SLICE
-    return b;
-}
-
 static bool xing_q8_rows(xing_gpu_graph *g, float *out, const uint8_t *w, const float *x,
                          int m, int n, int k, cudaStream_t stream) {
     if (g->batch_q8) {

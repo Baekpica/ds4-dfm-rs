@@ -2951,5 +2951,5 @@ clean:
 	rm -f $(BUILD_OBJECTS) $(BUILD_PROGRAMS) $(DEPFILES)
 
 # Standalone selected-row eviction and R13+8 CUDA projection checks.
-tests/test_xing41_cuda: tests/test_xing41_cuda.cu ds4_xing41_gpu.cuh ds4_xing41.h ds4_xing41_io.h cuda/xing41_kernels.cuh cuda/axk2_topk.cuh cuda/axk2_flash.cuh cuda/l31_flash.cuh cuda/glm_vq_flash.cuh
-	$(NVCC) $(NVCCFLAGS) -I. $< -o $@
+tests/test_xing41_cuda: tests/test_xing41_cuda.cu ds4_xing41_gpu.cuh ds4_xing41.h ds4_xing41_io.h cuda/xing41_kernels.cuh cuda/axk2_topk.cuh cuda/axk2_flash.cuh cuda/l31_flash.cuh cuda/glm_vq_flash.cuh cuda/glm_vq_decode.cuh cuda/ernie55_attn.cuh cuda/ernie55_math.cuh $(MMQ_OBJS)
+	$(NVCC) $(NVCCFLAGS) -I. $< $(MMQ_OBJS) -lcublas -o $@

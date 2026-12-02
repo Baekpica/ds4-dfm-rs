@@ -35,8 +35,15 @@ static const void *cuda_model_range_ptr(const void *p, uint64_t offset, uint64_t
     return (const uint8_t *)p + offset;
 }
 static cudaStream_t ds4_current_stream() { return nullptr; }
-#include "../ds4_xing41_gpu.cuh"
 #include "cuda/axk2_flash.cuh"
+#include "cuda/axk2_index.cuh"
+#include "cuda/glm_vq_decode.cuh"
+#include "cuda/ernie55_math.cuh"
+#include "cuda/ernie55_attn.cuh"
+static bool g_cuda_sm121;
+static int g_cuda_sm_count;
+extern "C" int ds4_cuda_q8_fold_take_q81(const void *, uint64_t, void *) { return 0; }
+#include "../ds4_xing41_gpu.cuh"
 
 #define CHECK(x)                                                                                                       \
     do {                                                                                                               \
@@ -90,6 +97,11 @@ static int check_flash_policy() {
 }
 
 int main(int argc, char **argv) {
+    cudaDeviceProp prop{};
+    CHECK(cudaGetDeviceProperties(&prop, 0) == cudaSuccess);
+    g_cuda_sm121 = prop.major == 12 && prop.minor == 1;
+    g_cuda_sm_count = prop.multiProcessorCount;
+    CHECK(ds4_mmq_init(0) == 0);
     using namespace xing41;
     if (argc != 2) {
         fprintf(stderr, "usage: %s LOCAL_SCRATCH_DIR\n", argv[0]);
@@ -238,11 +250,12 @@ int main(int argc, char **argv) {
     l.eh = eh;
     l.enorm = (byte *)ew->ptr;
     l.hnorm = (byte *)hw->ptr;
-    xing_mtp_input(s, m, l, nullptr);
+    CHECK(xing_mtp_input(s, m, l, nullptr));
     float pair[2];
     CHECK(cudaMemcpy(pair, s->h, sizeof(pair), cudaMemcpyDeviceToHost) == cudaSuccess);
-    CHECK(fabsf(pair[0] - eweight * 2 / std::sqrt(4.f + 1e-5f)) < 1e-5f);
-    CHECK(fabsf(pair[1] + hweight * 3 / std::sqrt(9.f + 1e-5f)) < 1e-5f);
+    // Q8_1 activations round each 32-block scale to FP16 (relative 2^-11).
+    CHECK(fabsf(pair[0] - eweight * 2 / std::sqrt(4.f + 1e-5f)) < 1e-3f * eweight);
+    CHECK(fabsf(pair[1] + hweight * 3 / std::sqrt(9.f + 1e-5f)) < 1e-3f * hweight);
     printf("Xing MTP FP32 norms + Q8_0 embedding-first projection PASS: %g %g\n", pair[0], pair[1]);
     ds4_gpu_tensor_free(hw);
     ds4_gpu_tensor_free(ew);
