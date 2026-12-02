@@ -35,3 +35,5 @@ At 64K the same binary moves from 665.35 to 686.64 prefill tok/s. [Xing e4m3 spa
 The 4096-row sweep reaches 724.70/20.30 at 64K. [Xing transposed value loads](../../evidence/campaigns/2026-12/xing41-optimization.md#transposed-value-loads)
 
 Two matched fresh-process pairs improve 4K and 64K prefill. [Xing layer-wide e4m3 scaling](../../evidence/campaigns/2026-12/xing41-optimization.md#layer-wide-e4m3-scaling)
+
+In wide short prefixes with at least 50% key density, a per-query selection bitmap lets the expanded BF16 attention tile share the K/V projection. The complete 4K layer replay saved 1.4–2.5 ms. [Xing campaign](../../evidence/campaigns/2026-12/xing41-optimization.md#selected-keys-in-short-prefixes)

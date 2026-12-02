@@ -2347,7 +2347,7 @@ __device__ __forceinline__ void l31_pf_cp_wait_0() {
     asm volatile("cp.async.wait_group 0;\n" ::);
 }
 
-template <bool MERGE>
+template <bool MERGE, bool MASKED = false>
 __global__ __launch_bounds__(L31_PF_WARPS * 32, 1)
 void ling31_fattn_pipe_kernel(
         float * __restrict__ heads,
@@ -2360,7 +2360,7 @@ void ling31_fattn_pipe_kernel(
         const uint32_t n_kv,
         const uint32_t kv_pos0,
         const uint32_t n_head,
-        const float scale) {
+        const float scale, const uint32_t *mask = nullptr) {
     constexpr uint32_t TK = L31_PF_TK;
     constexpr uint32_t K_U4 = L3_FA_QK / 8u;
     constexpr uint32_t V_U4 = L3_FA_V / 8u;
@@ -2497,6 +2497,9 @@ void ling31_fattn_pipe_kernel(
                     float score = scores[nb].x[l] * scale;
                     if (!alive[r] || p > qpos[r] || p >= kt0 + tile_len) {
                         score = -INFINITY;
+                    } else if constexpr (MASKED) {
+                        const size_t row = tq0 + qrow[r];
+                        if (!(mask[row * ((n_kv + 31) / 32) + p / 32] & (1u << (p & 31)))) { score = -INFINITY; }
                     }
                     scores[nb].x[l] = score;
                     tile_max[r] = fmaxf(tile_max[r], score);
@@ -3583,7 +3586,20 @@ extern "C" int ds4_mmq_ling31_prefill_attn_pipe(
     kernel<<<grid, L31_PF_WARPS * 32, L31_PF_SMEM, stream>>>(
         heads, lse, q, (const __nv_bfloat16 *)k, (const __nv_bfloat16 *)v,
         (uint32_t)n_query, (uint32_t)query_pos0, (uint32_t)n_kv, (uint32_t)kv_pos0,
-        (uint32_t)n_head, scale);
+        (uint32_t)n_head, scale, nullptr);
+    return cudaGetLastError() == cudaSuccess ? 0 : -2;
+}
+
+extern "C" int ds4_mmq_xing_masked_attn(float *out, const float *q, const void *k, const void *v,
+        const uint32_t *mask, unsigned rows, unsigned pos, unsigned heads, float scale, cudaStream_t stream) {
+    if (!out || !q || !k || !v || !mask || !rows || !heads || rows > UINT32_MAX - pos) { return -1; }
+    static const auto ready = cudaFuncSetAttribute(ling31_fattn_pipe_kernel<false, true>,
+        cudaFuncAttributeMaxDynamicSharedMemorySize, L31_PF_SMEM);
+    if (ready != cudaSuccess) { return -2; }
+    const dim3 grid((rows + L31_PF_TQ - 1) / L31_PF_TQ, heads);
+    ling31_fattn_pipe_kernel<false, true><<<grid, L31_PF_WARPS * 32, L31_PF_SMEM, stream>>>(
+        out, nullptr, q, (const __nv_bfloat16 *)k, (const __nv_bfloat16 *)v, rows, pos, pos + rows, 0,
+        heads, scale, mask);
     return cudaGetLastError() == cudaSuccess ? 0 : -2;
 }
 

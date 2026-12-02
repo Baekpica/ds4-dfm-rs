@@ -18,6 +18,20 @@ __device__ inline float warp_sum(float x) {
     return x;
 }
 
+// The first top-k positions attend to the entire causal prefix and have no index list.
+__global__ void selected_bits(uint32_t *mask, const uint32_t *indices, unsigned pos, unsigned words) {
+    const unsigned r = blockIdx.x;
+    uint32_t *bits = mask + (size_t)r * words;
+    const bool dense = pos + r < XING_TOPK;
+    for (unsigned i = threadIdx.x; i < words; i += blockDim.x) { bits[i] = dense ? UINT32_MAX : 0; }
+    if (dense) { return; }
+    __syncthreads();
+    for (unsigned i = threadIdx.x; i < XING_TOPK; i += blockDim.x) {
+        const unsigned key = indices[(size_t)r * XING_TOPK + i];
+        atomicOr(bits + key / 32, 1u << (key & 31));
+    }
+}
+
 // One 256-thread CTA for each independent norm. Supports out==input.
 template <typename Norm>
 __global__ void rms(float *out, const float *input, const Norm *weight, unsigned n, float eps,

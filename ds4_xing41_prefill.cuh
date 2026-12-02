@@ -195,11 +195,11 @@ __global__ void xing_split_heads(xing41::bf *key, xing41::bf *value, const xing4
 
 // Inside the dense causal prefix the same expanded K/V tiles serve every query.
 static bool xing_dense_prefix(const xing_batch &b, const xing41::bf *weights, const uint8_t *lat,
-                              unsigned cap, unsigned pos, unsigned n, cudaStream_t st) {
+                              const uint32_t *selected, unsigned pos, unsigned n, cudaStream_t st) {
     using namespace xing41;
     const unsigned keys = pos + n;
-    auto *packed = (bf *)b.x, *joined = packed + (size_t)cap * 576;
-    auto *k = (bf *)b.att, *v = k + (size_t)cap * 128 * 192;
+    auto *packed = (bf *)b.x, *joined = packed + (size_t)keys * 576;
+    auto *k = (bf *)b.att, *v = k + (size_t)keys * 128 * 192;
     xing_expand_latent<<<keys, 32, 0, st>>>((byte *)packed, lat);
     const float one = 1.f, zero = 0.f;
     if (!cublas_ok(cublasGemmEx(g_cublas, CUBLAS_OP_T, CUBLAS_OP_N, 128 * 256, keys, 512,
@@ -207,6 +207,11 @@ static bool xing_dense_prefix(const xing_batch &b, const xing41::bf *weights, co
             &zero, joined, CUDA_R_16BF, 128 * 256, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
             "Xing dense KV projection")) { return false; }
     xing_split_heads<<<dim3(128, keys), 192, 0, st>>>(k, v, joined, packed);
+    if (selected) {
+        auto *bits = (uint32_t *)(joined + (size_t)keys * 128 * 256);
+        selected_bits<<<n, 128, 0, st>>>(bits, selected, pos, (keys + 31) / 32);
+        return ds4_mmq_xing_masked_attn(b.values, b.q, k, v, bits, n, pos, 128, mla_scale, st) == 0;
+    }
     return ds4_mmq_ling31_prefill_attn_pipe(b.values, nullptr, b.q, k, v, n, pos, keys, 0,
                                              128, 192, 128, mla_scale, 0, st) == 0;
 }
@@ -247,11 +252,20 @@ static bool xing_mla_rows(xing_gpu_graph *g, const xing_gpu_layer &w, const xing
     static const bool dense = !ax_env_off("DS4_XING41_DENSE_PREFIX");
     // E4M3 tensor cores read the FP8 cache rows as stored (DS4_XING41_FA8=0: BF16 tile).
     static const bool fa8 = !ax_env_off("DS4_XING41_FA8");
-    const bool prefix = dense && n >= 512 && pos + n <= XING_TOPK && pos + n <= g->cap;
+    static const bool masked = !ax_env_off("DS4_XING41_MASKED_PREFIX");
+    const unsigned extent = pos + n;
+    // At 4K the 2,048 selected keys cover at least half the prefix. Expand once per layer;
+    // every head and query then shares the same compact 192/128 K/V tiles.
+    const uint64_t staging = (uint64_t)extent * (576 + 128 * 256) * sizeof(bf) +
+                             (uint64_t)n * ((extent + 31) / 32) * sizeof(uint32_t);
+    const bool indexed_prefix = masked && n >= XING_TOPK && extent > XING_TOPK && extent <= 2 * XING_TOPK &&
+        staging <= (uint64_t)(b.phases - b.x) * sizeof(float) &&
+        (uint64_t)extent * 128 * (192 + 128) * sizeof(bf) <= (uint64_t)(b.values - b.att) * sizeof(float);
+    const bool prefix = dense && ((n >= 512 && extent <= XING_TOPK && extent <= g->cap) || indexed_prefix);
     // The E4M3 tile turns Q's rope pairs itself.
     if (prefix || !fa8) { rope<<<dim3(128, n), 32, 0, st>>>(b.q + 128, 192, pos, false, 128 * 192, phases); }
     if (prefix) {
-        return xing_dense_prefix(b, weights, latent, g->cap, pos, n, st);
+        return xing_dense_prefix(b, weights, latent, indexed_prefix ? selected : nullptr, pos, n, st);
     }
     ax_bf16_rows<<<n * 64, 256, 0, st>>>(qb, b.q, 128, 192, (uint64_t)n * 128 * 128);
     static const bool expand = !ax_env_off("DS4_XING41_MLA_EXPAND");

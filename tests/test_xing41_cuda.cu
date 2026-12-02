@@ -58,6 +58,43 @@ template <typename T> static bool send(T *dst, const std::vector<T> &src) {
     return cudaMemcpy(dst, src.data(), src.size() * sizeof(T), cudaMemcpyHostToDevice) == cudaSuccess;
 }
 
+// With Q and K zero the output is the exact mean of the selected values.
+static int check_masked_prefix() {
+    constexpr unsigned n = 3, pos = XING_TOPK - 1, keys = pos + n, words = (keys + 31) / 32;
+    std::vector<unsigned> ids(n * XING_TOPK, UINT32_MAX);
+    for (unsigned k = 0; k < XING_TOPK; k++) {
+        ids[XING_TOPK + k] = k + 1;
+        ids[2 * XING_TOPK + k] = k + 1 == XING_TOPK ? keys - 1 : k;
+    }
+    std::vector<xing41::bf> values(keys * 128);
+    values[0] = 1.f;
+    values[XING_TOPK * 128] = 4.f;
+    values[(keys - 1) * 128] = 8.f;
+    const float expect[] = {1.f / XING_TOPK, 4.f / XING_TOPK, 9.f / XING_TOPK};
+    unsigned *di, *bits;
+    xing41::bf *k, *v;
+    float *q, *out;
+    CHECK(cudaMalloc(&di, ids.size() * sizeof(unsigned)) == cudaSuccess);
+    CHECK(cudaMalloc(&bits, n * words * sizeof(unsigned)) == cudaSuccess);
+    CHECK(cudaMalloc(&q, n * 192 * sizeof(float)) == cudaSuccess);
+    CHECK(cudaMalloc(&k, keys * 192 * sizeof(*k)) == cudaSuccess);
+    CHECK(cudaMalloc(&v, values.size() * sizeof(*v)) == cudaSuccess);
+    CHECK(cudaMalloc(&out, n * 128 * sizeof(float)) == cudaSuccess);
+    CHECK(send(di, ids) && send(v, values));
+    CHECK(cudaMemset(q, 0, n * 192 * sizeof(float)) == cudaSuccess);
+    CHECK(cudaMemset(k, 0, keys * 192 * sizeof(*k)) == cudaSuccess);
+    xing41::selected_bits<<<n, 128>>>(bits, di, pos, words);
+    CHECK(ds4_mmq_xing_masked_attn(out, q, k, v, bits, n, pos, 1, 1.f, nullptr) == 0);
+    float got[n * 128];
+    CHECK(cudaMemcpy(got, out, sizeof(got), cudaMemcpyDeviceToHost) == cudaSuccess);
+    for (unsigned t = 0; t < n; t++) {
+        for (unsigned d = 0; d < 128; d++) { CHECK(got[t * 128 + d] == (d ? 0.f : expect[t])); }
+    }
+    cudaFree(out); cudaFree(v); cudaFree(k); cudaFree(q); cudaFree(bits); cudaFree(di);
+    puts("Xing masked prefix PASS across top-k, partial key word and query tile");
+    return 0;
+}
+
 // At 2,048 keys the first row attends to every key. The next row's
 // selection discards the positive row and retains its own negative row.
 static int check_flash_policy() {
@@ -366,6 +403,7 @@ int main(int argc, char **argv) {
         return 2;
     }
     CHECK(check_flash_policy() == 0);
+    CHECK(check_masked_prefix() == 0);
     CHECK(check_q4k_linear() == 0);
     CHECK(check_q4k_mla() == 0);
     CHECK(check_index_rope() == 0);
