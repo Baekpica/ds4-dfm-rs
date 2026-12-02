@@ -1,6 +1,9 @@
 /* Xing layer-major prefill. Q8_0 or Q4_K weights feed the shared MMQ backend. Keys and
  * latent rows are appended chronologically to preserve causality across chunks. */
 #include "cuda/xing41_fa8.cuh"
+#ifdef DS4_CUDA_HAVE_MXF4
+#include "cuda/xing41_index4.cuh"
+#endif
 #include "native/mapped_rows.h"
 #include "cuda/glm_vq_q4p.cuh"
 #include "cuda/minimax_rows.cuh"
@@ -228,13 +231,41 @@ static bool xing_mla_rows(xing_gpu_graph *g, const xing_gpu_layer &w, const xing
         const unsigned fit = XING_SCORE_L2 / (stride * (unsigned)sizeof(float));
         const unsigned rows = fit >= sms ? fit / sms * sms : 32u;
         const unsigned tile = stride >= 16384 && stride <= 131072 ? std::min(room, rows) : room;
+#ifdef DS4_CUDA_HAVE_MXF4
+        static const bool low = !ax_env_off("DS4_XING41_INDEX4");
+        auto *keys4 = (xing_index4::row *)b.gate;
+        auto *q4 = keys4 + stride;
+        auto *list = (uint32_t *)(q4 + (size_t)n * 64);
+        const size_t staging = (size_t)(stride + 64 * n) * sizeof(*keys4) +
+                               (size_t)std::min(tile, n) * xing_index4::SHORTLIST * sizeof(*list);
+        // FFN storage is dead while scoring. The canonical keys remain available to decode and snapshots.
+        const bool fp4 = low && stride >= xing_index4::MIN_KEYS && n >= 128 && staging <= (size_t)(b.router - b.gate) * sizeof(float);
+        if (fp4) {
+            xing_index4::pack<true><<<(stride + 7) / 8, 256, 0, st>>>(keys4, keys, stride);
+            xing_index4::pack<false><<<n * 8, 256, 0, st>>>(q4, codes, n * 64);
+        }
+#endif
         for (unsigned t = pos < XING_TOPK ? XING_TOPK - pos : 0; t < n; t += tile) {
             const unsigned count = std::min(tile, n - t), candidates = pos + t + count;
-            auto rc = ernie_score_launch<4>(b.up, codes + (size_t)t * 8192, b.iw + t * 64,
-                                            keys, count, pos + t, candidates, stride, g_cuda_sm_count, st);
+            cudaError_t rc;
+#ifdef DS4_CUDA_HAVE_MXF4
+            if (fp4) {
+                rc = xing_index4::launch(b.up, q4 + (size_t)t * 64, b.iw + t * 64, keys4,
+                                         count, pos + t, candidates, stride, sms, st);
+            } else
+#endif
+            { rc = ernie_score_launch<4>(b.up, codes + (size_t)t * 8192, b.iw + t * 64,
+                                            keys, count, pos + t, candidates, stride, sms, st); }
             if (!cuda_ok(rc, "Xing index scores")) { return false; }
-            axk2_topk_kernel<XING_TOPK><<<count, AXK2_TOPK_THREADS, 0, st>>>(
-                selected + (size_t)t * XING_TOPK, b.up, candidates, stride);
+            uint32_t *out = selected + (size_t)t * XING_TOPK;
+#ifdef DS4_CUDA_HAVE_MXF4
+            if (fp4) {
+                if (xing_index4::refine(b.up, out, list, codes + (size_t)t * 8192, b.iw + t * 64,
+                                        keys, count, candidates, stride, sms, st) != cudaSuccess) { return false; }
+                continue;
+            }
+#endif
+            axk2_topk_kernel<XING_TOPK><<<count, AXK2_TOPK_THREADS, 0, st>>>(out, b.up, candidates, stride);
         }
     }
 

@@ -46,6 +46,9 @@ static int g_cuda_sm_count;
 extern "C" int ds4_cuda_q8_fold_take_q81(const void *, uint64_t, void *) { return 0; }
 #include "../ds4_xing41_gpu.cuh"
 #include "../cuda/xing41_fa8.cuh"
+#ifdef DS4_CUDA_HAVE_MXF4
+#include "../cuda/xing41_index4.cuh"
+#endif
 
 #define CHECK(x)                                                                                                       \
     do {                                                                                                               \
@@ -57,6 +60,68 @@ extern "C" int ds4_cuda_q8_fold_take_q81(const void *, uint64_t, void *) { retur
 template <typename T> static bool send(T *dst, const std::vector<T> &src) {
     return cudaMemcpy(dst, src.data(), src.size() * sizeof(T), cudaMemcpyHostToDevice) == cudaSuccess;
 }
+
+#ifdef DS4_CUDA_HAVE_MXF4
+// Groups with a peak of six encode exactly at unit scale. This checks both MMA operands and the causal tail.
+static int check_index4() {
+    using namespace xing_index4;
+    constexpr unsigned queries = 5, keys = 137, pos = keys - queries, heads = 64;
+    std::vector<uint8_t> key(keys * XING_KEY), q(queries * heads * 128);
+    std::vector<float> weight(queries * heads);
+    const uint8_t exact[] = {0x4c, 0xc8, 0x44, 0xc0, 0x38, 0};
+    for (unsigned k = 0; k < keys; k++) {
+        auto *at = key.data() + k * XING_KEY;
+        for (unsigned j = 0; j < 128; j++) { at[j] = j % 16 ? exact[(k + j) % 6] : exact[0]; }
+        const float unit = .5f + float(k % 8) / 8;
+        memcpy(at + 128, &unit, sizeof(unit));
+    }
+    for (unsigned h = 0; h < weight.size(); h++) {
+        weight[h] = (int(h % 9) - 3) / 16.f;
+        for (unsigned j = 0; j < 128; j++) { q[h * 128 + j] = j % 16 ? exact[(h + j * 5) % 6] : exact[0]; }
+    }
+    uint8_t *dk, *dq;
+    float *dw, *base, *trial;
+    row *k4, *q4;
+    CHECK(cudaMalloc(&dk, key.size()) == cudaSuccess && cudaMalloc(&dq, q.size()) == cudaSuccess);
+    CHECK(cudaMalloc(&dw, weight.size() * sizeof(float)) == cudaSuccess);
+    CHECK(cudaMalloc(&k4, keys * sizeof(row)) == cudaSuccess && cudaMalloc(&q4, weight.size() * sizeof(row)) == cudaSuccess);
+    CHECK(cudaMalloc(&base, queries * keys * sizeof(float)) == cudaSuccess && cudaMalloc(&trial, queries * keys * sizeof(float)) == cudaSuccess);
+    CHECK(send(dk, key) && send(dq, q) && send(dw, weight));
+    pack<true><<<(keys + 7) / 8, 256>>>(k4, dk, keys);
+    pack<false><<<queries * 8, 256>>>(q4, dq, queries * heads);
+    CHECK(cudaFuncSetAttribute(ernie_score_fp8<4>, cudaFuncAttributeMaxDynamicSharedMemorySize, ernie_score_smem<4>()) == cudaSuccess);
+    CHECK(ernie_score_launch<4>(base, dq, dw, dk, queries, pos, keys, keys, g_cuda_sm_count, nullptr) == cudaSuccess);
+    CHECK(launch(trial, q4, dw, k4, queries, pos, keys, keys, g_cuda_sm_count, nullptr) == cudaSuccess);
+    float old[queries * keys], current[queries * keys];
+    CHECK(cudaMemcpy(old, base, sizeof(old), cudaMemcpyDeviceToHost) == cudaSuccess);
+    CHECK(cudaMemcpy(current, trial, sizeof(current), cudaMemcpyDeviceToHost) == cudaSuccess);
+    for (unsigned i = 0; i < queries * keys; i++) {
+        CHECK(current[i] == old[i]);
+        CHECK(std::isfinite(current[i]) == (i % keys <= pos + i / keys));
+    }
+    constexpr unsigned shortlist = 17;
+    uint32_t *list;
+    std::vector<uint32_t> indices(queries * shortlist);
+    CHECK(cudaMalloc(&list, indices.size() * sizeof(*list)) == cudaSuccess);
+    axk2_topk_kernel<shortlist, true><<<queries, AXK2_TOPK_THREADS>>>(list, base, keys, keys);
+    CHECK(cudaMemcpy(indices.data(), list, indices.size() * sizeof(*list), cudaMemcpyDeviceToHost) == cudaSuccess);
+    for (unsigned r = 0; r < queries; ++r) {
+        std::vector<unsigned> order(keys);
+        for (unsigned j = 0; j < keys; ++j) { order[j] = j; }
+        std::stable_sort(order.begin(), order.end(), [&](unsigned l, unsigned h) { return old[r * keys + l] > old[r * keys + h]; });
+        std::sort(order.begin(), order.begin() + shortlist);
+        CHECK(std::equal(order.begin(), order.begin() + shortlist, indices.begin() + r * shortlist));
+    }
+    ernie_score_fp8<1, true><<<dim3(queries, 1), ERNIE_SC_WARPS * 32, ernie_score_smem<1>()>>>(
+        trial, dq, dw, dk, queries, shortlist - 1, shortlist, shortlist, list);
+    CHECK(cudaMemcpy(current, trial, indices.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+    for (unsigned i = 0; i < indices.size(); ++i) { CHECK(current[i] == old[i / shortlist * keys + indices[i]]); }
+    cudaFree(list);
+    cudaFree(trial); cudaFree(base); cudaFree(q4); cudaFree(k4); cudaFree(dw); cudaFree(dq); cudaFree(dk);
+    puts("Xing NVFP4 index PASS on exactly representable rows and causal tails");
+    return 0;
+}
+#endif
 
 // A sparse mean and a dense rotary score check the two prefix layouts.
 static int check_masked_prefix() {
@@ -412,6 +477,9 @@ int main(int argc, char **argv) {
     }
     CHECK(check_flash_policy() == 0);
     CHECK(check_masked_prefix() == 0);
+#ifdef DS4_CUDA_HAVE_MXF4
+    if (g_cuda_sm121) { CHECK(check_index4() == 0); }
+#endif
     CHECK(check_q4k_linear() == 0);
     CHECK(check_q4k_mla() == 0);
     CHECK(check_index_rope() == 0);

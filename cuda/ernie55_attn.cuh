@@ -237,10 +237,37 @@ __device__ __forceinline__ void ernie_mma_e4m3(float d[4], const uint32_t a[4], 
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
 
-template <uint32_t ROWS>
+// Reduce the 64 rectified head scores and mask the keys after this query.
+__device__ __forceinline__ void ernie_score_store(float *dst, const float *w, const float c[8][4],
+        float s_lo, float s_hi, unsigned key0, unsigned position, unsigned keys) {
+    float lo = 0.f, hi = 0.f;   // keys g and g + 8
+    #pragma unroll
+    for (uint32_t nt = 0; nt < 8; nt++) {
+        lo = fmaf(w[nt * 8], fmaxf(c[nt][0], 0.f), lo);
+        lo = fmaf(w[nt * 8 + 1], fmaxf(c[nt][1], 0.f), lo);
+        hi = fmaf(w[nt * 8], fmaxf(c[nt][2], 0.f), hi);
+        hi = fmaf(w[nt * 8 + 1], fmaxf(c[nt][3], 0.f), hi);
+    }
+    for (uint32_t s = 1; s < 4; s <<= 1) {
+        lo += __shfl_xor_sync(0xffffffffu, lo, s);
+        hi += __shfl_xor_sync(0xffffffffu, hi, s);
+    }
+    const unsigned qd = threadIdx.x & 3;
+    const uint32_t k_lo = key0 + (threadIdx.x & 31) / 4, k_hi = k_lo + 8;
+
+    if (qd == 0 && k_lo < keys) {
+        dst[k_lo] = k_lo <= position ? lo * s_lo : -INFINITY;
+    }
+    if (qd == 1 && k_hi < keys) {
+        dst[k_hi] = k_hi <= position ? hi * s_hi : -INFINITY;
+    }
+}
+
+template <uint32_t ROWS, bool LIST = false>
 __global__ void __launch_bounds__(ERNIE_SC_WARPS * 32)
     ernie_score_fp8(float *scores, const uint8_t *codes, const float *wq, const uint8_t *cache, uint32_t rows,
-                    uint32_t pos0, uint32_t keys, uint32_t stride) {
+                    uint32_t pos0, uint32_t keys, uint32_t stride, const uint32_t *ids = nullptr) {
+    static_assert(!LIST || ROWS == 1, "each ranked query has its own physical candidates");
     extern __shared__ __align__(16) uint8_t sc8[];
     auto *ws = (float *)(sc8 + ROWS * 64 * 128);
     glmvq_pdl_open();
@@ -279,8 +306,12 @@ __global__ void __launch_bounds__(ERNIE_SC_WARPS * 32)
         }
 
         // A: keys key0 + g and + 8, straight from the 132-byte rows.
-        const uint8_t *lo_row = cache + (size_t)min(key0 + g, keys - 1) * 132;
-        const uint8_t *hi_row = cache + (size_t)min(key0 + g + 8, keys - 1) * 132;
+        unsigned lo = min(key0 + g, keys - 1), hi = min(key0 + g + 8, keys - 1);
+        if constexpr (LIST) {
+            lo = ids[(size_t)r0 * keys + lo]; hi = ids[(size_t)r0 * keys + hi];
+        }
+        const uint8_t *lo_row = cache + (size_t)lo * 132;
+        const uint8_t *hi_row = cache + (size_t)hi * 132;
         uint32_t a[4][4];
         #pragma unroll
         for (uint32_t kb = 0; kb < 4; kb++) {
@@ -305,27 +336,8 @@ __global__ void __launch_bounds__(ERNIE_SC_WARPS * 32)
                     ernie_mma_e4m3(c[nt], a[kb], b.x, b.y);
                 }
             }
-            const float *w = ws + r * 64 + 2 * qd;
-            float lo = 0.f, hi = 0.f;   // keys g and g + 8
-            #pragma unroll
-            for (uint32_t nt = 0; nt < 8; nt++) {
-                lo = fmaf(w[nt * 8], fmaxf(c[nt][0], 0.f), lo);
-                lo = fmaf(w[nt * 8 + 1], fmaxf(c[nt][1], 0.f), lo);
-                hi = fmaf(w[nt * 8], fmaxf(c[nt][2], 0.f), hi);
-                hi = fmaf(w[nt * 8 + 1], fmaxf(c[nt][3], 0.f), hi);
-            }
-            for (uint32_t s = 1; s < 4; s <<= 1) {
-                lo += __shfl_xor_sync(0xffffffffu, lo, s);
-                hi += __shfl_xor_sync(0xffffffffu, hi, s);
-            }
-            const uint32_t position = pos0 + r0 + r, k_lo = key0 + g, k_hi = key0 + g + 8;
-            float *dst = scores + (size_t)(r0 + r) * stride;
-            if (qd == 0 && k_lo < keys) {
-                dst[k_lo] = k_lo <= position ? lo * s_lo : -INFINITY;
-            }
-            if (qd == 1 && k_hi < keys) {
-                dst[k_hi] = k_hi <= position ? hi * s_hi : -INFINITY;
-            }
+            ernie_score_store(scores + (size_t)(r0 + r) * stride, ws + r * 64 + 2 * qd, c,
+                              s_lo, s_hi, key0, pos0 + r0 + r, keys);
         }
     }
 }
