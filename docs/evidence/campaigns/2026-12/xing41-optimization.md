@@ -59,3 +59,7 @@ The normalization pass prepares FP16 projection rows and BF16 index rows, includ
 ## Layer-wide E4M3 scaling
 
 The layer RMS bound supplies a fixed scale for a temporary 640-byte attention row. One 64K layer-zero repack took 0.367 ms. The 2,048-query E4M3 replay fell from 13.886–14.206 to 11.565–11.755 ms. Relative RMS against F32 went from 0.00434 to 0.01300. On 256 aligned next tokens, paired NLL SD was 0.1522, mean ΔNLL +0.0016 and 253 top picks matched. The CUDA fixture checks both scales against BF16 operands. Two independent cap-4096 off/on pairs, using the same binary and embedding hints, gave 865.60→888.58 and 869.20→899.42 prefill tok/s at 4K, and 748.26→761.06 and 749.42→770.08 at 64K. Corresponding 64K decode rates were 20.21→20.04 and 20.25→20.24. The two failed alternatives were a lagging warp pipeline (17% more instructions) and transposed PV (13.835–14.131→14.096–14.415 ms in three pairs).
+
+## Mapped embedding row prefetch
+
+On cold SSD-backed 8,192-byte embedding rows, queuing the 2,048 story rows before gathering reduced major faults from 723 to zero and CPU time from 174–217 to 10–11 ms in ABBA order. At the next 2,048 rows the gather fell from 105–120 to 5–6 ms. A single cold matched full-model pair gave 894.54→971.47 prefill tok/s at 2K and 864.27→888.58 at 4K. All 131,072 logits and 32 greedy tokens matched at each of six frontiers. The shared mapped-row helper keeps the existing ERNIE behavior. Xing applies it at 128 or more rows and permits the diagnostic control `DS4_XING41_EMBED_PREFETCH=0`.

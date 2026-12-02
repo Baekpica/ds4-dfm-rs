@@ -1,6 +1,7 @@
 /* Xing layer-major prefill. Q8_0 or Q4_K weights feed the shared MMQ backend. Keys and
  * latent rows are appended chronologically to preserve causality across chunks. */
 #include "cuda/xing41_fa8.cuh"
+#include "native/mapped_rows.h"
 #include "cuda/glm_vq_q4p.cuh"
 #include "cuda/minimax_rows.cuh"
 
@@ -484,6 +485,8 @@ extern "C" bool ds4_gpu_xing41_prefill(xing_gpu_graph *g, const xing_gpu_weights
     if (!g || !w || !ids || !embedding || !g->batch || !n || n > g->cap || pos != g->position || n > g->ctx - pos) {
         return false;
     }
+    static const bool prefetch = !ax_env_off("DS4_XING41_EMBED_PREFETCH");
+    if (prefetch && n >= 128) { ds4_prefetch_rows(embedding, XING_H * sizeof(*embedding), XING_VOCAB, ids, n); }
     for (unsigned i = 0; i < n; i++) {
         if ((unsigned)ids[i] >= XING_VOCAB) { return false; }
         memcpy(g->host_embed + (size_t)i * XING_H, embedding + (size_t)ids[i] * XING_H, XING_H * sizeof(uint16_t));

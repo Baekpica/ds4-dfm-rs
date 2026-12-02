@@ -1,3 +1,4 @@
+#include "native/mapped_rows.h"
 /* Bank graphs borrow the serial workspace. Each owns all six cache regions. */
 static void ernie_graph_free(ds4_ernie55_graph *g) {
     for (unsigned k = 0; k < E_CACHE_COUNT; k++) {
@@ -76,15 +77,8 @@ static void ernie_embed_prefetch(const ds4_model *m, const ds4_weights *w, const
         const char *env = getenv("DS4_ERNIE55_EMBED_PREFETCH");
         enabled = !env || strcmp(env, "0");
     }
-    const uint64_t page = (uint64_t)sysconf(_SC_PAGESIZE);
-    const uint8_t *table = m->map + w->token_embd->abs_offset;
-    for (uint32_t r = 0; enabled && r < rows; r++) {
-        if ((uint32_t)tokens[r] >= DS4_N_VOCAB) {
-            continue;
-        }
-        const uintptr_t at = (uintptr_t)(table + (uint64_t)tokens[r] * 8192);
-        const uintptr_t first = at / page * page, last = (at + 8192 + page - 1) / page * page;
-        (void)madvise((void *)first, last - first, MADV_WILLNEED);
+    if (enabled) {
+        ds4_prefetch_rows(m->map + w->token_embd->abs_offset, 8192, DS4_N_VOCAB, tokens, rows);
     }
 }
 

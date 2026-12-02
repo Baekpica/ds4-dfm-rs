@@ -19,3 +19,5 @@ Use the sidecar's BF16-rounded scaled E4M3 values and verify the gather against 
 ## Implementation and evidence
 
 [PLE cache](../../../ds4_ple.c) · [CUDA gather](../../../cuda/qwen38_ple.cu) · [Format fixture](../../../tests/test_ple_fp8.py) · [Cache and prefetch campaign](../../evidence/campaigns/2026-09/qwen38-long-context-prefill-2026-09-04.md) · [Paired FP8 sweep](../../models/qwen38-ple-fp8.md)
+
+Cold 2K gathering drops from 723 major faults to zero. [Xing mapped embedding row prefetch](../../evidence/campaigns/2026-12/xing41-optimization.md#mapped-embedding-row-prefetch)
