@@ -18,6 +18,7 @@ type Result<T> = std::result::Result<T, TensorError>;
 const NS: &str = "xing41_vq";
 const REV: &str = "0b056837dd19d4348e8d71395b340e7af0236382";
 const RECIPE: &str = "xing41p-vq8-r13x42-r8x42-mtp1-q8-fp8idx-ssdlat-embssd-v1";
+const RELEASE: &str = "fc7f00ed2467f0c0faa92b82d02cffa8e9686d21af7cf03e9ad5ed98db28aa4c";
 const CONFIG: &str = "9fce8dbb39db3a463b11915f70b91e3853db5b4a918cfd12308accd34f39ecee";
 const ALIGN: u64 = 128;
 const BOOK: u32 = 0x4756_4342;
@@ -41,11 +42,21 @@ fn read(path: &Path, limit: u64) -> Result<Vec<u8>> {
     Ok(b)
 }
 
-fn pinned(root: &Path, name: &str, hash: &str, limit: u64) -> Result<Vec<u8>> {
-    let b = read(&root.join(name), limit)?;
-    if format!("{:x}", Sha256::digest(&b)) != hash {
+fn check_hash(digest: &[u8], expected: &str, name: &str) -> Result<()> {
+    use std::fmt::Write;
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        write!(hex, "{byte:02x}").unwrap();
+    }
+    if hex != expected {
         return Err(fail(format!("checksum {name}")));
     }
+    Ok(())
+}
+
+fn pinned(root: &Path, name: &str, hash: &str, limit: u64) -> Result<Vec<u8>> {
+    let b = read(&root.join(name), limit)?;
+    check_hash(&Sha256::digest(&b), hash, name)?;
     Ok(b)
 }
 
@@ -128,7 +139,7 @@ pub(crate) fn is_release(root: &Path) -> bool {
 }
 
 fn parts(root: &Path) -> Result<Vec<(PartKind, Part)>> {
-    let bytes = read(&root.join("release.json"), 64 << 10)?;
+    let bytes = pinned(root, "release.json", RELEASE, 64 << 10)?;
     parse_manifest(&bytes)
 }
 
@@ -370,10 +381,7 @@ fn verified_open(path: &Path, part: &Part) -> Result<GgufFile> {
         #[cfg(not(target_os = "linux"))]
         let direct: Option<Vec<u8>> = None;
         let digest = direct.unwrap_or_else(|| Sha256::digest(g.as_bytes()).to_vec());
-        let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-        if hex != part.sha256 {
-            return Err(fail(format!("checksum {}", part.file)));
-        }
+        check_hash(&digest, &part.sha256, &part.file)?;
     }
     if stamp(path)? != before {
         return Err(fail(format!("part changed during verification {}", part.file)));
