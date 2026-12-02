@@ -10,6 +10,8 @@ The official Python helper specifies interleaved trunk RoPE, RMS epsilon `1e-6` 
 
 The Rust inventory maps the Q8_0/source-precision body, layers 03–44 and the BF16 input embedding. An embedded predictor adds the MTP body and layer 45, taking the inventory from 44 target parts and 65,448 tensors to 46 parts and 67,009 tensors. Each expert projection has one GVQ1 13-bit stage, one GVR8 residual stage, eight-wide E4M3FN codewords and a per-output-row gain. The two layer-local codebooks resolve by name, ID and digest. The default body contains a separate Q8_0 output head.
 
+The published release uses the Q8_0 body. The runtime also recognizes a separately pinned Q4_K body with the same routed experts and Q8_0 predictor. On the same 256 next tokens, the weight change moved mean NLL from 2.01426 to 1.94518. The paired SD was 0.75119 and 228 top picks agreed. The Q8_0 chunk control measured 0.45869 and 236 agreements. Each throughput measurement identifies the body it used. [Body digests and numerical comparison](../evidence/campaigns/2026-12/xing41-optimization.md#q4_k-body)
+
 ## Serving on Spark
 
 Build the Rust CUDA hosts and point `MODEL` at the complete release directory. The server accepts OpenAI chat completions, including streamed tool calls. The client executes each tool and sends its result in the next request.
@@ -28,3 +30,30 @@ Every layer retains a 132-byte DSA index key per token. A 656-byte MLA row conta
 Each layer keeps up to 196,608 latent rows in memory. At larger capacities the runtime reserves a local spill file of `layers × context × 656` bytes per history and fetches selected older rows on demand. Set `DS4_KV_OFFLOAD_DIR` to an existing NVMe directory to choose the live spill location. At the native context the target reserves 28.83 GiB per history. The serial predictor raises this to 29.47 GiB. Persistent checkpoints have their own operator-configured budget. BF16 input embeddings are read by token from the embedding part. [DSA](../knowledge/attention/dsa.md) · [MLA](../knowledge/attention/mla.md) · [Disk KV](../knowledge/memory/disk-kv.md)
 
 The embedded predictor proposes one token. At target position `t`, it combines embedding `t` with the final normalized target hidden state at `t − 1` and advances its own KV at position `t − 1`. The target verifies the proposal with the request's sampler. A rejected or cut proposal restores both cache frontiers and the retained hidden state. `tests/xing41_mtp_logits` exports aligned target and predictor vocabulary rows for an exact token-ID input. [Sampling contract](../serving/speculative-sampling.md)
+
+## Runtime controls
+
+The Rust planner and CUDA allocator default to 4,096 prefill rows, capped by the requested context. The server selects the bank and predictor lanes through the common serving flags. The CUDA diagnostics below isolate operations in a fresh process. [Default chunk measurement](../evidence/campaigns/2026-12/xing41-optimization.md#default-prefill-chunk)
+
+| Variable | Setting and effect |
+|---|---|
+| `DS4_XING41_PREFILL_CHUNK` | Request 1–8,192 rows per append. |
+| `DS4_XING41_BATCH` | The planner enables the target bank lane for an admitted multi-sequence request. |
+| `DS4_XING41_BATCH_LINEAR` | Set to 0 to use row-wise index projection and router kernels. |
+| `DS4_XING41_PREFILL_Q8` | Set to 0 to disable shared quantized MMQ and MMVQ prefill inputs on their fallback path. |
+| `DS4_XING41_Q4P` | Set to 0 to send wide Q4_K projections through MMQ. |
+| `DS4_XING41_EXPERT_MMA` | Set to 0 to disable grouped routed experts in prefill. |
+| `DS4_XING41_MLA` | Set to 0 to run attention row by row in prefill. |
+| `DS4_XING41_DENSE_PREFIX` | Set to 0 to disable shared per-head K/V expansion for short prefixes. |
+| `DS4_XING41_MASKED_PREFIX` | Set to 0 to disable the selected-key bitmap for wide prefixes through 4K. |
+| `DS4_XING41_FA8` | Set to 0 to use the BF16 sparse attention tile. |
+| `DS4_XING41_FA8_COMMON` | Set to 0 to read each canonical latent row at its four original scales. |
+| `DS4_XING41_MLA_EXPAND` | Set to 0 to gather packed rows directly in BF16 sparse attention. |
+| `DS4_XING41_PREFILL_PHASES` | Set to 0 to recompute rotary angles in each consumer. |
+| `DS4_XING41_EMBED_PREFETCH` | Set to 0 to disable readahead for wide gathers of mapped embedding rows. |
+| `DS4_XING41_DECODE_ABSORB` | Set to 0 to disable the sliced Q4_K key/value projections in decode. |
+| `DS4_XING41_DECODE_MLA` | Set to 0 to disable the indexed MLA tile for eligible decode and verify rows. |
+| `DS4_XING41_DECODE_EXPERT` | Set to 0 to run individual routed projection kernels in decode. |
+| `DS4_XING41_DECODE_Q8` | Set to 0 to run scalar quantized projections in decode. |
+| `DS4_XING41_TRACE_CACHE` | Set to 1 to print native cache diagnostics to stderr. |
+| `DS4_XING41_VERIFY_MTP` | Set to 1 to map the predictor for the aligned-logit diagnostic. |
