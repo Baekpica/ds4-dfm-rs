@@ -88,7 +88,7 @@ static ds4_context_memory xing_memory_rows(uint32_t ctx, uint32_t cap, bool mtp)
     m.raw_bytes = (uint64_t)(XING_LAYERS + (mtp ? 1 : 0)) * ((uint64_t)ctx * XING_KEY + (uint64_t)hot * XING_LATENT);
     m.scratch_bytes = 8 * UINT64_C(1048576) + (uint64_t)ctx * sizeof(float);
     if (m.prefill_cap > 1) {
-        m.scratch_bytes += (uint64_t)m.prefill_cap * (XING_ROW_FLOATS * sizeof(float) + XING_H * sizeof(uint16_t));
+        m.scratch_bytes += xing_batch_bytes(cap) + (uint64_t)cap * XING_H * sizeof(uint16_t);
     }
     if (mtp)
         m.scratch_bytes += (3 * XING_H + XING_VOCAB) * sizeof(float) + sizeof(xing_trial);

@@ -629,7 +629,9 @@ fn quote_native_rows(
             let cap = u64::from(native).min(ctx);
             // xing_work, index scores and XING_BATCH_FLOATS plus the host's BF16 embedding rows.
             let rows = if cap > 1 {
-                cap * (100_864 * SIZEOF_F32 + 8192)
+                // The MLA weight restore borrows the dense FFN up buffer.
+                let tail = if cap >= 16 { (32 * MIB).saturating_sub(cap * 18432 * SIZEOF_F32) } else { 0 };
+                cap * (166_400 * SIZEOF_F32 + 8192) + tail
             } else {
                 0
             };

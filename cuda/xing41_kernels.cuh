@@ -137,10 +137,12 @@ __device__ inline float block_scale(float x, float *work) {
 
 // 128 E4M3FN codes plus one exact float scale (key). For queries the same scaled codes
 // can be unpacked in registers; no change of scale convention at the scoring boundary.
-__global__ void index_pack(byte *out, const float *input) {
+template<bool FOLD = false>
+__global__ void index_pack(byte *out, const float *input, float *weights = nullptr) {
     __shared__ float v[128];
     const unsigned i = threadIdx.x;
-    float x = input[blockIdx.x * 128 + i];
+    const unsigned h = blockIdx.y * gridDim.x + blockIdx.x;
+    float x = input[h * 128 + i];
     for (int d = 1; d < 128; d *= 2) {
         v[i] = x;
         __syncthreads();
@@ -150,15 +152,19 @@ __global__ void index_pack(byte *out, const float *input) {
     }
     x *= 0.08838834764831845f;
     const float s = block_scale(x, v);
-    out += blockIdx.x * 132;
+    out += h * (FOLD ? 128 : 132);
     out[i] = __nv_fp8_e4m3(x / s).__x;
-    if (!i)
-        *reinterpret_cast<float *>(out + 128) = s;
+    if (!i) {
+        if constexpr (FOLD) { weights[h] *= s * (1.f / sqrtf(64.f * 128.f)); }
+        else { *reinterpret_cast<float *>(out + 128) = s; }
+    }
 }
 
 __global__ void latent_pack(byte *out, const float *kv) {
     __shared__ float v[128];
     const unsigned i = threadIdx.x, group = blockIdx.x;
+    kv += blockIdx.y * 576;
+    out += blockIdx.y * 656;
     const float x = kv[group * 128 + i], s = block_scale(x, v);
     out[group * 128 + i] = __nv_fp8_e4m3(x / s).__x;
     if (!i)
@@ -225,6 +231,8 @@ __global__ void gather(byte *rows, const byte *pool, const uint32_t *ids, unsign
     for (unsigned j = threadIdx.x; j < 164; j += blockDim.x)
         o[j] = p[j];
 }
+// YaRN factor 32 and mscale_all_dim 1 from the released configuration.
+constexpr float mla_scale = 0.13086079996295005f;
 __global__ void mla_scores(float *scores, const byte *rows, const float *ql, const float *q, unsigned n) {
     const unsigned i = blockIdx.x * 8 + threadIdx.x / 32, h = blockIdx.y, lane = threadIdx.x % 32;
     if (i >= n)
@@ -237,7 +245,7 @@ __global__ void mla_scores(float *scores, const byte *rows, const float *ql, con
         s = fmaf(q[h * 192 + 128 + k], float(reinterpret_cast<const bf *>(row + 528)[k]), s);
     s = warp_sum(s);
     if (!lane)
-        scores[h * n + i] = s * (1.f / sqrtf(192.f)) * powf(1.f + 0.1f * logf(32.f), 2.f);
+        scores[h * n + i] = s * mla_scale;
 }
 __global__ void softmax(float *scores, unsigned n) {
     scores += size_t(blockIdx.x) * n;

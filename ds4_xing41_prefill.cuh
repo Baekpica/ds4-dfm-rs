@@ -72,6 +72,68 @@ static bool xing_moe_rows(const xing_gpu_layer &w, const xing_batch &b, unsigned
     return cudaGetLastError() == cudaSuccess;
 }
 
+static bool xing_mla_ready() {
+    static const bool ready = [] {
+        if (!g_cuda_sm121) { return false; }
+        const bool ok = cudaFuncSetAttribute(ax_fa_kernel<float, ax_fa_keys::xing>,
+                            cudaFuncAttributeMaxDynamicSharedMemorySize, ERNIE_FA_SMEM) == cudaSuccess &&
+                        cudaFuncSetAttribute(ernie_score_fp8<4>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                             ernie_score_smem<4>()) == cudaSuccess;
+        (void)cudaGetLastError();
+        return ok;
+    }();
+    return ready;
+}
+
+// Wkv_b stores [128 heads][128 key + 128 value][512 latent] in Q8_0.
+static bool xing_mla_rows(xing_gpu_graph *g, const xing_gpu_layer &w, const xing_batch &b,
+                          unsigned il, unsigned pos, unsigned n, cudaStream_t st) {
+    using namespace xing41;
+    auto *keys = (byte *)g->keys->ptr + (size_t)il * g->ctx * XING_KEY;
+    auto *latent = (byte *)g->pool->ptr + (size_t)il * g->hot * XING_LATENT;
+    auto *selected = (uint32_t *)b.gate;
+    index_pack<<<dim3(1, n), 128, 0, st>>>(keys + (size_t)pos * XING_KEY, b.ik);
+    latent_pack<<<dim3(4, n), 128, 0, st>>>(latent + (size_t)pos * XING_LATENT, b.kv);
+    if (pos + n > XING_TOPK) {
+        auto *codes = (byte *)b.values;
+        index_pack<true><<<dim3(64, n), 128, 0, st>>>(codes, b.iq, b.iw);
+        const unsigned stride = pos + n;
+        // Score tiles borrow FFN scratch, bounded independently of the context.
+        const unsigned tile = std::max(1u, g->cap * 18432 / stride);
+        for (unsigned t = pos < XING_TOPK ? XING_TOPK - pos : 0; t < n; t += tile) {
+            const unsigned count = std::min(tile, n - t), candidates = pos + t + count;
+            auto rc = ernie_score_launch<4>(b.up, codes + (size_t)t * 8192, b.iw + t * 64,
+                                            keys, count, pos + t, candidates, stride, g_cuda_sm_count, st);
+            if (!cuda_ok(rc, "Xing index scores")) { return false; }
+            axk2_topk_kernel<XING_TOPK><<<count, AXK2_TOPK_THREADS, 0, st>>>(
+                selected + (size_t)t * XING_TOPK, b.up, candidates, stride);
+        }
+    }
+
+    auto *weights = (bf *)b.up, *qb = (bf *)b.values;
+    ernie_group_weights<<<XING_MLA_WEIGHTS / 256, 256, 0, st>>>(weights, w.kb, XING_MLA_WEIGHTS);
+    ax_bf16_rows<<<n * 64, 256, 0, st>>>(qb, b.q, 128, 192, (uint64_t)n * 128 * 128);
+    const float one = 1.f, zero = 0.f;
+    constexpr long long head_stride = 256 * 512;
+    if (!cublas_ok(cublasGemmStridedBatchedEx(g_cublas, CUBLAS_OP_N, CUBLAS_OP_N, 512, n, 128,
+             &one, weights, CUDA_R_16BF, 512, head_stride, qb, CUDA_R_16BF, 128 * 128, 128,
+             &zero, b.att, CUDA_R_32F, 128 * 512, 512, 128, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+             "Xing MLA key projection")) { return false; }
+
+    // Each CTA reads and writes the same 64 heads, with no cross-CTA dependencies.
+    ax_fa_kernel<float, ax_fa_keys::xing><<<dim3(n, 1, 2), GLMVQ_FA_THREADS, ERNIE_FA_SMEM, st>>>(
+        b.att, nullptr, nullptr, b.q, b.att, {latent, nullptr}, nullptr, nullptr, selected, pos, UINT32_MAX, mla_scale);
+    // Q and the adjacent KV/index operands are dead after the flash kernel.
+    static_assert(128 * 192 + 576 + 64 * 128 >= 128 * 512 / 2);
+    auto *att = (bf *)b.q;
+    ax_bf16_rows<<<n * 256, 256, 0, st>>>(att, b.att, 512, 512, (uint64_t)n * 128 * 512);
+    return cuda_ok(cudaGetLastError(), "Xing sparse MLA") &&
+        cublas_ok(cublasGemmStridedBatchedEx(g_cublas, CUBLAS_OP_T, CUBLAS_OP_N, 128, n, 512,
+            &one, weights + 128 * 512, CUDA_R_16BF, 512, head_stride,
+            att, CUDA_R_16BF, 128 * 512, 512, &zero, b.values, CUDA_R_32F, 128 * 128, 128, 128,
+            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP), "Xing MLA value projection");
+}
+
 static bool xing_batch_block(xing_gpu_graph *g, const xing_gpu_layer &w, unsigned il, unsigned pos,
                              unsigned n, const xing_batch &b, cudaStream_t st) {
     using namespace xing41;
@@ -92,7 +154,9 @@ static bool xing_batch_block(xing_gpu_graph *g, const xing_gpu_layer &w, unsigne
         rope<<<dim3(64, n), 32, 0, st>>>(b.iq, 128, pos, true, 64 * 128);
         matvec<<<dim3(8, n), 256, 0, st>>>(b.iw, (const bf *)w.iw, b.x, 64, XING_H);
     }
-    for (unsigned r = 0; r < n; r++) {
+    if (g->batch_mla && n >= XING_MLA_MIN_ROWS && pos + n <= g->hot && xing_mla_ready()) {
+        if (!xing_mla_rows(g, w, b, il, pos, n, st)) { return false; }
+    } else for (unsigned r = 0; r < n; r++) {
         xing_attn_row row{b.q + r * 128 * 192, b.kv + r * 576, b.iq + r * 64 * 128,
                           b.ik + r * 128, b.iw + r * 64, b.values + r * 128 * 128};
         if (!xing_attend_row(g, w, il, pos + r, s, row, st)) { return false; }
@@ -171,6 +235,7 @@ extern "C" bool ds4_gpu_xing41_prefill(xing_gpu_graph *g, const xing_gpu_weights
         memcpy(g->host_embed + (size_t)i * XING_H, embedding + (size_t)ids[i] * XING_H, XING_H * sizeof(uint16_t));
     }
     auto st = ds4_current_stream();
+    if (!cublas_ok(cublasSetStream(g_cublas, st), "Xing prefill stream")) { return false; }
     auto *s = (xing_work *)g->work->ptr;
     auto b = xing_batch_view(g);
     g->mtp_frontier = 0;

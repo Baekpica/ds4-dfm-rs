@@ -36,6 +36,7 @@ static const void *cuda_model_range_ptr(const void *p, uint64_t offset, uint64_t
 }
 static cudaStream_t ds4_current_stream() { return nullptr; }
 #include "../ds4_xing41_gpu.cuh"
+#include "cuda/axk2_flash.cuh"
 
 #define CHECK(x)                                                                                                       \
     do {                                                                                                               \
@@ -48,12 +49,53 @@ template <typename T> static bool send(T *dst, const std::vector<T> &src) {
     return cudaMemcpy(dst, src.data(), src.size() * sizeof(T), cudaMemcpyHostToDevice) == cudaSuccess;
 }
 
+// At 2,048 keys the first row attends to every key. The next row's
+// selection discards the positive row and retains its own negative row.
+static int check_flash_policy() {
+    constexpr unsigned rows = 2, heads = 128, keys = XING_TOPK + 1;
+    const size_t elements = rows * heads * 512;
+    std::vector<uint8_t> latent(keys * XING_LATENT);
+    std::vector<float> q(rows * heads * 192), qlat(elements), got(elements);
+    std::vector<unsigned> selected(rows * XING_TOPK, UINT32_MAX);
+    for (unsigned k : {0u, keys - 1}) {
+        uint8_t *p = latent.data() + k * XING_LATENT;
+        std::fill_n(p, 512, k ? 0xb8 : 0x38);
+        for (unsigned i = 0; i < 4; i++) { reinterpret_cast<float *>(p + 512)[i] = 1.f; }
+        for (unsigned i = 0; i < 64; i++) { reinterpret_cast<xing41::bf *>(p + 528)[i] = k ? -1.f : 1.f; }
+    }
+    for (unsigned i = 0; i < XING_TOPK; i++) { selected[XING_TOPK + i] = i + 1; }
+    for (unsigned i = 0; i < rows * heads; i++) {
+        std::fill_n(qlat.data() + i * 512, 64, (i % heads) < 64 ? 1.f : -1.f);
+        std::fill_n(q.data() + i * 192 + 128, 8, i % 2 ? 1.f : -1.f);
+    }
+    auto *l = ds4_gpu_tensor_alloc(latent.size()), *s = ds4_gpu_tensor_alloc(selected.size() * sizeof(unsigned));
+    auto *qr = ds4_gpu_tensor_alloc(q.size() * sizeof(float)), *ql = ds4_gpu_tensor_alloc(elements * sizeof(float));
+    CHECK(l && s && qr && ql);
+    CHECK(send((uint8_t *)l->ptr, latent) && send((unsigned *)s->ptr, selected));
+    CHECK(send((float *)qr->ptr, q) && send((float *)ql->ptr, qlat));
+    CHECK(cudaFuncSetAttribute(ax_fa_kernel<float, ax_fa_keys::xing>,
+                               cudaFuncAttributeMaxDynamicSharedMemorySize, ERNIE_FA_SMEM) == cudaSuccess);
+    ax_fa_kernel<float, ax_fa_keys::xing><<<dim3(rows, 1, 2), GLMVQ_FA_THREADS, ERNIE_FA_SMEM>>>(
+        (float *)ql->ptr, nullptr, nullptr, (const float *)qr->ptr, (const float *)ql->ptr,
+        {(const uint8_t *)l->ptr, nullptr}, nullptr, nullptr, s->ptr, XING_TOPK - 1, UINT32_MAX, xing41::mla_scale);
+    CHECK(cudaMemcpy(got.data(), ql->ptr, elements * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+    for (unsigned i = 0; i < rows * heads; i++) {
+        const float sign = i < heads ? 1.f : -1.f;
+        const float e = std::exp(sign * ((i % heads < 64 ? 64.f : -64.f) + (i % 2 ? 8.f : -8.f)) * xing41::mla_scale);
+        const float want = sign * e / (2047.f + e);
+        for (unsigned d = 0; d < 512; d++) { CHECK(std::abs(got[i * 512 + d] - want) < 0.004f); }
+    }
+    ds4_gpu_tensor_free(ql); ds4_gpu_tensor_free(qr); ds4_gpu_tensor_free(s); ds4_gpu_tensor_free(l);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     using namespace xing41;
     if (argc != 2) {
         fprintf(stderr, "usage: %s LOCAL_SCRATCH_DIR\n", argv[0]);
         return 2;
     }
+    CHECK(check_flash_policy() == 0);
     auto *g = new xing_gpu_graph{};
     const unsigned pos = 2050;
     g->ctx = pos + 1;

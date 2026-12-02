@@ -20,10 +20,17 @@ enum {
 /* Contiguous rows per operand let Q8_0 projections reuse weights across the chunk. */
 #define XING_BATCH_FLOATS(X) \
     X(h, XING_H) X(x, XING_H) X(branch, XING_H) X(qa, 1536) X(q, 128 * 192) X(kv, 576) \
-    X(iq, 64 * 128) X(ik, 128) X(iw, 64) X(values, 128 * 128) X(gate, 18432) X(up, 18432) X(router, XING_EXPERTS)
+    X(iq, 64 * 128) X(ik, 128) X(iw, 64) X(values, 128 * 128) X(att, 128 * 512) X(gate, 18432) X(router, XING_EXPERTS) X(up, 18432)
 #define XING_COUNT(field, cols) + (cols)
 enum { XING_ROW_FLOATS = 0 XING_BATCH_FLOATS(XING_COUNT), XING_MAX_CHUNK = 1024 };
 #undef XING_COUNT
+enum { XING_MLA_WEIGHTS = 128 * 256 * 512, XING_MLA_MIN_ROWS = 16 };
+static inline uint64_t xing_batch_bytes(uint32_t cap) {
+    const uint64_t up = (uint64_t)cap * 18432 * sizeof(float);
+    const uint64_t weights = XING_MLA_WEIGHTS * sizeof(uint16_t);
+    return (uint64_t)cap * XING_ROW_FLOATS * sizeof(float) +
+           (cap >= XING_MLA_MIN_ROWS && weights > up ? weights - up : 0);
+}
 
 #define XING_BASE(X)                                                                                                   \
     X(an, "input_layernorm.weight", 30u, 8192u)                                                                        \
@@ -84,7 +91,7 @@ typedef struct xing_gpu_graph {
     uint32_t ctx, hot, cap, position, mtp_frontier;
     uint64_t cold_reads, cold_bytes, evicted_rows;
     int fd;
-    bool trace, resume_mtp, batch_q8, borrowed_work, batch_moe;
+    bool trace, resume_mtp, batch_q8, borrowed_work, batch_moe, batch_mla;
     uint32_t selected[XING_TOPK];
     uint8_t packed[XING_TOPK * XING_LATENT];
 } xing_gpu_graph;

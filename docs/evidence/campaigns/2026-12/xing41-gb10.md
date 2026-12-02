@@ -42,3 +42,11 @@ An earlier candidate passed a zero SiLU clamp, erased the routed branch and gave
 ## Embedded predictor
 
 The release predicts one position ahead. The initial implementation evaluates two target rows sequentially and retains both distributions for the Rust sampler. At 256 configured positions the serving checklist replayed 16 greedy and eight sampled tokens (temperature 0.8) against the target. Both one-row streams matched, both accepted lengths occurred, the initiating-token stop kept one row, and restoring the snapshot reproduced the target frontier with maximum logit difference zero. This qualifies commit/rollback and sampling for that workload. It does not measure an acceleration.
+
+## Sparse MLA and index scoring
+
+At 2,304 tokens on the grouped expert path, the scalar MLA scores and weighted latent sum took 46.2% and 34.0% of prefill wall time. The two projections took another 8.6%. A replay of layer zero with 65,536 real story keys, the final 32 queries and the release’s 656-byte latent rows matched the independent score and attention references with relative RMS 0.000000165 and 0.000000743. One query took 1.32 ms in scalar index scoring, 0.587 ms in attention scores and 0.412 ms in the weighted sum.
+
+The tensor path scores 64 E4M3 index heads, then applies ordered top-2,048 over every causal key. It expands Q8_0 projection weights into a reused BF16 buffer, uses strided GEMMs for K and V and attends in two 64-head groups. On the same 32-query replay, all 65,536 selected IDs matched the reference. Score and attention relative RMS were 0.00000119 and 0.00108. A 512-query tail at 64K took 4.27 ms for score and selection at a 32-row tile and 8.67 ms for attention.
+
+With chunk 512, two fresh processes gave 115.94→392.77 prefill tok/s at 512 tokens and 38.82→391.87 at 2,304. Eight-output decode was 7.54→7.50 and 6.13→6.13 respectively. At 2,304 the target frontier retained token 266 and moved by KL 0.01405. On the 80 short teacher-forced rows the grouped-plus-MLA path gave mean NLL 2.81691, paired absolute movement 0.18577 against Q8 scalar experts and 73/80 identical picks. The same-host control moved 0.25142 and retained 72/80. The synthetic CUDA fixture exercises both head groups on opposite sides of the inclusive causal/top-k boundary.

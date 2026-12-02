@@ -131,6 +131,8 @@ extern "C" xing_gpu_graph *ds4_gpu_xing41_create(uint32_t ctx, uint32_t cap, con
     g->batch_q8 = !q8 || strcmp(q8, "0");
     const char *moe = getenv("DS4_XING41_EXPERT_MMA");
     g->batch_moe = !moe || strcmp(moe, "0");
+    const char *mla = getenv("DS4_XING41_MLA");
+    g->batch_mla = !mla || strcmp(mla, "0");
     if (owner) {
         if (owner->ctx != ctx || owner->cap != cap || mtp) { delete g; return nullptr; }
         g->borrowed_work = true;
@@ -139,7 +141,7 @@ extern "C" xing_gpu_graph *ds4_gpu_xing41_create(uint32_t ctx, uint32_t cap, con
         g->batch = owner->batch;
         g->host_embed = owner->host_embed;
     } else if (cap > 1) {
-        g->batch = ds4_gpu_tensor_alloc((uint64_t)cap * XING_ROW_FLOATS * sizeof(float));
+        g->batch = ds4_gpu_tensor_alloc(xing_batch_bytes(cap));
         g->host_embed = new (std::nothrow) uint16_t[(size_t)cap * XING_H];
         if (!g->batch || !g->host_embed) { ds4_gpu_xing41_free(g); return nullptr; }
     }
