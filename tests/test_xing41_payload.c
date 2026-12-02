@@ -96,6 +96,23 @@ static void roundtrip(unsigned src_hot, unsigned dst_hot, unsigned n) {
             assert(!memcmp(got, dst->keys->data + (l * dst->ctx + p) * XING_KEY, XING_KEY));
         }
     }
+    if (src_hot == 3) {
+        // A fork to seven rows from nine has four cold rows on the destination.
+        // Rows four and five return to the hot tier, six copies device-to-device.
+        xing_gpu_graph *fork = graph(src_hot, fileno(df));
+        for (unsigned l = 0; l < XING_LAYERS; l++) {
+            assert(xing_copy_layer(fork, src, l, 7));
+            for (unsigned p = 0; p < 7; p++) {
+                if (p < 4) {
+                    assert(xing_io(fork->fd, XING_FILE_READ, got, sizeof(got), (l * fork->ctx + p) * XING_LATENT));
+                } else {
+                    memcpy(got, fork->pool->data + (l * src_hot + p % src_hot) * XING_LATENT, sizeof(got));
+                }
+                for (unsigned j = 0; j < sizeof(got); j++) { assert(got[j] == (uint8_t)(l * 37 + p * 11 + j)); }
+            }
+        }
+        finish(fork);
+    }
     // A malformed or truncated payload cannot expose the prior live checkpoint.
     assert(xing_payload_restore(dst, fp, &left, h, &ids, out, err, sizeof(err)));
     assert(!dst->position && !dst->mtp_frontier && !ids);

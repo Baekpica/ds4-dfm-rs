@@ -2379,7 +2379,7 @@ ds4_cuda.o ds4_cuda_range_test.o: ds4_hy4.h ds4_hy4_gpu.cuh cuda/hy4_moe.cuh
 
 ds4.o ds4_cpu.o: ds4_ernie55.h ds4_ernie55_bind.inc ds4_ernie55_graph.inc ds4_ernie55_session.inc ds4_payload_state.inc \
 	ds4_ernie55_batch.inc ds4_ernie55_payload.inc ds4_ernie55_bank_payload.inc
-ds4.o ds4_cpu.o: ds4_xing41.h ds4_xing41_bind.inc ds4_xing41_session.inc ds4_xing41_io.h ds4_xing41_payload.inc
+ds4.o ds4_cpu.o: ds4_xing41.h ds4_xing41_bind.inc ds4_xing41_session.inc ds4_xing41_io.h ds4_xing41_payload.inc ds4_xing41_batch.inc ds4_xing41_bank_payload.inc
 ds4_cuda.o ds4_cuda_range_test.o: ds4_xing41.h ds4_xing41_gpu.cuh ds4_xing41_prefill.cuh ds4_xing41_io.h cuda/xing41_kernels.cuh cuda/axk2_topk.cuh
 ds4_cuda.o ds4_cuda_range_test.o: ds4_ernie55.h ds4_ernie55_gpu.cuh cuda/ernie55_math.cuh cuda/ernie55_attn.cuh cuda/ernie55_moe.cuh cuda/ernie55_hca.cuh
 
@@ -2395,7 +2395,7 @@ ds4.o ds4_cpu.o: $(K2H_NATIVE_DEPS)
 ds4_cuda.o ds4_cuda_range_test.o: ds4_k2h.h ds4_k2h_gpu.cuh cuda/k2h_attn.cuh cuda/inkling2_attn.cuh \
 	cuda/minimax_mma8w.cuh cuda/glm_vq_decode.cuh cuda/glm_vq_ops.cuh
 
-tests/test_xing41_payload: tests/test_xing41_payload.c ds4.c ds4_xing41_payload.inc ds4_xing41_io.h ds4_payload_state.inc
+tests/test_xing41_payload: tests/test_xing41_payload.c ds4.c ds4_xing41_payload.inc ds4_xing41_batch.inc ds4_xing41_io.h ds4_payload_state.inc
 	$(CC) $(CFLAGS) -O0 -ffunction-sections -fdata-sections -Wno-unused-function -I. -o $@ $< -Wl,--gc-sections $(LDLIBS)
 
 tests/test_minimax_payload: tests/test_minimax_payload.c ds4.c ds4.h ds4_gpu.h ds4_snapshot.inc $(MINIMAX_NATIVE_DEPS)
@@ -2917,7 +2917,7 @@ BUILD_PROGRAMS := \
     tests/test_ling31_stop tests/test_ling3vl_matmul tests/test_ling3vl_media tests/test_ling3vl_mla \
     tests/test_ling3vl_mla_expand tests/test_ling3vl_moefuse tests/test_ling3vl_primitives \
     tests/test_ling3vl_q5pair tests/test_ling3vl_vision tests/test_minimax_artifacts \
-    tests/test_xing41_cuda tests/xing41_mtp_logits \
+    tests/test_xing41_cuda tests/test_xing41_payload tests/xing41_mtp_logits \
     tests/test_ernie55_routes tests/test_ernie55_group tests/test_ernie55_attention tests/test_minimax_decode tests/test_minimax_mma8w tests/test_minimax_rows tests/test_minimax_reduce tests/test_minimax_payload \
     tests/test_mmid_fast tests/test_mmq_parity tests/test_model_family_kernels \
     tests/test_model_range tests/test_motif3_batch tests/test_motif3_cuda tests/test_motif3_loader \

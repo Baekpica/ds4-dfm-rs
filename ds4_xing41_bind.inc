@@ -78,13 +78,13 @@ static uint32_t xing_prefill_cap(uint32_t ctx) {
     return ctx < cap ? ctx : cap;
 }
 
-static ds4_context_memory xing_memory(uint32_t ctx, bool mtp) {
+static ds4_context_memory xing_memory_rows(uint32_t ctx, uint32_t cap, bool mtp) {
     ds4_context_memory m = {0};
     if (!ctx || ctx > XING_CTX)
         return m;
     const uint32_t hot = ctx < XING_HOT ? ctx : XING_HOT;
     m.raw_cap = ctx;
-    m.prefill_cap = xing_prefill_cap(ctx);
+    m.prefill_cap = cap;
     m.raw_bytes = (uint64_t)(XING_LAYERS + (mtp ? 1 : 0)) * ((uint64_t)ctx * XING_KEY + (uint64_t)hot * XING_LATENT);
     m.scratch_bytes = 8 * UINT64_C(1048576) + (uint64_t)ctx * sizeof(float);
     if (m.prefill_cap > 1) {
@@ -94,4 +94,8 @@ static ds4_context_memory xing_memory(uint32_t ctx, bool mtp) {
         m.scratch_bytes += (3 * XING_H + XING_VOCAB) * sizeof(float);
     m.total_bytes = m.raw_bytes + m.scratch_bytes;
     return m;
+}
+
+static ds4_context_memory xing_memory(uint32_t ctx, bool mtp) {
+    return xing_memory_rows(ctx, xing_prefill_cap(ctx), mtp);
 }

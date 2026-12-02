@@ -78,7 +78,7 @@ typedef struct xing_gpu_graph {
     uint32_t ctx, hot, cap, position, mtp_frontier;
     uint64_t cold_reads, cold_bytes, evicted_rows;
     int fd;
-    bool trace, resume_mtp, batch_q8;
+    bool trace, resume_mtp, batch_q8, borrowed_work;
     uint32_t selected[XING_TOPK];
     uint8_t packed[XING_TOPK * XING_LATENT];
 } xing_gpu_graph;
@@ -93,7 +93,8 @@ extern "C" {
 #endif
 xing_gpu_weights *ds4_gpu_xing41_bind(const void *map, uint64_t size, const xing_weights *host);
 void ds4_gpu_xing41_unbind(xing_gpu_weights *w);
-xing_gpu_graph *ds4_gpu_xing41_create(uint32_t ctx, uint32_t cap, const char *scratch_dir, bool mtp);
+xing_gpu_graph *ds4_gpu_xing41_create(uint32_t ctx, uint32_t cap, const char *scratch_dir, bool mtp,
+                                      xing_gpu_graph *owner);
 bool ds4_gpu_xing41_prefill(xing_gpu_graph *g, const xing_gpu_weights *w, uint32_t pos, const int *ids,
                             uint32_t rows, const uint16_t *embedding, float *logits);
 void ds4_gpu_xing41_free(xing_gpu_graph *g);

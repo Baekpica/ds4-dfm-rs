@@ -1007,8 +1007,8 @@ pub fn serving_caps(family: ModelFamily, variant: Variant) -> ServingCaps {
         ModelFamily::Xing41Vq => ServingCaps {
             family,
             variant,
-            banks: BankLane::Serial,
-            bank_support: Support::None,
+            banks: BankLane::OptIn,
+            bank_support: Support::Present,
             reuse: ReuseKind::Partial,
             reuse_support: Support::Present,
             disk: Support::Present,
@@ -1327,6 +1327,7 @@ pub(crate) fn bank_opt_in_env(family: ModelFamily) -> Option<&'static str> {
         ModelFamily::Step37 => Some("DS4_STEP37_BATCH"),
         ModelFamily::Qwen4Exp => Some("DS4_QWEN_BATCH"),
         ModelFamily::Inkling2Vq => Some("DS4_INKLING2_BATCH"),
+        ModelFamily::Xing41Vq => Some("DS4_XING41_BATCH"),
         ModelFamily::Ernie55Vq => Some("DS4_ERNIE55_BATCH"),
         _ => None,
     }
@@ -1911,6 +1912,7 @@ impl ResolvedPlan {
                     ModelFamily::Step37
                         | ModelFamily::Dots3Note
                         | ModelFamily::Inkling2Vq
+                        | ModelFamily::Xing41Vq
                         | ModelFamily::Ernie55Vq
                 )
             })
@@ -2431,8 +2433,9 @@ fn partial_block(
     facts: &EngineFacts,
 ) -> Option<PartialBlock> {
     if driver == BankDriver::Absent {
-        // ERNIE resumes directly from the serial graph's sliding window.
-        return (family != ModelFamily::Ernie55Vq).then_some(PartialBlock::Lane);
+        // These serial graphs restore their retained window at a common prefix.
+        return (!matches!(family, ModelFamily::Ernie55Vq | ModelFamily::Xing41Vq))
+            .then_some(PartialBlock::Lane);
     }
     (facts.partial_reuse == Some(false)).then_some(PartialBlock::Runtime)
 }

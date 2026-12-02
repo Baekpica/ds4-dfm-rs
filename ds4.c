@@ -53448,6 +53448,7 @@ static uint64_t step37_payload_body_bytes(uint32_t n, bool mtp) {
 #include "ds4_k2h_batch.inc"
 static bool ring_holds(uint32_t ring, uint32_t window, uint32_t high, uint32_t restored, uint32_t k);
 #include "ds4_ernie55_batch.inc"
+#include "ds4_xing41_batch.inc"
 #include "ds4_hy4_batch.inc"
 #include "ds4_gemma4_batch.inc"
 #include "ds4_inkling2_batch.inc"
@@ -59337,6 +59338,7 @@ struct ds4_batch_ctx {
     ds4_hy4_batch_runtime *hy4;
     ds4_axk2_batch_runtime *axk2; /* shared scratch, bank-owned latent and index-key rows */
     ds4_ernie_batch_runtime *ernie;
+    xing_batch_runtime *xing;
     ds4_k2h_batch_runtime *k2h; /* shared scratch, bank-owned NVFP4 K/V pages */
     ds4_gemma4_batch_runtime *gemma4; /* shared scratch, bank-owned KV of both layouts */
     ds4_inkling2_batch_runtime *inkling2; /* shared scratch, bank-owned blocks, rings and histories */
@@ -60114,6 +60116,7 @@ static int ling3vl_cont_bank_restore_payload(
 #include "ds4_axk2_bank_payload.inc"
 #include "ds4_k2h_bank_payload.inc"
 #include "ds4_ernie55_bank_payload.inc"
+#include "ds4_xing41_bank_payload.inc"
 #include "ds4_hy4_bank_payload.inc"
 #include "ds4_gemma4_bank_payload.inc"
 #include "ds4_inkling2_bank_payload.inc"
@@ -60272,6 +60275,7 @@ uint64_t ds4_cont_bank_payload_bytes(ds4_batch_ctx *ctx, uint32_t bank) {
     if (ctx->inkling2) return inkling2_bank_payload_bytes(ctx, bank);
     if (ctx->hy4) return hy4_bank_payload_bytes(ctx, bank);
     if (ctx->axk2) return axk2_bank_payload_bytes(ctx, bank);
+    if (ctx->xing) { return xing_bank_payload_bytes(ctx, bank); }
     if (ctx->ernie) return ernie_bank_payload_bytes(ctx, bank);
     if (ctx->k2h) return k2h_bank_payload_bytes(ctx, bank);
     if (ctx->gemma4) return gemma4_bank_payload_bytes(ctx, bank);
@@ -60350,6 +60354,7 @@ int ds4_cont_bank_save_payload(ds4_batch_ctx *ctx, uint32_t bank,
         return hy4_bank_save_payload(ctx, bank, fp, err, errlen);
     if (ctx->axk2)
         return axk2_bank_save_payload(ctx, bank, fp, err, errlen);
+    if (ctx->xing) { return xing_bank_save_payload(ctx, bank, fp, err, errlen); }
     if (ctx->ernie)
         return ernie_bank_save_payload(ctx, bank, fp, err, errlen);
     if (ctx->k2h)
@@ -60473,6 +60478,7 @@ int ds4_cont_bank_restore_payload(ds4_batch_ctx *ctx, uint32_t bank,
         return hy4_bank_load_payload(ctx, bank, fp, payload_bytes, err, errlen);
     if (ctx->axk2)
         return axk2_bank_load_payload(ctx, bank, fp, payload_bytes, err, errlen);
+    if (ctx->xing) { return xing_bank_load_payload(ctx, bank, fp, payload_bytes, err, errlen); }
     if (ctx->ernie)
         return ernie_bank_load_payload(ctx, bank, fp, payload_bytes, err, errlen);
     if (ctx->k2h)
@@ -62343,7 +62349,7 @@ int ds4_batch_ctx_reclaim_prepare(ds4_batch_ctx *ctx, const uint32_t *ordered_id
     if (!ctx || !ds4_batch_trim_enabled()) return DS4_RECLAIM_UNSUPPORTED;
     if (ctx->dots3 || ctx->exaone || ctx->motif3 || ctx->step37 || ctx->ling3vl ||
         ctx->mimo2 || ctx->naive || ctx->iquest || ctx->ling31 || ctx->beam || ctx->minimax || ctx->hy4 || ctx->axk2 ||
-        ctx->gemma4 || ctx->inkling2 || ctx->glm53 || ctx->k2h || ctx->ernie) {
+        ctx->gemma4 || ctx->inkling2 || ctx->glm53 || ctx->k2h || ctx->ernie || ctx->xing) {
         return DS4_RECLAIM_UNSUPPORTED;
     }
     if (ctx->solar) return DS4_RECLAIM_UNSUPPORTED;
@@ -63257,11 +63263,12 @@ static int mla_bank_ctx_create(ds4_engine *e, int ctx_size, int max_seq,
         axk2_fit_mode mode, ds4_batch_ctx **out, char *err, size_t errlen) {
 #define ABC_ERR(...) do { if (err && errlen) snprintf(err, errlen, __VA_ARGS__); } while (0)
     const bool hy4 = DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_HY4, k2h = DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_K2H_VQ;
+    const bool xing = DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_XING41_VQ;
     const bool ernie = DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_ERNIE55_VQ;
-    const char *name = ernie ? "ERNIE" : hy4 ? "Hy4" : k2h ? "K2-Horizon" : "A.X-K2";
+    const char *name = xing ? "Xing4.1" : ernie ? "ERNIE" : hy4 ? "Hy4" : k2h ? "K2-Horizon" : "A.X-K2";
     const uint32_t ctx = (uint32_t)ctx_size;
-    uint32_t cap = ernie ? ernie_prefill_cap(ctx) : hy4 ? hy4_prefill_cap(ctx) : k2h ? k2h_prefill_cap(ctx) : axk2_prefill_cap(ctx);
-    ds4_context_memory mem = ernie ? ernie_memory(ctx, cap, false) : hy4 ? hy4_memory(ctx, cap) : k2h ? k2h_memory(ctx, cap) : axk2_memory(ctx, cap);
+    uint32_t cap = xing ? xing_prefill_cap(ctx) : ernie ? ernie_prefill_cap(ctx) : hy4 ? hy4_prefill_cap(ctx) : k2h ? k2h_prefill_cap(ctx) : axk2_prefill_cap(ctx);
+    ds4_context_memory mem = xing ? xing_memory_rows(ctx, cap, false) : ernie ? ernie_memory(ctx, cap, false) : hy4 ? hy4_memory(ctx, cap) : k2h ? k2h_memory(ctx, cap) : axk2_memory(ctx, cap);
     uint64_t base = mem.total_bytes;
     if (ctx_size <= 0 || !base) {
         ABC_ERR("batch_ctx_create: %s needs a valid context", name);
@@ -63280,7 +63287,9 @@ static int mla_bank_ctx_create(ds4_engine *e, int ctx_size, int max_seq,
         const uint64_t headroom = ds4_batch_fit_headroom_bytes(ctx_size);
         // Fewer rows before fewer banks: the chunk halves until one bank fits.
         uint32_t fitted = cap;
-        if (ernie) {
+        if (xing) {
+            while (fitted > 1 && xing_memory_rows(ctx, fitted, false).total_bytes + headroom > free_b) { fitted /= 2; }
+        } else if (ernie) {
             while (fitted > 1 && ernie_memory(ctx, fitted, false).total_bytes + headroom > free_b) fitted /= 2;
         } else if (hy4) {
             while (fitted > 1 && hy4_memory(ctx, fitted).total_bytes + headroom > free_b) fitted /= 2;
@@ -63291,10 +63300,11 @@ static int mla_bank_ctx_create(ds4_engine *e, int ctx_size, int max_seq,
             fprintf(stderr, "ds4: %s prefill chunk %u instead of %u fits a %u-token bank in %.2f GiB\n", name, fitted,
                     cap, ctx, (double)free_b / 1073741824.0);
             cap = fitted;
-            mem = ernie ? ernie_memory(ctx, cap, false) : hy4 ? hy4_memory(ctx, cap) : k2h ? k2h_memory(ctx, cap) : axk2_memory(ctx, cap);
+            mem = xing ? xing_memory_rows(ctx, cap, false) : ernie ? ernie_memory(ctx, cap, false) : hy4 ? hy4_memory(ctx, cap) : k2h ? k2h_memory(ctx, cap) : axk2_memory(ctx, cap);
             base = mem.total_bytes;
         }
-        const uint64_t extra = ernie || hy4 ? mem.raw_bytes + mem.compressed_bytes
+        const uint64_t extra = xing ? mem.raw_bytes + sizeof(xing_gpu_graph) + XING_VOCAB * sizeof(float)
+            : ernie || hy4 ? mem.raw_bytes + mem.compressed_bytes
             : k2h ? k2h_bank_bytes(ctx) : axk2_bank_bytes(ctx);
         while (chosen && base + (uint64_t)(chosen - 1u) * extra + headroom > free_b) { chosen--; }
         if (!chosen || (mode == AXK2_STRICT_BANKS && chosen < (uint32_t)max_seq)) {
@@ -63314,11 +63324,12 @@ static int mla_bank_ctx_create(ds4_engine *e, int ctx_size, int max_seq,
     bc->seq_cap = ctx;
     bc->max_seq = chosen;
     for (;;) {
-        if (hy4) bc->hy4 = hy4_batch_create(ctx, bc->max_seq, cap);
+        if (xing) bc->xing = xing_batch_create(ctx, bc->max_seq, cap);
+        else if (hy4) bc->hy4 = hy4_batch_create(ctx, bc->max_seq, cap);
         else if (ernie) bc->ernie = ernie_batch_create(ctx, bc->max_seq, cap);
         else if (k2h) bc->k2h = k2h_batch_create(e, ctx, bc->max_seq, cap);
         else bc->axk2 = axk2_batch_create(e, ctx, bc->max_seq, cap);
-        if (bc->ernie || bc->hy4 || bc->axk2 || bc->k2h) break;
+        if (bc->xing || bc->ernie || bc->hy4 || bc->axk2 || bc->k2h) break;
         if (mode == AXK2_STRICT_BANKS || bc->max_seq <= 1u) {
             ABC_ERR("batch_ctx_create: %s bank allocation failed (ctx=%d max_seq=%u)", name, ctx_size, bc->max_seq);
             free(bc);
@@ -63331,6 +63342,7 @@ static int mla_bank_ctx_create(ds4_engine *e, int ctx_size, int max_seq,
         axk2_batch_free(bc->axk2);
         k2h_batch_free(bc->k2h);
         ernie_batch_free(bc->ernie);
+        xing_batch_free(bc->xing);
         hy4_batch_free(bc->hy4);
         free(bc);
         return 1;
@@ -63814,7 +63826,7 @@ static int ds4_batch_ctx_create_impl(ds4_engine *e, int ctx_size, int max_seq, i
         return inkling2_batch_ctx_create_impl(e, ctx_size, max_seq, fit ? INKLING2_FIT_BANKS : INKLING2_STRICT_BANKS,
             out, err, errlen);
     }
-    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_AXK2_VQ || DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_ERNIE55_VQ || DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_HY4 ||
+    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_XING41_VQ || DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_AXK2_VQ || DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_ERNIE55_VQ || DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_HY4 ||
         DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_K2H_VQ) {
         return mla_bank_ctx_create(e, ctx_size, max_seq, fit ? AXK2_FIT_BANKS : AXK2_STRICT_BANKS, out,
             err, errlen);
@@ -64491,7 +64503,7 @@ void ds4_batch_ctx_destroy(ds4_batch_ctx *ctx) {
         return;
     }
     if (ctx->step37 || ctx->ling3vl || ctx->mimo2 || ctx->naive || ctx->iquest || ctx->ling31 || ctx->beam ||
-        ctx->minimax || ctx->hy4 || ctx->axk2 || ctx->gemma4 || ctx->inkling2 || ctx->glm53 || ctx->k2h || ctx->ernie) {
+        ctx->minimax || ctx->hy4 || ctx->axk2 || ctx->gemma4 || ctx->inkling2 || ctx->glm53 || ctx->k2h || ctx->ernie || ctx->xing) {
         ling31_batch_free(ctx->ling31);
         beam_batch_free(ctx->beam);
         minimax_batch_free(ctx->minimax);
@@ -64499,6 +64511,7 @@ void ds4_batch_ctx_destroy(ds4_batch_ctx *ctx) {
         axk2_batch_free(ctx->axk2);
         k2h_batch_free(ctx->k2h);
         ernie_batch_free(ctx->ernie);
+        xing_batch_free(ctx->xing);
         gemma4_batch_free(ctx->gemma4);
         inkling2_batch_free(ctx->inkling2);
         step37_batch_runtime_free(ctx->step37);
@@ -65069,7 +65082,7 @@ static int ds4_engine_batched_generate_ctx_impl(ds4_batch_ctx *ctx, const ds4_to
         const uint32_t L = (uint32_t)prompts[i].len;
         if ((ctx->dots3 || ctx->exaone || ctx->motif3 || ctx->qwen || ctx->step37 || ctx->ling3vl ||
              ctx->mimo2 || ctx->naive || ctx->iquest || ctx->ling31 || ctx->beam || ctx->minimax ||
-             ctx->hy4 || ctx->axk2 || ctx->gemma4 || ctx->inkling2 || ctx->glm53 || ctx->k2h || ctx->ernie) &&
+             ctx->hy4 || ctx->axk2 || ctx->gemma4 || ctx->inkling2 || ctx->glm53 || ctx->k2h || ctx->ernie || ctx->xing) &&
             L > ctx->seq_cap) {
             BCG_ERR("batched_generate_ctx: family prompt %d length %u "
                     "exceeds context %u", i, L, ctx->seq_cap);
@@ -65084,7 +65097,7 @@ static int ds4_engine_batched_generate_ctx_impl(ds4_batch_ctx *ctx, const ds4_to
     }
     if (ctx->dots3 || ctx->exaone || ctx->motif3 || ctx->qwen || ctx->step37 || ctx->ling3vl ||
         ctx->mimo2 || ctx->naive || ctx->iquest || ctx->ling31 || ctx->beam || ctx->minimax ||
-        ctx->hy4 || ctx->axk2 || ctx->gemma4 || ctx->inkling2 || ctx->glm53 || ctx->k2h || ctx->ernie) {
+        ctx->hy4 || ctx->axk2 || ctx->gemma4 || ctx->inkling2 || ctx->glm53 || ctx->k2h || ctx->ernie || ctx->xing) {
         return family_engine_batched_generate_ctx(
             ctx, prompts, n, max_new_tokens, eos_ids, out, err, errlen);
     }
@@ -66519,6 +66532,7 @@ static uint32_t family_banked_prefill_cap(const ds4_batch_ctx *ctx) {
     if (ctx->minimax) return ctx->minimax->prefill_cap;
     if (ctx->hy4) return ctx->hy4->prefill_cap;
     if (ctx->axk2) return ctx->axk2->prefill_cap;
+    if (ctx->xing) { return ctx->xing->prefill_cap; }
     if (ctx->ernie) return ctx->ernie->prefill_cap;
     if (ctx->k2h) return ctx->k2h->prefill_cap;
     if (ctx->gemma4) return ctx->gemma4->prefill_cap;
@@ -66554,6 +66568,7 @@ static bool family_banked_logits_valid(
     if (ctx->minimax) return ctx->minimax->bank_logits_valid[bank] != 0u;
     if (ctx->hy4) return ctx->hy4->bank_logits_valid[bank] != 0u;
     if (ctx->axk2) return ctx->axk2->bank_logits_valid[bank] != 0u;
+    if (ctx->xing) { return ctx->xing->bank_logits_valid[bank] != 0; }
     if (ctx->ernie) return ctx->ernie->bank_logits_valid[bank] != 0u;
     if (ctx->k2h) return ctx->k2h->bank_logits_valid[bank] != 0u;
     if (ctx->gemma4) return ctx->gemma4->bank_logits_valid[bank] != 0u;
@@ -66586,6 +66601,7 @@ static float *family_banked_logits(ds4_batch_ctx *ctx, uint32_t bank) {
         return ctx->hy4->bank_logits + (size_t)bank * DS4_N_VOCAB;
     if (ctx->axk2)
         return ctx->axk2->bank_logits + (size_t)bank * DS4_N_VOCAB;
+    if (ctx->xing) { return ctx->xing->bank_logits + (size_t)bank * XING_VOCAB; }
     if (ctx->ernie)
         return ctx->ernie->bank_logits + (size_t)bank * DS4_N_VOCAB;
     if (ctx->k2h)
@@ -66611,6 +66627,7 @@ static void family_banked_reset(ds4_batch_ctx *ctx, uint32_t bank) {
     if (ctx->minimax) { minimax_bank_reset(ctx->minimax, bank); return; }
     if (ctx->hy4) { hy4_bank_reset(ctx->hy4, bank); return; }
     if (ctx->axk2) { axk2_bank_reset(ctx->axk2, bank); return; }
+    if (ctx->xing) { xing_bank_reset(ctx->xing, bank); return; }
     if (ctx->ernie) { ernie_bank_reset(ctx->ernie, bank); return; }
     if (ctx->k2h) { k2h_bank_reset(ctx->k2h, bank); return; }
     if (ctx->gemma4) { gemma4_bank_reset(ctx->gemma4, bank); return; }
@@ -66639,6 +66656,7 @@ static bool prefix_bank_fork(ds4_batch_ctx *ctx, uint32_t src, uint32_t dst, uin
     if (ctx->minimax) { return minimax_bank_fork(ctx->minimax, src, dst, pos); }
     if (ctx->hy4) { return hy4_bank_transfer(ctx->hy4, src, dst, pos, false); }
     if (ctx->axk2) { return axk2_bank_fork(ctx->axk2, src, dst, pos); }
+    if (ctx->xing) { return xing_bank_transfer(ctx->xing, src, dst, pos, XING_FORK_PREFIX); }
     if (ctx->ernie) { return ernie_bank_transfer(ctx->ernie, src, dst, pos, false); }
     if (ctx->k2h) { return k2h_bank_fork(ctx->k2h, src, dst, pos); }
     if (ctx->gemma4) { return gemma4_bank_fork(ctx->gemma4, src, dst, pos); }
@@ -66657,6 +66675,7 @@ static bool family_banked_copy(
     if (ctx->minimax) { return minimax_bank_copy(ctx->minimax, src, dst, tokens); }
     if (ctx->hy4) { return hy4_bank_transfer(ctx->hy4, src, dst, tokens, true); }
     if (ctx->axk2) { return axk2_bank_copy(ctx->axk2, src, dst, tokens); }
+    if (ctx->xing) { return xing_bank_transfer(ctx->xing, src, dst, tokens, XING_FORK_EXACT); }
     if (ctx->ernie) { return ernie_bank_transfer(ctx->ernie, src, dst, tokens, true); }
     if (ctx->k2h) { return k2h_bank_copy(ctx->k2h, src, dst, tokens); }
     if (ctx->gemma4) { return gemma4_bank_copy(ctx->gemma4, src, dst, tokens); }
@@ -66726,6 +66745,7 @@ static bool family_banked_prefill(
     if (ctx->axk2) {
         return axk2_bank_prefill(ctx->axk2, ctx->e, bank, tokens, rows, pos, final ? AXK2_FINAL_ROWS : AXK2_MORE_ROWS);
     }
+    if (ctx->xing) { return xing_bank_forward(ctx->xing, ctx->e, bank, tokens, rows, pos, final); }
     if (ctx->ernie) return ernie_bank_forward(ctx->ernie, ctx->e, bank, tokens, rows, pos, final);
     if (ctx->k2h) {
         return k2h_bank_prefill(ctx->k2h, ctx->e, bank, tokens, rows, pos, final ? K2H_FINAL_ROWS : K2H_MORE_ROWS);
@@ -66813,9 +66833,11 @@ static bool family_banked_decode(
     if (ctx->axk2) {
         return axk2_bank_decode(ctx->axk2, ctx->e, banks, tokens, positions, rows);
     }
-    if (ctx->ernie) {
+    if (ctx->ernie || ctx->xing) {
         for (uint32_t i = 0; i < rows; i++) {
-            if (!ernie_bank_forward(ctx->ernie, ctx->e, banks[i], tokens + i, 1, positions[i], true)) return false;
+            bool ok = ctx->xing ? xing_bank_forward(ctx->xing, ctx->e, banks[i], tokens + i, 1, positions[i], true)
+                                : ernie_bank_forward(ctx->ernie, ctx->e, banks[i], tokens + i, 1, positions[i], true);
+            if (!ok) { return false; }
         }
         return true;
     }
@@ -67161,7 +67183,7 @@ static int family_banked_engine_continuous_generate(
               ctx->ling3vl != NULL || ctx->mimo2 != NULL || ctx->naive != NULL ||
               ctx->iquest != NULL || ctx->ling31 != NULL || ctx->beam != NULL || ctx->minimax != NULL ||
               ctx->hy4 != NULL || ctx->axk2 != NULL || ctx->gemma4 != NULL || ctx->inkling2 != NULL ||
-              ctx->glm53 != NULL || ctx->k2h != NULL || ctx->ernie != NULL;
+              ctx->glm53 != NULL || ctx->k2h != NULL || ctx->ernie != NULL || ctx->xing != NULL;
     bool rehydrate_blocked = false;
     ctx->last_done_set = 0u;
     ds4_metric_set(&ds4_metrics_get()->banks_live, 0u);
@@ -67454,7 +67476,7 @@ static int family_banked_engine_continuous_generate(
                     }
                 } else if (source_prefix &&
                            requested_cached < source_frontier &&
-                           (ctx->minimax || ctx->hy4 || ctx->axk2 || ctx->k2h || ctx->ernie || ctx->exaone || ctx->gemma4)) {
+                           (ctx->minimax || ctx->hy4 || ctx->axk2 || ctx->k2h || ctx->ernie || ctx->xing || ctx->exaone || ctx->gemma4)) {
                     /* MiniMax, A.X-K2 and K2-Horizon caches are position-
                      * indexed: any prefix of the source is exact. Gemma-4's
                      * sliding ring forks only where it still holds the
@@ -68170,7 +68192,7 @@ static int family_engine_batched_generate_ctx(
     };
     const int rc = (ctx->dots3 || ctx->exaone || ctx->motif3 || ctx->qwen || ctx->step37 || ctx->ling3vl ||
                     ctx->mimo2 || ctx->naive || ctx->iquest || ctx->ling31 || ctx->beam || ctx->minimax ||
-                    ctx->hy4 || ctx->axk2 || ctx->gemma4 || ctx->inkling2 || ctx->glm53 || ctx->k2h || ctx->ernie)
+                    ctx->hy4 || ctx->axk2 || ctx->gemma4 || ctx->inkling2 || ctx->glm53 || ctx->k2h || ctx->ernie || ctx->xing)
         ? family_banked_engine_continuous_generate(
               ctx, family_static_admit, NULL, family_static_done,
               &batch, err, errlen)
@@ -68233,7 +68255,7 @@ static int ds4_engine_continuous_generate_impl(ds4_batch_ctx *ctx,
     }
     if (ctx->dots3 || ctx->exaone || ctx->motif3 || ctx->qwen || ctx->step37 || ctx->ling3vl ||
         ctx->mimo2 || ctx->naive || ctx->iquest || ctx->ling31 || ctx->beam || ctx->minimax || ctx->hy4 || ctx->axk2 ||
-        ctx->gemma4 || ctx->inkling2 || ctx->glm53 || ctx->k2h || ctx->ernie) {
+        ctx->gemma4 || ctx->inkling2 || ctx->glm53 || ctx->k2h || ctx->ernie || ctx->xing) {
         return family_banked_engine_continuous_generate(
             ctx, admit, on_token, on_done, ud, err, errlen);
     }
@@ -75894,7 +75916,10 @@ bool ds4_engine_supports_batching(ds4_engine *e) {
         const char *enabled = getenv("DS4_INKLING2_BATCH");
         return e && e->backend == DS4_BACKEND_CUDA && !inkling2_drafting(e) && enabled && strcmp(enabled, "1") == 0;
     }
-    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_XING41_VQ) return false;
+    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_XING41_VQ) {
+        const char *enabled = getenv("DS4_XING41_BATCH");
+        return e && e->backend == DS4_BACKEND_CUDA && enabled && !strcmp(enabled, "1");
+    }
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_ERNIE55_VQ) {
         const char *enabled = getenv("DS4_ERNIE55_BATCH");
         /* Banks use the target graph. A serial session on the same model can use DSpark. */
@@ -76715,7 +76740,7 @@ static int ds4_session_alloc_graph(ds4_session *s) {
         if (ctx>XING_HOT && minimax_kv_dir(dir,sizeof(dir))) return 1;
         ds4_gov_publish_use(DS4_GOVC_SERIAL_SESSION,estimate,0);
         ds4_gpu_mem_scope_begin(DS4_MEMC_SESSION_TENSORS);
-        if (estimate && session_cuda_fit_bytes(e,estimate,NULL)) s->xing=ds4_gpu_xing41_create(ctx,s->prefill_cap,dir,e->weights.xing->mtp);
+        if (estimate && session_cuda_fit_bytes(e,estimate,NULL)) s->xing=ds4_gpu_xing41_create(ctx,s->prefill_cap,dir,e->weights.xing->mtp,NULL);
         ds4_gpu_mem_scope_end();
         s->graph_alloc_bytes=s->xing ? estimate : 0;
         ds4_gov_publish_use(DS4_GOVC_SERIAL_SESSION,s->graph_alloc_bytes,s->graph_alloc_bytes);

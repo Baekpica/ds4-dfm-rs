@@ -105,15 +105,18 @@ extern "C" void ds4_gpu_xing41_free(xing_gpu_graph *g) {
                 (unsigned long long)g->cold_bytes);
     ds4_gpu_tensor_free(g->keys);
     ds4_gpu_tensor_free(g->pool);
-    ds4_gpu_tensor_free(g->work);
-    ds4_gpu_tensor_free(g->batch);
-    delete[] g->host_embed;
+    if (!g->borrowed_work) {
+        ds4_gpu_tensor_free(g->work);
+        ds4_gpu_tensor_free(g->batch);
+        ds4_gpu_tensor_free(g->scores);
+        delete[] g->host_embed;
+    }
     ds4_gpu_tensor_free(g->mtp_work);
     delete[] g->mtp_logits;
-    ds4_gpu_tensor_free(g->scores);
     delete g;
 }
-extern "C" xing_gpu_graph *ds4_gpu_xing41_create(uint32_t ctx, uint32_t cap, const char *dir, bool mtp) {
+extern "C" xing_gpu_graph *ds4_gpu_xing41_create(uint32_t ctx, uint32_t cap, const char *dir, bool mtp,
+                                                    xing_gpu_graph *owner) {
     if (!ctx || ctx > XING_CTX || !cap || cap > ctx || cap > XING_MAX_CHUNK)
         return nullptr;
     auto *g = new (std::nothrow) xing_gpu_graph{};
@@ -125,7 +128,14 @@ extern "C" xing_gpu_graph *ds4_gpu_xing41_create(uint32_t ctx, uint32_t cap, con
     g->cap = cap;
     const char *q8 = getenv("DS4_XING41_PREFILL_Q8");
     g->batch_q8 = !q8 || strcmp(q8, "0");
-    if (cap > 1) {
+    if (owner) {
+        if (owner->ctx != ctx || owner->cap != cap || mtp) { delete g; return nullptr; }
+        g->borrowed_work = true;
+        g->work = owner->work;
+        g->scores = owner->scores;
+        g->batch = owner->batch;
+        g->host_embed = owner->host_embed;
+    } else if (cap > 1) {
         g->batch = ds4_gpu_tensor_alloc((uint64_t)cap * XING_ROW_FLOATS * sizeof(float));
         g->host_embed = new (std::nothrow) uint16_t[(size_t)cap * XING_H];
         if (!g->batch || !g->host_embed) { ds4_gpu_xing41_free(g); return nullptr; }
@@ -164,8 +174,10 @@ extern "C" xing_gpu_graph *ds4_gpu_xing41_create(uint32_t ctx, uint32_t cap, con
     }
     g->keys = ds4_gpu_tensor_alloc((uint64_t)layers * ctx * XING_KEY);
     g->pool = ds4_gpu_tensor_alloc((uint64_t)layers * g->hot * XING_LATENT);
-    g->scores = ds4_gpu_tensor_alloc((uint64_t)ctx * sizeof(float));
-    g->work = ds4_gpu_tensor_alloc(sizeof(xing_work));
+    if (!owner) {
+        g->scores = ds4_gpu_tensor_alloc((uint64_t)ctx * sizeof(float));
+        g->work = ds4_gpu_tensor_alloc(sizeof(xing_work));
+    }
     if (!g->keys || !g->pool || !g->scores || !g->work) {
         ds4_gpu_xing41_free(g);
         return nullptr;

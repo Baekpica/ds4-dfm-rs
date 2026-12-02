@@ -51,6 +51,16 @@ static int xing_state_transfer(kv_state_io *io, xing_gpu_graph *g, uint32_t n) {
             xing_cold_span(io, g->fd, (off_t)il * g->ctx * XING_LATENT, (uint64_t)cold * XING_LATENT)) {
             return 1;
         }
+#ifdef __linux__
+        if (cold) {
+            if (io->op == KV_STATE_RESTORE && fdatasync(g->fd) != 0) {
+                payload_set_err(io->err, io->len, "failed to persist restored Xing latent rows");
+                return 1;
+            }
+            (void)posix_fadvise(g->fd, (off_t)il * g->ctx * XING_LATENT,
+                                (off_t)cold * XING_LATENT, POSIX_FADV_DONTNEED);
+        }
+#endif
         for (uint32_t pos = cold; pos < rows;) {
             uint32_t slot = pos % g->hot;
             uint32_t count = g->hot - slot < rows - pos ? g->hot - slot : rows - pos;

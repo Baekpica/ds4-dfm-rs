@@ -24,3 +24,7 @@ An independent PyTorch 2.11.0+cu130 decoder reconstructed the same GGUF weights 
 At 18 rendered arithmetic tokens the native and independent F32 decoder both predicted token 28 (`5`) from target and predictor. Full-vocabulary KL was 0.00000188 for the target and 0.00000759 for the predictor. The latter pairs the final token's embedding with the normalized hidden state from the preceding target position.
 
 At 256 configured positions a fresh target-only HTTP session returned `5` in JSON and again in a streamed resend. A streamed tool request emitted `get_weather` with `{"city":"Seoul"}` and finished with `tool_calls`. After the client returned 16 °C and sunny weather in the next request, the model's 19-token answer reported both values.
+
+## Bank state and disk payloads
+
+With scalar prefill, 256 configured positions, a 22-token arithmetic prompt and two banks, `ds4 --serving-check` kept 21 prefix rows on warm, fork, partial-fork and disk admissions. Each produced the same 16 tokens as cold generation. Simultaneous admissions reproduced the single-bank streams (16/16 and 4/4 through stop). Serial memory and disk restores kept 38 rows and reproduced 17/17 frontier picks exactly. The small cache fixture also restores logical histories across hot capacities 3→5, 11→2 and 2→11 and forks nine rows back to seven with three hot slots. [Payload fixture](../../../../tests/test_xing41_payload.c)
