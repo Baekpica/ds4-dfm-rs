@@ -150,3 +150,40 @@ On GB10, the published Q8_0 body kept 11 shared rows but reproduced only 2/16 to
 Two fresh pairs on the public body measured the short-prompt cost with MTP off and eight generated tokens per point. The incremental rates were 16 tokens, 32.96–35.47 to 41.95–42.44 tok/s. 64 tokens, 127.33–127.50 to 82.17–85.57 tok/s. 256 tokens, 260.04–265.34 to 260.63–265.02 tok/s. Appends of 64 rows or more keep the batched path. [Both pairs and every prompt increment](../../../benchmarks/xing41-vq-spark-2026-12-03/short-serving-speed.csv)
 
 At 4,096 configured positions, one serial history with partial reuse and one proposal returned 5 over JSON and SSE and streamed a call to `get_weather` for Seoul. The client sent the result with the server's call ID. The two responses and cached input counts are recorded individually with SHA-256 digests for all four original HTTP bodies. [Q8_0 and Q4_K HTTP](../../../benchmarks/xing41-vq-spark-2026-12-03/short-serving-http.csv)
+
+## Published 2K–64K throughput
+
+The Q8_0 and Q4_K releases ran on one DGX Spark with the same CUDA binary, E4M3 routed experts, MTP off and 8,192-row prefill. Each fresh process extended the same novel through 2K, 4K, 8K, 16K, 32K and 64K and generated 32 greedy tokens at each frontier. The last prefill rate covers the 32,768 newly appended tokens. Decode includes the first generated token. The four processes ran in Q8_0, Q4_K, Q4_K, Q8_0 order. Lines and table cells give per-frontier medians. The shading shows both observed values. [Raw CSV](../../../benchmarks/xing41-vq-spark-2026-12-03/gb10-throughput.csv) · [Binary, clocks and memory](../../../benchmarks/xing41-vq-spark-2026-12-03/gb10-throughput.json) · [CUDA source](https://github.com/Baekpica/ds4-dfm-rs/commit/0976648a9f90aed1d4211b9762f76d8801aecb4a)
+
+![Xing4.1 R13+8 hVQ incremental prefill above plain decode for both weight bodies on one GB10](../../../benchmarks/xing41-vq-spark-2026-12-03/gb10-throughput.png)
+
+| Context | Q8_0 prefill (tok/s) | Q4_K prefill (tok/s) | Q8_0 decode (tok/s) | Q4_K decode (tok/s) |
+|---:|---:|---:|---:|---:|
+| 2K | 970.31 | 1,052.39 | 14.86 | 21.56 |
+| 4K | 948.62 | 1,020.95 | 14.82 | 21.50 |
+| 8K | 914.12 | 1,010.12 | 14.84 | 21.55 |
+| 16K | 885.36 | 1,025.72 | 14.79 | 21.31 |
+| 32K | 835.38 | 959.87 | 14.47 | 20.73 |
+| 64K | 756.78 | 858.17 | 14.25 | 20.16 |
+
+Both releases contain 46 GGUF parts. Q4_K replaces 406 trunk matrices, reducing the body from 9,494,322,816 to 5,143,125,632 bytes. The other 45 parts are byte-identical. [Q8_0 release](https://huggingface.co/Baekpica/Xing4.1-Preview-VQ-GGUF) · [Q4_K release](https://huggingface.co/Baekpica/Xing4.1-Preview-VQ-Q4K-GGUF)
+
+## Release precision checks
+
+Each configuration scored the same 256 next-token targets across four 4K–64K segments. The matched Q4_K 2,048/512-row control had paired NLL SD 0.27033 and 241 matching top predictions. [Every position](../../../benchmarks/xing41-vq-spark-2026-12-03/teacher-positions.csv) · [Per-segment aggregates](../../../benchmarks/xing41-vq-spark-2026-12-03/teacher-summary.csv)
+
+| Change | Mean NLL | Paired SD | Same top token | Correct next tokens |
+|---|---:|---:|---:|---:|
+| Late NVFP4 index with FP8 rescoring | 1.24888 → 1.24970 | 0.10384 | 253/256 | 174 → 175 |
+| Scaled S8 attention output at the late crossover | 1.25202 → 1.24970 | 0.19827 | 242/256 | 172 → 175 |
+| Wide E4M3 chunk 4096 to 8192 | 1.24970 → 1.28043 | 0.52523 | 250/256 | 175 → 175 |
+
+The late index switch kept all 192 scores at 4K and 16K identical. At 64K its paired NLL SD was 0.20888 against a segment control of 0.16323, and correct next tokens rose from 31 to 32 of 64.
+
+The 8,192-row option had 250 matching top predictions. The 16K code segment had paired SD 1.03484 against its 0.42583 control. The default stays at 4,096 rows.
+
+## Release prefill paths
+
+At 64K on Q4_K, screening in NVFP4 and rescoring the highest 4,096 keys in FP8 raised prefill from 801.16 to 807.20 tok/s in one pair and from 804.55 to 809.05 in the reverse pair. The switch starts at 45,056 keys. Writing the Q projection straight to its BF16 and FP32 consumers at 4,096-row prefill raised 64K from 814.61 to 820.26 and from 810.05 to 819.69 tok/s. All 1,572,864 vocabulary logits and 384 generated token IDs agreed across the two pairs. [Late index switch](../../../benchmarks/xing41-vq-spark-2026-12-03/late-index-rates.csv) · [Q projection rates](../../../benchmarks/xing41-vq-spark-2026-12-03/split-query-rates.csv) · [Q projection frontiers](../../../benchmarks/xing41-vq-spark-2026-12-03/split-query-frontiers.csv)
+
+For 512 distinct layer-zero queries at 64K and a simulated 32K hot window, row-wise reads needed 340,246 calls. Coalescing selected 32-row pages needed 31 calls to recover the same selected latent words. Across four cold page-cache samples, the isolated file read took 459.52–462.13 ms row-wise and 22.93–29.76 ms batched. The native-context HTTP measurement above records one end-to-end request on the batched path. [Paired file I/O samples](../../../benchmarks/xing41-vq-spark-2026-12-03/cold-page-replay.csv)

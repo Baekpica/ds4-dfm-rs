@@ -23,3 +23,5 @@ Check payload identity and cached token boundaries against cold continuation. Mi
 ## Implementation and evidence
 
 [Checkpoint identity](../../../crates/ds4-kv/src/identity.rs) · [Store and tests](../../../crates/ds4-kv/src/store.rs) · [MiniMax tiers](../../models/minimax-vq.md) · [Gemma-4 parking experiment](../../evidence/campaigns/2026-11/gemma4-vq-optimization-2026-11-05.md) · [Serving contract](../../serving/contract.md)
+
+On 512 distinct Xing queries, coalescing selected cold rows into contiguous 32-row pages reduced 340,246 reads to 31 while preserving every selected latent word. [GB10 measurements](../../evidence/campaigns/2026-12/xing41-optimization.md#release-prefill-paths)

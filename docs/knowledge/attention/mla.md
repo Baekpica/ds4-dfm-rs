@@ -45,3 +45,5 @@ On Xing’s 512-channel latent at 64K, swapping the PV operands cost 0.09–0.28
 On 128 heads selecting 2,048 keys, count the 512-channel E4M3 QK and PV and the 64-channel BF16 rotary QK on the same tensor pipe. Across 45 layers, the GB10 arithmetic floor was 258.18 ms per 2,048 queries. The 64K trace took 549.67 ms. [Xing arithmetic and counters](../../evidence/campaigns/2026-12/xing41-optimization.md#sparse-mla-and-index-work-at-64k)
 
 For Q8_0 MLA, a bank can reuse rows originally computed at a different matrix width. On Xing the 22-token prompt reproduced only 2/16 generated tokens after a partial fork with batched MLA. Running appends below 64 rows through the decode arithmetic restored all 16 and passed a second prompt crossing the cutoff. [Width comparison, cost and common serving checks](../../evidence/campaigns/2026-12/xing41-optimization.md#q8-prefix-arithmetic-at-bank-forks)
+
+When the Q4_K projection feeds separate BF16 non-rotary and FP32 rotary query operands, direct stores remove a wide conversion. Both full-model pairs matched every frontier logit. [GB10 measurements](../../evidence/campaigns/2026-12/xing41-optimization.md#release-prefill-paths)

@@ -8,10 +8,10 @@ for exact provenance. Historical entries retain their original scope.
 
 ## Unreleased
 
-- Added CUDA serving for Xing4.1-Preview R13+8 hVQ with its published Q8_0
-  body and an optional Q4_K body. The Rust hosts support the released chat
+- Added CUDA serving for Xing4.1-Preview R13+8 hVQ with published Q8_0
+  and Q4_K bodies. The Rust hosts support the released chat
   template, streamed tool calls and the one-token embedded predictor.
-  [Family contract](docs/models/xing41-vq.md) · [GB10 measurements](docs/evidence/campaigns/2026-12/xing41-optimization.md).
+  [PR #169](https://github.com/Baekpica/ds4-dfm-rs/pull/169) · [Family contract](docs/models/xing41-vq.md) · [GB10 measurements](docs/evidence/campaigns/2026-12/xing41-optimization.md).
 
 - ERNIE 5.5 Flash Preview hVQ: two DSpark proposals decoded a 2K story at
   23.66–23.67 instead of 23.37–23.40 tok/s on one GB10 and rose at every
