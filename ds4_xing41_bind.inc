@@ -7,6 +7,11 @@ static bool xing_bind_slot(xing_span *dst, const ds4_tensor *t, uint32_t type, u
     return true;
 }
 
+static bool xing_mtp_requested(void) {
+    const char *value = getenv("DS4_XING41_VERIFY_MTP");
+    return value && !strcmp(value, "1");
+}
+
 static void xing_bind(ds4_weights *w, const ds4_model *m) {
     xing_weights *model = w->xing = xcalloc(1, sizeof(*model));
     w->token_embd = model_find_tensor(m, "model.embed_tokens.weight");
@@ -24,7 +29,7 @@ static void xing_bind(ds4_weights *w, const ds4_model *m) {
         const char *name = t->name.ptr;
         unsigned il, e;
         int n = 0;
-        if (sscanf(name, "model.layers.%u.%n", &il, &n) != 1 || n == 0 || il >= XING_LAYERS)
+        if (sscanf(name, "model.layers.%u.%n", &il, &n) != 1 || n == 0 || il >= XING_ALL_LAYERS)
             return;
         const char *k = name + n;
         xing_layer *l = &model->layer[il];
@@ -34,6 +39,10 @@ static void xing_bind(ds4_weights *w, const ds4_model *m) {
             return;                                                                                                    \
         continue;                                                                                                      \
     }
+        if (il == XING_LAYERS) {
+            model->mtp = true;
+            XING_MTP(XING_FIELD)
+        }
         XING_BASE(XING_FIELD)
         if (il < 3) {
             XING_DENSE(XING_FIELD)
@@ -58,18 +67,20 @@ static void xing_bind(ds4_weights *w, const ds4_model *m) {
             return;
     }
     // A missing span also fails device binding. No malformed directory reaches a kernel.
-    model->valid = true;
+    model->valid = model->mtp == xing_mtp_requested();
 }
 
-static ds4_context_memory xing_memory(uint32_t ctx) {
+static ds4_context_memory xing_memory(uint32_t ctx, bool mtp) {
     ds4_context_memory m = {0};
     if (!ctx || ctx > XING_CTX)
         return m;
     const uint32_t hot = ctx < XING_HOT ? ctx : XING_HOT;
     m.raw_cap = ctx;
     m.prefill_cap = 1;
-    m.raw_bytes = (uint64_t)XING_LAYERS * ((uint64_t)ctx * XING_KEY + (uint64_t)hot * XING_LATENT);
+    m.raw_bytes = (uint64_t)(XING_LAYERS + (mtp ? 1 : 0)) * ((uint64_t)ctx * XING_KEY + (uint64_t)hot * XING_LATENT);
     m.scratch_bytes = 8 * UINT64_C(1048576) + (uint64_t)ctx * sizeof(float);
+    if (mtp)
+        m.scratch_bytes += (3 * XING_H + XING_VOCAB) * sizeof(float);
     m.total_bytes = m.raw_bytes + m.scratch_bytes;
     return m;
 }

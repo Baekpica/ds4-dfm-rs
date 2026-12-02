@@ -1483,6 +1483,7 @@ int ds4_session_minimax_commit(ds4_session *s, int keep, char *err, size_t errle
  * part (block of 8: up to seven proposals). */
 int ds4_session_ernie_trial(ds4_session *s, int first, int max_tokens,
                                int *tokens, int *target, int cap, char *err, size_t errlen);
+int ds4_session_xing41_mtp_logits(ds4_session *s, float *out, int count);
 int ds4_session_ernie_commit(ds4_session *s, int keep, char *err, size_t errlen);
 int ds4_session_inkling2_trial(ds4_session *s, int first, int max_tokens,
                                int *tokens, int *target, int cap, char *err, size_t errlen);

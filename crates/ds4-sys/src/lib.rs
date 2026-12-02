@@ -920,6 +920,12 @@ extern "C" {
         errlen: usize,
     ) -> c_int;
 
+    pub fn ds4_bridge_xing41_mtp_logits(
+        s: *mut ds4_bridge_session,
+        out: *mut f32,
+        count: i32,
+    ) -> i32;
+
     pub fn ds4_bridge_ernie_commit(
         s: *mut ds4_bridge_session,
         keep: i32,

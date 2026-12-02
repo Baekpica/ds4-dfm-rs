@@ -3,6 +3,7 @@
 #include "cuda/xing41_kernels.cuh"
 #include "cuda/axk2_topk.cuh"
 #include <cerrno>
+#include <cmath>
 #include <fcntl.h>
 #include <sys/vfs.h>
 #include <linux/magic.h>
@@ -10,12 +11,14 @@
 struct xing_gpu_layer {
 #define XING_POINTER(f, name, type, bytes) const uint8_t *f;
     XING_BASE(XING_POINTER)
-    XING_DENSE(XING_POINTER) XING_MOE(XING_POINTER)
+    XING_DENSE(XING_POINTER)
+    XING_MOE(XING_POINTER)
+    XING_MTP(XING_POINTER)
 #undef XING_POINTER
         const xing41::expert *expert;
 };
 struct xing_gpu_weights {
-    xing_gpu_layer layer[XING_LAYERS];
+    xing_gpu_layer layer[XING_ALL_LAYERS];
     ds4_gpu_tensor *table;
     const uint8_t *lm;
     const xing41::bf *norm;
@@ -43,13 +46,17 @@ extern "C" xing_gpu_weights *ds4_gpu_xing41_bind(const void *map, uint64_t size,
     };
     w->lm = get(host->lm);
     w->norm = (const xing41::bf *)get(host->final_norm);
-    w->table = ds4_gpu_tensor_alloc((XING_LAYERS - 3) * 256 * sizeof(xing41::expert));
+    unsigned layers = XING_LAYERS + (host->mtp ? 1 : 0);
+    w->table = ds4_gpu_tensor_alloc((layers - 3) * 256 * sizeof(xing41::expert));
     if (!w->table)
         ok = false;
-    for (unsigned i = 0; i < XING_LAYERS && ok; ++i) {
+    for (unsigned i = 0; i < layers && ok; ++i) {
         const xing_layer &l = host->layer[i];
         xing_gpu_layer &g = w->layer[i];
 #define XING_GET(f, name, type, bytes) g.f = get(l.f);
+        if (i == XING_LAYERS) {
+            XING_MTP(XING_GET)
+        }
         XING_BASE(XING_GET)
         if (i < 3) {
             XING_DENSE(XING_GET)
@@ -81,7 +88,15 @@ struct xing_work {
     uint32_t ids[8], selected[2048];
     xing41::byte query[64 * 132], embedding[8192], rows[2048 * 656];
 };
+struct xing_mtp_work {
+    float last_hidden[XING_H];
+    float joined[2 * XING_H];
+};
 struct xing_gpu_graph {
+    ds4_gpu_tensor *mtp_work;
+    float *mtp_logits;
+    uint32_t mtp_frontier;
+
     ds4_gpu_tensor *keys, *pool, *work, *scores;
     unsigned ctx, hot;
     uint64_t cold_reads = 0, cold_bytes = 0, evicted_rows = 0;
@@ -103,15 +118,18 @@ extern "C" void ds4_gpu_xing41_free(xing_gpu_graph *g) {
     ds4_gpu_tensor_free(g->keys);
     ds4_gpu_tensor_free(g->pool);
     ds4_gpu_tensor_free(g->work);
+    ds4_gpu_tensor_free(g->mtp_work);
+    delete[] g->mtp_logits;
     ds4_gpu_tensor_free(g->scores);
     delete g;
 }
-extern "C" xing_gpu_graph *ds4_gpu_xing41_create(uint32_t ctx, const char *dir) {
+extern "C" xing_gpu_graph *ds4_gpu_xing41_create(uint32_t ctx, const char *dir, bool mtp) {
     if (!ctx || ctx > XING_CTX)
         return nullptr;
     auto *g = new (std::nothrow) xing_gpu_graph{};
     if (!g)
         return nullptr;
+    const unsigned layers = XING_LAYERS + (mtp ? 1 : 0);
     g->ctx = ctx;
     g->hot = std::min<unsigned>(ctx, XING_HOT);
     const char *trace = getenv("DS4_XING41_TRACE_CACHE");
@@ -129,16 +147,24 @@ extern "C" xing_gpu_graph *ds4_gpu_xing41_create(uint32_t ctx, const char *dir) 
         }
         struct statfs fs;
         if (unlink(pattern.c_str()) != 0 || fstatfs(g->fd, &fs) != 0 || fs.f_type == TMPFS_MAGIC ||
-            fs.f_type == RAMFS_MAGIC || posix_fallocate(g->fd, 0, (off_t)XING_LAYERS * ctx * XING_LATENT) != 0) {
+            fs.f_type == RAMFS_MAGIC || posix_fallocate(g->fd, 0, (off_t)layers * ctx * XING_LATENT) != 0) {
             fprintf(stderr, "ds4: Xing requires disk-backed spill space for %llu bytes in %s\n",
-                    (unsigned long long)XING_LAYERS * ctx * XING_LATENT, dir);
+                    (unsigned long long)layers * ctx * XING_LATENT, dir);
             ds4_gpu_xing41_free(g);
             return nullptr;
         }
         (void)posix_fadvise(g->fd, 0, 0, POSIX_FADV_RANDOM);
     }
-    g->keys = ds4_gpu_tensor_alloc((uint64_t)XING_LAYERS * ctx * XING_KEY);
-    g->pool = ds4_gpu_tensor_alloc((uint64_t)XING_LAYERS * g->hot * XING_LATENT);
+    if (mtp) {
+        g->mtp_work = ds4_gpu_tensor_alloc(sizeof(xing_mtp_work));
+        g->mtp_logits = new (std::nothrow) float[XING_VOCAB];
+        if (!g->mtp_work || !g->mtp_logits) {
+            ds4_gpu_xing41_free(g);
+            return nullptr;
+        }
+    }
+    g->keys = ds4_gpu_tensor_alloc((uint64_t)layers * ctx * XING_KEY);
+    g->pool = ds4_gpu_tensor_alloc((uint64_t)layers * g->hot * XING_LATENT);
     g->scores = ds4_gpu_tensor_alloc((uint64_t)ctx * sizeof(float));
     g->work = ds4_gpu_tensor_alloc(sizeof(xing_work));
     if (!g->keys || !g->pool || !g->scores || !g->work) {
@@ -271,6 +297,41 @@ static bool xing_block(xing_gpu_graph *g, const xing_gpu_layer &w, unsigned il, 
     }
     return cudaGetLastError() == cudaSuccess;
 }
+static bool xing_output(xing_work *s, const xing_gpu_weights *w, const float *hidden, float *out, cudaStream_t stream) {
+    xing41::matvec<<<XING_VOCAB / 8, 256, 0, stream>>>(s->logits, w->lm, hidden, XING_VOCAB, XING_H);
+    return cudaMemcpyAsync(out, s->logits, XING_VOCAB * sizeof(float), cudaMemcpyDeviceToHost, stream) == cudaSuccess;
+}
+
+static void xing_mtp_input(xing_work *s, xing_mtp_work *m, const xing_gpu_layer &l, cudaStream_t stream) {
+    using namespace xing41;
+    rms<<<1, 256, 0, stream>>>(m->joined, s->h, (const float *)l.enorm, XING_H, 1e-5f);
+    rms<<<1, 256, 0, stream>>>(m->joined + XING_H, m->last_hidden, (const float *)l.hnorm, XING_H, 1e-5f);
+    matvec<<<XING_H / 8, 256, 0, stream>>>(s->h, l.eh, m->joined, XING_H, 2 * XING_H);
+}
+
+// At main token t (t>0), the predictor consumes [enorm(embed[t]),hnorm(final_hidden[t-1])].
+// Its own KV cache appends at t-1; both aligned output distributions predict token t+1.
+static bool xing_mtp_pair(xing_gpu_graph *g, const xing_gpu_weights *w, xing_work *s, unsigned t, bool read_logits,
+                          cudaStream_t stream) {
+    using namespace xing41;
+    auto *m = (xing_mtp_work *)g->mtp_work->ptr;
+    const auto &l = w->layer[XING_LAYERS];
+    xing_mtp_input(s, m, l, stream);
+    if (!xing_block(g, l, XING_LAYERS, t - 1, s, stream))
+        return false;
+    if (!read_logits)
+        return true;
+    rms<<<1, 256, 0, stream>>>(s->x, s->h, (const float *)l.mtp_norm, XING_H, 1e-5f);
+    return xing_output(s, w, s->x, g->mtp_logits, stream);
+}
+
+extern "C" bool ds4_gpu_xing41_mtp_logits(const xing_gpu_graph *g, unsigned frontier, float *out) {
+    if (!g || !out || !g->mtp_logits || frontier < 2 || g->mtp_frontier != frontier)
+        return false;
+    memcpy(out, g->mtp_logits, XING_VOCAB * sizeof(float));
+    return true;
+}
+
 extern "C" bool ds4_gpu_xing41_token(xing_gpu_graph *g, const xing_gpu_weights *w, unsigned pos, const void *emb,
                                      float *logits) {
     if (!g || !w || !emb || pos >= g->ctx)
@@ -278,25 +339,36 @@ extern "C" bool ds4_gpu_xing41_token(xing_gpu_graph *g, const xing_gpu_weights *
     using namespace xing41;
     auto stream = ds4_current_stream();
     auto *s = (xing_work *)g->work->ptr;
+    g->mtp_frontier = 0;
     if (cudaMemcpyAsync(s->embedding, emb, 8192, cudaMemcpyHostToDevice, stream) != cudaSuccess)
         return false;
     embed<<<16, 256, 0, stream>>>(s->h, (const bf *)s->embedding);
+    if (g->mtp_work && pos) {
+        if (!xing_mtp_pair(g, w, s, pos, logits != nullptr, stream))
+            return false;
+        embed<<<16, 256, 0, stream>>>(s->h, (const bf *)s->embedding);
+    }
     for (unsigned il = 0; il < XING_LAYERS; ++il)
         if (!xing_block(g, w->layer[il], il, pos, s, stream))
             return false;
-    // Bound dirty writes across all layers and release accumulated random-read
-    // pages. This cache is disposable; the writeback is for resident pressure.
     if (pos >= g->hot && ((pos - g->hot + 1) % 256) == 0) {
         if (fdatasync(g->fd) != 0)
             return false;
         (void)posix_fadvise(g->fd, 0, 0, POSIX_FADV_DONTNEED);
     }
-    if (logits) {
-        rms<<<1, 256, 0, stream>>>(s->x, s->h, w->norm, 4096, 1e-5f);
-        matvec<<<131072 / 8, 256, 0, stream>>>(s->logits, w->lm, s->x, 131072, 4096);
-        if (cudaMemcpyAsync(logits, s->logits, XING_VOCAB * sizeof(float), cudaMemcpyDeviceToHost, stream) !=
-            cudaSuccess)
+    if (logits || g->mtp_work) {
+        float *hidden = g->mtp_work ? ((xing_mtp_work *)g->mtp_work->ptr)->last_hidden : s->x;
+        rms<<<1, 256, 0, stream>>>(hidden, s->h, w->norm, XING_H, 1e-5f);
+        if (logits && !xing_output(s, w, hidden, logits, stream))
             return false;
     }
-    return cudaStreamSynchronize(stream) == cudaSuccess;
+    if (cudaStreamSynchronize(stream) != cudaSuccess)
+        return false;
+    if (g->mtp_work && logits && pos) {
+        for (unsigned j = 0; j < XING_VOCAB; ++j)
+            if (!std::isfinite(g->mtp_logits[j]))
+                return false;
+        g->mtp_frontier = pos + 1;
+    }
+    return true;
 }

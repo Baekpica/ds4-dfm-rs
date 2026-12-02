@@ -55,6 +55,7 @@ mod payload;
 mod ple;
 mod progress;
 mod qwen35;
+mod xing41_verify;
 mod sample;
 mod serving;
 mod serving_check;
@@ -1960,7 +1961,7 @@ impl Model {
                 minimax_vq::feature(tuning.mtp_draft_tokens),
             )
         } else if identified.shape.family == ModelFamily::Xing41Vq {
-            xing41_vq::inventory(Path::new(path), false)
+            xing41_vq::inventory(Path::new(path), xing41_vq::verify_mtp_requested())
         } else if identified.shape.family == ModelFamily::Ernie55Vq {
             ernie55_vq::inventory(
                 Path::new(path),

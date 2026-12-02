@@ -714,6 +714,11 @@ int ds4_bridge_ernie_trial(ds4_bridge_session *s, int32_t first, int32_t max_tok
     return ds4_session_ernie_trial(s->session, first, max_tokens, tokens, target, cap, err, errlen);
 }
 
+int ds4_bridge_xing41_mtp_logits(ds4_bridge_session *s, float *out, int32_t count)
+{
+    return s && s->session ? ds4_session_xing41_mtp_logits(s->session,out,count) : 0;
+}
+
 int ds4_bridge_ernie_commit(ds4_bridge_session *s, int32_t keep, char *err, size_t errlen)
 {
     if (!s || !s->session) {

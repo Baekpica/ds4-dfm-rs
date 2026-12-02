@@ -18,7 +18,8 @@ __device__ inline float warp_sum(float x) {
 }
 
 // One 256-thread CTA for each independent norm. Supports out==input.
-__global__ void rms(float *out, const float *input, const bf *weight, unsigned n, float eps) {
+template <typename Norm>
+__global__ void rms(float *out, const float *input, const Norm *weight, unsigned n, float eps) {
     __shared__ float sum[256];
     const unsigned i = threadIdx.x;
     float a = 0;

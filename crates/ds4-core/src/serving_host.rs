@@ -619,9 +619,11 @@ fn quote_native_rows(
         // and history; graph 0 owns the row workspace and host embedding staging.
         (ModelFamily::Xing41Vq, Some(s)) => {
             // Each layer retains every index key and a bounded tail of packed latent rows.
-            let rows = u64::from(s.n_layer);
-            let cache = rows * (ctx * 132 + ctx.min(196_608) * 656);
-            let bank = cache + ctx * SIZEOF_I32 + u64::from(s.n_vocab) * SIZEOF_F32;
+            let verify_mtp = u64::from(crate::xing41_vq::verify_mtp_requested());
+            let layers = u64::from(s.n_layer) + verify_mtp * u64::from(s.n_nextn_predict);
+            let cache = layers * (ctx * 132 + ctx.min(196_608) * 656);
+            let logits = (1 + verify_mtp) * u64::from(s.n_vocab) * SIZEOF_F32;
+            let bank = cache + ctx * SIZEOF_I32 + logits;
             // Design allowance pending the first native GB10 measurement.
             (bank, 3 * (1 << 30), 0, 0)
         }

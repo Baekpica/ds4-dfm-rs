@@ -3,9 +3,10 @@
 #include <stdint.h>
 #include <stdbool.h>
 
-// XingChen-AGI/Xing4.1-Preview @ 0b056837. Backbone only.
+// XingChen-AGI/Xing4.1-Preview @ 0b056837. 45 target blocks and one optional MTP diagnostic block.
 enum {
     XING_LAYERS = 45,
+    XING_ALL_LAYERS = XING_LAYERS + 1,
     XING_EXPERTS = 256,
     XING_USED = 8,
     XING_H = 4096,
@@ -43,31 +44,39 @@ enum {
     X(bias, "mlp.gate.e_score_correction_bias", 0u, 1024u)                                                             \
     X(book, "mlp.vq_codebook", 0x47564342u, 65536u)                                                                    \
     X(resbook, "mlp.vq_codebook_residual", 0x47564342u, 2048u)
+#define XING_MTP(X)                                                                                                    \
+    X(enorm, "enorm.weight", 0u, 16384u)                                                                               \
+    X(hnorm, "hnorm.weight", 0u, 16384u)                                                                               \
+    X(eh, "eh_proj.weight", 8u, 35651584u)                                                                             \
+    X(mtp_norm, "shared_head.norm.weight", 0u, 16384u)
 typedef struct {
     uint64_t offset, bytes;
 } xing_span;
 typedef struct {
 #define XING_SPAN(f, name, type, bytes) xing_span f;
     XING_BASE(XING_SPAN)
-    XING_DENSE(XING_SPAN) XING_MOE(XING_SPAN)
+    XING_DENSE(XING_SPAN)
+    XING_MOE(XING_SPAN)
+    XING_MTP(XING_SPAN)
 #undef XING_SPAN
         xing_span expert[XING_EXPERTS][6]; // gate, up, down, residuals of the same three
 } xing_layer;
 typedef struct xing_gpu_weights xing_gpu_weights;
 typedef struct xing_gpu_graph xing_gpu_graph;
 typedef struct {
-    xing_layer layer[XING_LAYERS];
+    xing_layer layer[XING_ALL_LAYERS];
     xing_span final_norm, lm;
     xing_gpu_weights *device;
-    bool valid;
+    bool valid, mtp;
 } xing_weights;
 #ifdef __cplusplus
 extern "C" {
 #endif
 xing_gpu_weights *ds4_gpu_xing41_bind(const void *map, uint64_t size, const xing_weights *host);
 void ds4_gpu_xing41_unbind(xing_gpu_weights *w);
-xing_gpu_graph *ds4_gpu_xing41_create(uint32_t ctx, const char *scratch_dir);
+xing_gpu_graph *ds4_gpu_xing41_create(uint32_t ctx, const char *scratch_dir, bool mtp);
 void ds4_gpu_xing41_free(xing_gpu_graph *g);
+bool ds4_gpu_xing41_mtp_logits(const xing_gpu_graph *g, uint32_t frontier, float *out);
 bool ds4_gpu_xing41_token(xing_gpu_graph *g, const xing_gpu_weights *w, uint32_t pos, const void *embedding_bf16,
                           float *logits);
 #ifdef __cplusplus

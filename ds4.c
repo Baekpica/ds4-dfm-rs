@@ -833,7 +833,7 @@ static const ds4_shape DS4_SHAPE_AXK2_VQ = {
 
 static const ds4_shape DS4_SHAPE_XING41_VQ = {
     .name="Xing4.1-Preview-VQ", .family=DS4_MODEL_FAMILY_XING41_VQ, .variant=DS4_VARIANT_XING41_VQ,
-    .n_layer=45, .n_embd=4096, .n_vocab=131072, .n_head=128, .n_head_kv=1,
+    .n_layer=45, .n_nextn_predict=1, .n_embd=4096, .n_vocab=131072, .n_head=128, .n_head_kv=1,
     .n_head_dim=576, .n_value_dim=128, .n_rot=64, .n_lora_q=1536, .n_kv_lora=512,
     .n_key_mla=192, .n_value_mla=128, .n_expert=256, .n_expert_used=8, .n_expert_shared=1,
     .n_ff_exp=2048, .n_ff_dense=18432, .n_ff_shexp=2048, .n_indexer_head=64,
@@ -37549,7 +37549,7 @@ ds4_context_memory ds4_context_memory_estimate(ds4_backend backend, int ctx_size
         return backend == DS4_BACKEND_CUDA && ctx_size > 0 ? hy4_memory(ctx, hy4_prefill_cap(ctx)) : m;
     }
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_XING41_VQ) {
-        return backend == DS4_BACKEND_CUDA && ctx_size > 0 ? xing_memory(ctx) : m;
+        return backend == DS4_BACKEND_CUDA && ctx_size > 0 ? xing_memory(ctx,xing_mtp_requested()) : m;
     }
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_ERNIE55_VQ) {
         return backend == DS4_BACKEND_CUDA && ctx_size > 0 ? ernie_memory(ctx, ernie_prefill_cap(ctx), false) : m;
@@ -46013,7 +46013,7 @@ ds4_context_memory ds4_context_memory_estimate(ds4_backend backend, int ctx_size
         return hy4_memory(ctx, hy4_prefill_cap(ctx));
     }
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_XING41_VQ) {
-        return xing_memory(ctx_size>0 ? (uint32_t)ctx_size : 0);
+        return xing_memory(ctx_size>0 ? (uint32_t)ctx_size : 0,xing_mtp_requested());
     }
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_ERNIE55_VQ) {
         const uint32_t ctx = ctx_size > 0 ? (uint32_t)ctx_size : 0;
@@ -61464,7 +61464,7 @@ uint64_t ds4_engine_session_graph_bytes_estimate(ds4_engine *e, int ctx) {
             ? hy4_memory((uint32_t)ctx, hy4_prefill_cap((uint32_t)ctx)).total_bytes : 0;
     }
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_XING41_VQ) {
-        return e->backend == DS4_BACKEND_CUDA ? xing_memory((uint32_t)ctx).total_bytes : 0;
+        return e->backend == DS4_BACKEND_CUDA ? xing_memory((uint32_t)ctx,e->weights.xing->mtp).total_bytes : 0;
     }
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_ERNIE55_VQ) {
         return e->backend == DS4_BACKEND_CUDA
@@ -76694,12 +76694,12 @@ static int ds4_session_alloc_graph(ds4_session *s) {
 #ifndef __APPLE__
     if (ds4_session_is_xing(s)) {
         uint32_t ctx=(uint32_t)s->ctx_size;
-        uint64_t estimate=xing_memory(ctx).total_bytes;
+        uint64_t estimate=xing_memory(ctx,e->weights.xing->mtp).total_bytes;
         char dir[PATH_MAX]={0};
         if (ctx>XING_HOT && minimax_kv_dir(dir,sizeof(dir))) return 1;
         ds4_gov_publish_use(DS4_GOVC_SERIAL_SESSION,estimate,0);
         ds4_gpu_mem_scope_begin(DS4_MEMC_SESSION_TENSORS);
-        if (estimate && session_cuda_fit_bytes(e,estimate,NULL)) s->xing=ds4_gpu_xing41_create(ctx,dir);
+        if (estimate && session_cuda_fit_bytes(e,estimate,NULL)) s->xing=ds4_gpu_xing41_create(ctx,dir,e->weights.xing->mtp);
         ds4_gpu_mem_scope_end();
         s->graph_alloc_bytes=s->xing ? estimate : 0;
         ds4_gov_publish_use(DS4_GOVC_SERIAL_SESSION,s->graph_alloc_bytes,s->graph_alloc_bytes);
@@ -77302,7 +77302,7 @@ int ds4_engine_session_graph_fit_quote(ds4_engine *e, int ctx_size,
         return session_cuda_fit_bytes(e, hy4_memory(ctx, hy4_prefill_cap(ctx)).total_bytes, q);
     }
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_XING41_VQ) {
-        uint64_t bytes=xing_memory((uint32_t)ctx_size).total_bytes;
+        uint64_t bytes=xing_memory((uint32_t)ctx_size,e->weights.xing->mtp).total_bytes;
         return bytes && session_cuda_fit_bytes(e,bytes,q);
     }
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_ERNIE55_VQ) {
@@ -79651,6 +79651,17 @@ static uint32_t dots3_sync_keep(ds4_session *s, const ds4_tokens *prompt) {
  * resume (ring windows, recurrent checkpoints); 0 rebuilds. -1 when the
  * family resumes only on extension, which the host plans itself. The host
  * asks rather than mirroring high-water marks and checkpoint positions. */
+int ds4_session_xing41_mtp_logits(ds4_session *s, float *out, int count) {
+#if defined(DS4_NO_GPU) || defined(__APPLE__)
+    (void)s; (void)out; (void)count;
+    return 0;
+#else
+    if (!out || count!=XING_VOCAB || !ds4_session_is_xing(s) || !s->checkpoint_valid || s->checkpoint.len<2)
+        return 0;
+    return ds4_gpu_xing41_mtp_logits(s->xing,(uint32_t)s->checkpoint.len,out) ? count : 0;
+#endif
+}
+
 int ds4_session_sync_keep(ds4_session *s, const int *tokens, int n_tokens) {
     if (!s || !tokens || n_tokens <= 0) { return -1; }
 #ifndef DS4_NO_GPU

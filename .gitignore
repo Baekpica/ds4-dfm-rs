@@ -253,6 +253,8 @@ tests/naive_banks
 /tests/test_ernie55_routes
 /tests/test_ernie55_group
 /tests/test_ernie55_attention
+/tests/test_xing41_cuda
+/tests/xing41_mtp_logits
 /tests/inkling2_quality
 /tests/test_minimax_decode
 /tests/test_minimax_mma8w

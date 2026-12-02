@@ -163,6 +163,38 @@ int main(int argc, char **argv) {
            (unsigned long long)g->cold_bytes, (unsigned long long)g->evicted_rows, gate[0]);
     for (auto *t : packed)
         ds4_gpu_tensor_free(t);
+    // The pinned MTP enorm, hnorm and shared-head norm are FP32. The learned
+    // projection consumes the normalized embedding half before the prior-hidden half.
+    auto *mtp = ds4_gpu_tensor_alloc(sizeof(xing_mtp_work));
+    auto *projection = ds4_gpu_tensor_alloc(35651584);
+    auto *ew = ds4_gpu_tensor_alloc(XING_H * sizeof(float));
+    auto *hw = ds4_gpu_tensor_alloc(XING_H * sizeof(float));
+    CHECK(mtp && projection && ew && hw);
+    auto *m = (xing_mtp_work *)mtp->ptr;
+    auto *eh = (byte *)projection->ptr;
+    const byte one[] = {0, 0x3c, 1}; // Q8_0 scale=1, first code=1
+    CHECK(cudaMemset(eh, 0, 35651584) == cudaSuccess);
+    CHECK(cudaMemcpy(eh, one, sizeof(one), cudaMemcpyHostToDevice) == cudaSuccess);
+    CHECK(cudaMemcpy(eh + (2 * XING_H + XING_H) / 32 * 34, one, sizeof(one), cudaMemcpyHostToDevice) == cudaSuccess);
+    const float eweight = 1.002234f, hweight = 6.05213f;
+    CHECK(send(m->last_hidden, std::vector<float>(XING_H, -3.f)));
+    CHECK(send(s->h, std::vector<float>(XING_H, 2.f)));
+    CHECK(send((float *)ew->ptr, std::vector<float>(XING_H, eweight)));
+    CHECK(send((float *)hw->ptr, std::vector<float>(XING_H, hweight)));
+    xing_gpu_layer l{};
+    l.eh = eh;
+    l.enorm = (byte *)ew->ptr;
+    l.hnorm = (byte *)hw->ptr;
+    xing_mtp_input(s, m, l, nullptr);
+    float pair[2];
+    CHECK(cudaMemcpy(pair, s->h, sizeof(pair), cudaMemcpyDeviceToHost) == cudaSuccess);
+    CHECK(fabsf(pair[0] - eweight * 2 / std::sqrt(4.f + 1e-5f)) < 1e-5f);
+    CHECK(fabsf(pair[1] + hweight * 3 / std::sqrt(9.f + 1e-5f)) < 1e-5f);
+    printf("Xing MTP FP32 norms + Q8_0 embedding-first projection PASS: %g %g\n", pair[0], pair[1]);
+    ds4_gpu_tensor_free(hw);
+    ds4_gpu_tensor_free(ew);
+    ds4_gpu_tensor_free(projection);
+    ds4_gpu_tensor_free(mtp);
     ds4_gpu_xing41_free(g);
     return 0;
 }

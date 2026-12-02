@@ -542,6 +542,13 @@ test-iquest-primitives: tests/test_iquest_primitives
 test-iquest-dispatch: tests/test_iquest_dispatch
 	./tests/test_iquest_dispatch
 
+tests/xing41_mtp_logits: $(DS4_RS_SOURCES) native/bridge/ds4_bridge.o $(CORE_OBJS)
+	cargo rustc -p ds4-cli --example xing41_mtp_logits --release --features native -- \
+		-C metadata=$(DS4_RS_LINK_FINGERPRINT) \
+		$(patsubst %,-C link-arg=$(DS4_RS_ROOT)/%,$(DS4_RS_LINK_OBJS)) \
+		$(DS4_RS_LIBS)
+	cp -f "$(DS4_RS_TARGET_DIR)/release/examples/xing41_mtp_logits" $@
+
 tests/iquest_verify: $(DS4_RS_SOURCES) native/bridge/ds4_bridge.o $(CORE_OBJS)
 	cargo rustc -p ds4-cli --example iquest_verify --release --features native -- \
 		-C metadata=$(DS4_RS_LINK_FINGERPRINT) \
@@ -1079,6 +1086,11 @@ gate-inkling2: test-inkling2-sync-keep test-inkling2-banks test-inkling2-res tes
 gate-gemma4: test-gemma4-ring test-gemma4-memory test-gemma4-mtp-control
 
 .PHONY: gate-ernie55
+.PHONY: gate-xing41
+gate-xing41: tests/test_xing41_cuda
+	./tests/test_xing41_cuda
+	cargo test -p ds4-core --lib xing41_vq::
+
 gate-ernie55: tests/test_ernie55_routes tests/test_ernie55_group tests/test_ernie55_attention
 	./tests/test_ernie55_routes
 	./tests/test_ernie55_group
@@ -2900,6 +2912,7 @@ BUILD_PROGRAMS := \
     tests/test_ling31_stop tests/test_ling3vl_matmul tests/test_ling3vl_media tests/test_ling3vl_mla \
     tests/test_ling3vl_mla_expand tests/test_ling3vl_moefuse tests/test_ling3vl_primitives \
     tests/test_ling3vl_q5pair tests/test_ling3vl_vision tests/test_minimax_artifacts \
+    tests/test_xing41_cuda tests/xing41_mtp_logits \
     tests/test_ernie55_routes tests/test_ernie55_group tests/test_ernie55_attention tests/test_minimax_decode tests/test_minimax_mma8w tests/test_minimax_rows tests/test_minimax_reduce tests/test_minimax_payload \
     tests/test_mmid_fast tests/test_mmq_parity tests/test_model_family_kernels \
     tests/test_model_range tests/test_motif3_batch tests/test_motif3_cuda tests/test_motif3_loader \

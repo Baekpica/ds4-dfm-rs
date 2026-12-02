@@ -316,9 +316,16 @@ pub(crate) fn part_layout(g: &GgufFile, tensors: &mut [TensorInfo], data_pos: u6
     Ok(())
 }
 
+/// Operator opt-in for collecting teacher-forced predictor logits. Serving
+/// remains target-only; artifact probes choose their part set explicitly.
+pub(crate) fn verify_mtp_requested() -> bool {
+    std::env::var("DS4_XING41_VERIFY_MTP").as_deref() == Ok("1")
+}
+
 pub(crate) fn resident_bytes(root: &Path) -> Result<u64> {
+    let verify_mtp = verify_mtp_requested();
     parts(root)?.into_iter()
-        .filter(|(k, _)| !k.is_draft() && *k != PartKind::Embedding)
+        .filter(|(k, _)| (verify_mtp || !k.is_draft()) && *k != PartKind::Embedding)
         .try_fold(0u64, |sum, (_, p)| sum.checked_add(p.bytes).ok_or(TensorError::Overflow))
 }
 
