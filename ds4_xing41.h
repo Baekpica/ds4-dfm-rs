@@ -15,7 +15,10 @@ enum {
     XING_HOT = 196608,
     XING_TOPK = 2048,
     XING_KEY = 132,
-    XING_LATENT = 656
+    XING_LATENT = 656,
+    // GGUF types of the trunk matrices: the body is Q8_0 or Q4_K, the MTP part Q8_0.
+    XING_Q8_0 = 8,
+    XING_Q4_K = 12
 };
 /* Contiguous rows per operand let Q8_0 projections reuse weights across the chunk. */
 #define XING_BATCH_FLOATS(X) \
@@ -67,6 +70,7 @@ static inline uint64_t xing_batch_bytes(uint32_t cap) {
     X(mtp_norm, "shared_head.norm.weight", 0u, 16384u)
 typedef struct {
     uint64_t offset, bytes;
+    uint32_t type;
 } xing_span;
 typedef struct {
 #define XING_SPAN(f, name, type, bytes) xing_span f;

@@ -1,12 +1,16 @@
-/* Xing layer-major prefill. Q8_0 weights feed the shared MMQ backend. Keys and
+/* Xing layer-major prefill. Q8_0 or Q4_K weights feed the shared MMQ backend. Keys and
  * latent rows are appended chronologically to preserve causality across chunks. */
-static bool xing_q8_rows(xing_gpu_graph *g, float *out, const uint8_t *w, const float *x,
-                         int m, int n, int k, cudaStream_t stream) {
+static bool xing_rows(xing_gpu_graph *g, float *out, const uint8_t *w, uint32_t quant, const float *x,
+                      int m, int n, int k, cudaStream_t stream) {
+    if (g->batch_q8 && quant == XING_Q4_K) {
+        return !(n <= 4 ? ds4_mmq_q4_K_dense_vec(w, x, out, m, n, k, stream)
+                        : ds4_mmq_q4_K_dense(w, x, out, m, n, k, stream));
+    }
     if (g->batch_q8) {
         return !(n <= 4 ? ds4_mmq_q8_0_dense_vec(w, x, out, m, n, k, stream)
                         : ds4_mmq_q8_0_dense(w, x, out, m, n, k, stream));
     }
-    xing41::matvec<<<dim3((m + 7) / 8, n), 256, 0, stream>>>(out, w, x, m, k);
+    xing41::matvec<<<dim3((m + 7) / 8, n), 256, 0, stream>>>(out, w, x, m, k, quant);
     return cudaGetLastError() == cudaSuccess;
 }
 
@@ -100,7 +104,7 @@ static bool xing_dense_prefix(const xing_batch &b, const xing41::bf *weights, co
                                              128, 192, 128, mla_scale, 0, st) == 0;
 }
 
-// Wkv_b stores [128 heads][128 key + 128 value][512 latent] in Q8_0.
+// Wkv_b stores [128 heads][128 key + 128 value][512 latent] in Q8_0 or Q4_K.
 static bool xing_mla_rows(xing_gpu_graph *g, const xing_gpu_layer &w, const xing_batch &b,
                           unsigned il, unsigned pos, unsigned n, cudaStream_t st) {
     using namespace xing41;
@@ -128,7 +132,7 @@ static bool xing_mla_rows(xing_gpu_graph *g, const xing_gpu_layer &w, const xing
     }
 
     auto *weights = (bf *)b.up, *qb = (bf *)b.values;
-    ernie_group_weights<<<XING_MLA_WEIGHTS / 256, 256, 0, st>>>(weights, w.kb, XING_MLA_WEIGHTS);
+    xing41::bf16_weights<<<XING_MLA_WEIGHTS / 256, 256, 0, st>>>(weights, w.kb, w.quant);
     static const bool dense = !ax_env_off("DS4_XING41_DENSE_PREFIX");
     if (dense && n >= 512 && pos + n <= XING_TOPK && pos + n <= g->cap) {
         return xing_dense_prefix(b, weights, latent, g->cap, pos, n, st);
@@ -183,11 +187,11 @@ static bool xing_batch_block(xing_gpu_graph *g, const xing_gpu_layer &w, unsigne
     using namespace xing41;
     auto *s = (xing_work *)g->work->ptr;
     rms<<<n, 256, 0, st>>>(b.x, b.h, (const bf *)w.an, XING_H, 1e-5f, XING_H, XING_H);
-    if (!xing_q8_rows(g, b.qa, w.qa, b.x, 1536, n, XING_H, st) ||
-        !xing_q8_rows(g, b.kv, w.ka, b.x, 576, n, XING_H, st)) { return false; }
+    if (!xing_rows(g, b.qa, w.qa, w.quant, b.x, 1536, n, XING_H, st) ||
+        !xing_rows(g, b.kv, w.ka, w.quant, b.x, 576, n, XING_H, st)) { return false; }
     rms<<<n, 256, 0, st>>>(b.qa, b.qa, (const bf *)w.qn, 1536, 1e-6f, 1536, 1536);
     rms<<<n, 256, 0, st>>>(b.kv, b.kv, (const bf *)w.kn, 512, 1e-6f, 576, 576);
-    if (!xing_q8_rows(g, b.q, w.qb, b.qa, 128 * 192, n, 1536, st)) { return false; }
+    if (!xing_rows(g, b.q, w.qb, w.quant, b.qa, 128 * 192, n, 1536, st)) { return false; }
     rope<<<dim3(128, n), 32, 0, st>>>(b.q + 128, 192, pos, false, 128 * 192, phases);
     rope<<<dim3(1, n), 32, 0, st>>>(b.kv + 512, 64, pos, false, 576, phases);
     static const bool matrix = !ax_env_off("DS4_XING41_BATCH_LINEAR");
@@ -210,7 +214,7 @@ static bool xing_batch_block(xing_gpu_graph *g, const xing_gpu_layer &w, unsigne
     index_norm<<<n, 128, 0, st>>>(b.ik, (const float *)w.in, (const float *)w.ib);
     rope<<<dim3(1, n), 32, 0, st>>>(b.ik, 128, pos, true, 128, phases);
     if (pos + n > XING_TOPK) {
-        if (!xing_q8_rows(g, b.iq, w.iq, b.qa, 64 * 128, n, 1536, st)) { return false; }
+        if (!xing_rows(g, b.iq, w.iq, w.quant, b.qa, 64 * 128, n, 1536, st)) { return false; }
         rope<<<dim3(64, n), 32, 0, st>>>(b.iq, 128, pos, true, 64 * 128, phases);
         if (!index_proj(b.iw, w.iw, 64)) { return false; }
     }
@@ -224,14 +228,14 @@ static bool xing_batch_block(xing_gpu_graph *g, const xing_gpu_layer &w, unsigne
         if (!xing_attend_row(g, w, il, pos + r, s, row, st, form)) { return false; }
     }
 
-    if (!xing_q8_rows(g, b.branch, w.o, b.values, XING_H, n, 16384, st)) { return false; }
+    if (!xing_rows(g, b.branch, w.o, w.quant, b.values, XING_H, n, 16384, st)) { return false; }
     add<<<n * XING_H / 256, 256, 0, st>>>(b.h, b.branch, n * XING_H);
     rms<<<n, 256, 0, st>>>(b.x, b.h, (const bf *)w.fn, XING_H, 1e-5f, XING_H, XING_H);
     const unsigned width = il < 3 ? 18432 : 2048;
-    if (!xing_q8_rows(g, b.gate, il < 3 ? w.gate : w.shared_gate, b.x, width, n, XING_H, st) ||
-        !xing_q8_rows(g, b.up, il < 3 ? w.up : w.shared_up, b.x, width, n, XING_H, st)) { return false; }
+    if (!xing_rows(g, b.gate, il < 3 ? w.gate : w.shared_gate, w.quant, b.x, width, n, XING_H, st) ||
+        !xing_rows(g, b.up, il < 3 ? w.up : w.shared_up, w.quant, b.x, width, n, XING_H, st)) { return false; }
     swiglu<<<n * width / 256, 256, 0, st>>>(b.gate, b.up, n * width);
-    if (!xing_q8_rows(g, b.branch, il < 3 ? w.down : w.shared_down, b.gate, XING_H, n, width, st)) { return false; }
+    if (!xing_rows(g, b.branch, il < 3 ? w.down : w.shared_down, w.quant, b.gate, XING_H, n, width, st)) { return false; }
     if (il < 3) {
         add<<<n * XING_H / 256, 256, 0, st>>>(b.h, b.branch, n * XING_H);
     } else {
@@ -284,7 +288,7 @@ static bool xing_batch_predict(xing_gpu_graph *g, const xing_gpu_weights *w, con
     rms<<<rows, 256, 0, st>>>(b.q, b.values + skip * XING_H, (const float *)l.enorm, XING_H, 1e-5f, XING_H, 2 * XING_H);
     rms<<<rows, 256, 0, st>>>(b.q + XING_H, b.h, (const float *)l.hnorm, XING_H, 1e-5f, XING_H, 2 * XING_H);
     const auto *phases = xing_prepare_phases(b, pos + skip - 1, rows, st);
-    if (!xing_q8_rows(g, b.h, l.eh, b.q, XING_H, rows, 2 * XING_H, st) ||
+    if (!xing_rows(g, b.h, l.eh, l.quant, b.q, XING_H, rows, 2 * XING_H, st) ||
         !xing_batch_block(g, l, XING_LAYERS, pos + skip - 1, rows, b, phases, st)) { return false; }
     if (logits) {
         rms<<<1, 256, 0, st>>>(s->x, b.h + (rows - 1) * XING_H, (const float *)l.mtp_norm, XING_H, 1e-5f);
@@ -372,7 +376,7 @@ extern "C" bool ds4_gpu_xing41_verify_pair(xing_gpu_graph *g, const xing_gpu_wei
     }
     xing41::rms<<<2, 256, 0, st>>>(b.x, b.h, w->norm, XING_H, 1e-5f, XING_H, XING_H);
     // The last up buffer also covers the two 131,072-way frontier rows at a two-row cap.
-    if (!xing_q8_rows(g, b.up, w->lm, b.x, XING_VOCAB, 2, XING_H, st) ||
+    if (!xing_rows(g, b.up, w->lm, w->lm_quant, b.x, XING_VOCAB, 2, XING_H, st) ||
         cudaMemcpyAsync(g->trial->rows, b.up, sizeof(g->trial->rows), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
         cudaMemcpyAsync(g->trial->hidden, b.x, hidden_bytes, cudaMemcpyDeviceToHost, st) != cudaSuccess ||
         cudaMemcpyAsync(m->last_hidden, b.x, hidden_bytes, cudaMemcpyDeviceToDevice, st) != cudaSuccess ||

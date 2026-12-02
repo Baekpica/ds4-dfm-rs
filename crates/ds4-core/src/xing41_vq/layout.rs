@@ -1,10 +1,9 @@
 //! GGUF dimensions are fastest-first. Source names follow Xing4.1-Preview
 //! checkpoint 0b056837 (HF config and safetensors index).
-use super::{PartKind, BOOK, GVQ1, GVR8};
+use super::{PartKind, BOOK, GVQ1, GVR8, Q8};
 use crate::{LayoutSpec, TypeClass};
 
 type Group = &'static [(&'static str, u32, &'static [u64])];
-const Q8: u32 = 8;
 const BF16: u32 = 30;
 const F32: u32 = 0;
 
@@ -56,34 +55,44 @@ const EMBED: Group = &[
 ];
 
 fn add(out: &mut Vec<LayoutSpec>, name: String, ty: u32, dims: &[u64], draft: bool) {
+    let class = if draft { TypeClass::OptionalExact(ty) } else { TypeClass::Exact(ty) };
+    push(out, name, class, dims);
+}
+
+fn push(out: &mut Vec<LayoutSpec>, name: String, class: TypeClass, dims: &[u64]) {
     let mut dim = [0; 8];
     dim[..dims.len()].copy_from_slice(dims);
-    let class = if draft { TypeClass::OptionalExact(ty) } else { TypeClass::Exact(ty) };
     out.push(LayoutSpec { name, class, ndim: dims.len() as u32, dim });
 }
 
-fn group(out: &mut Vec<LayoutSpec>, prefix: &str, specs: Group, draft: bool) {
+// `matrix` classes the body's Q8_0-recipe matrices; the drafter part keeps Q8_0.
+fn group(out: &mut Vec<LayoutSpec>, prefix: &str, specs: Group, draft: bool, matrix: TypeClass) {
     for &(name, ty, dims) in specs {
-        add(out, format!("{prefix}{name}"), ty, dims, draft);
+        let name = format!("{prefix}{name}");
+        if ty == Q8 && !draft {
+            push(out, name, matrix, dims);
+        } else {
+            add(out, name, ty, dims, draft);
+        }
     }
 }
 
-pub(super) fn for_part(kind: PartKind) -> Vec<LayoutSpec> {
+pub(super) fn for_part(kind: PartKind, matrix: TypeClass) -> Vec<LayoutSpec> {
     let mut out = Vec::new();
     let draft = kind.is_draft();
     match kind {
         PartKind::Body => {
-            group(&mut out, "", HEAD, draft);
+            group(&mut out, "", HEAD, draft, matrix);
             for layer in 0..45 {
                 let prefix = format!("model.layers.{layer}.");
-                group(&mut out, &prefix, ATTN, draft);
-                group(&mut out, &prefix, if layer < 3 { DENSE } else { MOE }, draft);
+                group(&mut out, &prefix, ATTN, draft, matrix);
+                group(&mut out, &prefix, if layer < 3 { DENSE } else { MOE }, draft, matrix);
             }
         }
-        PartKind::Embedding => group(&mut out, "", EMBED, draft),
+        PartKind::Embedding => group(&mut out, "", EMBED, draft, matrix),
         PartKind::Mtp => {
             for specs in [ATTN, MOE, MTP] {
-                group(&mut out, "model.layers.45.", specs, draft);
+                group(&mut out, "model.layers.45.", specs, draft, matrix);
             }
         }
         PartKind::Expert(layer) => {
@@ -103,5 +112,5 @@ pub(super) fn for_part(kind: PartKind) -> Vec<LayoutSpec> {
 }
 
 pub(crate) fn layouts() -> Vec<LayoutSpec> {
-    PartKind::all().into_iter().flat_map(for_part).collect()
+    PartKind::all().into_iter().flat_map(|k| for_part(k, TypeClass::Xing41Native(Q8))).collect()
 }

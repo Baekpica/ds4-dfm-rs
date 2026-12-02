@@ -96,6 +96,38 @@ static int check_flash_policy() {
     return 0;
 }
 
+// The Q4_K body's MMVQ path and the scalar fallback read the same weights.
+static int check_q4k_linear() {
+    constexpr unsigned m = 64, k = 512;
+    std::vector<uint8_t> w(m * k / DS4_Q4_K_BLOCK * DS4_Q4_K_BYTES);
+    std::vector<float> x(k), fast(m), slow(m);
+    srand(7);
+    for (auto &b : w) { b = rand() & 255; }
+    for (size_t b = 0; b < w.size(); b += DS4_Q4_K_BYTES) {
+        const __half scales[2] = {__float2half(0.01f), __float2half(0.02f)};
+        memcpy(&w[b], scales, sizeof(scales));
+    }
+    for (auto &v : x) { v = rand() / float(RAND_MAX) - 0.5f; }
+    auto *wt = ds4_gpu_tensor_alloc(w.size()), *xt = ds4_gpu_tensor_alloc(k * sizeof(float));
+    auto *ot = ds4_gpu_tensor_alloc(2 * m * sizeof(float));
+    CHECK(wt && xt && ot && send((uint8_t *)wt->ptr, w) && send((float *)xt->ptr, x));
+    auto *out = (float *)ot->ptr;
+    CHECK(xing_linear(out, (const uint8_t *)wt->ptr, XING_Q4_K, (const float *)xt->ptr, m, k, nullptr));
+    xing41::matvec<<<m / 8, 256>>>(out + m, (const uint8_t *)wt->ptr, (const float *)xt->ptr, m, k, XING_Q4_K);
+    CHECK(cudaMemcpy(fast.data(), out, m * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+    CHECK(cudaMemcpy(slow.data(), out + m, m * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+    double err = 0, ref = 0;
+    for (unsigned r = 0; r < m; r++) {
+        err += (fast[r] - slow[r]) * (fast[r] - slow[r]);
+        ref += slow[r] * slow[r];
+    }
+    // Q8_1 activations bound the MMVQ difference (relative RMS 2^-7 per 32-block).
+    CHECK(ref > 0 && std::sqrt(err / ref) < 1e-2);
+    printf("Xing Q4_K linear PASS: relative RMS %.2e\n", std::sqrt(err / ref));
+    ds4_gpu_tensor_free(ot); ds4_gpu_tensor_free(xt); ds4_gpu_tensor_free(wt);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     cudaDeviceProp prop{};
     CHECK(cudaGetDeviceProperties(&prop, 0) == cudaSuccess);
@@ -108,6 +140,7 @@ int main(int argc, char **argv) {
         return 2;
     }
     CHECK(check_flash_policy() == 0);
+    CHECK(check_q4k_linear() == 0);
     auto *g = new xing_gpu_graph{};
     const unsigned pos = 2050;
     g->ctx = pos + 1;
@@ -247,6 +280,7 @@ int main(int argc, char **argv) {
     CHECK(send((float *)ew->ptr, std::vector<float>(XING_H, eweight)));
     CHECK(send((float *)hw->ptr, std::vector<float>(XING_H, hweight)));
     xing_gpu_layer l{};
+    l.quant = XING_Q8_0;
     l.eh = eh;
     l.enorm = (byte *)ew->ptr;
     l.hnorm = (byte *)hw->ptr;

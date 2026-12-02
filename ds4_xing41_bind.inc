@@ -1,9 +1,14 @@
 /* The Rust loader checks the manifest, physical parts and the canonical tensor
  * inventory. This bridge translates its already-owned directory once. */
 static bool xing_bind_slot(xing_span *dst, const ds4_tensor *t, uint32_t type, uint64_t bytes) {
+    // The Q4_K body stores each Q8_0 recipe matrix as 144 bytes per 256 weights.
+    if (type == XING_Q8_0 && t->type == XING_Q4_K) {
+        type = XING_Q4_K;
+        bytes = bytes / 34 * 32 / 256 * 144;
+    }
     if (dst->bytes || t->bytes != bytes || t->type != type)
         return false;
-    *dst = (xing_span){t->abs_offset, bytes};
+    *dst = (xing_span){t->abs_offset, bytes, type};
     return true;
 }
 

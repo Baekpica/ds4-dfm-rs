@@ -21,3 +21,5 @@ Use paired teacher-forced positions and inspect task outputs. Here mean target N
 ## Implementation and evidence
 
 [Selection test](../../../tests/test_glm_vq_select_q4.py) · [Native Q4 gates](../../../tests/test_glm_vq_q4.c) · [Quality assessment](../../evidence/experiments/glm53-vq-kda-q4-2026-10-16.md) · [Measured speed baseline and manifest](../../evidence/experiments/glm53-vq-kda-q4-speed-2026-10-16.md)
+
+The body changes 28 of 256 top picks. Mean NLL is 2.0143 to 1.9452. [Xing q4_k body](../../evidence/campaigns/2026-12/xing41-optimization.md#q4_k-body)

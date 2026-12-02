@@ -19,3 +19,7 @@ For a 2,048-row layer-zero append every causal key is selected. Expanding the pe
 ## Two-row target verification
 
 A one-token proposal forms a two-row target verify. A cut retains the preceding hidden and logits. One-row execution remains available for a cold disk window or a one-row cap. On the Q4_K body and 256 configured positions, the shared serving checklist replayed 16 greedy tokens and eight sampled at temperature 0.8, including a two-token commit. These checks measure sampler and state correctness. R1 binary `c6c8037d90bcca8f`, including the four preceding changes, ran at 700.01 prefill tok/s at 4K and 697.61/14.74 at 8K with a 2,048-row chunk.
+
+## Q4_K body
+
+The Q4_K manifest SHA-256 is `69ccf7e6da58d8da4ed6f847cd969fc2001fe4c9626082690f0b956d3bdfc94b`. Its body is `278cbc3b27485b7e7b6be6bf23ee689fde71fc92d64c8e1fa4b4319e0b7aa9c5`. Only the body projection recipe changes. The Q8_0 predictor and expert books keep their own types. On 256 identical held-out tokens, Q8_0→Q4_K mean NLL went from 2.014264 to 1.945182, paired sample SD was 0.75119 and the top token matched 228/256. The Q8_0 chunk-2048/512 control had SD 0.45869 and 236/256 matches. This weight replacement exceeds the measured arithmetic floor.

@@ -6,6 +6,7 @@
 #include <cuda_runtime.h>
 #include <type_traits>
 #include "../ds4_xing41.h"
+#include "q4_k.cuh"
 
 namespace xing41 {
 using byte = uint8_t;
@@ -45,9 +46,19 @@ __device__ inline float q8(const byte *w, size_t i) {
     return __half2float(*reinterpret_cast<const __half *>(block)) *
            float(reinterpret_cast<const int8_t *>(block + 2)[i % 32]);
 }
+// Weight i of a row-major Q8_0 or Q4_K matrix (XING_Q8_0, XING_Q4_K).
+__device__ inline float quant(const byte *w, size_t i, unsigned type) {
+    if (type == XING_Q4_K) { return ds4_q4_k_value(w + i / DS4_Q4_K_BLOCK * DS4_Q4_K_BYTES, i % DS4_Q4_K_BLOCK); }
+    return q8(w, i);
+}
+__global__ void bf16_weights(bf *out, const byte *w, unsigned type) {
+    const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    out[i] = __float2bfloat16_rn(quant(w, i, type));
+}
 
 // Typed weight reads, FP32 accumulator and residual path as in the portable oracle.
-template <typename W> __global__ void matvec(float *out, const W *w, const float *x, unsigned m, unsigned k) {
+template <typename W>
+__global__ void matvec(float *out, const W *w, const float *x, unsigned m, unsigned k, unsigned type = XING_Q8_0) {
     x += size_t(blockIdx.y) * k;
     out += size_t(blockIdx.y) * m;
     const unsigned lane = threadIdx.x % 32, row = blockIdx.x * 8 + threadIdx.x / 32;
@@ -58,7 +69,7 @@ template <typename W> __global__ void matvec(float *out, const W *w, const float
         const size_t slot = size_t(row) * k + j;
         float value;
         if constexpr (std::is_same<W, byte>::value)
-            value = q8(w, slot);
+            value = quant(w, slot, type);
         else
             value = float(w[slot]);
         acc = fmaf(x[j], value, acc);
@@ -211,18 +222,18 @@ __global__ void consecutive(uint32_t *ids, unsigned n) {
         ids[i] = i;
 }
 // Wkv_b [heads,128+128,512]. Consume its K projection transposed and V projection as stored.
-__global__ void absorb(float *lat, const float *q, const byte *w) {
+__global__ void absorb(float *lat, const float *q, const byte *w, unsigned type) {
     const unsigned h = blockIdx.y, k = blockIdx.x * 128 + threadIdx.x;
     float sum = 0;
     for (unsigned j = 0; j < 128; ++j)
-        sum = fmaf(q8(w, (size_t(h) * 256 + j) * 512 + k), q[h * 192 + j], sum);
+        sum = fmaf(quant(w, (size_t(h) * 256 + j) * 512 + k, type), q[h * 192 + j], sum);
     lat[h * 512 + k] = sum;
 }
-__global__ void value_proj(float *v, const float *lat, const byte *w) {
+__global__ void value_proj(float *v, const float *lat, const byte *w, unsigned type) {
     const unsigned h = blockIdx.y, r = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x % 32;
     float sum = 0;
     for (unsigned k = lane; k < 512; k += 32)
-        sum = fmaf(q8(w, (size_t(h) * 256 + 128 + r) * 512 + k), lat[h * 512 + k], sum);
+        sum = fmaf(quant(w, (size_t(h) * 256 + 128 + r) * 512 + k, type), lat[h * 512 + k], sum);
     sum = warp_sum(sum);
     if (!lane)
         v[h * 128 + r] = sum;

@@ -18,9 +18,15 @@ type Result<T> = std::result::Result<T, TensorError>;
 const NS: &str = "xing41_vq";
 const REV: &str = "0b056837dd19d4348e8d71395b340e7af0236382";
 const RECIPE: &str = "xing41p-vq8-r13x42-r8x42-mtp1-q8-fp8idx-ssdlat-embssd-v1";
-const RELEASE: &str = "fc7f00ed2467f0c0faa92b82d02cffa8e9686d21af7cf03e9ad5ed98db28aa4c";
+/// release.json of the Q8_0 body and of the Q4_K body. Each pins its parts by SHA-256.
+const RELEASES: [&str; 2] = [
+    "fc7f00ed2467f0c0faa92b82d02cffa8e9686d21af7cf03e9ad5ed98db28aa4c",
+    "69ccf7e6da58d8da4ed6f847cd969fc2001fe4c9626082690f0b956d3bdfc94b",
+];
 const CONFIG: &str = "9fce8dbb39db3a463b11915f70b91e3853db5b4a918cfd12308accd34f39ecee";
 const ALIGN: u64 = 128;
+const Q8: u32 = 8;
+const Q4K: u32 = 12;
 const BOOK: u32 = 0x4756_4342;
 const GVQ1: u32 = 0x4756_5138;
 const GVR8: u32 = 0x4756_5238;
@@ -139,7 +145,11 @@ pub(crate) fn is_release(root: &Path) -> bool {
 }
 
 fn parts(root: &Path) -> Result<Vec<(PartKind, Part)>> {
-    let bytes = pinned(root, "release.json", RELEASE, 64 << 10)?;
+    let bytes = read(&root.join("release.json"), 64 << 10)?;
+    let digest = Sha256::digest(&bytes);
+    if !RELEASES.iter().any(|h| check_hash(&digest, h, "release.json").is_ok()) {
+        return Err(fail("checksum release.json"));
+    }
     parse_manifest(&bytes)
 }
 
@@ -245,9 +255,19 @@ fn payload_size(header: &[u8], t: &TensorInfo, layer: u32, book: &[u8]) -> Resul
     Ok(n)
 }
 
+// The body's native policy names the type of every Q8_0-recipe matrix.
+fn body_matrix(g: &GgufFile) -> Result<u32> {
+    match g.get_string("xing41_vq.native_policy") {
+        Some(br#"{"q8_0": "Q8_0", "source": "source"}"#) => Ok(Q8),
+        Some(br#"{"q8_0": "Q4_K", "source": "source"}"#) => Ok(Q4K),
+        _ => Err(fail("native policy")),
+    }
+}
+
 pub(crate) fn part_layout(g: &GgufFile, tensors: &mut [TensorInfo], data_pos: u64) -> Result<()> {
     let k = kind(g)?;
-    let mut specs: HashMap<_, _> = layout::for_part(k)
+    let matrix = if k == PartKind::Body { body_matrix(g)? } else { Q8 };
+    let mut specs: HashMap<_, _> = layout::for_part(k, TypeClass::Exact(matrix))
         .into_iter()
         .map(|s| (s.name.clone(), s))
         .collect();
@@ -445,7 +465,7 @@ mod tests {
             (PartKind::Expert(3), 1538),
             (PartKind::Embedding, 1),
         ] {
-            assert_eq!(layout::for_part(kind).len(), n);
+            assert_eq!(layout::for_part(kind, TypeClass::Exact(Q8)).len(), n);
         }
         assert_eq!(all.iter().filter(|k| k.is_draft()).count(), 2);
     }
