@@ -390,7 +390,11 @@ static bool xing_batch_block(xing_gpu_graph *g, const xing_gpu_layer &w, unsigne
             cudaFuncAttributeMaxDynamicSharedMemorySize, xing_fa8::SMEM) == cudaSuccess;
         available = enabled && ready && (size_t)(extent - g->hot) * XING_LATENT <= (size_t)(b.phases - b.x) * sizeof(float);
     }
-    const bool batched = mode == xing_batch_mode::prefill && g->batch_mla && n >= XING_MLA_MIN_ROWS &&
+    // Small Q8 appends share decode's row arithmetic across bank forks and continuations.
+    static const bool stable_rows = !ax_env_off("DS4_XING41_MLA_NARROW");
+    constexpr unsigned Q8_MIN_ROWS = 64;
+    const unsigned min_rows = w.quant == XING_Q8_0 && stable_rows ? Q8_MIN_ROWS : unsigned(XING_MLA_MIN_ROWS);
+    const bool batched = mode == xing_batch_mode::prefill && g->batch_mla && n >= min_rows &&
                          available && xing_mla_ready();
     static const bool split_q = !ax_env_off("DS4_XING41_SPLIT_Q");
     bf *nope = nullptr;
