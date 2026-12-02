@@ -21,3 +21,5 @@ Match proposals to target draws under the request sampler. Spend the trial draws
 ## Implementation and evidence
 
 [MiMo native MTP](../../../ds4_mimo2_mtp.inc) · [Rust sampler](../../../crates/ds4-core/src/sample.rs) · [Ling MTP gate](../../../crates/ds4-cli/examples/ling31_mtp_gate.rs) · [MiMo campaign, baseline 446951cc](../../evidence/campaigns/2026-10/mimo2-vq-optimization-2026-10-31.md)
+
+The real Q4_K checklist covers sampled draws and both prefix lengths. [Xing two-row target verification](../../evidence/campaigns/2026-12/xing41-optimization.md#two-row-target-verification)

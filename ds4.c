@@ -79713,15 +79713,24 @@ int ds4_session_xing41_trial(ds4_session *s, int first, int max_tokens, int *tok
     const ds4_weights *w = &s->engine->weights;
     const uint16_t *embed = (const uint16_t *)(s->engine->model.map + w->token_embd->abs_offset);
     tokens[0] = first;
-    for (unsigned i = 0; i < 2; i++) {
-        if (!ds4_gpu_xing41_token(g, w->xing->device, g->position, embed + (size_t)tokens[i] * XING_H,
-                                  trial->rows[i]) || !xing_finite_row(trial->rows[i]) || g->mtp_frontier != g->position) {
-            goto failed;
-        }
-        if (i == 0) {
-            tokens[1] = sample_argmax(g->mtp_logits, XING_VOCAB);
-            if (!ds4_gpu_tensor_read(g->mtp_work, 0, trial->hidden, sizeof(trial->hidden))) { goto failed; }
-            memcpy(trial->predictor, g->mtp_logits, sizeof(trial->predictor));
+    const char *pair = getenv("DS4_XING41_VERIFY_PAIR");
+    if (g->cap >= 2 && !g->resume_mtp && g->position + 2 <= g->hot && (!pair || strcmp(pair, "0"))) {
+        if (!ds4_gpu_xing41_propose(g, w->xing->device, embed + (size_t)first * XING_H) ||
+            !xing_finite_row(trial->predictor)) { goto failed; }
+        tokens[1] = sample_argmax(trial->predictor, XING_VOCAB);
+        if (!ds4_gpu_xing41_verify_pair(g, w->xing->device, tokens, embed) || !xing_finite_row(trial->rows[0]) ||
+            !xing_finite_row(trial->rows[1]) || !xing_finite_row(g->mtp_logits)) { goto failed; }
+    } else {
+        for (unsigned i = 0; i < 2; i++) {
+            if (!ds4_gpu_xing41_token(g, w->xing->device, g->position, embed + (size_t)tokens[i] * XING_H,
+                                      trial->rows[i]) || !xing_finite_row(trial->rows[i]) || g->mtp_frontier != g->position) {
+                goto failed;
+            }
+            if (i == 0) {
+                tokens[1] = sample_argmax(g->mtp_logits, XING_VOCAB);
+                if (!ds4_gpu_tensor_read(g->mtp_work, 0, trial->hidden, sizeof(trial->hidden))) { goto failed; }
+                memcpy(trial->predictor, g->mtp_logits, sizeof(trial->predictor));
+            }
         }
     }
     if (spec_sampling(&s->spec)) {

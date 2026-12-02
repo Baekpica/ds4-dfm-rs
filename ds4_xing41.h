@@ -113,6 +113,9 @@ bool ds4_gpu_xing41_prefill(xing_gpu_graph *g, const xing_gpu_weights *w, uint32
                             uint32_t rows, const uint16_t *embedding, float *logits);
 void ds4_gpu_xing41_free(xing_gpu_graph *g);
 bool ds4_gpu_xing41_mtp_logits(const xing_gpu_graph *g, uint32_t frontier, float *out);
+bool ds4_gpu_xing41_propose(xing_gpu_graph *g, const xing_gpu_weights *w, const uint16_t *embedding);
+bool ds4_gpu_xing41_verify_pair(xing_gpu_graph *g, const xing_gpu_weights *w, const int *ids,
+                                const uint16_t *embedding);
 bool ds4_gpu_xing41_token(xing_gpu_graph *g, const xing_gpu_weights *w, uint32_t pos, const void *embedding_bf16,
                           float *logits);
 #ifdef __cplusplus

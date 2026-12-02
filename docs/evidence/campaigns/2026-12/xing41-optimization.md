@@ -15,3 +15,7 @@ With 256 experts, eight routed slots and the R13+8 books, layer-three scalar dec
 ## Dense causal prefix
 
 For a 2,048-row layer-zero append every causal key is selected. Expanding the per-head K/V projections once and running 192/128 BF16 attention took 5.8541 ms versus 14.529 ms for the absorbed path, with relative RMS 0.00149. The 2,048-row layer-three F32 router GEMM took 0.4563 ms versus 5.1973 ms for scalar dots and retained all 16,384 routed slots. Narrow and sparsely selected prefixes retain their separate dispatch.
+
+## Two-row target verification
+
+A one-token proposal forms a two-row target verify. A cut retains the preceding hidden and logits. One-row execution remains available for a cold disk window or a one-row cap. On the Q4_K body and 256 configured positions, the shared serving checklist replayed 16 greedy tokens and eight sampled at temperature 0.8, including a two-token commit. These checks measure sampler and state correctness. R1 binary `c6c8037d90bcca8f`, including the four preceding changes, ran at 700.01 prefill tok/s at 4K and 697.61/14.74 at 8K with a 2,048-row chunk.

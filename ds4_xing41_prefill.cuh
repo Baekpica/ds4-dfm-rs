@@ -175,8 +175,11 @@ static const float2 *xing_prepare_phases(const xing_batch &b, unsigned pos, unsi
     return phases;
 }
 
+enum class xing_batch_mode { prefill, verify };
+
 static bool xing_batch_block(xing_gpu_graph *g, const xing_gpu_layer &w, unsigned il, unsigned pos,
-                             unsigned n, const xing_batch &b, const float2 *phases, cudaStream_t st) {
+                             unsigned n, const xing_batch &b, const float2 *phases, cudaStream_t st,
+                             xing_batch_mode mode = xing_batch_mode::prefill) {
     using namespace xing41;
     auto *s = (xing_work *)g->work->ptr;
     rms<<<n, 256, 0, st>>>(b.x, b.h, (const bf *)w.an, XING_H, 1e-5f, XING_H, XING_H);
@@ -211,12 +214,14 @@ static bool xing_batch_block(xing_gpu_graph *g, const xing_gpu_layer &w, unsigne
         rope<<<dim3(64, n), 32, 0, st>>>(b.iq, 128, pos, true, 64 * 128, phases);
         if (!index_proj(b.iw, w.iw, 64)) { return false; }
     }
-    if (g->batch_mla && n >= XING_MLA_MIN_ROWS && pos + n <= g->hot && xing_mla_ready()) {
+    if (mode == xing_batch_mode::prefill && g->batch_mla && n >= XING_MLA_MIN_ROWS && pos + n <= g->hot && xing_mla_ready()) {
         if (!xing_mla_rows(g, w, b, il, pos, n, st)) { return false; }
     } else for (unsigned r = 0; r < n; r++) {
         xing_attn_row row{b.q + r * 128 * 192, b.kv + r * 576, b.iq + r * 64 * 128,
                           b.ik + r * 128, b.iw + r * 64, b.values + r * 128 * 128};
-        if (!xing_attend_row(g, w, il, pos + r, s, row, st)) { return false; }
+        const auto form = mode == xing_batch_mode::verify && g->decode_mla && xing_split_ready()
+            ? xing_cache_form::indexed : xing_cache_form::gathered;
+        if (!xing_attend_row(g, w, il, pos + r, s, row, st, form)) { return false; }
     }
 
     if (!xing_q8_rows(g, b.branch, w.o, b.values, XING_H, n, 16384, st)) { return false; }
@@ -326,5 +331,60 @@ extern "C" bool ds4_gpu_xing41_prefill(xing_gpu_graph *g, const xing_gpu_weights
     }
     g->position = pos + n;
     g->resume_mtp = false;
+    return true;
+}
+
+// The proposal for token t+1 needs embed[t] and the hidden already committed at t-1.
+extern "C" bool ds4_gpu_xing41_propose(xing_gpu_graph *g, const xing_gpu_weights *w, const uint16_t *embedding) {
+    if (!g || !w || !embedding || !g->trial || !g->mtp_work || !g->position || g->resume_mtp) { return false; }
+    auto st = ds4_current_stream();
+    auto *s = (xing_work *)g->work->ptr;
+    if (cudaMemcpyAsync(s->embedding, embedding, XING_H * sizeof(uint16_t), cudaMemcpyHostToDevice, st) != cudaSuccess) {
+        return false;
+    }
+    xing41::embed<<<XING_H / 256, 256, 0, st>>>(s->h, (const xing41::bf *)s->embedding);
+    if (!xing_mtp_pair(g, w, s, g->position, true, st) || cudaStreamSynchronize(st) != cudaSuccess) { return false; }
+    memcpy(g->trial->predictor, g->mtp_logits, sizeof(g->trial->predictor));
+    return true;
+}
+
+extern "C" bool ds4_gpu_xing41_verify_pair(xing_gpu_graph *g, const xing_gpu_weights *w, const int *ids,
+                                          const uint16_t *embedding) {
+    if (!g || !w || !ids || !embedding || !g->trial || !g->batch || g->cap < 2 ||
+        g->hot - g->position < 2 || g->position > g->hot || (unsigned)ids[0] >= XING_VOCAB ||
+        (unsigned)ids[1] >= XING_VOCAB) { return false; }
+    const size_t row_bytes = XING_H * sizeof(uint16_t), hidden_bytes = XING_H * sizeof(float);
+    for (unsigned i = 0; i < 2; i++) {
+        memcpy(g->host_embed + i * XING_H, embedding + (size_t)ids[i] * XING_H, row_bytes);
+    }
+    auto st = ds4_current_stream();
+    const auto b = xing_batch_view(g);
+    auto *s = (xing_work *)g->work->ptr;
+    auto *m = (xing_mtp_work *)g->mtp_work->ptr;
+    if (!cublas_ok(cublasSetStream(g_cublas, st), "Xing verify stream") || !xing_batch_embed(g, b, b.h, 2, st)) {
+        return false;
+    }
+    const auto *phases = xing_prepare_phases(b, g->position, 2, st);
+    for (unsigned il = 0; il < XING_LAYERS; il++) {
+        if (!xing_batch_block(g, w->layer[il], il, g->position, 2, b, phases, st, xing_batch_mode::verify)) {
+            return false;
+        }
+    }
+    xing41::rms<<<2, 256, 0, st>>>(b.x, b.h, w->norm, XING_H, 1e-5f, XING_H, XING_H);
+    // The last up buffer also covers the two 131,072-way frontier rows at a two-row cap.
+    if (!xing_q8_rows(g, b.up, w->lm, b.x, XING_VOCAB, 2, XING_H, st) ||
+        cudaMemcpyAsync(g->trial->rows, b.up, sizeof(g->trial->rows), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+        cudaMemcpyAsync(g->trial->hidden, b.x, hidden_bytes, cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+        cudaMemcpyAsync(m->last_hidden, b.x, hidden_bytes, cudaMemcpyDeviceToDevice, st) != cudaSuccess ||
+        cudaMemcpyAsync(s->embedding, g->host_embed + XING_H, row_bytes, cudaMemcpyHostToDevice, st) != cudaSuccess) {
+        return false;
+    }
+    // Only the second predictor row remains. Its cache position is the first target position.
+    xing41::embed<<<XING_H / 256, 256, 0, st>>>(s->h, (const xing41::bf *)s->embedding);
+    if (!xing_mtp_pair(g, w, s, g->position + 1, true, st) ||
+        cudaMemcpyAsync(m->last_hidden, b.x + XING_H, hidden_bytes, cudaMemcpyDeviceToDevice, st) != cudaSuccess ||
+        cudaStreamSynchronize(st) != cudaSuccess) { return false; }
+    g->position += 2;
+    g->mtp_frontier = g->position;
     return true;
 }
