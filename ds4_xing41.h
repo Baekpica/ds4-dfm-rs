@@ -20,7 +20,7 @@ enum {
 /* Contiguous rows per operand let Q8_0 projections reuse weights across the chunk. */
 #define XING_BATCH_FLOATS(X) \
     X(h, XING_H) X(x, XING_H) X(branch, XING_H) X(qa, 1536) X(q, 128 * 192) X(kv, 576) \
-    X(iq, 64 * 128) X(ik, 128) X(iw, 64) X(values, 128 * 128) X(att, 128 * 512) X(gate, 18432) X(router, XING_EXPERTS) X(up, 18432)
+    X(iq, 64 * 128) X(ik, 128) X(iw, 64) X(values, 128 * 128) X(att, 128 * 512) X(gate, 18432) X(router, XING_EXPERTS) X(phases, 64) X(up, 18432)
 #define XING_COUNT(field, cols) + (cols)
 enum { XING_ROW_FLOATS = 0 XING_BATCH_FLOATS(XING_COUNT), XING_MAX_CHUNK = 1024 };
 #undef XING_COUNT

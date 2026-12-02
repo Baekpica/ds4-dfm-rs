@@ -82,21 +82,26 @@ __global__ void swiglu(float *gate, const float *up, unsigned n) {
         gate[j] = (gate[j] / (1.f + expf(-gate[j]))) * up[j];
 }
 
-// config.json YaRN x32: correction dimensions floor(14.1575), ceil(23.7905).
-// Every head rotates 64 dimensions. Indexer uses two halves, the MLA branch interleaves adjacent pairs.
-__global__ void rope(float *x, unsigned stride, unsigned pos, bool half_split, unsigned row_stride = 0) {
-    pos += blockIdx.y;
-    x += size_t(blockIdx.y) * row_stride;
-    const unsigned j = threadIdx.x;
-    x += size_t(blockIdx.x) * stride;
-    const unsigned l = half_split ? j : 2 * j, r = half_split ? j + 32 : 2 * j + 1;
+// YaRN x32, base 100000, correction interval [14,24] from config.json.
+__device__ inline float2 yarn_phase(unsigned j, unsigned pos) {
     const double ramp = fmin(1., fmax(0., (double(j) - 14.) / 10.));
     const double f = pow(100000., -double(j) / 32.) * (1. - ramp + ramp / 32.);
     double sine, cosine;
     sincos(f * pos, &sine, &cosine);
+    return make_float2(float(cosine), float(sine));
+}
+__global__ void rope_phases(float2 *out, unsigned pos) {
+    out[blockIdx.x * 32 + threadIdx.x] = yarn_phase(threadIdx.x, pos + blockIdx.x);
+}
+__global__ void rope(float *x, unsigned stride, unsigned pos, bool half_split, unsigned row_stride = 0,
+                     const float2 *phases = nullptr) {
+    const unsigned j = threadIdx.x, row = blockIdx.y;
+    x += size_t(row) * row_stride + size_t(blockIdx.x) * stride;
+    const unsigned l = half_split ? j : 2 * j, r = half_split ? j + 32 : 2 * j + 1;
+    const float2 cs = phases ? phases[row * 32 + j] : yarn_phase(j, pos + row);
     const float a = x[l], b = x[r];
-    x[l] = a * float(cosine) - b * float(sine);
-    x[r] = a * float(sine) + b * float(cosine);
+    x[l] = a * cs.x - b * cs.y;
+    x[r] = a * cs.y + b * cs.x;
 }
 
 __global__ void index_norm(float *key, const float *w, const float *b) {

@@ -134,8 +134,17 @@ static bool xing_mla_rows(xing_gpu_graph *g, const xing_gpu_layer &w, const xing
             CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP), "Xing MLA value projection");
 }
 
+// The same phases serve every trunk block, both rotary layouts and all heads.
+static const float2 *xing_prepare_phases(const xing_batch &b, unsigned pos, unsigned n, cudaStream_t st) {
+    static const bool enabled = !ax_env_off("DS4_XING41_PREFILL_PHASES");
+    if (!enabled) { return nullptr; }
+    auto *phases = (float2 *)b.phases;
+    xing41::rope_phases<<<n, 32, 0, st>>>(phases, pos);
+    return phases;
+}
+
 static bool xing_batch_block(xing_gpu_graph *g, const xing_gpu_layer &w, unsigned il, unsigned pos,
-                             unsigned n, const xing_batch &b, cudaStream_t st) {
+                             unsigned n, const xing_batch &b, const float2 *phases, cudaStream_t st) {
     using namespace xing41;
     auto *s = (xing_work *)g->work->ptr;
     rms<<<n, 256, 0, st>>>(b.x, b.h, (const bf *)w.an, XING_H, 1e-5f, XING_H, XING_H);
@@ -144,14 +153,14 @@ static bool xing_batch_block(xing_gpu_graph *g, const xing_gpu_layer &w, unsigne
     rms<<<n, 256, 0, st>>>(b.qa, b.qa, (const bf *)w.qn, 1536, 1e-6f, 1536, 1536);
     rms<<<n, 256, 0, st>>>(b.kv, b.kv, (const bf *)w.kn, 512, 1e-6f, 576, 576);
     if (!xing_q8_rows(g, b.q, w.qb, b.qa, 128 * 192, n, 1536, st)) { return false; }
-    rope<<<dim3(128, n), 32, 0, st>>>(b.q + 128, 192, pos, false, 128 * 192);
-    rope<<<dim3(1, n), 32, 0, st>>>(b.kv + 512, 64, pos, false, 576);
+    rope<<<dim3(128, n), 32, 0, st>>>(b.q + 128, 192, pos, false, 128 * 192, phases);
+    rope<<<dim3(1, n), 32, 0, st>>>(b.kv + 512, 64, pos, false, 576, phases);
     matvec<<<dim3(16, n), 256, 0, st>>>(b.ik, (const bf *)w.ik, b.x, 128, XING_H);
     index_norm<<<n, 128, 0, st>>>(b.ik, (const float *)w.in, (const float *)w.ib);
-    rope<<<dim3(1, n), 32, 0, st>>>(b.ik, 128, pos, true, 128);
+    rope<<<dim3(1, n), 32, 0, st>>>(b.ik, 128, pos, true, 128, phases);
     if (pos + n > XING_TOPK) {
         if (!xing_q8_rows(g, b.iq, w.iq, b.qa, 64 * 128, n, 1536, st)) { return false; }
-        rope<<<dim3(64, n), 32, 0, st>>>(b.iq, 128, pos, true, 64 * 128);
+        rope<<<dim3(64, n), 32, 0, st>>>(b.iq, 128, pos, true, 64 * 128, phases);
         matvec<<<dim3(8, n), 256, 0, st>>>(b.iw, (const bf *)w.iw, b.x, 64, XING_H);
     }
     if (g->batch_mla && n >= XING_MLA_MIN_ROWS && pos + n <= g->hot && xing_mla_ready()) {
@@ -215,8 +224,9 @@ static bool xing_batch_predict(xing_gpu_graph *g, const xing_gpu_weights *w, con
     if (!xing_batch_embed(g, b, b.values, n, st)) { return false; }
     rms<<<rows, 256, 0, st>>>(b.q, b.values + skip * XING_H, (const float *)l.enorm, XING_H, 1e-5f, XING_H, 2 * XING_H);
     rms<<<rows, 256, 0, st>>>(b.q + XING_H, b.h, (const float *)l.hnorm, XING_H, 1e-5f, XING_H, 2 * XING_H);
+    const auto *phases = xing_prepare_phases(b, pos + skip - 1, rows, st);
     if (!xing_q8_rows(g, b.h, l.eh, b.q, XING_H, rows, 2 * XING_H, st) ||
-        !xing_batch_block(g, l, XING_LAYERS, pos + skip - 1, rows, b, st)) { return false; }
+        !xing_batch_block(g, l, XING_LAYERS, pos + skip - 1, rows, b, phases, st)) { return false; }
     if (logits) {
         rms<<<1, 256, 0, st>>>(s->x, b.h + (rows - 1) * XING_H, (const float *)l.mtp_norm, XING_H, 1e-5f);
         if (!xing_output(s, w, s->x, g->mtp_logits, st)) { return false; }
@@ -240,8 +250,9 @@ extern "C" bool ds4_gpu_xing41_prefill(xing_gpu_graph *g, const xing_gpu_weights
     auto b = xing_batch_view(g);
     g->mtp_frontier = 0;
     if (!xing_batch_embed(g, b, b.h, n, st)) { return false; }
+    const auto *phases = xing_prepare_phases(b, pos, n, st);
     for (unsigned il = 0; il < XING_LAYERS; il++) {
-        if (!xing_batch_block(g, w->layer[il], il, pos, n, b, st)) { return false; }
+        if (!xing_batch_block(g, w->layer[il], il, pos, n, b, phases, st)) { return false; }
     }
     if (logits || g->mtp_work) {
         xing41::rms<<<n, 256, 0, st>>>(b.x, b.h, w->norm, XING_H, 1e-5f, XING_H, XING_H);

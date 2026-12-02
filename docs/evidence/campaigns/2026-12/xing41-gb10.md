@@ -50,3 +50,9 @@ At 2,304 tokens on the grouped expert path, the scalar MLA scores and weighted l
 The tensor path scores 64 E4M3 index heads, then applies ordered top-2,048 over every causal key. It expands Q8_0 projection weights into a reused BF16 buffer, uses strided GEMMs for K and V and attends in two 64-head groups. On the same 32-query replay, all 65,536 selected IDs matched the reference. Score and attention relative RMS were 0.00000119 and 0.00108. A 512-query tail at 64K took 4.27 ms for score and selection at a 32-row tile and 8.67 ms for attention.
 
 With chunk 512, two fresh processes gave 115.94→392.77 prefill tok/s at 512 tokens and 38.82→391.87 at 2,304. Eight-output decode was 7.54→7.50 and 6.13→6.13 respectively. At 2,304 the target frontier retained token 266 and moved by KL 0.01405. On the 80 short teacher-forced rows the grouped-plus-MLA path gave mean NLL 2.81691, paired absolute movement 0.18577 against Q8 scalar experts and 73/80 identical picks. The same-host control moved 0.25142 and retained 72/80. The synthetic CUDA fixture exercises both head groups on opposite sides of the inclusive causal/top-k boundary.
+
+## Reusing YaRN phases
+
+The 2,304-token trace spent 272 ms (6.0% of prefill wall time) recomputing the same 32 rotary angles for every head and layer. On 512 actual 128-head queries at 64K, rotations took 1.552 ms with in-kernel trigonometry and 0.0996 ms with a shared per-position table. Building that table took 0.0151 ms. All 12,582,912 output elements matched bitwise. The predictor prepares its own table for its shifted positions.
+
+At chunk 512 the matched phases-off/on run gave 393.79→413.31 prefill tok/s at 512 and 387.59→409.66 at 2,304. The full-vocabulary frontier dumps matched byte-for-byte at both points. Eight-output decode was 7.53→7.50 and 6.14→6.11. The table costs 256 bytes per prefill row.

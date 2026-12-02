@@ -631,7 +631,7 @@ fn quote_native_rows(
             let rows = if cap > 1 {
                 // The MLA weight restore borrows the dense FFN up buffer.
                 let tail = if cap >= 16 { (32 * MIB).saturating_sub(cap * 18432 * SIZEOF_F32) } else { 0 };
-                cap * (166_400 * SIZEOF_F32 + 8192) + tail
+                cap * (166_464 * SIZEOF_F32 + 8192) + tail
             } else {
                 0
             };

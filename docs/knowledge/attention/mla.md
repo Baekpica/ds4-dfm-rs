@@ -14,6 +14,8 @@ In ERNIE's 512-row layer-seven replay, key and value projections dropped from 6.
 
 Xing has 128 heads, 512 latent channels with four independent scales, and 64 rotary channels. Two groups of 64 heads share the existing flash tile with a distinct causal policy. At a 2,304-token frontier the two projections plus scalar MLA scores and value sums consumed 88.8% of prefill wall time. Fused attention and strided projections raised prefill from 38.82 to 391.87 tok/s. [Xing attention replay and frontier](../../evidence/campaigns/2026-12/xing41-gb10.md#sparse-mla-and-index-scoring)
 
+For a stack with the same YaRN parameters, cache the 32 phase pairs per position across attention heads, index heads and layers. Give shifted predictor positions a separate table. Xing’s 512-row replay preserved every rotated element and removed 1.45 ms from the repeated query rotation. [YaRN replay and full prefill](../../evidence/campaigns/2026-12/xing41-gb10.md#reusing-yarn-phases)
+
 ## Numerical constraints and performance bound
 
 The layer's two 512-row projections require 15.03 GFLOP, about 0.14 ms at GB10's 108 BF16 TFLOP/s before packing and dispatch. BF16 rounding of the value input moved replay RMS by 0.00148 relative. Check paired NLL and top-1 on long prefixes when rounding Q or probabilities or changing the merge order. Preserve the rotary slice exactly through cache layout conversions.
