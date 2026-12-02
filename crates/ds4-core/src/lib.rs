@@ -2865,6 +2865,7 @@ impl Session<'_> {
                 | ModelFamily::Axk2Vq
                 | ModelFamily::Inkling2Vq
                 | ModelFamily::Ernie55Vq
+                | ModelFamily::Xing41Vq
                 | ModelFamily::K2hVq
         ) {
             return;

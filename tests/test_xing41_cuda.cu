@@ -79,7 +79,7 @@ int main(int argc, char **argv) {
             rows[t * XING_LATENT + j] = byte(t * 17 + j * 31 + t / 256);
     }
     CHECK(send((byte *)g->keys->ptr, keys));
-    CHECK(xing_io(g->fd, true, rows.data(), (pos - 2) * XING_LATENT, 0));
+    CHECK(xing_io(g->fd, XING_FILE_WRITE, rows.data(), (pos - 2) * XING_LATENT, 0));
     CHECK(cudaMemcpy(g->pool->ptr, rows.data() + (pos - 2) * XING_LATENT, 2 * XING_LATENT, cudaMemcpyHostToDevice) ==
           cudaSuccess);
     // Last hot row and newly appended row outrank the cold prefix.
@@ -118,8 +118,18 @@ int main(int argc, char **argv) {
     CHECK(selected[2046] == 2049 && selected[2047] == 2050 && g->evicted_rows == 1 &&
           g->cold_bytes == 2046 * XING_LATENT);
     byte victim[XING_LATENT];
-    CHECK(xing_io(g->fd, false, victim, sizeof(victim), (pos - 2) * XING_LATENT));
+    CHECK(xing_io(g->fd, XING_FILE_READ, victim, sizeof(victim), (pos - 2) * XING_LATENT));
     CHECK(!memcmp(victim, rows.data() + (pos - 2) * XING_LATENT, sizeof(victim)));
+
+    // Rewind across both ring slots to an odd frontier and append on the new branch.
+    CHECK(xing_rewind_ring(g, 0, pos + 1, 9));
+    byte hot[2 * XING_LATENT];
+    CHECK(cudaMemcpy(hot, g->pool->ptr, sizeof(hot), cudaMemcpyDeviceToHost) == cudaSuccess);
+    CHECK(!memcmp(hot, rows.data() + 8 * XING_LATENT, XING_LATENT));
+    CHECK(!memcmp(hot + XING_LATENT, rows.data() + 7 * XING_LATENT, XING_LATENT));
+    CHECK(xing_cache(g, 0, 9, s, nullptr));
+    CHECK(xing_io(g->fd, XING_FILE_READ, victim, sizeof(victim), 7 * XING_LATENT));
+    CHECK(!memcmp(victim, rows.data() + 7 * XING_LATENT, sizeof(victim)));
 
     // Gate rows alternate two different low-12 codes, high-plane bits and residual codes.
     constexpr unsigned nr = 2048, nc = 4096, ng = nc / 8, lowstart = 128 + nr * 2,

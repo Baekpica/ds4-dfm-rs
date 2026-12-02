@@ -1,12 +1,27 @@
-/* A complete-prefix extension can keep its hot ring. Divergent or truncated
- * prefixes replay from token zero. Every visible cache row then belongs to
- * the new history, including rows previously written to the SSD. */
-static int xing_sync_keep(ds4_session *s, const ds4_tokens *p) {
-    return s->xing && s->checkpoint_valid && s->checkpoint.len <= p->len &&
-                   session_keep_prefix(s, p) == (uint32_t)s->checkpoint.len
-               ? s->checkpoint.len
-               : 0;
+#include "ds4_xing41_io.h"
+
+static bool xing_restore_ring(xing_gpu_graph *g, uint32_t keep) {
+    for (unsigned il = 0; il < XING_LAYERS + (g->mtp_work != NULL); il++) {
+        uint32_t old = g->position - (il == XING_LAYERS);
+        if (!xing_rewind_ring(g, il, old, keep)) { return false; }
+    }
+    g->position = keep;
+    g->mtp_frontier = 0;
+    g->resume_mtp = g->mtp_work != NULL;
+    return true;
 }
+
+static int xing_sync_keep(ds4_session *s, const ds4_tokens *p) {
+    if (!s->xing || !s->checkpoint_valid || s->xing->position != (uint32_t)s->checkpoint.len) {
+        return 0;
+    }
+    uint32_t keep = session_keep_prefix(s, p);
+    // Replay the last common target row to reconstruct the predictor's hidden input.
+    // Its predictor KV row was committed already and is kept during the replay.
+    if (s->xing->mtp_work && keep && keep < s->xing->position) { keep--; }
+    return (int)keep;
+}
+
 static int xing_run(ds4_session *s, int token, int pos, bool read_logits, char *err, size_t errlen) {
 #if defined(__APPLE__)
     payload_set_err(err, errlen, "Xing requires CUDA");
@@ -40,8 +55,16 @@ static int xing_session_sync(ds4_session *s, const ds4_tokens *p, char *err, siz
     int keep = xing_sync_keep(s, p);
     if (keep == p->len)
         return 0;
-    if (!keep)
+    if (!keep) {
         ds4_session_invalidate(s);
+    } else if ((uint32_t)keep < s->xing->position) {
+        if (!xing_restore_ring(s->xing, (uint32_t)keep)) {
+            ds4_session_invalidate(s);
+            payload_set_err(err, errlen, "Xing prefix cache read failed");
+            return 1;
+        }
+        session_rewound(s, (uint32_t)keep);
+    }
     for (int i = keep; i < p->len; ++i) {
         if (xing_run(s, p->v[i], i, i + 1 == p->len, err, errlen))
             return 1;

@@ -80615,7 +80615,9 @@ static bool session_logits_unready(const ds4_session *s) {
         return !s->checkpoint_valid || !s->hy4_graph.ready || s->hy4_graph.failed ||
             s->hy4_graph.position != (uint32_t)s->checkpoint.len;
     }
-    if (ds4_session_is_xing(s)) return !s->checkpoint_valid || !s->xing;
+    if (ds4_session_is_xing(s)) {
+        return !s->checkpoint_valid || !s->xing || s->xing->position != (uint32_t)s->checkpoint.len;
+    }
     if (ds4_session_is_ernie(s)) {
         return !s->checkpoint_valid || !s->ernie.ready || s->ernie.failed || s->ernie.position != (uint32_t)s->checkpoint.len;
     }
@@ -82842,7 +82844,10 @@ void ds4_session_invalidate(ds4_session *s) {
     } else if (ds4_session_is_hy4(s) && s->hy4_graph.ready) {
         hy4_reset(&s->hy4_graph);
     } else if (ds4_session_is_xing(s)) {
-        return;  // position zero overwrites the ring and SSD history on replay
+        if (s->xing) {
+            s->xing->position = s->xing->mtp_frontier = 0;
+            s->xing->resume_mtp = false;
+        }
     } else if (ds4_session_is_ernie(s) && s->ernie.ready) {
         ernie_graph_reset(&s->ernie);
     } else if (ds4_session_is_axk2(s) && s->axk2_graph_ready) {

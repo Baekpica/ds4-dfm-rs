@@ -62,7 +62,17 @@ typedef struct {
         xing_span expert[XING_EXPERTS][6]; // gate, up, down, residuals of the same three
 } xing_layer;
 typedef struct xing_gpu_weights xing_gpu_weights;
-typedef struct xing_gpu_graph xing_gpu_graph;
+typedef struct ds4_gpu_tensor ds4_gpu_tensor;
+typedef struct xing_gpu_graph {
+    ds4_gpu_tensor *keys, *pool, *work, *scores, *mtp_work;
+    float *mtp_logits;
+    uint32_t ctx, hot, position, mtp_frontier;
+    uint64_t cold_reads, cold_bytes, evicted_rows;
+    int fd;
+    bool trace, resume_mtp;
+    uint32_t selected[XING_TOPK];
+    uint8_t packed[XING_TOPK * XING_LATENT];
+} xing_gpu_graph;
 typedef struct {
     xing_layer layer[XING_ALL_LAYERS];
     xing_span final_norm, lm;

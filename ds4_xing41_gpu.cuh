@@ -1,6 +1,7 @@
 /* Included by ds4_cuda.cu. Scalar-width CUDA target bring-up, using the
  * pinned PyTorch checkpoint's FP32 forward as the arithmetic reference. */
 #include "cuda/xing41_kernels.cuh"
+#include "ds4_xing41_io.h"
 #include "cuda/axk2_topk.cuh"
 #include <cerrno>
 #include <cmath>
@@ -92,19 +93,6 @@ struct xing_mtp_work {
     float last_hidden[XING_H];
     float joined[2 * XING_H];
 };
-struct xing_gpu_graph {
-    ds4_gpu_tensor *mtp_work;
-    float *mtp_logits;
-    uint32_t mtp_frontier;
-
-    ds4_gpu_tensor *keys, *pool, *work, *scores;
-    unsigned ctx, hot;
-    uint64_t cold_reads = 0, cold_bytes = 0, evicted_rows = 0;
-    bool trace = false;
-    int fd = -1;
-    uint32_t selected[XING_TOPK]{};
-    uint8_t packed[XING_TOPK * XING_LATENT]{};
-};
 static_assert(sizeof(xing_work) + sizeof(xing_gpu_graph) < 8 * 1048576, "update xing_memory scratch");
 extern "C" void ds4_gpu_xing41_free(xing_gpu_graph *g) {
     if (!g)
@@ -129,6 +117,7 @@ extern "C" xing_gpu_graph *ds4_gpu_xing41_create(uint32_t ctx, const char *dir, 
     auto *g = new (std::nothrow) xing_gpu_graph{};
     if (!g)
         return nullptr;
+    g->fd = -1;
     const unsigned layers = XING_LAYERS + (mtp ? 1 : 0);
     g->ctx = ctx;
     g->hot = std::min<unsigned>(ctx, XING_HOT);
@@ -174,19 +163,6 @@ extern "C" xing_gpu_graph *ds4_gpu_xing41_create(uint32_t ctx, const char *dir, 
     return g;
 }
 
-static bool xing_io(int fd, bool write, uint8_t *dst, size_t bytes, off_t offset) {
-    while (bytes) {
-        ssize_t n = write ? pwrite(fd, dst, bytes, offset) : pread(fd, dst, bytes, offset);
-        if (n < 0 && errno == EINTR)
-            continue;
-        if (n <= 0)
-            return false;
-        dst += n;
-        bytes -= n;
-        offset += n;
-    }
-    return true;
-}
 static bool xing_cache(xing_gpu_graph *g, unsigned il, unsigned pos, xing_work *s, cudaStream_t stream) {
     using namespace xing41;
     auto *keys = (byte *)g->keys->ptr + size_t(il) * g->ctx * XING_KEY;
@@ -199,7 +175,7 @@ static bool xing_cache(xing_gpu_graph *g, unsigned il, unsigned pos, xing_work *
         unsigned victim = pos - g->hot;
         off_t off = ((off_t)il * g->ctx + victim) * XING_LATENT;
         if (cudaMemcpyAsync(g->packed, slot, XING_LATENT, cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
-            cudaStreamSynchronize(stream) != cudaSuccess || !xing_io(g->fd, true, g->packed, XING_LATENT, off))
+            cudaStreamSynchronize(stream) != cudaSuccess || !xing_io(g->fd, XING_FILE_WRITE, g->packed, XING_LATENT, off))
             return false;
         ++g->evicted_rows;
     }
@@ -231,7 +207,7 @@ static bool xing_cache(xing_gpu_graph *g, unsigned il, unsigned pos, xing_work *
             unsigned end = j + 1;
             while (end < n && g->selected[end] == t + end - j && g->selected[end] < oldest)
                 ++end;
-            if (!xing_io(g->fd, false, g->packed + j * XING_LATENT, (end - j) * XING_LATENT,
+            if (!xing_io(g->fd, XING_FILE_READ, g->packed + j * XING_LATENT, (end - j) * XING_LATENT,
                          ((off_t)il * g->ctx + t) * XING_LATENT))
                 return false;
             ++g->cold_reads;
@@ -334,7 +310,7 @@ extern "C" bool ds4_gpu_xing41_mtp_logits(const xing_gpu_graph *g, unsigned fron
 
 extern "C" bool ds4_gpu_xing41_token(xing_gpu_graph *g, const xing_gpu_weights *w, unsigned pos, const void *emb,
                                      float *logits) {
-    if (!g || !w || !emb || pos >= g->ctx)
+    if (!g || !w || !emb || pos != g->position || pos >= g->ctx)
         return false;
     using namespace xing41;
     auto stream = ds4_current_stream();
@@ -343,7 +319,7 @@ extern "C" bool ds4_gpu_xing41_token(xing_gpu_graph *g, const xing_gpu_weights *
     if (cudaMemcpyAsync(s->embedding, emb, 8192, cudaMemcpyHostToDevice, stream) != cudaSuccess)
         return false;
     embed<<<16, 256, 0, stream>>>(s->h, (const bf *)s->embedding);
-    if (g->mtp_work && pos) {
+    if (g->mtp_work && pos && !g->resume_mtp) {
         if (!xing_mtp_pair(g, w, s, pos, logits != nullptr, stream))
             return false;
         embed<<<16, 256, 0, stream>>>(s->h, (const bf *)s->embedding);
@@ -364,11 +340,13 @@ extern "C" bool ds4_gpu_xing41_token(xing_gpu_graph *g, const xing_gpu_weights *
     }
     if (cudaStreamSynchronize(stream) != cudaSuccess)
         return false;
-    if (g->mtp_work && logits && pos) {
+    if (g->mtp_work && logits && pos && !g->resume_mtp) {
         for (unsigned j = 0; j < XING_VOCAB; ++j)
             if (!std::isfinite(g->mtp_logits[j]))
                 return false;
         g->mtp_frontier = pos + 1;
     }
+    g->position = pos + 1;
+    g->resume_mtp = false;
     return true;
 }
