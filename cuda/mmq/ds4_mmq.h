@@ -135,8 +135,8 @@ int ds4_mmq_ling31_prefill_attn_pipe(
         int n_query, int query_pos0, int n_kv, int kv_pos0,
         int n_head, int qk_dim, int v_dim, float scale, int merge, cudaStream_t stream);
 
-// Expanded BF16 MLA with one DSA membership bit per physical key and query.
-int ds4_mmq_xing_masked_attn(float *out, const float *q, const void *k, const void *v,
+// BF16 [K_nope,V] projections and shared rotary rows, optionally masked by DSA membership.
+int ds4_mmq_xing_prefix_attn(float *out, const float *q, const void *joined, const void *latent,
         const uint32_t *mask, unsigned rows, unsigned pos, unsigned heads, float scale, cudaStream_t stream);
 
 // dots3-note latent (absorbed-MLA) attention for prefill widths: one token's

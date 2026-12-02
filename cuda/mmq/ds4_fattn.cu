@@ -2347,7 +2347,7 @@ __device__ __forceinline__ void l31_pf_cp_wait_0() {
     asm volatile("cp.async.wait_group 0;\n" ::);
 }
 
-template <bool MERGE, bool MASKED = false>
+template <bool MERGE, bool MASKED = false, bool JOINED = false>
 __global__ __launch_bounds__(L31_PF_WARPS * 32, 1)
 void ling31_fattn_pipe_kernel(
         float * __restrict__ heads,
@@ -2429,15 +2429,21 @@ void ling31_fattn_pipe_kernel(
             const uint32_t r = idx / K_U4;
             const uint32_t c8 = idx - r * K_U4;
             const uint32_t local = (r < tile_len ? kt0 + r : kt0) - kv_pos0;
-            solar_ws_cp_async_16(s_k + r * L3_FA_QK_ROW + c8 * 8u,
-                k + ((size_t)local * n_head + h) * L3_FA_QK + c8 * 8u);
+            const size_t head = (size_t)local * n_head + h;
+            const auto *src = k + head * (JOINED ? 2 * L3_FA_V : L3_FA_QK) + c8 * 8;
+            // Xing's projection emits [K_nope, V]. All heads share the row's 64 rotary coordinates.
+            if constexpr (JOINED) {
+                if (c8 >= V_U4) { src = v + (size_t)local * 576 + 512 + (c8 - V_U4) * 8; }
+            }
+            solar_ws_cp_async_16(s_k + r * L3_FA_QK_ROW + c8 * 8, src);
         }
         for (uint32_t idx = threadIdx.x; idx < TK * V_U4; idx += THREADS) {
             const uint32_t r = idx / V_U4;
             const uint32_t c8 = idx - r * V_U4;
             const uint32_t local = (r < tile_len ? kt0 + r : kt0) - kv_pos0;
-            solar_ws_cp_async_16(s_v + r * L3_FA_V_ROW + c8 * 8u,
-                v + ((size_t)local * n_head + h) * L3_FA_V + c8 * 8u);
+            const size_t head = (size_t)local * n_head + h;
+            const auto *src = JOINED ? k + (2 * head + 1) * L3_FA_V : v + head * L3_FA_V;
+            solar_ws_cp_async_16(s_v + r * L3_FA_V_ROW + c8 * 8, src + c8 * 8);
         }
         solar_ws_cp_commit();
     };
@@ -3590,15 +3596,18 @@ extern "C" int ds4_mmq_ling31_prefill_attn_pipe(
     return cudaGetLastError() == cudaSuccess ? 0 : -2;
 }
 
-extern "C" int ds4_mmq_xing_masked_attn(float *out, const float *q, const void *k, const void *v,
+extern "C" int ds4_mmq_xing_prefix_attn(float *out, const float *q, const void *joined, const void *latent,
         const uint32_t *mask, unsigned rows, unsigned pos, unsigned heads, float scale, cudaStream_t stream) {
-    if (!out || !q || !k || !v || !mask || !rows || !heads || rows > UINT32_MAX - pos) { return -1; }
-    static const auto ready = cudaFuncSetAttribute(ling31_fattn_pipe_kernel<false, true>,
-        cudaFuncAttributeMaxDynamicSharedMemorySize, L31_PF_SMEM);
-    if (ready != cudaSuccess) { return -2; }
+    if (!out || !q || !joined || !latent || !rows || !heads || rows > UINT32_MAX - pos) { return -1; }
+    static const bool ready = cudaFuncSetAttribute(ling31_fattn_pipe_kernel<false, false, true>,
+        cudaFuncAttributeMaxDynamicSharedMemorySize, L31_PF_SMEM) == cudaSuccess &&
+        cudaFuncSetAttribute(ling31_fattn_pipe_kernel<false, true, true>,
+        cudaFuncAttributeMaxDynamicSharedMemorySize, L31_PF_SMEM) == cudaSuccess;
+    if (!ready) { return -2; }
+    auto kernel = mask ? ling31_fattn_pipe_kernel<false, true, true> : ling31_fattn_pipe_kernel<false, false, true>;
     const dim3 grid((rows + L31_PF_TQ - 1) / L31_PF_TQ, heads);
-    ling31_fattn_pipe_kernel<false, true><<<grid, L31_PF_WARPS * 32, L31_PF_SMEM, stream>>>(
-        out, nullptr, q, (const __nv_bfloat16 *)k, (const __nv_bfloat16 *)v, rows, pos, pos + rows, 0,
+    kernel<<<grid, L31_PF_WARPS * 32, L31_PF_SMEM, stream>>>(
+        out, nullptr, q, (const __nv_bfloat16 *)joined, (const __nv_bfloat16 *)latent, rows, pos, pos + rows, 0,
         heads, scale, mask);
     return cudaGetLastError() == cudaSuccess ? 0 : -2;
 }

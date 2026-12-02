@@ -58,7 +58,7 @@ template <typename T> static bool send(T *dst, const std::vector<T> &src) {
     return cudaMemcpy(dst, src.data(), src.size() * sizeof(T), cudaMemcpyHostToDevice) == cudaSuccess;
 }
 
-// With Q and K zero the output is the exact mean of the selected values.
+// A sparse mean and a dense rotary score check the two prefix layouts.
 static int check_masked_prefix() {
     constexpr unsigned n = 3, pos = XING_TOPK - 1, keys = pos + n, words = (keys + 31) / 32;
     std::vector<unsigned> ids(n * XING_TOPK, UINT32_MAX);
@@ -66,32 +66,40 @@ static int check_masked_prefix() {
         ids[XING_TOPK + k] = k + 1;
         ids[2 * XING_TOPK + k] = k + 1 == XING_TOPK ? keys - 1 : k;
     }
-    std::vector<xing41::bf> values(keys * 128);
-    values[0] = 1.f;
-    values[XING_TOPK * 128] = 4.f;
-    values[(keys - 1) * 128] = 8.f;
-    const float expect[] = {1.f / XING_TOPK, 4.f / XING_TOPK, 9.f / XING_TOPK};
+    std::vector<xing41::bf> joined(keys * 256), latent(keys * 576);
+    joined[128] = 1.f;
+    joined[XING_TOPK * 256 + 128] = 4.f;
+    joined[(keys - 1) * 256 + 128] = 8.f;
+    latent[512] = 1.f;
     unsigned *di, *bits;
-    xing41::bf *k, *v;
+    xing41::bf *kv, *rows;
     float *q, *out;
     CHECK(cudaMalloc(&di, ids.size() * sizeof(unsigned)) == cudaSuccess);
     CHECK(cudaMalloc(&bits, n * words * sizeof(unsigned)) == cudaSuccess);
     CHECK(cudaMalloc(&q, n * 192 * sizeof(float)) == cudaSuccess);
-    CHECK(cudaMalloc(&k, keys * 192 * sizeof(*k)) == cudaSuccess);
-    CHECK(cudaMalloc(&v, values.size() * sizeof(*v)) == cudaSuccess);
+    CHECK(cudaMalloc(&kv, joined.size() * sizeof(*kv)) == cudaSuccess);
+    CHECK(cudaMalloc(&rows, latent.size() * sizeof(*rows)) == cudaSuccess);
     CHECK(cudaMalloc(&out, n * 128 * sizeof(float)) == cudaSuccess);
-    CHECK(send(di, ids) && send(v, values));
-    CHECK(cudaMemset(q, 0, n * 192 * sizeof(float)) == cudaSuccess);
-    CHECK(cudaMemset(k, 0, keys * 192 * sizeof(*k)) == cudaSuccess);
+    CHECK(send(di, ids) && send(kv, joined) && send(rows, latent));
     xing41::selected_bits<<<n, 128>>>(bits, di, pos, words);
-    CHECK(ds4_mmq_xing_masked_attn(out, q, k, v, bits, n, pos, 1, 1.f, nullptr) == 0);
-    float got[n * 128];
-    CHECK(cudaMemcpy(got, out, sizeof(got), cudaMemcpyDeviceToHost) == cudaSuccess);
-    for (unsigned t = 0; t < n; t++) {
-        for (unsigned d = 0; d < 128; d++) { CHECK(got[t * 128 + d] == (d ? 0.f : expect[t])); }
+    std::vector<float> query(n * 192);
+    for (const unsigned *mask : {bits, (unsigned *)nullptr}) {
+        // A unit rotary dot at key zero tests its separate row stride in the dense path.
+        if (!mask) { for (unsigned t = 0; t < n; t++) { query[t * 192 + 128] = 1.f; } }
+        CHECK(send(q, query));
+        CHECK(ds4_mmq_xing_prefix_attn(out, q, kv, rows, mask, n, pos, 1, 1.f, nullptr) == 0);
+        float got[n * 128];
+        CHECK(cudaMemcpy(got, out, sizeof(got), cudaMemcpyDeviceToHost) == cudaSuccess);
+        const double weighted = std::exp(1.);
+        const double sparse[] = {1., 4., 9.}, dense[] = {weighted, weighted + 4., weighted + 12.};
+        for (unsigned t = 0; t < n; t++) {
+            const double expected = mask ? sparse[t] / XING_TOPK : dense[t] / (pos + t + weighted);
+            CHECK(mask ? got[t * 128] == (float)expected : std::abs(got[t * 128] - expected) < 2e-5);
+            for (unsigned d = 1; d < 128; d++) { CHECK(got[t * 128 + d] == 0.f); }
+        }
     }
-    cudaFree(out); cudaFree(v); cudaFree(k); cudaFree(q); cudaFree(bits); cudaFree(di);
-    puts("Xing masked prefix PASS across top-k, partial key word and query tile");
+    cudaFree(out); cudaFree(rows); cudaFree(kv); cudaFree(q); cudaFree(bits); cudaFree(di);
+    puts("Xing joined prefix PASS for causal and selected keys across the top-k boundary");
     return 0;
 }
 
