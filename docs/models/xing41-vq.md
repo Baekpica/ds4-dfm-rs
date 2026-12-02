@@ -31,6 +31,8 @@ Each layer keeps up to 196,608 latent rows in memory. At larger capacities the r
 
 A single-bank GB10 request processed 1,048,480 uncached tokens on the local Q4_K body with MTP off. The model returned the correct middle code inside the quoted archive sentence and failed the code-only answer check. A 4,096-token control on the same server returned the code alone. [Cold HTTP response and workload](../evidence/campaigns/2026-12/xing41-optimization.md#cold-1m-http)
 
+The published Q8_0 and local Q4_K passed the 256-position common checklist at 22 input tokens. Q8_0 also passed at 93. The single-bank 4K HTTP gate covered JSON, SSE, a streamed tool call and its continuation. [Serving gates](../evidence/campaigns/2026-12/xing41-optimization.md#q8-prefix-arithmetic-at-bank-forks)
+
 The embedded predictor proposes one token. At target position `t`, it combines embedding `t` with the final normalized target hidden state at `t − 1` and advances its own KV at position `t − 1`. The target verifies the proposal with the request's sampler. A rejected or cut proposal restores both cache frontiers and the retained hidden state. `tests/xing41_mtp_logits` exports aligned target and predictor vocabulary rows for an exact token-ID input. [Sampling contract](../serving/speculative-sampling.md)
 
 ## Runtime controls
@@ -46,6 +48,7 @@ The Rust planner and CUDA allocator default to 4,096 prefill rows, capped by the
 | `DS4_XING41_Q4P` | Set to 0 to send wide Q4_K projections through MMQ. |
 | `DS4_XING41_Q4P_KV` | Set to 0 to use MMQ for the 576-output Q4_K KV projection at prefill widths of 768 or more. |
 | `DS4_XING41_EXPERT_MMA` | Set to 0 to disable grouped routed experts in prefill. |
+| `DS4_XING41_MLA_NARROW` | Set to 0 to restore batched MLA for short Q8_0 appends. |
 | `DS4_XING41_MLA` | Set to 0 to run attention row by row in prefill. |
 | `DS4_XING41_DENSE_PREFIX` | Set to 0 to disable shared per-head K/V expansion for short prefixes. |
 | `DS4_XING41_MASKED_PREFIX` | Set to 0 to disable the selected-key bitmap for wide prefixes through 4K. |
