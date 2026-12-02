@@ -73,3 +73,7 @@ On 256 fixed next tokens across 4K story, 4K code, 16K code and 64K story, mean 
 ## Joined short-prefix projections
 
 The short-prefix projection produces adjacent 128-channel K and V rows for each head. Pass the joined layout and the shared rotary rows directly into the 192/128 attention kernel. The previous 4K trace spent 121.57 ms splitting those rows. Four pairs on the same 2,048 real layer-zero queries at 4K gave 14.2646–14.7588 ms for split and 11.8155–12.1324 ms for joined. All 33,554,432 output floats matched. The same configuration rose from 928.91 to 982.14 prefill tok/s at 4K on whole-model traces. All 786,432 frontier logits and 192 generated token IDs matched at 2K–64K. At 64K both versions used the absorbed kernel and measured 808.89 and 810.24 prefill tok/s. R15 benchmark SHA-256 starts with `f4b05e77d322a11a`.
+
+## Default prefill chunk
+
+The Rust memory planner and native allocator both default to 4,096 rows, clamped to the requested context. On the Q4_K R7 2K–64K sweep, raising the cap to 8,192 improved 16K–64K prefill by 1.3–1.7% and lowered minimum available host memory from 21.78 to 18.95 GiB. The operator can select 1–8,192 through `DS4_XING41_PREFILL_CHUNK`. The host regression checks the default, a 256-token context, a 768-row request and both sides of the cap.

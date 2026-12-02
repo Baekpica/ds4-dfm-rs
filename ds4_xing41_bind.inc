@@ -79,7 +79,7 @@ static uint32_t xing_prefill_cap(uint32_t ctx) {
     const char *value = getenv("DS4_XING41_PREFILL_CHUNK");
     char *end = NULL;
     unsigned long parsed = value ? strtoul(value, &end, 10) : 0;
-    uint32_t cap = value && *value && !*end && parsed && parsed <= XING_MAX_CHUNK ? (uint32_t)parsed : 512;
+    uint32_t cap = value && *value && !*end && parsed && parsed <= XING_MAX_CHUNK ? (uint32_t)parsed : XING_DEFAULT_CHUNK;
     return ctx < cap ? ctx : cap;
 }
 

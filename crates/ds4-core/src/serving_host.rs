@@ -137,6 +137,8 @@ const INKLING2_NATIVE_MAX: u32 = 4096;
 const INKLING2_NATIVE_MIN: u32 = 2048;
 // C ERNIE_PREFILL / ERNIE_MAX_ROWS (ds4_ernie55.h).
 const ERNIE55_PREFILL_CHUNK_ENV: &str = "DS4_ERNIE55_PREFILL_CHUNK";
+const XING41_CHUNK_ENV: &str = "DS4_XING41_PREFILL_CHUNK";
+const XING41_DEFAULT_CHUNK: u32 = 4096;
 const XING41_NATIVE_MAX: u32 = 8192;
 const ERNIE55_NATIVE_DEFAULT: u32 = 2048;
 const ERNIE55_NATIVE_MAX: u32 = 2048;
@@ -1779,7 +1781,7 @@ fn family_native_chunk(caps: ServingCaps, ctx: u32) -> u32 {
             1,
             INKLING2_NATIVE_MAX,
         ),
-        ModelFamily::Xing41Vq => env_u32("DS4_XING41_PREFILL_CHUNK", 512, 1, XING41_NATIVE_MAX),
+        ModelFamily::Xing41Vq => env_u32(XING41_CHUNK_ENV, XING41_DEFAULT_CHUNK, 1, XING41_NATIVE_MAX),
         ModelFamily::Ernie55Vq => env_u32(
             ERNIE55_PREFILL_CHUNK_ENV,
             ERNIE55_NATIVE_DEFAULT,
@@ -8662,6 +8664,13 @@ exit 1
     #[test]
     fn xing41_host_prices_batched_rows() {
         let caps = serving_caps(ModelFamily::Xing41Vq, Variant::Xing41PreviewVq);
+        let _env = lock_test_env();
+        let _chunk = EnvGuard::unset(XING41_CHUNK_ENV);
+        assert_eq!(family_native_chunk(caps, 65_536), XING41_DEFAULT_CHUNK);
+        for (value, expected) in [("768", 768), ("8192", 8192), ("8193", 4096), ("0", 4096)] {
+            let _set = EnvGuard::set(XING41_CHUNK_ENV, value);
+            assert_eq!(family_native_chunk(caps, 65_536), expected);
+        }
         assert_eq!(family_native_chunk(caps, 256), 256);
         assert_eq!(family_native_limit(caps), XING41_NATIVE_MAX);
     }
