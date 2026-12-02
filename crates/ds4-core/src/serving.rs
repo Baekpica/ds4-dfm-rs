@@ -678,6 +678,7 @@ pub fn native_ctx_default(caps: ServingCaps) -> Option<u32> {
         | ModelFamily::Hy4
         | ModelFamily::Inkling2Vq
         | ModelFamily::Ernie55Vq
+        | ModelFamily::Xing41Vq
         | ModelFamily::K2hVq => caps.ctx_max,
         ModelFamily::Mimo2 if caps.variant == Variant::Mimo26FlashVq => caps.ctx_max,
         _ => None,
@@ -998,6 +999,26 @@ pub fn serving_caps(family: ModelFamily, variant: Variant) -> ServingCaps {
             spec_draft_min: 1,
             host: HostNeed::Cuda,
             ctx_max: Some(AXK2_CTX_MAX),
+            qualified_ctx: None,
+            qualified_banks: None,
+            qualified_prompt: None,
+            media_serial: false,
+        },
+        ModelFamily::Xing41Vq => ServingCaps {
+            family,
+            variant,
+            banks: BankLane::Serial,
+            bank_support: Support::None,
+            reuse: ReuseKind::None,
+            reuse_support: Support::None,
+            disk: Support::None,
+            snapshot: Support::None,
+            mtp: MtpKind::BoundOnly,
+            mtp_support: Support::None,
+            spec_lane: SpecLane::None,
+            spec_draft_min: 1,
+            host: HostNeed::Cuda,
+            ctx_max: Some(1_048_576),
             qualified_ctx: None,
             qualified_banks: None,
             qualified_prompt: None,
@@ -1793,6 +1814,7 @@ impl ServingCaps {
             Variant::Ling31FlashVq => "ling31_vq",
             Variant::BeamVq => "beam_vq",
             Variant::MinimaxVq => "minimax_m3_vq",
+            Variant::Xing41PreviewVq => "xing41_vq",
             Variant::Ernie55FlashPreviewVq => "ernie55_vq",
             Variant::Axk2Vq => "axk2_vq",
             Variant::Gemma4A4bVq => "gemma4_vq",

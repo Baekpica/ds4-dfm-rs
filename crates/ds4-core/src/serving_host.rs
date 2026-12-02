@@ -617,6 +617,14 @@ fn quote_native_rows(
         }
         // Each bank owns its latent, rope and index-key rows, host logits
         // and history; graph 0 owns the row workspace and host embedding staging.
+        (ModelFamily::Xing41Vq, Some(s)) => {
+            // Each layer retains every index key and a bounded tail of packed latent rows.
+            let rows = u64::from(s.n_layer);
+            let cache = rows * (ctx * 132 + ctx.min(196_608) * 656);
+            let bank = cache + ctx * SIZEOF_I32 + u64::from(s.n_vocab) * SIZEOF_F32;
+            // Design allowance pending the first native GB10 measurement.
+            (bank, 3 * (1 << 30), 0, 0)
+        }
         (ModelFamily::Ernie55Vq, Some(s)) => {
             // ds4_ernie55.h sizes every layer's ring for a whole append.
             let cap = u64::from(native).min(ctx);
@@ -1443,6 +1451,9 @@ pub fn gguf_span_bytes(path: &Path, split_count: u32) -> u64 {
             return crate::ling31_vq::part_bytes(path, crate::Ling31Feature::Trunk).unwrap_or(0);
         }
         // A.X-K2's embedding part stays on SSD (Beam's rule).
+        if crate::xing41_vq::is_release(path) {
+            return crate::xing41_vq::resident_bytes(path).unwrap_or(0);
+        }
         if crate::ernie55_vq::is_release(path) {
             return crate::ernie55_vq::resident_bytes(path, false).unwrap_or(0);
         }
@@ -1635,6 +1646,7 @@ fn family_native_limit(caps: ServingCaps) -> u32 {
         ModelFamily::BeamVq => BEAM_NATIVE_MAX,
         ModelFamily::MinimaxVq => MINIMAX_NATIVE_MAX,
         ModelFamily::Inkling2Vq => INKLING2_NATIVE_MAX,
+        ModelFamily::Xing41Vq => 1, // serial reference evaluates one position per call
         ModelFamily::Ernie55Vq => ERNIE55_NATIVE_MAX,
         ModelFamily::Axk2Vq => AXK2_NATIVE_MAX,
         ModelFamily::K2hVq => K2H_NATIVE_MAX,
@@ -1747,6 +1759,7 @@ fn family_native_chunk(caps: ServingCaps, ctx: u32) -> u32 {
             1,
             INKLING2_NATIVE_MAX,
         ),
+        ModelFamily::Xing41Vq => 1,
         ModelFamily::Ernie55Vq => env_u32(
             ERNIE55_PREFILL_CHUNK_ENV,
             ERNIE55_NATIVE_DEFAULT,

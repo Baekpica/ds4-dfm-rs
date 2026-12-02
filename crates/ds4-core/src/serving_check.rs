@@ -1224,6 +1224,7 @@ mod tests {
                 | Variant::Gemma4A4bVq
                 | Variant::Inkling2SmallVq
                 | Variant::Hy4FlashMxq
+                | Variant::Xing41PreviewVq
                 | Variant::Ernie55FlashPreviewVq
                 | Variant::K2HorizonVq => {}
             }

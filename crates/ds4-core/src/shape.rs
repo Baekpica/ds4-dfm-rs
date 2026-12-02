@@ -42,6 +42,7 @@ pub enum ModelFamily {
     Hy4 = 21,
     K2hVq = 22,
     Ernie55Vq = 23,
+    Xing41Vq = 24,
 }
 
 impl ModelFamily {
@@ -70,6 +71,7 @@ impl ModelFamily {
             "hy_v4_flash" => Some(Self::Hy4),
             "inkling2_vq" => Some(Self::Inkling2Vq),
             "k2_horizon_vq" => Some(Self::K2hVq),
+            "xing41_vq" => Some(Self::Xing41Vq),
             "ernie55_vq" => Some(Self::Ernie55Vq),
             _ => None,
         }
@@ -100,6 +102,7 @@ impl ModelFamily {
             Self::Hy4 => "hy_v4_flash",
             Self::Inkling2Vq => "inkling2_vq",
             Self::K2hVq => "k2_horizon_vq",
+            Self::Xing41Vq => "xing41_vq",
             Self::Ernie55Vq => "ernie55_vq",
         }
     }
@@ -136,6 +139,7 @@ pub enum Variant {
     Hy4FlashMxq = 25,
     K2HorizonVq = 26,
     Ernie55FlashPreviewVq = 27,
+    Xing41PreviewVq = 28,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -401,6 +405,7 @@ pub fn route_architecture(arch: Option<&[u8]>) -> ArchRoute {
         Some(b"hy_v4_flash") => ArchRoute::Fixed(Variant::Hy4FlashMxq),
         Some(b"inkling2_vq") => ArchRoute::Fixed(Variant::Inkling2SmallVq),
         Some(b"k2_horizon_vq") => ArchRoute::Fixed(Variant::K2HorizonVq),
+        Some(b"xing41_vq") => ArchRoute::Fixed(Variant::Xing41PreviewVq),
         Some(b"ernie55_vq") => ArchRoute::Fixed(Variant::Ernie55FlashPreviewVq),
         Some(_) => ArchRoute::Unsupported,
     }
@@ -435,6 +440,7 @@ pub fn shape_for_variant(v: Variant) -> Shape {
         Variant::Hy4FlashMxq => SHAPE_HY4,
         Variant::Inkling2SmallVq => SHAPE_INKLING2_VQ,
         Variant::K2HorizonVq => SHAPE_K2H_VQ,
+        Variant::Xing41PreviewVq => SHAPE_XING41_VQ,
         Variant::Ernie55FlashPreviewVq => SHAPE_ERNIE55_VQ,
     }
 }
@@ -1555,6 +1561,28 @@ pub(crate) const SHAPE_AXK2_VQ: Shape = Shape {
     rope_scale_factor: 2.0,
     rope_orig_ctx: 131_072,
     ..SHAPE_K2_HORIZON_375B
+};
+
+// Xing config at 0b056837: 128 MLA query heads share one cached latent;
+// all 45 target layers use DSA, and checkpoint layer 45 is the single MTP.
+pub(crate) const SHAPE_XING41_VQ: Shape = Shape {
+    name: "Xing4.1-Preview-VQ",
+    family: ModelFamily::Xing41Vq,
+    variant: Variant::Xing41PreviewVq,
+    n_layer: 45,
+    n_embd: 4096,
+    n_vocab: 131072,
+    n_head: 128,
+    n_full_attn_count: 45,
+    n_leading_dense: 3,
+    n_nextn_predict: 1,
+    rms_eps: 1.0e-5,
+    rope_freq_base: 100000.0,
+    rope_scale_factor: 32.0,
+    rope_yarn_beta_fast: 32.0,
+    rope_yarn_beta_slow: 1.0,
+    rope_orig_ctx: 32768,
+    ..SHAPE_AXK2_VQ
 };
 
 // ERNIE's 37 C128 HCA layers and six MLA/DSA layers share four mHC streams.

@@ -17,6 +17,7 @@ pub mod chat_template;
 mod dots3_mtp;
 mod engram;
 mod ernie55_vq;
+mod xing41_vq;
 pub mod ernie_chat;
 mod gemma4_vq;
 mod gguf;
@@ -364,6 +365,8 @@ struct Inkling2Spans {
 pub fn check_mtp_draft(family: ModelFamily, draft: i32) -> Result<()> {
     let message = if draft <= 0 {
         "MTP draft tokens must be positive"
+    } else if family == ModelFamily::Xing41Vq && draft > 1 {
+        "Xing4.1 executes the target only"
     } else if family == ModelFamily::Hy4 && draft > 5 {
         "Hy4 DFly2 provides five proposals per block"
     } else if family == ModelFamily::IQuestQ1 && draft > iquest::DRAFT_SLOTS as i32 {
@@ -1456,6 +1459,9 @@ fn open_input_assets(path: &Path, shape: &Shape) -> Result<(GgufFile, Vocab)> {
         })?;
         let vocab = Vocab::load(&g, shape.family);
         (g, vocab)
+    } else if shape.family == ModelFamily::Xing41Vq {
+        let g = xing41_vq::metadata(path).map_err(|e| Error { code: 1, message: e.token() })?;
+        (g, Vocab::load_path(path, shape.family))
     } else if shape.family == ModelFamily::Ernie55Vq {
         let g = ernie55_vq::metadata(path).map_err(|e| Error {
             code: 1,
@@ -1544,6 +1550,8 @@ pub fn probe_model_artifact(path: &str, parts: ProbeParts) -> Result<()> {
             ProbeParts::WithMtp => MinimaxFeature::Draft,
         };
         TensorInventory::open_minimax(Path::new(path), feature)
+    } else if identified.shape.family == ModelFamily::Xing41Vq {
+        xing41_vq::inventory(Path::new(path), matches!(parts, ProbeParts::WithMtp))
     } else if identified.shape.family == ModelFamily::Ernie55Vq {
         ernie55_vq::inventory(Path::new(path), matches!(parts, ProbeParts::WithMtp))
     } else if identified.shape.family == ModelFamily::Inkling2Vq {
@@ -1839,10 +1847,10 @@ impl Model {
                     .into(),
             });
         }
-        // Both releases bundle their drafter parts.
+        // These releases bundle their drafter parts.
         if matches!(
             identified.shape.family,
-            ModelFamily::Ernie55Vq | ModelFamily::Inkling2Vq
+            ModelFamily::Ernie55Vq | ModelFamily::Inkling2Vq | ModelFamily::Xing41Vq
         ) && (backend != Backend::Cuda
             || distributed.is_some()
             || mtp_path.is_some()
@@ -1951,6 +1959,8 @@ impl Model {
                 Path::new(path),
                 minimax_vq::feature(tuning.mtp_draft_tokens),
             )
+        } else if identified.shape.family == ModelFamily::Xing41Vq {
+            xing41_vq::inventory(Path::new(path), false)
         } else if identified.shape.family == ModelFamily::Ernie55Vq {
             ernie55_vq::inventory(
                 Path::new(path),
