@@ -31,3 +31,7 @@ Each of the 256 threads ranks one sigmoid score with its correction bias. Ties s
 ## Shared prefill activations
 
 Projection pairs reading the same normalized activation prepare one Q8_1 operand for both MMQ launches. Q, index, gate and up keep their own output extents. R2 at a 2,048-row cap (`cafa1c51b1b58f01`) reached 959.32/19.10 tok/s at 2K and 709.02 prefill at 4K. This measurement includes the revised body and router.
+
+## Q4_K absorbed decode
+
+Eight warps per head read Q4_K blocks for the absorbed key and value projections in narrow decode. The operator fixture compares the pair with a scalar dequantized reference. R3 (`86a57b38487f689f`) at chunk 2048 gave 738.36 prefill tok/s at 4K and 614.32/19.50 tok/s at 64K.

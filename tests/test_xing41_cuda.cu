@@ -10,6 +10,7 @@
 #include <new>
 #include <string>
 #include <vector>
+#include <tuple>
 #include <cstdint>
 struct ds4_gpu_tensor {
     void *ptr;
@@ -128,6 +129,42 @@ static int check_q4k_linear() {
     return 0;
 }
 
+// Sliced Q4_K absorb/value kernels match the per-weight reference up to summation order.
+static int check_q4k_mla() {
+    const size_t blocks = size_t(128) * 256 * 512 / DS4_Q4_K_BLOCK;
+    std::vector<uint8_t> w(blocks * DS4_Q4_K_BYTES);
+    std::vector<float> q(128 * 192), lat(128 * 512);
+    srand(11);
+    for (auto &b : w) { b = rand() & 255; }
+    for (size_t b = 0; b < blocks; b++) {
+        const __half scales[2] = {__float2half(0.01f), __float2half(0.02f)};
+        memcpy(&w[b * DS4_Q4_K_BYTES], scales, sizeof(scales));
+    }
+    for (auto &v : q) { v = rand() / float(RAND_MAX) - 0.5f; }
+    for (auto &v : lat) { v = rand() / float(RAND_MAX) - 0.5f; }
+    auto *wt = ds4_gpu_tensor_alloc(w.size()), *io = ds4_gpu_tensor_alloc((q.size() + 3 * lat.size() + 2 * 128 * 128) * 4);
+    CHECK(wt && io);
+    auto *qd = (float *)io->ptr, *latd = qd + q.size(), *fast = latd + lat.size(), *slow = fast + lat.size();
+    auto *vfast = slow + lat.size(), *vslow = vfast + 128 * 128;
+    CHECK(send((uint8_t *)wt->ptr, w) && send(qd, q) && send(latd, lat));
+    const auto *kb = (const uint8_t *)wt->ptr;
+    xing41::absorb_q4k<<<128, 256>>>(fast, qd, kb);
+    xing41::absorb<<<dim3(4, 128), 128>>>(slow, qd, kb, XING_Q4_K);
+    xing41::value_q4k<<<dim3(16, 128), 256>>>(vfast, latd, kb);
+    xing41::value_proj<<<dim3(16, 128), 256>>>(vslow, latd, kb, XING_Q4_K);
+    for (auto [a, b, n] : {std::make_tuple(fast, slow, lat.size()), std::make_tuple(vfast, vslow, size_t(128 * 128))}) {
+        std::vector<float> x(n), y(n);
+        CHECK(cudaMemcpy(x.data(), a, n * 4, cudaMemcpyDeviceToHost) == cudaSuccess);
+        CHECK(cudaMemcpy(y.data(), b, n * 4, cudaMemcpyDeviceToHost) == cudaSuccess);
+        double err = 0, ref = 0;
+        for (size_t i = 0; i < n; i++) { err += (x[i] - y[i]) * (x[i] - y[i]); ref += y[i] * y[i]; }
+        CHECK(ref > 0 && std::sqrt(err / ref) < 1e-5);
+    }
+    printf("Xing Q4_K absorb/value PASS\n");
+    ds4_gpu_tensor_free(io); ds4_gpu_tensor_free(wt);
+    return 0;
+}
+
 // Parallel top-8 keeps the serial argmax order: higher rank first, ties to the lower ID.
 static int check_route() {
     std::vector<float> logits(XING_EXPERTS, 0.f), bias(XING_EXPERTS);
@@ -171,6 +208,7 @@ int main(int argc, char **argv) {
     }
     CHECK(check_flash_policy() == 0);
     CHECK(check_q4k_linear() == 0);
+    CHECK(check_q4k_mla() == 0);
     CHECK(check_route() == 0);
     auto *g = new xing_gpu_graph{};
     const unsigned pos = 2050;

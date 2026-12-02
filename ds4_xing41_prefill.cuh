@@ -218,7 +218,7 @@ static bool xing_batch_block(xing_gpu_graph *g, const xing_gpu_layer &w, unsigne
     auto *bx = (bf *)b.values;
     auto index_proj = [&](float *out, const uint8_t *weight, unsigned rows) {
         if (!wide) {
-            matvec<<<dim3(rows / 8, n), 256, 0, st>>>(out, (const bf *)weight, b.x, rows, XING_H);
+            matvec16<<<dim3(rows / 8, n), 256, 0, st>>>(out, (const bf *)weight, b.x, rows, XING_H);
             return cudaGetLastError() == cudaSuccess;
         }
         return cublas_ok(cublasGemmEx(g_cublas, CUBLAS_OP_T, CUBLAS_OP_N, rows, n, XING_H,
@@ -263,7 +263,7 @@ static bool xing_batch_block(xing_gpu_graph *g, const xing_gpu_layer &w, unsigne
                 &one, w.router, CUDA_R_32F, XING_H, b.x, CUDA_R_32F, XING_H, &zero, b.router, CUDA_R_32F,
                 XING_EXPERTS, CUBLAS_COMPUTE_32F_PEDANTIC, CUBLAS_GEMM_DEFAULT), "Xing router")) { return false; }
         } else {
-            matvec<<<dim3(32, n), 256, 0, st>>>(b.router, (const float *)w.router, b.x, XING_EXPERTS, XING_H);
+            matvec16<<<dim3(32, n), 256, 0, st>>>(b.router, (const float *)w.router, b.x, XING_EXPERTS, XING_H);
         }
         if (g->batch_moe && n >= 2 && xing_moe_ready()) { return xing_moe_rows(w, b, n, st); }
         for (unsigned r = 0; r < n; r++) {

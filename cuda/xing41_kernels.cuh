@@ -78,6 +78,26 @@ __global__ void matvec(float *out, const W *w, const float *x, unsigned m, unsig
     if (!lane)
         out[row] = acc;
 }
+// BF16 or F32 rows with K % 256 == 0: one 16-byte weight load per lane and step.
+template <typename W> __global__ void matvec16(float *out, const W *w, const float *x, unsigned m, unsigned k) {
+    constexpr unsigned per = 16 / sizeof(W);
+    x += size_t(blockIdx.y) * k;
+    out += size_t(blockIdx.y) * m;
+    const unsigned lane = threadIdx.x % 32, row = blockIdx.x * 8 + threadIdx.x / 32;
+    if (row >= m)
+        return;
+    float acc = 0;
+    for (unsigned j = lane * per; j < k; j += 32 * per) {
+        const uint4 packed = *reinterpret_cast<const uint4 *>(w + size_t(row) * k + j);
+        const W *v = reinterpret_cast<const W *>(&packed);
+#pragma unroll
+        for (unsigned e = 0; e < per; ++e)
+            acc = fmaf(x[j + e], float(v[e]), acc);
+    }
+    acc = warp_sum(acc);
+    if (!lane)
+        out[row] = acc;
+}
 __global__ void embed(float *x, const bf *w, unsigned count = XING_H) {
     const unsigned j = blockIdx.x * blockDim.x + threadIdx.x;
     if (j < count) { x[j] = float(w[j]); }
@@ -234,6 +254,70 @@ __global__ void value_proj(float *v, const float *lat, const byte *w, unsigned t
     float sum = 0;
     for (unsigned k = lane; k < 512; k += 32)
         sum = fmaf(quant(w, (size_t(h) * 256 + 128 + r) * 512 + k, type), lat[h * 512 + k], sum);
+    sum = warp_sum(sum);
+    if (!lane)
+        v[h * 128 + r] = sum;
+}
+// Sixteen Q4_K weights j0..j0+15 of one block (j0 % 16 == 0) share a scale:
+// weight e = a * code(e) - b with a = d * scale and b = dmin * min.
+struct q4k16 {
+    float a, b;
+    uint4 codes;
+    bool high;
+};
+__device__ inline q4k16 q4k_slice(const byte *block, unsigned j0) {
+    const unsigned group = j0 / 32;
+    const byte *s = block + 4;
+    const unsigned scale = group < 4 ? s[group] & 63u : (s[group + 4] & 15u) | ((s[group - 4] >> 6) << 4);
+    const unsigned min = group < 4 ? s[group + 4] & 63u : (s[group + 4] >> 4) | ((s[group] >> 6) << 4);
+    const __half2 dm = *reinterpret_cast<const __half2 *>(block);
+    return {__low2float(dm) * scale, __high2float(dm) * min,
+            *reinterpret_cast<const uint4 *>(block + 16 + group / 2 * 32 + j0 % 32), (group & 1) != 0};
+}
+__device__ inline float q4k_code(const q4k16 &w, unsigned e) {
+    const unsigned byte = (&w.codes.x)[e / 4] >> (8 * (e % 4)) & 255u;
+    return float(w.high ? byte >> 4 : byte & 15u);
+}
+// Q4_K W_UK: warp w sums key rows 16w..16w+15 of one head, lane L owns latent columns 16L..16L+15.
+__global__ void __launch_bounds__(256) absorb_q4k(float *lat, const float *q, const byte *w) {
+    __shared__ float part[8][512];
+    const unsigned h = blockIdx.x, warp = threadIdx.x / 32, lane = threadIdx.x % 32, k0 = lane * 16;
+    float acc[16] = {};
+#pragma unroll
+    for (unsigned r = 0; r < 16; ++r) {
+        const unsigned j = warp * 16 + r;
+        const q4k16 v = q4k_slice(w + ((size_t(h) * 256 + j) * 2 + k0 / 256) * DS4_Q4_K_BYTES, k0 % 256);
+        const float x = q[h * 192 + j];
+#pragma unroll
+        for (unsigned e = 0; e < 16; ++e)
+            acc[e] = fmaf(fmaf(v.a, q4k_code(v, e), -v.b), x, acc[e]);
+    }
+#pragma unroll
+    for (unsigned e = 0; e < 16; ++e)
+        part[warp][k0 + e] = acc[e];
+    __syncthreads();
+    for (unsigned k = threadIdx.x; k < 512; k += 256) {
+        float sum = 0;
+#pragma unroll
+        for (unsigned i = 0; i < 8; ++i)
+            sum += part[i][k];
+        lat[h * 512 + k] = sum;
+    }
+}
+// Q4_K W_UV: one warp per value row, lane L owns latent columns 16L..16L+15.
+__global__ void value_q4k(float *v, const float *lat, const byte *w) {
+    const unsigned h = blockIdx.y, r = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x % 32, k0 = lane * 16;
+    const q4k16 s = q4k_slice(w + ((size_t(h) * 256 + 128 + r) * 2 + k0 / 256) * DS4_Q4_K_BYTES, k0 % 256);
+    const float4 *x = reinterpret_cast<const float4 *>(lat + h * 512 + k0);
+    float sum = 0;
+#pragma unroll
+    for (unsigned c = 0; c < 4; ++c) {
+        const float4 t = x[c];
+        sum = fmaf(fmaf(s.a, q4k_code(s, 4 * c), -s.b), t.x, sum);
+        sum = fmaf(fmaf(s.a, q4k_code(s, 4 * c + 1), -s.b), t.y, sum);
+        sum = fmaf(fmaf(s.a, q4k_code(s, 4 * c + 2), -s.b), t.z, sum);
+        sum = fmaf(fmaf(s.a, q4k_code(s, 4 * c + 3), -s.b), t.w, sum);
+    }
     sum = warp_sum(sum);
     if (!lane)
         v[h * 128 + r] = sum;

@@ -298,7 +298,13 @@ static bool xing_attend_row(xing_gpu_graph *g, const xing_gpu_layer &w, unsigned
     if (!xing_cache(g, il, pos, s, row, stream, form))
         return false;
     unsigned n = std::min<unsigned>(pos + 1, XING_TOPK);
-    absorb<<<dim3(4, 128), 128, 0, stream>>>(s->qlat, row.q, w.kb, w.quant);
+    static const bool sliced = [] { const char *v = getenv("DS4_XING41_DECODE_ABSORB"); return !v || strcmp(v, "0"); }();
+    const bool q4k = sliced && w.quant == XING_Q4_K;
+    if (q4k) {
+        absorb_q4k<<<128, 256, 0, stream>>>(s->qlat, row.q, w.kb);
+    } else {
+        absorb<<<dim3(4, 128), 128, 0, stream>>>(s->qlat, row.q, w.kb, w.quant);
+    }
     if (form == xing_cache_form::indexed) {
         const unsigned tiles = (n + GLMVQ_FA_KEYS - 1) / GLMVQ_FA_KEYS;
         const unsigned per = std::max(1u, (tiles + 15) / 16), splits = (tiles + per - 1) / per;
@@ -313,7 +319,11 @@ static bool xing_attend_row(xing_gpu_graph *g, const xing_gpu_layer &w, unsigned
         softmax<<<128, 256, 0, stream>>>(s->attention_scores, n);
         attend<<<dim3(4, 128), 128, 0, stream>>>(s->att, s->rows, s->attention_scores, n);
     }
-    value_proj<<<dim3(16, 128), 256, 0, stream>>>(row.values, s->att, w.kb, w.quant);
+    if (q4k) {
+        value_q4k<<<dim3(16, 128), 256, 0, stream>>>(row.values, s->att, w.kb);
+    } else {
+        value_proj<<<dim3(16, 128), 256, 0, stream>>>(row.values, s->att, w.kb, w.quant);
+    }
     return cudaGetLastError() == cudaSuccess;
 }
 
@@ -394,13 +404,13 @@ static bool xing_block(xing_gpu_graph *g, const xing_gpu_layer &w, unsigned il, 
     if (!xing_linear(s->q, w.qb, w.quant, s->qa, 24576, 1536, stream)) { return false; }
     rope<<<128, 32, 0, stream>>>(s->q + 128, 192, pos, false);
     rope<<<1, 32, 0, stream>>>(s->kv + 512, 64, pos, false);
-    matvec<<<16, 256, 0, stream>>>(s->ik, (const bf *)w.ik, s->x, 128, 4096);
+    matvec16<<<16, 256, 0, stream>>>(s->ik, (const bf *)w.ik, s->x, 128, 4096);
     index_norm<<<1, 128, 0, stream>>>(s->ik, (const float *)w.in, (const float *)w.ib);
     rope<<<1, 32, 0, stream>>>(s->ik, 128, pos, true);
     if (pos + 1 > XING_TOPK) {
         if (!xing_linear(s->iq, w.iq, w.quant, s->qa, 8192, 1536, stream)) { return false; }
         rope<<<64, 32, 0, stream>>>(s->iq, 128, pos, true);
-        matvec<<<8, 256, 0, stream>>>(s->iw, (const bf *)w.iw, s->x, 64, 4096);
+        matvec16<<<8, 256, 0, stream>>>(s->iw, (const bf *)w.iw, s->x, 64, 4096);
     }
     xing_attn_row row{s->q, s->kv, s->iq, s->ik, s->iw, s->values};
     const auto form = g->decode_mla && g->batch && pos < g->hot && xing_split_ready()
@@ -417,7 +427,7 @@ static bool xing_block(xing_gpu_graph *g, const xing_gpu_layer &w, unsigned il, 
     if (il < 3)
         add<<<16, 256, 0, stream>>>(s->h, s->branch, 4096);
     else {
-        matvec<<<32, 256, 0, stream>>>(s->router, (const float *)w.router, s->x, 256, 4096);
+        matvec16<<<32, 256, 0, stream>>>(s->router, (const float *)w.router, s->x, 256, 4096);
         xing_expert_row(w, s, s->x, s->h, s->branch, s->router, stream);
     }
     return cudaGetLastError() == cudaSuccess;
