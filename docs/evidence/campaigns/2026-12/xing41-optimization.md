@@ -77,3 +77,11 @@ The short-prefix projection produces adjacent 128-channel K and V rows for each 
 ## Default prefill chunk
 
 The Rust memory planner and native allocator both default to 4,096 rows, clamped to the requested context. On the Q4_K R7 2K–64K sweep, raising the cap to 8,192 improved 16K–64K prefill by 1.3–1.7% and lowered minimum available host memory from 21.78 to 18.95 GiB. The operator can select 1–8,192 through `DS4_XING41_PREFILL_CHUNK`. The host regression checks the default, a 256-token context, a 768-row request and both sides of the cap.
+
+## Teacher-forced measurements
+
+Each row measures the negative log probability of the same next token under two configurations. Positions are zero-based. Top-1 agreement compares the two predicted tokens. The summary reports the standard deviation of the paired candidate-minus-reference differences, both overall and for each fixture. The raw rows omit prompt text and token IDs. [Per-position NLL](../../../benchmarks/xing41-vq-spark-2026-12-03/teacher-positions.csv) · [Aggregates and fixture digests](../../../benchmarks/xing41-vq-spark-2026-12-03/teacher-summary.csv)
+
+The original 256 positions cover WikiText (69), Chinese chat (72), tool calls (72) and code (43). The four long-context segments each contribute 64 positions from 4K fiction, 4K code, 16K code and 64K fiction. The default arithmetic control in these receipts compares prefill chunks of 2,048 and 512 rows on the same body. Q8_0 and Q4_K have separate controls. The absorbed BF16 attention comparison uses identical Q4_K weights.
+
+With the signed output projection held fixed, screening index keys in FP4 and rescoring the best 4,096 in FP8 matched full FP8 at 252/256 top picks. Mean NLL rose from 1.23970 to 1.25738 and paired SD was 0.23111 against the Q4_K chunk control of 0.27033. The 16K code and 64K fiction SDs were 0.42615 and 0.18204 against per-segment controls of 0.42583 and 0.16323. The raw FP4 selector had NLL 10.38634 on one 16K code target, compared with 3.23895 after rescoring and 0.29015 with full FP8. These comparisons use a 2,048-row chunk.
