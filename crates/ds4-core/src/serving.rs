@@ -1013,9 +1013,9 @@ pub fn serving_caps(family: ModelFamily, variant: Variant) -> ServingCaps {
             reuse_support: Support::Present,
             disk: Support::Present,
             snapshot: Support::Present,
-            mtp: MtpKind::BoundOnly,
-            mtp_support: Support::None,
-            spec_lane: SpecLane::None,
+            mtp: MtpKind::Embedded,
+            mtp_support: Support::Present,
+            spec_lane: SpecLane::Serial,
             spec_draft_min: 1,
             host: HostNeed::Cuda,
             ctx_max: Some(1_048_576),
@@ -1476,6 +1476,7 @@ pub fn resolve_plan(
             | ModelFamily::Glm53Vq
             | ModelFamily::Ling31Vq
             | ModelFamily::Hy4
+            | ModelFamily::Xing41Vq
             | ModelFamily::Ernie55Vq
     ) {
         if let Err(failure) = crate::check_mtp_draft(caps.family, draft as i32) {
@@ -2033,6 +2034,7 @@ impl ResolvedPlan {
             Some(ModelFamily::Axk2Vq) => Some("DS4_AXK2_PREFILL_CHUNK"),
             Some(ModelFamily::Gemma4Vq) => Some("DS4_GEMMA4_PREFILL_CHUNK"),
             Some(ModelFamily::Inkling2Vq) => Some("DS4_INKLING2_PREFILL_CHUNK"),
+            Some(ModelFamily::Xing41Vq) => Some("DS4_XING41_PREFILL_CHUNK"),
             Some(ModelFamily::Ernie55Vq) => Some("DS4_ERNIE55_PREFILL_CHUNK"),
             Some(ModelFamily::K2hVq) => Some("DS4_K2H_PREFILL_CHUNK"),
             _ => None,
@@ -4359,6 +4361,28 @@ mod tests {
         let p = plan(req, ModelFamily::Step37, Variant::Step37Flash);
         assert!(!p.has_errors());
         assert_eq!(p.effective.prefix_reuse, ReuseKind::Partial);
+    }
+
+    #[test]
+    fn xing41_bank_and_serial_plans() {
+        for (width, mode) in [(1, MtpMode::On), (2, MtpMode::Off)] {
+            let p = plan(
+                ServingRequest {
+                    max_seqs: MaxSeqs::Fixed(width),
+                    mtp_mode: mode,
+                    mtp_draft: Some(1),
+                    prefix_reuse: PrefixReuse::Partial,
+                    ..Default::default()
+                },
+                ModelFamily::Xing41Vq,
+                Variant::Xing41PreviewVq,
+            );
+            assert!(!p.has_errors(), "{:?}", p.issues);
+            assert_eq!(p.effective.prefix_reuse, ReuseKind::Partial);
+            assert_eq!(p.effective.mtp_mode, mode);
+            let banks = if width > 1 { "1" } else { "0" };
+            assert!(p.env_overrides().contains(&("DS4_XING41_BATCH".into(), banks.into())));
+        }
     }
 
     #[test]

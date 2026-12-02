@@ -4389,6 +4389,7 @@ fn serial_mtp_ready(family: ds4_core::ModelFamily, sidecar: bool, dots3: bool, d
             (2..=ds4_core::IQuestPlan::MAX_MTP_DRAFT as i32).contains(&draft)
         }
         ds4_core::ModelFamily::Dots3Note => dots3,
+        ds4_core::ModelFamily::Xing41Vq => draft == 1,
         ds4_core::ModelFamily::Hy4 => sidecar && (1..=5).contains(&draft),
         ds4_core::ModelFamily::Inkling
         | ds4_core::ModelFamily::Step37

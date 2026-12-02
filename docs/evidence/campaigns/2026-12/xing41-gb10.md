@@ -38,3 +38,7 @@ With 64 varied rows derived from a stored hidden state and eight real expert mat
 Across 80 fixed next tokens in English, Chinese, code and tool transcripts, scalar experts had mean NLL 2.79424. Grouping gave 2.80418, paired mean absolute difference 0.17697 and 75/80 identical top picks. The accepted F32/Q8 activation control on the same rows moved NLL by 0.25142 absolute and retained 72/80 top picks. Twelve positions also have published BF16 teacher values. The remaining positions measure configuration sensitivity.
 
 An earlier candidate passed a zero SiLU clamp, erased the routed branch and gave frontier KL above 11. Its timings were discarded. The retained kernel uses unbounded SiLU. The route fixture checks both Xing and ERNIE worklist layouts. [Route fixture](../../../../tests/test_ernie55_routes.cu)
+
+## Embedded predictor
+
+The release predicts one position ahead. The initial implementation evaluates two target rows sequentially and retains both distributions for the Rust sampler. At 256 configured positions the serving checklist replayed 16 greedy and eight sampled tokens (temperature 0.8) against the target. Both one-row streams matched, both accepted lengths occurred, the initiating-token stop kept one row, and restoring the snapshot reproduced the target frontier with maximum logit difference zero. This qualifies commit/rollback and sampling for that workload. It does not measure an acceleration.

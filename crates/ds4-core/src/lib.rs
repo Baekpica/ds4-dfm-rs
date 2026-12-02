@@ -367,7 +367,7 @@ pub fn check_mtp_draft(family: ModelFamily, draft: i32) -> Result<()> {
     let message = if draft <= 0 {
         "MTP draft tokens must be positive"
     } else if family == ModelFamily::Xing41Vq && draft > 1 {
-        "Xing4.1 executes the target only"
+        "Xing4.1 provides one embedded proposal"
     } else if family == ModelFamily::Hy4 && draft > 5 {
         "Hy4 DFly2 provides five proposals per block"
     } else if family == ModelFamily::IQuestQ1 && draft > iquest::DRAFT_SLOTS as i32 {
@@ -1961,7 +1961,7 @@ impl Model {
                 minimax_vq::feature(tuning.mtp_draft_tokens),
             )
         } else if identified.shape.family == ModelFamily::Xing41Vq {
-            xing41_vq::inventory(Path::new(path), xing41_vq::verify_mtp_requested())
+            xing41_vq::inventory(Path::new(path), xing41_vq::map_predictor())
         } else if identified.shape.family == ModelFamily::Ernie55Vq {
             ernie55_vq::inventory(
                 Path::new(path),
@@ -3914,6 +3914,9 @@ impl Session<'_> {
         if self.host.family == ModelFamily::Step37 {
             return self.eval_block_argmax::<4>(first, max_tokens, eos, limit);
         }
+        if self.host.family == ModelFamily::Xing41Vq {
+            return self.eval_block_argmax::<2>(first, max_tokens, eos, limit);
+        }
         if self.host.family == ModelFamily::Ernie55Vq {
             return self.eval_block_argmax::<8>(first, max_tokens, eos, limit);
         }
@@ -4777,6 +4780,20 @@ mod tests {
     }
 
     #[no_mangle]
+    extern "C" fn ds4_bridge_xing41_trial(
+        _s: *mut ds4_bridge_session,
+        first: i32,
+        _max: i32,
+        tokens: *mut i32,
+        target: *mut i32,
+        _cap: i32,
+        _err: *mut c_char,
+        _errlen: usize,
+    ) -> i32 {
+        ds4_bridge_hy4_trial(_s, first, _max, tokens, target, _cap, _err, _errlen)
+    }
+
+    #[no_mangle]
     extern "C" fn ds4_bridge_ernie_trial(
         _s: *mut ds4_bridge_session,
         first: i32,
@@ -4788,6 +4805,16 @@ mod tests {
         _errlen: usize,
     ) -> i32 {
         ds4_bridge_hy4_trial(_s, first, _max, tokens, target, _cap, _err, _errlen)
+    }
+
+    #[no_mangle]
+    extern "C" fn ds4_bridge_xing41_commit(
+        _s: *mut ds4_bridge_session,
+        _keep: i32,
+        _err: *mut c_char,
+        _errlen: usize,
+    ) -> i32 {
+        ds4_bridge_hy4_commit(_s, _keep, _err, _errlen)
     }
 
     #[no_mangle]

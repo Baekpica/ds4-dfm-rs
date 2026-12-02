@@ -55306,7 +55306,9 @@ bool ds4_engine_has_mtp(ds4_engine *e) {
     if (!e || e->backend == DS4_BACKEND_CPU ||
         e->distributed.role != DS4_DISTRIBUTED_NONE) return false;
     if (ds4_model_is_glm()) { return e->glm53_mtp; }
-    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_XING41_VQ) return false;
+    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_XING41_VQ) {
+        return e->weights.xing && e->weights.xing->mtp && !getenv("DS4_MTP_SPEC_DISABLE");
+    }
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_DOTS3_NOTE) {
         const char *enable = getenv("DS4_DOTS3_MTP");
         return e->backend == DS4_BACKEND_CUDA && enable && !strcmp(enable, "1") &&
@@ -57431,6 +57433,7 @@ int ds4_session_load_payload(ds4_session *s, FILE *fp, uint64_t payload_bytes, c
         if (s->xing) {
             s->xing->position = s->xing->mtp_frontier = 0;
             s->xing->resume_mtp = false;
+            if (s->xing->trial) { s->xing->trial->pending = false; }
         }
     }
     if (ds4_session_is_iquest(s)) {
@@ -79687,11 +79690,93 @@ static uint32_t dots3_sync_keep(ds4_session *s, const ds4_tokens *prompt) {
 }
 #endif
 
-/* Rows of the live serial state a sync of `tokens` keeps when they do not
- * extend it: the common prefix, lowered to where the family's state can
- * resume (ring windows, recurrent checkpoints); 0 rebuilds. -1 when the
- * family resumes only on extension, which the host plans itself. The host
- * asks rather than mirroring high-water marks and checkpoint positions. */
+/* The predictor and target both predict the token after 'first'. Keep the
+ * anchor's frontier until the Rust sampler has chosen the accepted prefix. */
+int ds4_session_xing41_trial(ds4_session *s, int first, int max_tokens, int *tokens, int *target, int cap,
+                             char *err, size_t len) {
+#if defined(DS4_NO_GPU) || defined(__APPLE__)
+    (void)s; (void)first; (void)max_tokens; (void)tokens; (void)target; (void)cap; (void)err; (void)len;
+    return 0;
+#else
+    if (!ds4_session_is_xing(s) || !tokens || !target || (unsigned)first >= XING_VOCAB) {
+        payload_set_err(err, len, "invalid Xing predictor trial");
+        return -1;
+    }
+    xing_gpu_graph *g = s->xing;
+    if (!g || !g->trial || !ds4_engine_has_mtp(s->engine) || max_tokens < 2 || cap < 2 ||
+        g->ctx - g->position < 2) { return 0; }
+    xing_trial *trial = g->trial;
+    if (trial->pending || !g->position || g->position != (unsigned)s->checkpoint.len || !s->checkpoint_valid) {
+        payload_set_err(err, len, "Xing prediction needs a committed checkpoint");
+        return -1;
+    }
+    const ds4_weights *w = &s->engine->weights;
+    const uint16_t *embed = (const uint16_t *)(s->engine->model.map + w->token_embd->abs_offset);
+    tokens[0] = first;
+    for (unsigned i = 0; i < 2; i++) {
+        if (!ds4_gpu_xing41_token(g, w->xing->device, g->position, embed + (size_t)tokens[i] * XING_H,
+                                  trial->rows[i]) || !xing_finite_row(trial->rows[i]) || g->mtp_frontier != g->position) {
+            goto failed;
+        }
+        if (i == 0) {
+            tokens[1] = sample_argmax(g->mtp_logits, XING_VOCAB);
+            if (!ds4_gpu_tensor_read(g->mtp_work, 0, trial->hidden, sizeof(trial->hidden))) { goto failed; }
+            memcpy(trial->predictor, g->mtp_logits, sizeof(trial->predictor));
+        }
+    }
+    if (spec_sampling(&s->spec)) {
+        spec_sample_rows(&s->spec, trial->rows[0], XING_VOCAB, XING_VOCAB, tokens, 2, target);
+    } else {
+        for (unsigned i = 0; i < 2; i++) { target[i] = sample_argmax(trial->rows[i], XING_VOCAB); }
+    }
+    memcpy(trial->tokens, tokens, sizeof(trial->tokens));
+    trial->pending = true;
+    ds4_metric_add(&ds4_metrics_get()->spec_drafts, 1);
+    return 2;
+failed:
+    ds4_session_invalidate(s);
+    payload_set_err(err, len, "Xing predictor verify failed");
+    return -1;
+#endif
+}
+
+int ds4_session_xing41_commit(ds4_session *s, int keep, char *err, size_t len) {
+#if defined(DS4_NO_GPU) || defined(__APPLE__)
+    (void)s; (void)keep; (void)err; (void)len;
+    return 1;
+#else
+    xing_gpu_graph *g = ds4_session_is_xing(s) ? s->xing : NULL;
+    xing_trial *trial = g ? g->trial : NULL;
+    if (!trial || !trial->pending || !s->checkpoint_valid || keep < 1 || keep > 2 ||
+        g->position != (unsigned)s->checkpoint.len + 2) {
+        payload_set_err(err, len, "Xing predictor has no matching trial");
+        return 1;
+    }
+    if (keep == 1) {
+        for (unsigned il = 0; il < XING_ALL_LAYERS; il++) {
+            // Each predictor row pairs consecutive target tokens.
+            unsigned old = g->position - (il == XING_LAYERS);
+            if (!xing_rewind_ring(g, il, old, old - 1)) { goto failed; }
+        }
+        if (!ds4_gpu_tensor_write(g->mtp_work, 0, trial->hidden, sizeof(trial->hidden))) { goto failed; }
+        memcpy(g->mtp_logits, trial->predictor, sizeof(trial->predictor));
+        g->mtp_frontier = --g->position;
+    }
+    memcpy(s->logits, trial->rows[keep - 1], sizeof(trial->rows[0]));
+    for (int i = 0; i < keep; i++) { token_vec_push(&s->checkpoint, trial->tokens[i]); }
+    trial->pending = false;
+    ds4_metric_add(&ds4_metrics_get()->spec_hits, keep - 1);
+    if (getenv("DS4_MTP_SPEC_LOG")) {
+        fprintf(stderr, "ds4: Xing trial=2 keep=%d pos=%u\n", keep, g->position);
+    }
+    return 0;
+failed:
+    ds4_session_invalidate(s);
+    payload_set_err(err, len, "Xing predictor rollback failed");
+    return 1;
+#endif
+}
+
 int ds4_session_xing41_mtp_logits(ds4_session *s, float *out, int count) {
 #if defined(DS4_NO_GPU) || defined(__APPLE__)
     (void)s; (void)out; (void)count;
@@ -79703,6 +79788,11 @@ int ds4_session_xing41_mtp_logits(ds4_session *s, float *out, int count) {
 #endif
 }
 
+/* Rows of the live serial state a sync of `tokens` keeps when they do not
+ * extend it: the common prefix, lowered to where the family's state can
+ * resume (ring windows, recurrent checkpoints); 0 rebuilds. -1 when the
+ * family resumes only on extension, which the host plans itself. The host
+ * asks rather than mirroring high-water marks and checkpoint positions. */
 int ds4_session_sync_keep(ds4_session *s, const int *tokens, int n_tokens) {
     if (!s || !tokens || n_tokens <= 0) { return -1; }
 #ifndef DS4_NO_GPU
@@ -82888,6 +82978,7 @@ void ds4_session_invalidate(ds4_session *s) {
         if (s->xing) {
             s->xing->position = s->xing->mtp_frontier = 0;
             s->xing->resume_mtp = false;
+            if (s->xing->trial) { s->xing->trial->pending = false; }
         }
     } else if (ds4_session_is_ernie(s) && s->ernie.ready) {
         ernie_graph_reset(&s->ernie);

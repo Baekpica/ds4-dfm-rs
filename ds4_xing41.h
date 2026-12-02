@@ -71,7 +71,13 @@ typedef struct {
 } xing_layer;
 typedef struct xing_gpu_weights xing_gpu_weights;
 typedef struct ds4_gpu_tensor ds4_gpu_tensor;
+typedef struct {
+    int tokens[2];
+    bool pending;
+    float rows[2][XING_VOCAB], predictor[XING_VOCAB], hidden[XING_H];
+} xing_trial;
 typedef struct xing_gpu_graph {
+    xing_trial *trial;
     ds4_gpu_tensor *keys, *pool, *work, *scores, *mtp_work, *batch;
     uint16_t *host_embed;
     float *mtp_logits;

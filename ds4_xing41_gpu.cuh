@@ -113,6 +113,7 @@ extern "C" void ds4_gpu_xing41_free(xing_gpu_graph *g) {
     }
     ds4_gpu_tensor_free(g->mtp_work);
     delete[] g->mtp_logits;
+    delete g->trial;
     delete g;
 }
 extern "C" xing_gpu_graph *ds4_gpu_xing41_create(uint32_t ctx, uint32_t cap, const char *dir, bool mtp,
@@ -169,7 +170,8 @@ extern "C" xing_gpu_graph *ds4_gpu_xing41_create(uint32_t ctx, uint32_t cap, con
     if (mtp) {
         g->mtp_work = ds4_gpu_tensor_alloc(sizeof(xing_mtp_work));
         g->mtp_logits = new (std::nothrow) float[XING_VOCAB];
-        if (!g->mtp_work || !g->mtp_logits) {
+        g->trial = new (std::nothrow) xing_trial{};
+        if (!g->mtp_work || !g->mtp_logits || !g->trial) {
             ds4_gpu_xing41_free(g);
             return nullptr;
         }

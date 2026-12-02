@@ -447,6 +447,9 @@ fn use_iquest_spec(family: ds4_core::ModelFamily, draft: i32) -> bool {
 }
 
 fn use_glm_spec(family: ds4_core::ModelFamily, draft: i32) -> bool {
+    if family == ds4_core::ModelFamily::Xing41Vq {
+        return draft == 1 && std::env::var_os("DS4_MTP_SPEC_DISABLE").is_none();
+    }
     matches!(
         family,
         ds4_core::ModelFamily::Glm53

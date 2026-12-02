@@ -90,7 +90,7 @@ static int xing_session_sync(ds4_session *s, const ds4_tokens *p, char *err, siz
     return 0;
 }
 static int xing_session_eval(ds4_session *s, int token, char *err, size_t errlen) {
-    if (!s->checkpoint_valid || !s->xing || (unsigned)token >= XING_VOCAB || s->checkpoint.len >= s->ctx_size) {
+    if (!s->checkpoint_valid || !s->xing || s->xing->position != (unsigned)s->checkpoint.len || (unsigned)token >= XING_VOCAB || s->checkpoint.len >= s->ctx_size) {
         payload_set_err(err, errlen, "Xing decode requires a valid token and a live checkpoint");
         return 1;
     }

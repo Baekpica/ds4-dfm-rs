@@ -240,6 +240,9 @@ fn uses_prefix_replay(args: &BenchArgs, family: ModelFamily) -> bool {
 }
 
 fn use_mtp_spec(family: ModelFamily, mtp: Option<&str>, draft: i32) -> bool {
+    if family == ModelFamily::Xing41Vq {
+        return mtp.is_none() && draft == 1 && std::env::var_os("DS4_MTP_SPEC_DISABLE").is_none();
+    }
     // GLM, Ling-3.1 and MiniMax draft from parts of their own release.
     if matches!(
         family,

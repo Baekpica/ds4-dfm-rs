@@ -9,7 +9,7 @@ static bool xing_bind_slot(xing_span *dst, const ds4_tensor *t, uint32_t type, u
 
 static bool xing_mtp_requested(void) {
     const char *value = getenv("DS4_XING41_VERIFY_MTP");
-    return value && !strcmp(value, "1");
+    return (value && !strcmp(value, "1")) || !getenv("DS4_MTP_SPEC_DISABLE");
 }
 
 static void xing_bind(ds4_weights *w, const ds4_model *m) {
@@ -91,7 +91,7 @@ static ds4_context_memory xing_memory_rows(uint32_t ctx, uint32_t cap, bool mtp)
         m.scratch_bytes += (uint64_t)m.prefill_cap * (XING_ROW_FLOATS * sizeof(float) + XING_H * sizeof(uint16_t));
     }
     if (mtp)
-        m.scratch_bytes += (3 * XING_H + XING_VOCAB) * sizeof(float);
+        m.scratch_bytes += (3 * XING_H + XING_VOCAB) * sizeof(float) + sizeof(xing_trial);
     m.total_bytes = m.raw_bytes + m.scratch_bytes;
     return m;
 }

@@ -52,7 +52,7 @@ use crate::{
 
 mod gemma4_mtp;
 pub use gemma4_mtp::{gemma4_mtp_gate, MtpBlock, MtpReport, TargetReplay};
-use gemma4_mtp::{MTP_BLOCK_MIN, MTP_TEMPERATURE};
+use gemma4_mtp::{mtp_block_min, MTP_TEMPERATURE};
 
 /// Tokens decoded past each frontier.
 const DECODE_TOKENS: usize = 16;
@@ -957,7 +957,8 @@ pub fn serving_check(model: &Model, prompt: &[i32], ctx: i32) -> Result<Checklis
     // The MTP row runs only when the drafter is bound: a model served
     // without its sidecar keeps the unchecked placeholder, and a bound one
     // must prove the stream, not just the declaration.
-    if (matches!(model.family(), ModelFamily::Gemma4Vq | ModelFamily::Hy4)
+    if (model.family() == ModelFamily::Xing41Vq && std::env::var_os("DS4_MTP_SPEC_DISABLE").is_none())
+        || (matches!(model.family(), ModelFamily::Gemma4Vq | ModelFamily::Hy4)
         && model.drafter_path().is_some())
         || (model.family() == ModelFamily::Ernie55Vq
             && crate::ernie55_vq::drafting(model.mtp_draft_tokens()))
@@ -990,7 +991,7 @@ pub fn serving_check(model: &Model, prompt: &[i32], ctx: i32) -> Result<Checklis
                         "{streams}, {} tokens, max accepted {}; no block of {} in {}",
                         report.ids.len(),
                         report.max_accepted(),
-                        MTP_BLOCK_MIN,
+                        mtp_block_min(model.family()),
                         DECODE_TOKENS
                     ),
                 };

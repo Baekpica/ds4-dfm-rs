@@ -12,6 +12,8 @@ A draft block trained with context needs its prompt history. MiMo retains the la
 
 On the UNCENSORED release, two drafts and 512 greedy tokens, supplying the window raised the code case from 2.667 to 2.813 tokens per cycle and 34.26 to 35.96 tok/s. Changing the tap to the final-normalized hidden row lowered acceptance on all four tested workloads. The corpus and starting frontier affect whether faster verification pays. [Prompt, release and measurements](../../evidence/campaigns/2026-10/mimo2-vq-optimization-2026-10-31.md)
 
+Xing’s single future-token head combines the current embedding with the **preceding** normalized target hidden row. Its layer cache is one position behind the target cache. A rejection must restore that hidden row, the predictor frontier and the target frontier. Test an accepted two-token block, a cut after its first token and sampled replay at the same temperature. [Xing predictor gate](../../evidence/campaigns/2026-12/xing41-gb10.md#embedded-predictor)
+
 ## Numerical constraints and performance bound
 
 Match proposals to target draws under the request sampler. Spend the trial draws and test stop/control cuts and the following continuation. Compare verifier arithmetic at matched width when batched reductions differ. For mean kept tokens per trial `k`, drafting pays when total trial time divided by `k` is below ordinary step time. Measure draft, target verify, sampling and commit separately. [Policy and distribution checks](../../serving/speculative-sampling.md)
