@@ -125,6 +125,10 @@ impl Template {
             let gguf = crate::k2h_vq::metadata(path).map_err(asset_error)?;
             return Self::load(path, &gguf);
         }
+        if path.is_dir() && crate::xing41_vq::is_release(path) {
+            let gguf = crate::xing41_vq::metadata(path).map_err(asset_error)?;
+            return Self::load(path, &gguf);
+        }
         if path.is_dir() && crate::mimo2_vq::is_release(path) {
             let gguf = crate::mimo2_vq::metadata(path).map_err(asset_error)?;
             return Self::load(path, &gguf);
@@ -168,6 +172,7 @@ impl Template {
             let axk2 = crate::axk2_vq::is_release(path);
             let ling = crate::ling31_vq::is_release(path);
             let mimo = crate::mimo2_vq::is_release(path);
+            let xing = crate::xing41_vq::is_release(path);
             let inkling2 = crate::inkling2_vq::is_release(path);
             let k2h = crate::k2h_vq::is_release(path);
             for name in ["tokenizer_config.json", "chat_template.jinja"] {
@@ -175,6 +180,8 @@ impl Template {
                     crate::inkling2_vq::asset(path, name).map_err(asset_error)?;
                 } else if k2h {
                     crate::k2h_vq::asset(path, name).map_err(asset_error)?;
+                } else if xing {
+                    crate::xing41_vq::asset(path, name).map_err(asset_error)?;
                 } else if mimo {
                     crate::mimo2_vq::asset(path, name).map_err(asset_error)?;
                 } else if beam {
@@ -269,9 +276,12 @@ impl Template {
     ) -> Result<String> {
         let mut messages = messages.to_vec();
         for message in &mut messages {
-            // GLM extracts embedded thinking in its template. An injected
+            // GLM and Xing extract embedded thinking in their templates. An injected
             // empty reasoning field would bypass that source-defined path.
-            if message["role"] != "assistant" || glm_model(options.model) {
+            if message["role"] != "assistant"
+                || glm_model(options.model)
+                || options.model == crate::Variant::Xing41PreviewVq as i32
+            {
                 continue;
             }
             // APIs may omit hidden reasoning. Supply an empty canonical field,

@@ -28,6 +28,7 @@ mod minimax;
 mod naive;
 mod qwen4exp;
 mod step37;
+mod xing41;
 
 /// Byte-level BPE assets whose added tokens also occupy ordinary vocabulary slots.
 fn embedded_bpe_tables(
@@ -36,15 +37,25 @@ fn embedded_bpe_tables(
     added_count: usize,
     invalid: fn() -> TokError,
 ) -> Result<glm_vq::Tables, TokError> {
+    split_bpe_tables(v, size, size, added_count, invalid)
+}
+
+fn split_bpe_tables(
+    v: &serde_json::Value,
+    base_size: usize,
+    size: usize,
+    added_count: usize,
+    invalid: fn() -> TokError,
+) -> Result<glm_vq::Tables, TokError> {
     let vocab = v["model"]["vocab"].as_object().ok_or_else(invalid)?;
-    if vocab.len() != size {
+    if vocab.len() != base_size || base_size > size {
         return Err(invalid());
     }
     let mut tokens = vec![Vec::new(); size];
     for (word, id) in vocab {
         let id = id
             .as_u64()
-            .filter(|&i| i < size as u64)
+            .filter(|&i| i < base_size as u64)
             .ok_or_else(invalid)? as usize;
         if word.is_empty() || !tokens[id].is_empty() {
             return Err(invalid());
@@ -61,12 +72,11 @@ fn embedded_bpe_tables(
             .as_u64()
             .filter(|&i| i < size as u64)
             .ok_or_else(invalid)? as usize;
-        // Every added token keeps its own vocabulary entry, written raw.
         let word = entry["content"].as_str().ok_or_else(invalid)?;
-        if tokens[id] != word.as_bytes() || added.contains(&id) {
+        if word.is_empty() || added.contains(&id) {
             return Err(invalid());
         }
-        for key in ["single_word", "lstrip", "rstrip", "normalized"] {
+        for key in ["single_word", "lstrip", "rstrip"] {
             if entry[key] != false {
                 return Err(invalid());
             }
@@ -74,7 +84,22 @@ fn embedded_bpe_tables(
         if !entry["special"].is_boolean() {
             return Err(invalid());
         }
+        if id < base_size {
+            if tokens[id] != word.as_bytes() || entry["normalized"] != false {
+                return Err(invalid());
+            }
+        } else {
+            // Xing appends literal tokens after its BPE vocabulary. With no
+            // normalizer their normalized and raw representations coincide.
+            if !v["normalizer"].is_null() || entry["special"] != false || entry["normalized"] != true {
+                return Err(invalid());
+            }
+            tokens[id] = word.as_bytes().to_vec();
+        }
         added.push(id);
+    }
+    if tokens.iter().any(Vec::is_empty) {
+        return Err(invalid());
     }
     let merges = v["model"]["merges"]
         .as_array()
@@ -464,6 +489,7 @@ impl Vocab {
             ModelFamily::MinimaxVq => minimax::specials(self)?,
             ModelFamily::Ernie55Vq => ernie55::specials(self)?,
             ModelFamily::Axk2Vq => axk2::specials(self)?,
+            ModelFamily::Xing41Vq => xing41::specials(self)?,
             ModelFamily::K2hVq => k2h::specials(self)?,
             ModelFamily::Gemma4Vq => gemma4::specials(self, g)?,
             ModelFamily::Mimo2 => mimo2::specials(self, g)?,
@@ -781,6 +807,10 @@ impl Vocab {
             let g = crate::ernie55_vq::metadata(path).map_err(|_| ernie55::invalid())?;
             return Self::load_tables(&g, family, Some(ernie55::tables(path)?));
         }
+        if family == ModelFamily::Xing41Vq {
+            let g = crate::xing41_vq::metadata(path).map_err(|_| xing41::invalid())?;
+            return Self::load_tables(&g, family, Some(xing41::tables(path)?));
+        }
         if family == ModelFamily::Axk2Vq {
             let g = crate::axk2_vq::metadata(path)
                 .map_err(|_| TokError::InvalidTokenizer("A.X-K2 release metadata"))?;
@@ -835,6 +865,7 @@ impl Vocab {
                 | ModelFamily::Hy4
                 | ModelFamily::Inkling2Vq
                 | ModelFamily::K2hVq
+                | ModelFamily::Xing41Vq
         ) {
             tokenize_rendered_chat(self, text, &mut out);
         } else {
@@ -899,6 +930,9 @@ impl Vocab {
             )),
             ModelFamily::Gemma4Vq => Some(TokError::InvalidTokenizer(
                 "Gemma-4 VQ chat requires official Jinja",
+            )),
+            ModelFamily::Xing41Vq => Some(TokError::InvalidTokenizer(
+                "Xing4.1 chat requires official Jinja",
             )),
             ModelFamily::K2hVq => Some(TokError::InvalidTokenizer(
                 "K2-Horizon VQ chat requires official Jinja",
@@ -1031,7 +1065,8 @@ impl Vocab {
             | ModelFamily::NaiveN05
             | ModelFamily::IQuestQ1
             | ModelFamily::Gemma4Vq
-            | ModelFamily::K2hVq => {
+            | ModelFamily::K2hVq
+            | ModelFamily::Xing41Vq => {
                 return Err(self.jinja_only().unwrap());
             }
             ModelFamily::Glm53 | ModelFamily::Glm53Vq => {
@@ -1237,7 +1272,8 @@ impl Vocab {
             | ModelFamily::NaiveN05
             | ModelFamily::IQuestQ1
             | ModelFamily::Gemma4Vq
-            | ModelFamily::K2hVq => {
+            | ModelFamily::K2hVq
+            | ModelFamily::Xing41Vq => {
                 return Err(self.jinja_only().unwrap());
             }
             ModelFamily::Glm53 | ModelFamily::Glm53Vq => {
@@ -1688,7 +1724,7 @@ fn bpe_emit_piece(vocab: &Vocab, raw: &[u8], out: &mut Vec<i32>) {
 
     if matches!(
         vocab.family,
-        ModelFamily::Hy4 | ModelFamily::K2hVq | ModelFamily::Ernie55Vq
+        ModelFamily::Hy4 | ModelFamily::K2hVq | ModelFamily::Ernie55Vq | ModelFamily::Xing41Vq
     ) {
         merge_by(&mut sym, |a, b| bpe_rank(vocab, a, b));
     } else {
@@ -2735,7 +2771,9 @@ fn bpe_tokenize_text(vocab: &Vocab, text: &[u8], out: &mut Vec<i32>) {
         ModelFamily::Ernie55Vq => ernie55::encode(vocab, text, out),
         ModelFamily::Axk2Vq => axk2::encode(vocab, text, out),
         ModelFamily::K2hVq => k2h::encode(vocab, text, out),
-        ModelFamily::Glm53 | ModelFamily::Glm53Vq => bpe_tokenize_text_glm4(vocab, text, out),
+        ModelFamily::Glm53 | ModelFamily::Glm53Vq | ModelFamily::Xing41Vq => {
+            bpe_tokenize_text_glm4(vocab, text, out)
+        }
         ModelFamily::Motif3 => bpe_tokenize_text_motif3(vocab, text, out),
         ModelFamily::SolarOpen2 => bpe_tokenize_text_solar(vocab, text, out),
         ModelFamily::Dots3Note => bpe_tokenize_text_dots3(vocab, text, out),
@@ -2768,6 +2806,7 @@ fn special_token_at(vocab: &Vocab, p: &[u8]) -> Option<(i32, usize)> {
             | ModelFamily::IQuestQ1
             | ModelFamily::Gemma4Vq
             | ModelFamily::K2hVq
+            | ModelFamily::Xing41Vq
     ) {
         return user_defined_at(vocab, p, 0);
     }
