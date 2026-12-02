@@ -43,3 +43,7 @@ The one-to-four-row MMVQ pair prepares the activation once. Its public native ad
 ## E4M3 sparse MLA
 
 For wide selected prefixes, read the original 656-byte latent rows in a sparse E4M3 tile. On the same R5 binary (`4d60ac2d28fff85a`) at chunk 4096, `DS4_XING41_FA8` off/on gave 665.35→686.64 prefill tok/s at 64K. On reached 792.51 prefill at 4K and 20.43 decode at 64K. The 256-token paired NLL SD was 0.25722 and 242 top picks matched. The CUDA check compares the tile with the BF16 operand reference.
+
+## Prepared Q4_K projections
+
+Wide aligned trunk projections use shared FP16 operands after checking the folded Q4_K scale range. Narrow rows, unsupported shapes and out-of-range weights use MMQ. With `DS4_XING41_Q4P` enabled, R6 (`bd59e0aac39e2e35`) reached 811.23 prefill at 4K and 700.04/20.37 at 64K. Relative to R5, the 256-token paired NLL SD was 0.24502 with 244 matching top picks.

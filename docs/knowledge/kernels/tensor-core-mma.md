@@ -19,3 +19,5 @@ Record operand precision, accumulator promotion interval and gain placement. E4M
 ## Implementation and evidence
 
 [Beam MMA layout](../../../cuda/beam_mma8w.cuh) · [GLM MMA gate](../../../tests/test_glm_vq_mma.cu) · [Beam campaign including a5ca7007](../../evidence/campaigns/2026-10/beam-vq-optimization-2026-10-21.md) · [GLM rejected kernels](../../models/glm53-vq.md) · [GB10 peak measurements](../../hardware/gb10.md)
+
+R6 reaches 700.04 prefill tok/s at 64K with 244/256 matching top picks. [Xing prepared q4_k projections](../../evidence/campaigns/2026-12/xing41-optimization.md#prepared-q4_k-projections)

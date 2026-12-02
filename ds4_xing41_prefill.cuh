@@ -1,11 +1,50 @@
 /* Xing layer-major prefill. Q8_0 or Q4_K weights feed the shared MMQ backend. Keys and
  * latent rows are appended chronologically to preserve causality across chunks. */
 #include "cuda/xing41_fa8.cuh"
+#include "cuda/glm_vq_q4p.cuh"
+
+// Wide Q4_K chunks run glmvq_q4p: producer warps dequantize each weight once
+// into FP16 fragments where MMQ scales every k32 integer partial. One FP16
+// copy of x (in att, free around every projection) feeds all matrices; the
+// rows outside its 128-row tiles (kv_a's 576) stay on MMQ.
+static int xing_q4p_rows(xing_gpu_graph *g, const uint8_t *const *w, float *const *out, const int *m, int count,
+                         const float *x, int n, int k, cudaStream_t st, int *rest) {
+    const auto in = glmvq_q4p_layout(xing_batch_view(g).att, n, k);
+    bool prepared = false;
+    int left = 0;
+    for (int i = 0; i < count; i++) {
+        if (!glmvq_q4p_fits(m[i], k)) {
+            rest[left++] = i;
+            continue;
+        }
+        if (!prepared && glmvq_q4p_prepare(in, x, n, k, st) != cudaSuccess) { return -1; }
+        prepared = true;
+        if (glmvq_q4p_gemm(w[i], in, out[i], m[i], k, n, st) != cudaSuccess) { return -1; }
+    }
+    return left;
+}
+
 // Matrices reading one activation share its Q8_1 copy. Products of finite
 // Q8_1 activations are finite, so wide chunks skip the output scrub.
 static bool xing_rows_many(xing_gpu_graph *g, const uint8_t *const *w, float *const *out, const int *m, int count,
                            uint32_t quant, const float *x, int n, int k, cudaStream_t st) {
     const bool q4k = quant == XING_Q4_K;
+    const uint8_t *rest_w[2];
+    float *rest_out[2];
+    int rest_m[2], rest[2];
+    if (q4k && g->q4p && n >= GLMVQ_Q4P_BN && count <= 2) {
+        const int left = xing_q4p_rows(g, w, out, m, count, x, n, k, st, rest);
+        if (left <= 0) { return left == 0; }
+        for (int i = 0; i < left; i++) {
+            rest_w[i] = w[rest[i]];
+            rest_out[i] = out[rest[i]];
+            rest_m[i] = m[rest[i]];
+        }
+        w = rest_w;
+        out = rest_out;
+        m = rest_m;
+        count = left;
+    }
     const auto *weights = (const void *const *)w;
     if (g->batch_q8 && n > 4) {
         return !(q4k ? ds4_mmq_q4_K_dense_raw_many(weights, out, m, count, x, n, k, st)
@@ -325,6 +364,45 @@ static bool xing_batch_predict(xing_gpu_graph *g, const xing_gpu_weights *w, con
     return true;
 }
 
+// glmvq_q4p folds 64 d sc and 64 dmin m into FP16; one scan of every trunk
+// Q4_K matrix keeps MMQ when any leaves that range (DS4_XING41_Q4P=0: MMQ).
+static bool xing_q4p_scan(const xing_gpu_weights *w, cudaStream_t st) {
+    static const xing_gpu_weights *scanned;
+    static bool fit;
+    static const bool enabled = !ax_env_off("DS4_XING41_Q4P");
+    if (!enabled || !g_cuda_sm121) { return false; }
+    if (scanned == w) { return fit; }
+    scanned = w;
+    fit = false;
+    auto *bad = ds4_gpu_tensor_alloc(sizeof(uint32_t));
+    if (!bad || glmvq_q4p_init() != cudaSuccess || cudaMemsetAsync(bad->ptr, 0, sizeof(uint32_t), st) != cudaSuccess) {
+        ds4_gpu_tensor_free(bad);
+        return false;
+    }
+    bool ok = true;
+    for (unsigned il = 0; ok && il < XING_LAYERS; il++) {
+        const auto &l = w->layer[il];
+        ok = l.quant == XING_Q4_K;
+        const bool dense = il < 3;
+        const std::pair<const uint8_t *, uint64_t> mats[] = {
+            {l.qa, 1536ull * XING_H}, {l.qb, 24576ull * 1536}, {l.iq, 8192ull * 1536}, {l.o, 16384ull * XING_H},
+            {dense ? l.gate : l.shared_gate, (dense ? 18432ull : 2048ull) * XING_H},
+            {dense ? l.up : l.shared_up, (dense ? 18432ull : 2048ull) * XING_H},
+            {dense ? l.down : l.shared_down, (dense ? 18432ull : 2048ull) * XING_H}};
+        for (const auto &[ptr, weights] : mats) {
+            if (!ok || !ptr) { ok = false; break; }
+            const uint64_t blocks = weights / GLMVQ_Q4_BLOCK;
+            glmvq_q4p_check<<<(unsigned)((blocks + 255) / 256), 256, 0, st>>>(ptr, blocks, (uint32_t *)bad->ptr);
+        }
+    }
+    uint32_t flag = 1;
+    ok = ok && cudaStreamSynchronize(st) == cudaSuccess && ds4_gpu_tensor_read(bad, 0, &flag, sizeof(flag));
+    ds4_gpu_tensor_free(bad);
+    fit = ok && !flag;
+    if (ok && flag) { fprintf(stderr, "ds4: Xing Q4_K prefill keeps MMQ (scale range)\n"); }
+    return fit;
+}
+
 extern "C" bool ds4_gpu_xing41_prefill(xing_gpu_graph *g, const xing_gpu_weights *w, uint32_t pos, const int *ids,
                                        uint32_t n, const uint16_t *embedding, float *logits) {
     if (!g || !w || !ids || !embedding || !g->batch || !n || n > g->cap || pos != g->position || n > g->ctx - pos) {
@@ -339,6 +417,7 @@ extern "C" bool ds4_gpu_xing41_prefill(xing_gpu_graph *g, const xing_gpu_weights
     auto *s = (xing_work *)g->work->ptr;
     auto b = xing_batch_view(g);
     g->mtp_frontier = 0;
+    g->q4p = xing_q4p_scan(w, st);
     if (!xing_batch_embed(g, b, b.h, n, st)) { return false; }
     const auto *phases = xing_prepare_phases(b, pos, n, st);
     for (unsigned il = 0; il < XING_LAYERS; il++) {
