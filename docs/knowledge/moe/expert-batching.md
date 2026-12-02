@@ -27,3 +27,5 @@ Four real expert rows take 0.429–0.501 ms versus 1.36–1.39 ms. [Xing narrow 
 For wide Xing workspaces, raising chunk 4,096 to 8,192 cost 2.83 GiB for 1.3–1.7% more long-context throughput. [Xing campaign](../../evidence/campaigns/2026-12/xing41-optimization.md#default-prefill-chunk)
 
 For R13+8, joining two layer-local codebooks into one signed dot saved 55.49 ms of routed GEMMs per 2,048 new tokens at 64K on Xing. Its 16K code NLL dispersion exceeded the measured chunk control, so the original E4M3 expert path remains the default. [Actual routes, counters and fixed targets](../../evidence/campaigns/2026-12/xing41-optimization.md#wide-routed-expert-arithmetic)
+
+On Xing’s 4,096-row R13+8 expert path, changing the prefetch step or fixing the matrix shape left the E4M3 output identical but slowed six or more of eight pairs. Signed single-product experts lost six correct next-token hits on a second selector configuration. [Source-row errors, schedules and target counts](../../evidence/campaigns/2026-12/xing41-optimization.md#r21-expert-precision-and-scheduling)
