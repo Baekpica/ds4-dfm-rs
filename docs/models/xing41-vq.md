@@ -42,6 +42,7 @@ The Rust planner and CUDA allocator default to 4,096 prefill rows, capped by the
 | `DS4_XING41_BATCH_LINEAR` | Set to 0 to use row-wise index projection and router kernels. |
 | `DS4_XING41_PREFILL_Q8` | Set to 0 to disable shared quantized MMQ and MMVQ prefill inputs on their fallback path. |
 | `DS4_XING41_Q4P` | Set to 0 to send wide Q4_K projections through MMQ. |
+| `DS4_XING41_Q4P_KV` | Set to 0 to use MMQ for the 576-output Q4_K KV projection at prefill widths of 768 or more. |
 | `DS4_XING41_EXPERT_MMA` | Set to 0 to disable grouped routed experts in prefill. |
 | `DS4_XING41_MLA` | Set to 0 to run attention row by row in prefill. |
 | `DS4_XING41_DENSE_PREFIX` | Set to 0 to disable shared per-head K/V expansion for short prefixes. |
