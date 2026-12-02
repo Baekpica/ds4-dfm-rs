@@ -55,3 +55,7 @@ An 8-bit transposed matrix load supplies the value operand in the sparse MLA til
 ## Fused prefill inputs
 
 The normalization pass prepares FP16 projection rows and BF16 index rows, including the attention residual when present. Consumers apply rotary phases. The FP8 selector tiles scores for L2. R8 (`bf9686006793d144`) reached 1057.05/22.07 at 2K, 873.31/21.88 at 4K and 751.92/20.30 at 64K at chunk 4096. Relative to R7, 254/256 top picks matched and paired NLL SD was 0.05399. At 64K, sparse MLA, routed experts, index scoring and Q4_K projections took 638, 603, 473 and 433 ms per 2,048 rows respectively.
+
+## Layer-wide E4M3 scaling
+
+The layer RMS bound supplies a fixed scale for a temporary 640-byte attention row. One 64K layer-zero repack took 0.367 ms. The 2,048-query E4M3 replay fell from 13.886–14.206 to 11.565–11.755 ms. Relative RMS against F32 went from 0.00434 to 0.01300. On 256 aligned next tokens, paired NLL SD was 0.1522, mean ΔNLL +0.0016 and 253 top picks matched. The CUDA fixture checks both scales against BF16 operands. Two independent cap-4096 off/on pairs, using the same binary and embedding hints, gave 865.60→888.58 and 869.20→899.42 prefill tok/s at 4K, and 748.26→761.06 and 749.42→770.08 at 64K. Corresponding 64K decode rates were 20.21→20.04 and 20.25→20.24. The two failed alternatives were a lagging warp pipeline (17% more instructions) and transposed PV (13.835–14.131→14.096–14.415 ms in three pairs).

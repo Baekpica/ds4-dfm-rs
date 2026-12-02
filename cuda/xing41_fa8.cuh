@@ -16,6 +16,9 @@
  *       correction it already takes.
  * Rope scores stay BF16, softmax and O stay F32; Q's rope pairs turn here by
  * the row's phases (a separate pass read and wrote 128 x 64 F32 per token).
+ * Wide chunks can recode the cache once at a layer-wide scale. Both products
+ * then apply one scale outside the key loop, with one softmax P for every
+ * channel. The source cache remains in the four-scale release format.
  * Same CTA shape as the BF16
  * tile: one row, 64 heads, 8 warps = 4 head groups x 2 latent halves.
  * PV needs keys contiguous per channel: the 8-bit transposing ldmatrix
@@ -25,7 +28,7 @@
  * A fragment from registers. */
 namespace xing_fa8 {
 
-enum { KEYS = GLMVQ_FA_KEYS, LATENT = GLMVQ_FA_LATENT, ROW = 656, THREADS = GLMVQ_FA_THREADS };
+enum { KEYS = GLMVQ_FA_KEYS, LATENT = GLMVQ_FA_LATENT, ROW = 656, TILE_ROW = 640, THREADS = GLMVQ_FA_THREADS };
 static constexpr uint32_t STAGE = KEYS * LATENT;                // FP8 K/V rows, chunk-swizzled
 static constexpr uint32_t SCALES = KEYS * 4 * sizeof(float);
 static constexpr uint32_t SMEM = 2 * STAGE + 2 * L31_FA_PE_TILE + 2 * SCALES + L31_FA_EXCHANGE + L31_FA_QPE +
@@ -62,9 +65,32 @@ __device__ __forceinline__ uint32_t k_swz(uint32_t key, uint32_t chunk) {
     return key * LATENT + ((chunk ^ (key & 7u)) << 4);
 }
 
+// One warp recodes a canonical cache row at the layer's RMS bound.
+__global__ void pack(uint8_t *out, const uint8_t *src, unsigned rows, float unit) {
+    const unsigned row = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+    if (row >= rows) { return; }
+    const unsigned lane = threadIdx.x & 31u;
+    src += (size_t)row * ROW;
+    out += (size_t)row * TILE_ROW;
+    const float scale = ((const float *)(src + 512))[lane / 8] / unit;
+    const uint4 v = ((const uint4 *)src)[lane];
+    const uint32_t raw[4] = {v.x, v.y, v.z, v.w};
+    uint4 packed;
+    #pragma unroll
+    for (unsigned i = 0; i < 4; i++) {
+        const uint32_t x = raw[i];
+        ((uint32_t *)&packed)[i] = e4m3x4(xing41::f8(x) * scale, xing41::f8(x >> 8) * scale,
+                                         xing41::f8(x >> 16) * scale, xing41::f8(x >> 24) * scale);
+    }
+    ((uint4 *)out)[lane] = packed;
+    if (lane < 8) { ((uint4 *)(out + 512))[lane] = ((const uint4 *)(src + 528))[lane]; }
+}
+
+template<bool COMMON>
 __global__ void __launch_bounds__(THREADS, 1) kernel(
         __nv_bfloat16 *out, const float *q, const __nv_bfloat16 *q_abs, const uint8_t *latent,
-        const uint32_t *selected, uint32_t pos0, float scale, const float2 *phases) {
+        const uint32_t *selected, uint32_t pos0, float scale, const float2 *phases, float unit) {
+    constexpr unsigned groups = COMMON ? 1 : 2, steps = 8 / groups;
     extern __shared__ __align__(16) uint8_t smem[];
     uint8_t *stages = smem;
     uint8_t *pe_tiles = stages + 2 * STAGE;
@@ -108,10 +134,10 @@ __global__ void __launch_bounds__(THREADS, 1) kernel(
 
     // Q fragments of this warp's 16 heads x 256 channels, one scale per (head, group).
     uint32_t qa[8][4];
-    float qs[2][2];
+    float qs[2][groups];
     {
         float v[8][4][4];
-        float amax[2][2] = {};
+        float amax[2][groups] = {};
         const __nv_bfloat16 *base = q_abs + (head_row + head0) * LATENT + half * GLMVQ_FA_HALF;
         #pragma unroll
         for (uint32_t k = 0; k < 8; k++) {
@@ -124,14 +150,14 @@ __global__ void __launch_bounds__(THREADS, 1) kernel(
                 v[k][f][0] = lo.x; v[k][f][1] = lo.y; v[k][f][2] = hi.x; v[k][f][3] = hi.y;
                 #pragma unroll
                 for (uint32_t e = 0; e < 4; e++) {
-                    amax[f & 1u][k / 4] = fmaxf(amax[f & 1u][k / 4], fabsf(v[k][f][e]));
+                    amax[f & 1u][k / steps] = fmaxf(amax[f & 1u][k / steps], fabsf(v[k][f][e]));
                 }
             }
         }
         #pragma unroll
         for (uint32_t h = 0; h < 2; h++) {
             #pragma unroll
-            for (uint32_t c = 0; c < 2; c++) {
+            for (uint32_t c = 0; c < groups; c++) {
                 float a = amax[h][c];
                 a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, 1));
                 a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, 2));
@@ -142,7 +168,7 @@ __global__ void __launch_bounds__(THREADS, 1) kernel(
         for (uint32_t k = 0; k < 8; k++) {
             #pragma unroll
             for (uint32_t f = 0; f < 4; f++) {
-                const float inv = 1.f / qs[f & 1u][k / 4];
+                const float inv = 1.f / qs[f & 1u][k / steps];
                 qa[k][f] = e4m3x4(v[k][f][0] * inv, v[k][f][1] * inv, v[k][f][2] * inv, v[k][f][3] * inv);
             }
         }
@@ -171,12 +197,12 @@ __global__ void __launch_bounds__(THREADS, 1) kernel(
             const uint32_t key_slot = warp * per_warp + i;
             const uint32_t key = __shfl_sync(0xffffffffu, my_key, i);
             const uint32_t bytes = key == GLMVQ_FA_NONE ? 0 : 16;
-            const uint8_t *kv = latent + (uint64_t)(key == GLMVQ_FA_NONE ? 0 : key) * ROW;
+            const uint8_t *kv = latent + (uint64_t)(key == GLMVQ_FA_NONE ? 0 : key) * (COMMON ? TILE_ROW : ROW);
             glmvq_fa_copy(stage + k_swz(key_slot, lane), kv + lane * 16, bytes);
             if (lane < L31_FA_PE_ROW / 16) {
-                glmvq_fa_copy(pe + l31_fa_pe_swz(key_slot, lane), kv + 528 + lane * 16, bytes);
+                glmvq_fa_copy(pe + l31_fa_pe_swz(key_slot, lane), kv + (COMMON ? 512 : 528) + lane * 16, bytes);
             }
-            if (lane == 8) {
+            if (!COMMON && lane == 8) {
                 glmvq_fa_copy(kscale + (buf * KEYS + key_slot) * 4, kv + 512, bytes);
             }
         }
@@ -206,31 +232,33 @@ __global__ void __launch_bounds__(THREADS, 1) kernel(
         #pragma unroll
         for (uint32_t j = 0; j < 4; j++) {
             #pragma unroll
-            for (uint32_t e = 0; e < 2; e++) { kf[j][e] = *(const float2 *)(ks + (8 * j + 2 * q4 + e) * 4 + 2 * half); }
+            for (uint32_t e = 0; e < 2; e++) {
+                if constexpr (!COMMON) { kf[j][e] = *(const float2 *)(ks + (8 * j + 2 * q4 + e) * 4 + 2 * half); }
+            }
         }
 
         // Scores of this warp's latent half, group by group.
         float s[4][4] = {};
         #pragma unroll
-        for (uint32_t c = 0; c < 2; c++) {
+        for (uint32_t c = 0; c < groups; c++) {
             float acc[4][4] = {};
             #pragma unroll
-            for (uint32_t k = 0; k < 4; k++) {
-                const uint32_t chunk = (half * GLMVQ_FA_HALF + (4 * c + k) * 32) / 16;
+            for (uint32_t k = 0; k < steps; k++) {
+                const uint32_t chunk = (half * GLMVQ_FA_HALF + (steps * c + k) * 32) / 16;
                 #pragma unroll
                 for (uint32_t j = 0; j < 4; j += 2) {
                     uint32_t b[4];
                     const uint32_t mat = lane >> 3, key = (j + (mat >> 1)) * 8 + (lane & 7u);
                     glmvq_fa_ldsm4(b, stage + k_swz(key, chunk + (mat & 1u)), false);
-                    mma8(acc[j], qa[4 * c + k], b[0], b[1]);
-                    mma8(acc[j + 1], qa[4 * c + k], b[2], b[3]);
+                    mma8(acc[j], qa[steps * c + k], b[0], b[1]);
+                    mma8(acc[j + 1], qa[steps * c + k], b[2], b[3]);
                 }
             }
             #pragma unroll
             for (uint32_t j = 0; j < 4; j++) {
                 #pragma unroll
                 for (uint32_t e = 0; e < 2; e++) {
-                    const float f = c ? kf[j][e].y : kf[j][e].x;
+                    const float f = COMMON ? unit : (c ? kf[j][e].y : kf[j][e].x);
                     s[j][e] = fmaf(acc[j][e], qs[0][c] * f, s[j][e]);
                     s[j][e + 2] = fmaf(acc[j][e + 2], qs[1][c] * f, s[j][e + 2]);
                 }
@@ -305,34 +333,36 @@ __global__ void __launch_bounds__(THREADS, 1) kernel(
         for (uint32_t h = 0; h < 2; h++) { l[h] = l[h] * alpha[h] + sum[h]; }
 
         #pragma unroll
-        for (uint32_t c = 0; c < 2; c++) {
-            // The tile's largest key scale maps to P_RANGE; O follows the factor.
-            float top = 0.f;
-            #pragma unroll
-            for (uint32_t j = 0; j < 4; j++) {
-                top = fmaxf(top, fmaxf(c ? kf[j][0].y : kf[j][0].x, c ? kf[j][1].y : kf[j][1].x));
-            }
-            top = fmaxf(top, __shfl_xor_sync(0xffffffffu, top, 1));
-            top = fmaxf(top, __shfl_xor_sync(0xffffffffu, top, 2));
-            // The factor holds while the tile's top P stays inside [32, 448].
-            const float factor = pscale[c];
+        for (uint32_t c = 0; c < groups; c++) {
             float ratio = 1.f;
-            if (top > 0.f && (top * factor > 448.f || top * factor < 32.f)) {
-                pscale[c] = P_RANGE / top;
-                ratio = factor > 0.f ? pscale[c] / factor : 1.f;
+            if constexpr (!COMMON) {
+                // Match P's scale to this tile only when its current range overflows or underflows.
+                float top = 0.f;
+                #pragma unroll
+                for (uint32_t j = 0; j < 4; j++) {
+                    top = fmaxf(top, fmaxf(c ? kf[j][0].y : kf[j][0].x, c ? kf[j][1].y : kf[j][1].x));
+                }
+                top = fmaxf(top, __shfl_xor_sync(0xffffffffu, top, 1));
+                top = fmaxf(top, __shfl_xor_sync(0xffffffffu, top, 2));
+                const float factor = pscale[c];
+                if (top > 0.f && (top * factor > 448.f || top * factor < 32.f)) {
+                    pscale[c] = P_RANGE / top;
+                    ratio = factor > 0.f ? pscale[c] / factor : 1.f;
+                }
             }
             const float a0 = alpha[0] * ratio, a1 = alpha[1] * ratio;
             if (__any_sync(0xffffffffu, a0 != 1.f || a1 != 1.f)) {
                 #pragma unroll
-                for (uint32_t t = 0; t < 16; t++) {
-                    o[16 * c + t][0] *= a0; o[16 * c + t][1] *= a0; o[16 * c + t][2] *= a1; o[16 * c + t][3] *= a1;
+                for (uint32_t t = 0; t < 32 / groups; t++) {
+                    float *acc = o[c * (32 / groups) + t];
+                    acc[0] *= a0; acc[1] *= a0; acc[2] *= a1; acc[3] *= a1;
                 }
             }
             float f[4][2];
             #pragma unroll
             for (uint32_t j = 0; j < 4; j++) {
-                f[j][0] = (c ? kf[j][0].y : kf[j][0].x) * pscale[c];
-                f[j][1] = (c ? kf[j][1].y : kf[j][1].x) * pscale[c];
+                f[j][0] = COMMON ? P_RANGE : (c ? kf[j][0].y : kf[j][0].x) * pscale[c];
+                f[j][1] = COMMON ? P_RANGE : (c ? kf[j][1].y : kf[j][1].x) * pscale[c];
             }
             const uint32_t pa[4] = {
                 e4m3x4(s[0][0] * f[0][0], s[0][1] * f[0][1], s[1][0] * f[1][0], s[1][1] * f[1][1]),
@@ -341,12 +371,12 @@ __global__ void __launch_bounds__(THREADS, 1) kernel(
                 e4m3x4(s[2][2] * f[2][0], s[2][3] * f[2][1], s[3][2] * f[3][0], s[3][3] * f[3][1])};
             // o[16c + u] holds channels 8u + 2q, 8u + 2q + 1 of the group.
             #pragma unroll
-            for (uint32_t t = 0; t < 8; t++) {
+            for (uint32_t t = 0; t < 16 / groups; t++) {
                 uint32_t v[4];
-                const uint32_t chunk = (half * GLMVQ_FA_HALF + c * 128) / 16 + t;
+                const uint32_t chunk = (half * GLMVQ_FA_HALF + c * (GLMVQ_FA_HALF / groups)) / 16 + t;
                 ldsm8t(v, stage + k_swz(pv_key, chunk));
-                mma8(o[16 * c + 2 * t], pa, v[0], v[2]);
-                mma8(o[16 * c + 2 * t + 1], pa, v[1], v[3]);
+                mma8(o[(32 / groups) * c + 2 * t], pa, v[0], v[2]);
+                mma8(o[(32 / groups) * c + 2 * t + 1], pa, v[1], v[3]);
             }
         }
     }
@@ -360,12 +390,13 @@ __global__ void __launch_bounds__(THREADS, 1) kernel(
     for (uint32_t h = 0; h < 2; h++) {
         __nv_bfloat16 *dst = out + (head_row + head0 + r + 8 * h) * LATENT + half * GLMVQ_FA_HALF + 2 * q4;
         #pragma unroll
-        for (uint32_t c = 0; c < 2; c++) {
-            const float inv = l[h] > 0.f && pscale[c] > 0.f ? 1.f / (l[h] * pscale[c]) : 0.f;
+        for (uint32_t c = 0; c < groups; c++) {
+            const float inv = COMMON ? (l[h] > 0.f ? unit / (l[h] * P_RANGE) : 0.f) :
+                (l[h] > 0.f && pscale[c] > 0.f ? 1.f / (l[h] * pscale[c]) : 0.f);
             #pragma unroll
-            for (uint32_t u = 0; u < 16; u++) {
-                *(__nv_bfloat162 *)(dst + (16 * c + u) * 8) =
-                    __floats2bfloat162_rn(o[16 * c + u][2 * h] * inv, o[16 * c + u][2 * h + 1] * inv);
+            for (uint32_t u = 0; u < 32 / groups; u++) {
+                *(__nv_bfloat162 *)(dst + ((32 / groups) * c + u) * 8) =
+                    __floats2bfloat162_rn(o[(32 / groups) * c + u][2 * h] * inv, o[(32 / groups) * c + u][2 * h + 1] * inv);
             }
         }
     }

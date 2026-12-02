@@ -33,3 +33,5 @@ The scalar-reference operator and 64K plain decode exercise this path. [Xing q4_
 At 64K the same binary moves from 665.35 to 686.64 prefill tok/s. [Xing e4m3 sparse mla](../../evidence/campaigns/2026-12/xing41-optimization.md#e4m3-sparse-mla)
 
 The 4096-row sweep reaches 724.70/20.30 at 64K. [Xing transposed value loads](../../evidence/campaigns/2026-12/xing41-optimization.md#transposed-value-loads)
+
+Two matched fresh-process pairs improve 4K and 64K prefill. [Xing layer-wide e4m3 scaling](../../evidence/campaigns/2026-12/xing41-optimization.md#layer-wide-e4m3-scaling)

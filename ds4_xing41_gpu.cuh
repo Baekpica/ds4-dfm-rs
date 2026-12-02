@@ -18,6 +18,7 @@ struct xing_gpu_layer {
     XING_MTP(XING_POINTER)
 #undef XING_POINTER
         const xing41::expert *expert;
+    float latent_unit;
     uint32_t quant; // GGUF type of this block's projection matrices
 };
 struct xing_gpu_weights {
@@ -65,6 +66,14 @@ extern "C" xing_gpu_weights *ds4_gpu_xing41_bind(const void *map, uint64_t size,
         XING_BASE(XING_GET)
         // The Rust inventory pins one type per part: the body's policy or the MTP part's Q8_0.
         g.quant = l.qa.type;
+        // RMS-normalized 512-vectors are bounded by sqrt(512) before the learned gain.
+        // A fixed power of two makes temporary E4M3 rows independent of subsequent keys.
+        if (ok) {
+            const auto *gain = (const xing41::bf *)((const uint8_t *)map + l.kn.offset);
+            float peak = 0.f;
+            for (unsigned d = 0; d < 512; d++) { peak = fmaxf(peak, fabsf(float(gain[d]))); }
+            g.latent_unit = exp2f(ceilf(log2f(fmaxf(1e-4f, sqrtf(512.f) * peak) / 448.f)));
+        }
         if (i < 3) {
             XING_DENSE(XING_GET)
         } else {

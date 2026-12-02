@@ -275,25 +275,51 @@ static int check_fa8() {
           send(qa, qabs));
     CHECK(cudaFuncSetAttribute(ax_fa_kernel<xing41::bf, ax_fa_keys::xing_bf16, xing41::bf>,
                                cudaFuncAttributeMaxDynamicSharedMemorySize, ERNIE_FA_SMEM) == cudaSuccess);
-    CHECK(cudaFuncSetAttribute(xing_fa8::kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, xing_fa8::SMEM) == cudaSuccess);
-    xing_expand_latent<<<keys, 32>>>(kv, lat);
-    ax_fa_kernel<xing41::bf, ax_fa_keys::xing_bf16, xing41::bf><<<dim3(rows, 1, 2), GLMVQ_FA_THREADS, ERNIE_FA_SMEM>>>(
-        o16, nullptr, nullptr, qt, qa, {kv, nullptr}, nullptr, nullptr, sel, pos0, UINT32_MAX, xing41::mla_scale);
-    xing_fa8::kernel<<<dim3(rows, 1, 2), xing_fa8::THREADS, xing_fa8::SMEM>>>(o8, qd, qa, lat, sel, pos0,
-                                                                            xing41::mla_scale, ph);
-    std::vector<__nv_bfloat16> a(heads * 512), b(heads * 512);
-    CHECK(cudaMemcpy(a.data(), o16, out_bytes, cudaMemcpyDeviceToHost) == cudaSuccess);
-    CHECK(cudaMemcpy(b.data(), o8, out_bytes, cudaMemcpyDeviceToHost) == cudaSuccess);
-    double err = 0, ref = 0;
-    for (size_t i = 0; i < a.size(); i++) {
-        const double x = __bfloat162float(a[i]), y = __bfloat162float(b[i]);
-        CHECK(std::isfinite(y));
-        err += (x - y) * (x - y);
-        ref += x * x;
+    CHECK(cudaFuncSetAttribute(xing_fa8::kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, xing_fa8::SMEM) == cudaSuccess);
+    CHECK(cudaFuncSetAttribute(xing_fa8::kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, xing_fa8::SMEM) == cudaSuccess);
+    constexpr float unit = 1.f / 128; // The largest synthetic value is 4 * 0.3.
+    auto recoded = latent;
+    for (unsigned k = 0; k < keys; k++) {
+        uint8_t *row = recoded.data() + size_t(k) * row_bytes;
+        for (unsigned g = 0; g < 4; g++) {
+            float scale;
+            memcpy(&scale, row + 512 + 4 * g, sizeof(scale));
+            for (unsigned i = g * 128; i < (g + 1) * 128; i++) {
+                __nv_fp8_e4m3 code;
+                code.__x = row[i];
+                row[i] = __nv_cvt_float_to_fp8(float(code) * (scale / unit), __NV_SATFINITE, __NV_E4M3);
+            }
+            memcpy(row + 512 + 4 * g, &unit, sizeof(unit));
+        }
     }
-    const double rel = std::sqrt(err / ref);
-    CHECK(ref > 0 && rel < 3e-2);
-    printf("Xing E4M3 sparse MLA PASS: relative RMS %.2e vs BF16 tile\n", rel);
+    for (bool common : {false, true}) {
+        CHECK(send(lat, common ? recoded : latent));
+        xing_expand_latent<<<keys, 32>>>(kv, lat);
+        ax_fa_kernel<xing41::bf, ax_fa_keys::xing_bf16, xing41::bf><<<dim3(rows, 1, 2), GLMVQ_FA_THREADS, ERNIE_FA_SMEM>>>(
+            o16, nullptr, nullptr, qt, qa, {kv, nullptr}, nullptr, nullptr, sel, pos0, UINT32_MAX, xing41::mla_scale);
+        if (common) {
+            CHECK(send(lat, latent));
+            xing_fa8::pack<<<(keys + 7) / 8, 256>>>(kv, lat, keys, unit);
+            xing_fa8::kernel<true><<<dim3(rows, 1, 2), xing_fa8::THREADS, xing_fa8::SMEM>>>(
+                o8, qd, qa, kv, sel, pos0, xing41::mla_scale, ph, unit);
+        } else {
+            xing_fa8::kernel<false><<<dim3(rows, 1, 2), xing_fa8::THREADS, xing_fa8::SMEM>>>(
+                o8, qd, qa, lat, sel, pos0, xing41::mla_scale, ph, 1.f);
+        }
+        std::vector<__nv_bfloat16> a(heads * 512), b(heads * 512);
+        CHECK(cudaMemcpy(a.data(), o16, out_bytes, cudaMemcpyDeviceToHost) == cudaSuccess);
+        CHECK(cudaMemcpy(b.data(), o8, out_bytes, cudaMemcpyDeviceToHost) == cudaSuccess);
+        double err = 0, ref = 0;
+        for (size_t i = 0; i < a.size(); i++) {
+            const double x = __bfloat162float(a[i]), y = __bfloat162float(b[i]);
+            CHECK(std::isfinite(y));
+            err += (x - y) * (x - y);
+            ref += x * x;
+        }
+        const double rel = std::sqrt(err / ref);
+        CHECK(ref > 0 && rel < 3e-2);
+        printf("Xing E4M3 sparse MLA (%s) PASS: relative RMS %.2e vs BF16 tile\n", common ? "common" : "canonical", rel);
+    }
     ds4_gpu_tensor_free(t);
     return 0;
 }

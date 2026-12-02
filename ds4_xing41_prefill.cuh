@@ -171,7 +171,9 @@ static bool xing_mla_ready() {
                             cudaFuncAttributeMaxDynamicSharedMemorySize, ERNIE_FA_SMEM) == cudaSuccess &&
                         cudaFuncSetAttribute(ax_fa_kernel<xing41::bf, ax_fa_keys::xing_bf16, xing41::bf>,
                             cudaFuncAttributeMaxDynamicSharedMemorySize, ERNIE_FA_SMEM) == cudaSuccess &&
-                        cudaFuncSetAttribute(xing_fa8::kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                        cudaFuncSetAttribute(xing_fa8::kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                             xing_fa8::SMEM) == cudaSuccess &&
+                        cudaFuncSetAttribute(xing_fa8::kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                              xing_fa8::SMEM) == cudaSuccess &&
                         cudaFuncSetAttribute(ernie_score_fp8<4>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                              ernie_score_smem<4>()) == cudaSuccess;
@@ -266,8 +268,18 @@ static bool xing_mla_rows(xing_gpu_graph *g, const xing_gpu_layer &w, const xing
 
     if (fa8) {
         att = qabs + (size_t)g->cap * 128 * 512;
-        xing_fa8::kernel<<<dim3(n, 1, 2), GLMVQ_FA_THREADS, xing_fa8::SMEM, st>>>(
-            att, b.q, qabs, latent, selected, pos, mla_scale, phases);
+        static const bool common = !ax_env_off("DS4_XING41_FA8_COMMON");
+        const auto bytes = (size_t)(pos + n) * xing_fa8::TILE_ROW;
+        // Packing 64K rows costs 0.37 ms, recovered in about 320 queries on GB10.
+        if (common && n >= 128 && pos + n <= 128 * n && bytes <= (size_t)(b.phases - b.x) * sizeof(float)) {
+            auto *tile = (uint8_t *)b.x;
+            xing_fa8::pack<<<(pos + n + 7) / 8, 256, 0, st>>>(tile, latent, pos + n, w.latent_unit);
+            xing_fa8::kernel<true><<<dim3(n, 1, 2), GLMVQ_FA_THREADS, xing_fa8::SMEM, st>>>(
+                att, b.q, qabs, tile, selected, pos, mla_scale, phases, w.latent_unit);
+        } else {
+            xing_fa8::kernel<false><<<dim3(n, 1, 2), GLMVQ_FA_THREADS, xing_fa8::SMEM, st>>>(
+                att, b.q, qabs, latent, selected, pos, mla_scale, phases, 1.f);
+        }
     } else if (expanded) {
         auto *kv = (uint8_t *)b.x;
         xing_expand_latent<<<pos + n, 32, 0, st>>>(kv, latent);
