@@ -22,3 +22,15 @@ fn v41_checkpoint_is_qualified() {
     assert!(rendered.contains("--prefix-reuse off|exact|auto"));
     assert!(!rendered.contains("serving layer keeps no reuse plan"));
 }
+
+#[test]
+fn xing_appears_in_both_tables() {
+    let rendered = serving_docs::render();
+    let rows: Vec<_> = rendered
+        .lines()
+        .filter(|row| row.starts_with("| Xing4.1-Preview-VQ |"))
+        .collect();
+    assert_eq!(rows.len(), 2);
+    assert!(rows[0].contains("Embedded / serial"));
+    assert!(rows[1].contains("1048576"));
+}
