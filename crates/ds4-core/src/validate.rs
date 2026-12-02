@@ -2001,7 +2001,9 @@ pub fn validate_file(g: &GgufFile, shape: &Shape) -> Result<(), ValidateError> {
         ModelFamily::Inkling2Vq => Err(ValidateError::Token(
             "Inkling-2 VQ requires a complete release directory",
         )),
-        ModelFamily::Xing41Vq => Err(ValidateError::Token("Xing4.1 requires its release directory")),
+        ModelFamily::Xing41Vq => Err(ValidateError::Token(
+            "Xing4.1 requires its release directory",
+        )),
         ModelFamily::Ernie55Vq => Err(ValidateError::Token(
             "ERNIE Preview requires its release directory",
         )),

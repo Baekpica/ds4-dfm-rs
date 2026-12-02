@@ -91,7 +91,10 @@ fn split_bpe_tables(
         } else {
             // Xing appends literal tokens after its BPE vocabulary. With no
             // normalizer their normalized and raw representations coincide.
-            if !v["normalizer"].is_null() || entry["special"] != false || entry["normalized"] != true {
+            if !v["normalizer"].is_null()
+                || entry["special"] != false
+                || entry["normalized"] != true
+            {
                 return Err(invalid());
             }
             tokens[id] = word.as_bytes().to_vec();

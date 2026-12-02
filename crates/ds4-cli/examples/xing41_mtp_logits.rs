@@ -31,8 +31,14 @@ fn main() -> Result<(), Box<dyn Error>> {
     if output.exists() {
         return Err("output directory already exists".into());
     }
-    let model = Model::open_configured(&args[0], Backend::Cuda, 0, true, None,
-        &[ModelOpenOption::MtpDraftTokens(1)])?;
+    let model = Model::open_configured(
+        &args[0],
+        Backend::Cuda,
+        0,
+        true,
+        None,
+        &[ModelOpenOption::MtpDraftTokens(1)],
+    )?;
     let count = ids.len();
     let mut session = model.session(count as i32)?;
     let tokens = TokenBuffer::from_tokens(ids);
@@ -48,7 +54,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     dump(output, "target.f32le", &target)?;
     dump(output, "mtp.f32le", &mtp)?;
     let top = |row: &[f32]| {
-        row.iter().enumerate().fold(0usize, |best, (i, &x)| if x > row[best] { i } else { best })
+        row.iter()
+            .enumerate()
+            .fold(0usize, |best, (i, &x)| if x > row[best] { i } else { best })
     };
     let report = json!({
         "tokens": count,

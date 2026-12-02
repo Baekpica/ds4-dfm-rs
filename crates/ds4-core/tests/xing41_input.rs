@@ -17,7 +17,12 @@ fn pinned_input_vectors() {
     for id in 0..v.n_vocab() {
         assert_eq!(v.is_stop(id), id == 1);
     }
-    for case in fixture["text"].as_array().unwrap().iter().chain(fixture["chat"].as_array().unwrap()) {
+    for case in fixture["text"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .chain(fixture["chat"].as_array().unwrap())
+    {
         let text = case["text"].as_str().unwrap();
         let wanted: Vec<i32> = serde_json::from_value(case["ids"].clone()).unwrap();
         assert_eq!(v.encode_text(text), wanted);
@@ -25,9 +30,19 @@ fn pinned_input_vectors() {
         let decoded: Vec<u8> = wanted.iter().flat_map(|&id| v.token_text(id)).collect();
         assert_eq!(decoded, text.as_bytes());
         if let Some(ctx) = case.get("context") {
-            let mode = if ctx["enable_thinking"] == true { ChatThinkMode::High } else { ChatThinkMode::None };
+            let mode = if ctx["enable_thinking"] == true {
+                ChatThinkMode::High
+            } else {
+                ChatThinkMode::None
+            };
             let options = ChatOptions::new(Variant::Xing41PreviewVq as i32, mode);
-            let actual = template.render_chat(ctx["messages"].as_array().unwrap(), ctx["tools"].as_array().unwrap(), options).unwrap();
+            let actual = template
+                .render_chat(
+                    ctx["messages"].as_array().unwrap(),
+                    ctx["tools"].as_array().unwrap(),
+                    options,
+                )
+                .unwrap();
             assert_eq!(actual, text, "{}", case["name"]);
         }
     }

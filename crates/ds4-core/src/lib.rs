@@ -17,13 +17,13 @@ pub mod chat_template;
 mod dots3_mtp;
 mod engram;
 mod ernie55_vq;
-mod xing41_vq;
 pub mod ernie_chat;
 mod gemma4_vq;
 mod gguf;
 mod glm_mtp;
 mod glm_vq;
 mod hy4;
+mod xing41_vq;
 pub use hy4::media as hy4_media;
 pub use hy4::snapshot_inputs as hy4_snapshot_inputs;
 mod identify;
@@ -55,7 +55,6 @@ mod payload;
 mod ple;
 mod progress;
 mod qwen35;
-mod xing41_verify;
 mod sample;
 mod serving;
 mod serving_check;
@@ -80,6 +79,7 @@ mod v41_run;
 mod validate;
 mod vit_image;
 mod vq;
+mod xing41_verify;
 mod zchain;
 
 pub use batch::{
@@ -1461,7 +1461,10 @@ fn open_input_assets(path: &Path, shape: &Shape) -> Result<(GgufFile, Vocab)> {
         let vocab = Vocab::load(&g, shape.family);
         (g, vocab)
     } else if shape.family == ModelFamily::Xing41Vq {
-        let g = xing41_vq::metadata(path).map_err(|e| Error { code: 1, message: e.token() })?;
+        let g = xing41_vq::metadata(path).map_err(|e| Error {
+            code: 1,
+            message: e.token(),
+        })?;
         (g, Vocab::load_path(path, shape.family))
     } else if shape.family == ModelFamily::Ernie55Vq {
         let g = ernie55_vq::metadata(path).map_err(|e| Error {

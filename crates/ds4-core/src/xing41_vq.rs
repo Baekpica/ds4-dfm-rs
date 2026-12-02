@@ -4,7 +4,10 @@
 mod layout;
 pub(crate) use layout::layouts;
 
-use crate::{GgufError, GgufFile, Identified, IdentifyError, TensorError, TensorInfo, TensorInventory, TypeClass};
+use crate::{
+    GgufError, GgufFile, Identified, IdentifyError, TensorError, TensorInfo, TensorInventory,
+    TypeClass,
+};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
@@ -69,7 +72,9 @@ fn pinned(root: &Path, name: &str, hash: &str, limit: u64) -> Result<Vec<u8>> {
 pub(crate) fn asset(root: &Path, name: &str) -> Result<Vec<u8>> {
     let hash = match name {
         "tokenizer.json" => "a4b8b61f5f914f671e75b3f969f7d8fd8a1b28996e987c6ff4d58aa2b8606fe3",
-        "tokenizer_config.json" => "d7468d2e8fffcc4e90eba251d35a8af3210789a54f22221cb0b53bc44a3cd94c",
+        "tokenizer_config.json" => {
+            "d7468d2e8fffcc4e90eba251d35a8af3210789a54f22221cb0b53bc44a3cd94c"
+        }
         "chat_template.jinja" => "9dfe2d6edfcf86d379d5763582b52e7d618f6035c2d197b29384274653fe2a22",
         _ => return Err(fail("unknown input asset")),
     };
@@ -139,7 +144,8 @@ struct Part {
 }
 
 pub(crate) fn is_release(root: &Path) -> bool {
-    read(&root.join("release.json"), 64 << 10).ok()
+    read(&root.join("release.json"), 64 << 10)
+        .ok()
         .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
         .is_some_and(|j| j["schema"] == "xing41_vq-release-v1")
 }
@@ -147,7 +153,10 @@ pub(crate) fn is_release(root: &Path) -> bool {
 fn parts(root: &Path) -> Result<Vec<(PartKind, Part)>> {
     let bytes = read(&root.join("release.json"), 64 << 10)?;
     let digest = Sha256::digest(&bytes);
-    if !RELEASES.iter().any(|h| check_hash(&digest, h, "release.json").is_ok()) {
+    if !RELEASES
+        .iter()
+        .any(|h| check_hash(&digest, h, "release.json").is_ok())
+    {
         return Err(fail("checksum release.json"));
     }
     parse_manifest(&bytes)
@@ -170,7 +179,9 @@ fn parse_manifest(bytes: &[u8]) -> Result<Vec<(PartKind, Part)>> {
     let mut selected = Vec::with_capacity(kinds.len());
     for k in kinds {
         let name = k.name();
-        let p = entries.remove(&name).ok_or_else(|| fail(format!("missing {name}")))?;
+        let p = entries
+            .remove(&name)
+            .ok_or_else(|| fail(format!("missing {name}")))?;
         if p.role != k.role()
             || p.bytes == 0
             || p.sha256.len() != 64
@@ -209,8 +220,12 @@ fn kind(g: &GgufFile) -> Result<PartKind> {
         (None, Some(b"trunk"), Some(1)) => Ok(PartKind::Body),
         (None, Some(b"drafter"), Some(1)) => Ok(PartKind::Mtp),
         (None, Some(b"embedding"), Some(1)) => Ok(PartKind::Embedding),
-        (Some(l @ 3..=45), _, Some(2)) if role == Some(PartKind::Expert(l).role().as_bytes())
-            && g.get_u32("xing41_vq.index_bits") == Some(13) => Ok(PartKind::Expert(l)),
+        (Some(l @ 3..=45), _, Some(2))
+            if role == Some(PartKind::Expert(l).role().as_bytes())
+                && g.get_u32("xing41_vq.index_bits") == Some(13) =>
+        {
+            Ok(PartKind::Expert(l))
+        }
         _ => Err(fail("part role, version or expert layer")),
     }
 }
@@ -240,16 +255,36 @@ fn payload_size(header: &[u8], t: &TensorInfo, layer: u32, book: &[u8]) -> Resul
     } else {
         let main = (ALIGN + 2 * rows).next_multiple_of(ALIGN);
         let plane = (main + rows * cols * 3 / 16).next_multiple_of(ALIGN);
-        (b"GVQ1\x01\x00\x0d\x08", 8192, main, plane, plane + rows * cols / 64)
+        (
+            b"GVQ1\x01\x00\x0d\x08",
+            8192,
+            main,
+            plane,
+            plane + rows * cols / 64,
+        )
     };
     let n = n.next_multiple_of(ALIGN);
-    let fields = [rows as u32, cols as u32, k, 1, 4 * layer + u32::from(residual), 0];
+    let fields = [
+        rows as u32,
+        cols as u32,
+        k,
+        1,
+        4 * layer + u32::from(residual),
+        0,
+    ];
     let offsets = [ALIGN, main, plane, n];
     if header.len() != 128
         || &header[..8] != tag
         || &header[64..96] != book
-        || fields.iter().zip(header[8..32].chunks_exact(4)).any(|(x,b)| x.to_le_bytes().as_slice() != b)
-        || offsets.iter().zip(header[32..64].chunks_exact(8)).any(|(x,b)| x.to_le_bytes().as_slice() != b) {
+        || fields
+            .iter()
+            .zip(header[8..32].chunks_exact(4))
+            .any(|(x, b)| x.to_le_bytes().as_slice() != b)
+        || offsets
+            .iter()
+            .zip(header[32..64].chunks_exact(8))
+            .any(|(x, b)| x.to_le_bytes().as_slice() != b)
+    {
         return Err(fail(format!("VQ header or codebook link {}", t.name)));
     }
     Ok(n)
@@ -266,7 +301,11 @@ fn body_matrix(g: &GgufFile) -> Result<u32> {
 
 pub(crate) fn part_layout(g: &GgufFile, tensors: &mut [TensorInfo], data_pos: u64) -> Result<()> {
     let k = kind(g)?;
-    let matrix = if k == PartKind::Body { body_matrix(g)? } else { Q8 };
+    let matrix = if k == PartKind::Body {
+        body_matrix(g)?
+    } else {
+        Q8
+    };
     let mut specs: HashMap<_, _> = layout::for_part(k, TypeClass::Exact(matrix))
         .into_iter()
         .map(|s| (s.name.clone(), s))
@@ -298,10 +337,15 @@ pub(crate) fn part_layout(g: &GgufFile, tensors: &mut [TensorInfo], data_pos: u6
             ((4 * l + 1).to_string(), format!("{prefix}_residual")),
         ]);
         let raw = g.get_string("xing41_vq.codebooks").unwrap_or_default();
-        if serde_json::from_slice::<BTreeMap<String, String>>(raw).ok().as_ref() != Some(&links) {
+        if serde_json::from_slice::<BTreeMap<String, String>>(raw)
+            .ok()
+            .as_ref()
+            != Some(&links)
+        {
             return Err(fail("codebook links"));
         }
-        let residuals: BTreeMap<_, _> = specs.keys()
+        let residuals: BTreeMap<_, _> = specs
+            .keys()
             .filter(|n| n.ends_with(".weight"))
             .map(|n| (n.clone(), format!("{n}_residual")))
             .collect();
@@ -311,7 +355,9 @@ pub(crate) fn part_layout(g: &GgufFile, tensors: &mut [TensorInfo], data_pos: u6
         }
     }
     for t in tensors {
-        let s = specs.remove(&t.name).ok_or_else(|| fail(format!("unexpected tensor {}", t.name)))?;
+        let s = specs
+            .remove(&t.name)
+            .ok_or_else(|| fail(format!("unexpected tensor {}", t.name)))?;
         let ty = match s.class {
             TypeClass::Exact(v) | TypeClass::OptionalExact(v) => v,
             _ => unreachable!(),
@@ -326,14 +372,22 @@ pub(crate) fn part_layout(g: &GgufFile, tensors: &mut [TensorInfo], data_pos: u6
         pos = t.abs_offset;
         if t.typ == BOOK {
             t.bytes = t.elements;
-            let bytes = data.get(pos as usize..).and_then(|b| b.get(..t.bytes as usize)).ok_or(TensorError::OutsideFile)?;
+            let bytes = data
+                .get(pos as usize..)
+                .and_then(|b| b.get(..t.bytes as usize))
+                .ok_or(TensorError::OutsideFile)?;
             if bytes.iter().any(|b| b & 0x7f == 0x7f) {
                 return Err(fail("nonfinite E4M3FN codeword"));
             }
             book_hashes.insert(t.name.ends_with("_residual"), Sha256::digest(bytes));
         } else if let PartKind::Expert(l) = k {
-            let book = book_hashes.get(&(t.typ == GVR8)).ok_or_else(|| fail("codebook must precede expert matrices"))?;
-            let h = data.get(pos as usize..).and_then(|b| b.get(..128)).ok_or(TensorError::OutsideFile)?;
+            let book = book_hashes
+                .get(&(t.typ == GVR8))
+                .ok_or_else(|| fail("codebook must precede expert matrices"))?;
+            let h = data
+                .get(pos as usize..)
+                .and_then(|b| b.get(..128))
+                .ok_or(TensorError::OutsideFile)?;
             t.bytes = payload_size(h, t, l, book.as_slice())?;
         }
         pos = pos.checked_add(t.bytes).ok_or(TensorError::Overflow)?;
@@ -354,9 +408,12 @@ pub(crate) fn map_predictor() -> bool {
 }
 
 pub(crate) fn resident_bytes(root: &Path, verify_mtp: bool) -> Result<u64> {
-    parts(root)?.into_iter()
+    parts(root)?
+        .into_iter()
         .filter(|(k, _)| (verify_mtp || !k.is_draft()) && *k != PartKind::Embedding)
-        .try_fold(0u64, |sum, (_, p)| sum.checked_add(p.bytes).ok_or(TensorError::Overflow))
+        .try_fold(0u64, |sum, (_, p)| {
+            sum.checked_add(p.bytes).ok_or(TensorError::Overflow)
+        })
 }
 
 // Only skip an I/O pass if both the file and the expected digest are unchanged.
@@ -392,8 +449,11 @@ fn verified_open(path: &Path, part: &Part) -> Result<GgufFile> {
     if before.size != part.bytes || g.as_bytes().len() as u64 != part.bytes {
         return Err(fail(format!("part length {}", part.file)));
     }
-    let cached = VERIFIED.lock().unwrap_or_else(|p| p.into_inner())
-        .iter().any(|(s, digest)| *s == before && *digest == part.sha256);
+    let cached = VERIFIED
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .iter()
+        .any(|(s, digest)| *s == before && *digest == part.sha256);
     if !cached {
         #[cfg(target_os = "linux")]
         let direct = crate::mapped::direct_digest(path, |_, _| Ok(()))?;
@@ -403,7 +463,10 @@ fn verified_open(path: &Path, part: &Part) -> Result<GgufFile> {
         check_hash(&digest, &part.sha256, &part.file)?;
     }
     if stamp(path)? != before {
-        return Err(fail(format!("part changed during verification {}", part.file)));
+        return Err(fail(format!(
+            "part changed during verification {}",
+            part.file
+        )));
     }
     if !cached {
         let mut verified = VERIFIED.lock().unwrap_or_else(|p| p.into_inner());
@@ -438,13 +501,18 @@ pub(crate) fn inventory(root: &Path, draft: bool) -> Result<TensorInventory> {
             out.data_pos = single.data_pos;
         }
         for t in &mut single.tensors {
-            t.abs_offset = t.abs_offset.checked_add(base).ok_or(TensorError::Overflow)?;
+            t.abs_offset = t
+                .abs_offset
+                .checked_add(base)
+                .ok_or(TensorError::Overflow)?;
             t.shard = out.shards.len() as u32;
         }
         single.shards[0].base = base;
         out.shards.extend(single.shards);
         out.tensors.append(&mut single.tensors);
-        base = base.checked_add(part.bytes.next_multiple_of(page)).ok_or(TensorError::Overflow)?;
+        base = base
+            .checked_add(part.bytes.next_multiple_of(page))
+            .ok_or(TensorError::Overflow)?;
     }
     Ok(out)
 }
@@ -458,7 +526,10 @@ mod tests {
         assert_eq!(all.len(), 46);
         assert_eq!(all[0], PartKind::Body);
         assert_eq!(all[42], PartKind::Expert(44));
-        assert_eq!(all[43..], [PartKind::Mtp, PartKind::Expert(45), PartKind::Embedding]);
+        assert_eq!(
+            all[43..],
+            [PartKind::Mtp, PartKind::Expert(45), PartKind::Embedding]
+        );
         for (kind, n) in [
             (PartKind::Body, 851),
             (PartKind::Mtp, 23),
@@ -489,7 +560,11 @@ mod tests {
             "context_length": 1_048_576, "parts": entries,
         });
         let accepted = |m: &serde_json::Value| parse_manifest(&serde_json::to_vec(m).unwrap());
-        let kinds: Vec<_> = accepted(&manifest).unwrap().into_iter().map(|(k, _)| k).collect();
+        let kinds: Vec<_> = accepted(&manifest)
+            .unwrap()
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
         assert_eq!(kinds, PartKind::all());
         for (index, key, value) in [
             (0, "file", json!("body-nonexpert.gguf")),
@@ -514,13 +589,31 @@ mod tests {
             (GVR8, 2048, 4096, [128, 0, 0, 1048704]),
         ] {
             let t = TensorInfo {
-                name: "projection".into(), ndim: 2, dim: [cols, rows, 0, 0, 0, 0, 0, 0],
-                typ: ty, rel_offset: 0, abs_offset: 0, elements: cols * rows, bytes: 0, shard: 0,
+                name: "projection".into(),
+                ndim: 2,
+                dim: [cols, rows, 0, 0, 0, 0, 0, 0],
+                typ: ty,
+                rel_offset: 0,
+                abs_offset: 0,
+                elements: cols * rows,
+                bytes: 0,
+                shard: 0,
             };
             let residual = ty == GVR8;
             let mut h = [0u8; 128];
-            h[..8].copy_from_slice(if residual { b"GVR1\x01\0\x08\x08" } else { b"GVQ1\x01\0\x0d\x08" });
-            let fields = [rows as u32, cols as u32, if residual { 256 } else { 8192 }, 1, 12 + u32::from(residual), 0];
+            h[..8].copy_from_slice(if residual {
+                b"GVR1\x01\0\x08\x08"
+            } else {
+                b"GVQ1\x01\0\x0d\x08"
+            });
+            let fields = [
+                rows as u32,
+                cols as u32,
+                if residual { 256 } else { 8192 },
+                1,
+                12 + u32::from(residual),
+                0,
+            ];
             for (dst, v) in h[8..32].chunks_exact_mut(4).zip(fields) {
                 dst.copy_from_slice(&v.to_le_bytes());
             }

@@ -4381,7 +4381,9 @@ mod tests {
             assert_eq!(p.effective.prefix_reuse, ReuseKind::Partial);
             assert_eq!(p.effective.mtp_mode, mode);
             let banks = if width > 1 { "1" } else { "0" };
-            assert!(p.env_overrides().contains(&("DS4_XING41_BATCH".into(), banks.into())));
+            assert!(p
+                .env_overrides()
+                .contains(&("DS4_XING41_BATCH".into(), banks.into())));
         }
     }
 

@@ -957,9 +957,10 @@ pub fn serving_check(model: &Model, prompt: &[i32], ctx: i32) -> Result<Checklis
     // The MTP row runs only when the drafter is bound: a model served
     // without its sidecar keeps the unchecked placeholder, and a bound one
     // must prove the stream, not just the declaration.
-    if (model.family() == ModelFamily::Xing41Vq && std::env::var_os("DS4_MTP_SPEC_DISABLE").is_none())
+    if (model.family() == ModelFamily::Xing41Vq
+        && std::env::var_os("DS4_MTP_SPEC_DISABLE").is_none())
         || (matches!(model.family(), ModelFamily::Gemma4Vq | ModelFamily::Hy4)
-        && model.drafter_path().is_some())
+            && model.drafter_path().is_some())
         || (model.family() == ModelFamily::Ernie55Vq
             && crate::ernie55_vq::drafting(model.mtp_draft_tokens()))
     {

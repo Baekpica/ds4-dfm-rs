@@ -50,19 +50,26 @@ const HEAD: Group = &[
     ("model.norm.weight", BF16, &[4096]),
 ];
 
-const EMBED: Group = &[
-    ("model.embed_tokens.weight", BF16, &[4096, 131072]),
-];
+const EMBED: Group = &[("model.embed_tokens.weight", BF16, &[4096, 131072])];
 
 fn add(out: &mut Vec<LayoutSpec>, name: String, ty: u32, dims: &[u64], draft: bool) {
-    let class = if draft { TypeClass::OptionalExact(ty) } else { TypeClass::Exact(ty) };
+    let class = if draft {
+        TypeClass::OptionalExact(ty)
+    } else {
+        TypeClass::Exact(ty)
+    };
     push(out, name, class, dims);
 }
 
 fn push(out: &mut Vec<LayoutSpec>, name: String, class: TypeClass, dims: &[u64]) {
     let mut dim = [0; 8];
     dim[..dims.len()].copy_from_slice(dims);
-    out.push(LayoutSpec { name, class, ndim: dims.len() as u32, dim });
+    out.push(LayoutSpec {
+        name,
+        class,
+        ndim: dims.len() as u32,
+        dim,
+    });
 }
 
 // `matrix` classes the body's Q8_0-recipe matrices; the drafter part keeps Q8_0.
@@ -86,7 +93,13 @@ pub(super) fn for_part(kind: PartKind, matrix: TypeClass) -> Vec<LayoutSpec> {
             for layer in 0..45 {
                 let prefix = format!("model.layers.{layer}.");
                 group(&mut out, &prefix, ATTN, draft, matrix);
-                group(&mut out, &prefix, if layer < 3 { DENSE } else { MOE }, draft, matrix);
+                group(
+                    &mut out,
+                    &prefix,
+                    if layer < 3 { DENSE } else { MOE },
+                    draft,
+                    matrix,
+                );
             }
         }
         PartKind::Embedding => group(&mut out, "", EMBED, draft, matrix),
@@ -97,10 +110,26 @@ pub(super) fn for_part(kind: PartKind, matrix: TypeClass) -> Vec<LayoutSpec> {
         }
         PartKind::Expert(layer) => {
             let prefix = format!("model.layers.{layer}.mlp.");
-            add(&mut out, format!("{prefix}vq_codebook"), BOOK, &[8, 8192], draft);
-            add(&mut out, format!("{prefix}vq_codebook_residual"), BOOK, &[8, 256], draft);
+            add(
+                &mut out,
+                format!("{prefix}vq_codebook"),
+                BOOK,
+                &[8, 8192],
+                draft,
+            );
+            add(
+                &mut out,
+                format!("{prefix}vq_codebook_residual"),
+                BOOK,
+                &[8, 256],
+                draft,
+            );
             for e in 0..256 {
-                for (p, dims) in [("gate_proj", [4096, 2048]), ("up_proj", [4096, 2048]), ("down_proj", [2048, 4096])] {
+                for (p, dims) in [
+                    ("gate_proj", [4096, 2048]),
+                    ("up_proj", [4096, 2048]),
+                    ("down_proj", [2048, 4096]),
+                ] {
                     let name = format!("{prefix}experts.{e}.{p}.weight");
                     add(&mut out, format!("{name}_residual"), GVR8, &dims, draft);
                     add(&mut out, name, GVQ1, &dims, draft);
@@ -112,5 +141,8 @@ pub(super) fn for_part(kind: PartKind, matrix: TypeClass) -> Vec<LayoutSpec> {
 }
 
 pub(crate) fn layouts() -> Vec<LayoutSpec> {
-    PartKind::all().into_iter().flat_map(|k| for_part(k, TypeClass::Xing41Native(Q8))).collect()
+    PartKind::all()
+        .into_iter()
+        .flat_map(|k| for_part(k, TypeClass::Xing41Native(Q8)))
+        .collect()
 }

@@ -2174,7 +2174,9 @@ pub fn find_tool_start(s: &[u8], format: ChatFormat, orders: &[ToolSchemaOrder])
         ChatFormat::Hy4 => find_substr(s, hy4::START.as_bytes()),
         ChatFormat::SolarOpen2 => find_substr(s, SOLAR_TOOL_CALLS.as_bytes()),
         ChatFormat::Exaone => find_substr(s, b"<tool_call>"),
-        ChatFormat::Qwen4Exp | ChatFormat::Xing41 => find_substr(s, QWEN_TOOL_CALL_START.as_bytes()),
+        ChatFormat::Qwen4Exp | ChatFormat::Xing41 => {
+            find_substr(s, QWEN_TOOL_CALL_START.as_bytes())
+        }
         ChatFormat::K2Horizon => find_substr(s, crate::render::K2_TOOL_CALLS_START.as_bytes()),
         ChatFormat::Inkling => find_substr(s, crate::render::inkling::INVOKE.as_bytes()),
         // `<|constrain|>` never occurs in prose; ` to=` may.

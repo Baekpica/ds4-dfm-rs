@@ -632,7 +632,11 @@ fn quote_native_rows(
             // xing_work, index scores and XING_BATCH_FLOATS plus the host's BF16 embedding rows.
             let rows = if cap > 1 {
                 // The MLA weight restore borrows the dense FFN up buffer.
-                let tail = if cap >= 2 { (32 * MIB).saturating_sub(cap * 18432 * SIZEOF_F32) } else { 0 };
+                let tail = if cap >= 2 {
+                    (32 * MIB).saturating_sub(cap * 18432 * SIZEOF_F32)
+                } else {
+                    0
+                };
                 cap * (166_464 * SIZEOF_F32 + 8192) + tail
             } else {
                 0
@@ -1781,7 +1785,9 @@ fn family_native_chunk(caps: ServingCaps, ctx: u32) -> u32 {
             1,
             INKLING2_NATIVE_MAX,
         ),
-        ModelFamily::Xing41Vq => env_u32(XING41_CHUNK_ENV, XING41_DEFAULT_CHUNK, 1, XING41_NATIVE_MAX),
+        ModelFamily::Xing41Vq => {
+            env_u32(XING41_CHUNK_ENV, XING41_DEFAULT_CHUNK, 1, XING41_NATIVE_MAX)
+        }
         ModelFamily::Ernie55Vq => env_u32(
             ERNIE55_PREFILL_CHUNK_ENV,
             ERNIE55_NATIVE_DEFAULT,

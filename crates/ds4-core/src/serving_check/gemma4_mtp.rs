@@ -56,7 +56,11 @@ const MTP_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
 /// A verify block worth the stop check: the stop has at least one draft
 /// behind it in the accepted prefix.
 pub(super) fn mtp_block_min(family: ModelFamily) -> usize {
-    if family == ModelFamily::Xing41Vq { 2 } else { 3 }
+    if family == ModelFamily::Xing41Vq {
+        2
+    } else {
+        3
+    }
 }
 const MTP_IO_BYTES: usize = 65536;
 
@@ -497,7 +501,10 @@ pub(super) fn sidecar_gate(model: &Model, prompt: &[i32], ctx: i32, n: usize) ->
         min_p: 0.0,
     };
     let sampled_n = (n / 2).max(4);
-    let replay = if matches!(model.family(), ModelFamily::Hy4 | ModelFamily::Ernie55Vq | ModelFamily::Xing41Vq) {
+    let replay = if matches!(
+        model.family(),
+        ModelFamily::Hy4 | ModelFamily::Ernie55Vq | ModelFamily::Xing41Vq
+    ) {
         Some((
             replay_verify_rows(model, &buf, ctx, n, crate::Sampler::GREEDY)?,
             replay_verify_rows(model, &buf, ctx, sampled_n, sampler)?,
@@ -544,7 +551,8 @@ pub(super) fn sidecar_gate(model: &Model, prompt: &[i32], ctx: i32, n: usize) ->
             let first = stop.argmax();
             // Keep a suffix behind the stop even for a one-proposal predictor.
             let stop_len = (tokens.len() - 1).min(2);
-            let stop_accepted = stop.eval_speculative_argmax(first, budget, tokens[stop_len - 1])?;
+            let stop_accepted =
+                stop.eval_speculative_argmax(first, budget, tokens[stop_len - 1])?;
             if stop_accepted != tokens[..stop_len] {
                 return Err(fail(format!(
                     "the stop round accepted {:?}, want {:?}",
