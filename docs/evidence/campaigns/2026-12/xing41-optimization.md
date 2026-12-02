@@ -27,3 +27,7 @@ The Q4_K manifest SHA-256 is `69ccf7e6da58d8da4ed6f847cd969fc2001fe4c9626082690f
 ## Bias-corrected expert ranking
 
 Each of the 256 threads ranks one sigmoid score with its correction bias. Ties select the lower expert ID. The eight original sigmoid weights are normalized in selection order. The focused route fixture checks ties and IDs. R2 couples this change to the Q4_K body and shared prefill inputs. Its end-to-end score applies to the combined configuration.
+
+## Shared prefill activations
+
+Projection pairs reading the same normalized activation prepare one Q8_1 operand for both MMQ launches. Q, index, gate and up keep their own output extents. R2 at a 2,048-row cap (`cafa1c51b1b58f01`) reached 959.32/19.10 tok/s at 2K and 709.02 prefill at 4K. This measurement includes the revised body and router.
