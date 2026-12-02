@@ -17,21 +17,24 @@ static bool xing_q4p_wide(const xing_gpu_graph *g, uint32_t quant, unsigned n) {
 
 // Wide Q4_K chunks run glmvq_q4p: producer warps dequantize each weight once
 // into FP16 fragments where MMQ scales every k32 integer partial. One FP16
-// copy of x (in att, free around every projection) feeds all matrices; the
-// rows outside its 128-row tiles (kv_a's 576) stay on MMQ.
+// copy of x (in att, free around every projection) feeds all matrices.
+// The 512 latent + 64 rotary projection shares q_a's prepared operand at wide widths.
 static int xing_q4p_rows(xing_gpu_graph *g, const uint8_t *const *w, float *const *out, const int *m, int count,
                          const float *x, int n, int k, cudaStream_t st, int *rest, xing_q4p_x prep) {
     const auto in = glmvq_q4p_layout(xing_batch_view(g).att, n, k);
+    static const bool kv_tail = !ax_env_off("DS4_XING41_Q4P_KV");
     bool prepared = prep == xing_q4p_x::prepared;
     int left = 0;
     for (int i = 0; i < count; i++) {
-        if (!glmvq_q4p_fits(m[i], k)) {
+        const bool tail = kv_tail && m[i] == 576 && k == XING_H && n >= 768;
+        if (!tail && !glmvq_q4p_fits(m[i], k)) {
             rest[left++] = i;
             continue;
         }
         if (!prepared && glmvq_q4p_prepare(in, x, n, k, st) != cudaSuccess) { return -1; }
         prepared = true;
-        if (glmvq_q4p_gemm(w[i], in, out[i], m[i], k, n, st) != cudaSuccess) { return -1; }
+        const auto gemm = tail ? glmvq_q4p_gemm<float, true> : glmvq_q4p_gemm<float>;
+        if (gemm(w[i], in, out[i], m[i], k, n, st) != cudaSuccess) { return -1; }
     }
     return left;
 }
@@ -453,7 +456,8 @@ static bool xing_q4p_scan(const xing_gpu_weights *w, cudaStream_t st) {
     scanned = w;
     fit = false;
     auto *bad = ds4_gpu_tensor_alloc(sizeof(uint32_t));
-    if (!bad || glmvq_q4p_init() != cudaSuccess || cudaMemsetAsync(bad->ptr, 0, sizeof(uint32_t), st) != cudaSuccess) {
+    if (!bad || glmvq_q4p_init() != cudaSuccess || glmvq_q4p_init_tail() != cudaSuccess ||
+        cudaMemsetAsync(bad->ptr, 0, sizeof(uint32_t), st) != cudaSuccess) {
         ds4_gpu_tensor_free(bad);
         return false;
     }
@@ -463,7 +467,7 @@ static bool xing_q4p_scan(const xing_gpu_weights *w, cudaStream_t st) {
         ok = l.quant == XING_Q4_K;
         const bool dense = il < 3;
         const std::pair<const uint8_t *, uint64_t> mats[] = {
-            {l.qa, 1536ull * XING_H}, {l.qb, 24576ull * 1536}, {l.iq, 8192ull * 1536}, {l.o, 16384ull * XING_H},
+            {l.ka, 576ull * XING_H}, {l.qa, 1536ull * XING_H}, {l.qb, 24576ull * 1536}, {l.iq, 8192ull * 1536}, {l.o, 16384ull * XING_H},
             {dense ? l.gate : l.shared_gate, (dense ? 18432ull : 2048ull) * XING_H},
             {dense ? l.up : l.shared_up, (dense ? 18432ull : 2048ull) * XING_H},
             {dense ? l.down : l.shared_down, (dense ? 18432ull : 2048ull) * XING_H}};

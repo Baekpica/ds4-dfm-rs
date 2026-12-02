@@ -193,7 +193,7 @@ __device__ __forceinline__ void glmvq_q4p_mma(float c[4], const uint4 &a, uint32
  * BF16 rounding decode and verify store. Fragment lane (g, c) owns elements
  * 8c..8c+7 of every sub-block: bytes 8c..8c+7 of a row's qs chunk and one
  * 16-byte token load, in the q4m element order. */
-template <bool TAIL, typename OUT, glmvq_q4p_kind KIND = GLMVQ_Q4P_Q4K>
+template <bool TAIL, typename OUT, glmvq_q4p_kind KIND = GLMVQ_Q4P_Q4K, bool ROW_TAIL = false>
 __global__ void __launch_bounds__(GLMVQ_Q4P_THREADS, 1) glmvq_q4p(const uint8_t *weight,
         const __half *xh, const float *xscale, OUT *out, uint32_t rows, uint32_t cols, uint32_t tokens,
         const float *scales) {
@@ -204,7 +204,7 @@ __global__ void __launch_bounds__(GLMVQ_Q4P_THREADS, 1) glmvq_q4p(const uint8_t 
     uint64_t *full = (uint64_t *)(sb + STAGES * GLMVQ_Q4P_B), *empty = full + STAGES;
     const uint32_t tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
 
-    const uint32_t m_tiles = rows / BM, n_tiles = (tokens + BN - 1) / BN, tiles = m_tiles * n_tiles;
+    const uint32_t m_tiles = (rows + (ROW_TAIL ? BM - 1 : 0)) / BM, n_tiles = (tokens + BN - 1) / BN, tiles = m_tiles * n_tiles;
     const uint32_t steps = cols / GLMVQ_Q4P_BK;
     const uint64_t row_bytes = KIND == GLMVQ_Q4P_FP8 ? cols : (uint64_t)cols / GLMVQ_Q4_BLOCK * GLMVQ_Q4_BYTES;
     // Tile t: groups of GROUP token tiles walk the rows.
@@ -212,6 +212,7 @@ __global__ void __launch_bounds__(GLMVQ_Q4P_THREADS, 1) glmvq_q4p(const uint8_t 
         const uint32_t per = GLMVQ_Q4P_GROUP * m_tiles, group = t / per, local = t % per;
         const uint32_t first = group * GLMVQ_Q4P_GROUP, width = min((uint32_t)GLMVQ_Q4P_GROUP, n_tiles - first);
         m0 = local / width * BM;
+        if constexpr (ROW_TAIL) { m0 = min(m0, rows - BM); }
         n0 = (first + local % width) * BN;
     };
 
@@ -411,6 +412,10 @@ __global__ void __launch_bounds__(GLMVQ_Q4P_THREADS, 1) glmvq_q4p(const uint8_t 
             if (!lane) { glmvq_q4p_arrive(empty + stage); }
         }
 
+        // Shift the final weight tile inside the matrix. Only its new 32-row warps store.
+        if constexpr (ROW_TAIL) {
+            if (m0 % BM && wm * 32 < BM - rows % BM) { continue; }
+        }
         #pragma unroll
         for (uint32_t j = 0; j < NT; j++) {
             #pragma unroll
@@ -452,20 +457,23 @@ static cudaError_t glmvq_q4p_prepare(const glmvq_q4p_input &in, const T *input,
     return cudaGetLastError();
 }
 
-template <typename OUT>
+template <typename OUT, bool ROW_TAIL = false>
 static cudaError_t glmvq_q4p_gemm(const uint8_t *weight, const glmvq_q4p_input &in, OUT *out,
         uint32_t rows, uint32_t cols, uint32_t tokens, cudaStream_t stream) {
+    if constexpr (ROW_TAIL) {
+        if (rows < GLMVQ_Q4P_BM || rows % 32 || cols % GLMVQ_Q4_BLOCK) { return cudaErrorInvalidValue; }
+    }
     // One persistent CTA per SM.
     int device = 0, sms = 0;
     if (cudaGetDevice(&device) != cudaSuccess ||
         cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device) != cudaSuccess) { return cudaErrorUnknown; }
-    const uint32_t tiles = rows / GLMVQ_Q4P_BM * ((tokens + GLMVQ_Q4P_BN - 1) / GLMVQ_Q4P_BN);
+    const uint32_t tiles = ((rows + (ROW_TAIL ? GLMVQ_Q4P_BM - 1 : 0)) / GLMVQ_Q4P_BM) * ((tokens + GLMVQ_Q4P_BN - 1) / GLMVQ_Q4P_BN);
     const uint32_t ctas = min(tiles, (uint32_t)sms);
     if (tokens % GLMVQ_Q4P_BN) {
-        glmvq_q4p<true, OUT><<<ctas, GLMVQ_Q4P_THREADS, GLMVQ_Q4P_SMEM, stream>>>(
+        glmvq_q4p<true, OUT, GLMVQ_Q4P_Q4K, ROW_TAIL><<<ctas, GLMVQ_Q4P_THREADS, GLMVQ_Q4P_SMEM, stream>>>(
             weight, in.xh, in.xscale, out, rows, cols, tokens, nullptr);
     } else {
-        glmvq_q4p<false, OUT><<<ctas, GLMVQ_Q4P_THREADS, GLMVQ_Q4P_SMEM, stream>>>(
+        glmvq_q4p<false, OUT, GLMVQ_Q4P_Q4K, ROW_TAIL><<<ctas, GLMVQ_Q4P_THREADS, GLMVQ_Q4P_SMEM, stream>>>(
             weight, in.xh, in.xscale, out, rows, cols, tokens, nullptr);
     }
     return cudaGetLastError();
@@ -487,6 +495,13 @@ static cudaError_t glmvq_q4p_gemm_fp8(const uint8_t *weight, const float *scales
             weight, in.xh, in.xscale, out, rows, cols, tokens, scales);
     }
     return cudaGetLastError();
+}
+
+static cudaError_t glmvq_q4p_init_tail() {
+    const auto attr = cudaFuncAttributeMaxDynamicSharedMemorySize;
+    auto rc = cudaFuncSetAttribute(glmvq_q4p<false, float, GLMVQ_Q4P_Q4K, true>, attr, GLMVQ_Q4P_SMEM);
+    if (rc != cudaSuccess) { return rc; }
+    return cudaFuncSetAttribute(glmvq_q4p<true, float, GLMVQ_Q4P_Q4K, true>, attr, GLMVQ_Q4P_SMEM);
 }
 
 static cudaError_t glmvq_q4p_init(void) {
