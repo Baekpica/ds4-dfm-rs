@@ -31,3 +31,5 @@ The 2K dense-prefix replay takes 5.85 ms versus 14.53 ms. [Xing dense causal pre
 The scalar-reference operator and 64K plain decode exercise this path. [Xing q4_k absorbed decode](../../evidence/campaigns/2026-12/xing41-optimization.md#q4_k-absorbed-decode)
 
 At 64K the same binary moves from 665.35 to 686.64 prefill tok/s. [Xing e4m3 sparse mla](../../evidence/campaigns/2026-12/xing41-optimization.md#e4m3-sparse-mla)
+
+The 4096-row sweep reaches 724.70/20.30 at 64K. [Xing transposed value loads](../../evidence/campaigns/2026-12/xing41-optimization.md#transposed-value-loads)

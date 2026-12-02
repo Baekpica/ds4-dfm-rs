@@ -15,11 +15,11 @@
  *       correction it already takes.
  * Rope scores stay BF16, softmax and O stay F32. Same CTA shape as the BF16
  * tile: one row, 64 heads, 8 warps = 4 head groups x 2 latent halves.
- * PV needs keys contiguous per channel: ldmatrix.trans of the key-major tile
- * gives each lane two keys x two channels, and one byte permute splits them
- * into even- and odd-channel B fragments. Keys 2q, 2q+1, 8+2q, 9+2q then sit
- * where the QK accumulator holds them, so P feeds the A fragment from
- * registers. */
+ * PV needs keys contiguous per channel: the 8-bit transposing ldmatrix
+ * (m16n16.x2.trans.b8) hands each lane four keys of one channel, the B
+ * fragment as is. Its row addresses put keys 2q, 2q+1, 8+2q, 9+2q at
+ * k = 4q..4q+3, where the QK accumulator already holds them, so P feeds the
+ * A fragment from registers. */
 namespace xing_fa8 {
 
 enum { KEYS = GLMVQ_FA_KEYS, LATENT = GLMVQ_FA_LATENT, ROW = 656, THREADS = GLMVQ_FA_THREADS };
@@ -38,10 +38,20 @@ __device__ __forceinline__ void mma8(float *d, const uint32_t *a, uint32_t b0, u
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
 
+
 __device__ __forceinline__ uint32_t e4m3x4(float a, float b, float c, float d) {
     const uint32_t lo = __nv_cvt_float2_to_fp8x2(make_float2(a, b), __NV_SATFINITE, __NV_E4M3);
     const uint32_t hi = __nv_cvt_float2_to_fp8x2(make_float2(c, d), __NV_SATFINITE, __NV_E4M3);
     return lo | hi << 16;
+}
+
+// Four keys of one channel per register: keys 0-15 in v[0] (channels c) and
+// v[1] (c + 8), keys 16-31 in v[2] and v[3]; lanes 0-15 and 16-31 address
+// the rows of the two 16-key matrices.
+__device__ __forceinline__ void ldsm8t(uint32_t *v, const void *p) {
+    const uint32_t a = (uint32_t)__cvta_generic_to_shared(p);
+    asm volatile("ldmatrix.sync.aligned.m16n16.x2.trans.shared.b8 {%0,%1,%2,%3}, [%4];"
+        : "=r"(v[0]), "=r"(v[1]), "=r"(v[2]), "=r"(v[3]) : "r"(a));
 }
 
 // Rows: 32 chunks of 16 bytes, chunk ^ (key & 7) spreads one ldmatrix.
@@ -72,6 +82,9 @@ __global__ void __launch_bounds__(THREADS, 1) kernel(
     const uint32_t tiles = (slots + KEYS - 1) / KEYS;
     const uint32_t head0 = group * 16;
     const uint32_t *sel = selected + (uint64_t)row * DS4_AXK2_TOPK;
+    // Row k = 4q + i of this lane's PV matrix is key 8(i >> 1) + 2q + (i & 1) of its half.
+    const uint32_t pv_row = lane & 15u;
+    const uint32_t pv_key = 16u * (lane >> 4) + 8u * ((pv_row & 3u) >> 1) + 2u * (pv_row >> 2) + (pv_row & 1u);
 
     for (uint32_t i = tid; i < GLMVQ_FA_HEADS * (L31_FA_ROPE / 8); i += THREADS) {
         const uint32_t head = i / (L31_FA_ROPE / 8), chunk = i % (L31_FA_ROPE / 8);
@@ -241,13 +254,15 @@ __global__ void __launch_bounds__(THREADS, 1) kernel(
             s[j][0] += a.x; s[j][1] += a.y; s[j][2] += c.x; s[j][3] += c.y;
         }
 
+        // Only the last tile of a causal row holds empty slots.
         const uint32_t *ids = kidx + buf * KEYS;
+        const bool full = (tile + 1) * KEYS <= slots;
         float peak[2] = {m[0], m[1]};
         #pragma unroll
         for (uint32_t j = 0; j < 4; j++) {
             #pragma unroll
             for (uint32_t e = 0; e < 2; e++) {
-                const bool valid = ids[j * 8 + 2 * q4 + e] != GLMVQ_FA_NONE;
+                const bool valid = full || ids[j * 8 + 2 * q4 + e] != GLMVQ_FA_NONE;
                 s[j][e] = valid ? s[j][e] * log2_scale : -INFINITY;
                 s[j][e + 2] = valid ? s[j][e + 2] * log2_scale : -INFINITY;
                 peak[0] = fmaxf(peak[0], s[j][e]);
@@ -272,12 +287,9 @@ __global__ void __launch_bounds__(THREADS, 1) kernel(
                 sum[h] += s[j][2 * h] + s[j][2 * h + 1];
             }
         }
+        // Lanes keep partial sums of their own keys; the quad adds them once at the end.
         #pragma unroll
-        for (uint32_t h = 0; h < 2; h++) {
-            sum[h] += __shfl_xor_sync(0xffffffffu, sum[h], 1);
-            sum[h] += __shfl_xor_sync(0xffffffffu, sum[h], 2);
-            l[h] = l[h] * alpha[h] + sum[h];
-        }
+        for (uint32_t h = 0; h < 2; h++) { l[h] = l[h] * alpha[h] + sum[h]; }
 
         #pragma unroll
         for (uint32_t c = 0; c < 2; c++) {
@@ -290,10 +302,12 @@ __global__ void __launch_bounds__(THREADS, 1) kernel(
             top = fmaxf(top, __shfl_xor_sync(0xffffffffu, top, 1));
             top = fmaxf(top, __shfl_xor_sync(0xffffffffu, top, 2));
             // The factor holds while the tile's top P stays inside [32, 448].
-            float factor = pscale[c];
-            if (top > 0.f && (top * factor > 448.f || top * factor < 32.f)) { factor = P_RANGE / top; }
-            const float ratio = pscale[c] > 0.f ? factor / pscale[c] : 1.f;
-            pscale[c] = factor;
+            const float factor = pscale[c];
+            float ratio = 1.f;
+            if (top > 0.f && (top * factor > 448.f || top * factor < 32.f)) {
+                pscale[c] = P_RANGE / top;
+                ratio = factor > 0.f ? pscale[c] / factor : 1.f;
+            }
             const float a0 = alpha[0] * ratio, a1 = alpha[1] * ratio;
             if (__any_sync(0xffffffffu, a0 != 1.f || a1 != 1.f)) {
                 #pragma unroll
@@ -304,38 +318,41 @@ __global__ void __launch_bounds__(THREADS, 1) kernel(
             float f[4][2];
             #pragma unroll
             for (uint32_t j = 0; j < 4; j++) {
-                f[j][0] = (c ? kf[j][0].y : kf[j][0].x) * factor;
-                f[j][1] = (c ? kf[j][1].y : kf[j][1].x) * factor;
+                f[j][0] = (c ? kf[j][0].y : kf[j][0].x) * pscale[c];
+                f[j][1] = (c ? kf[j][1].y : kf[j][1].x) * pscale[c];
             }
             const uint32_t pa[4] = {
                 e4m3x4(s[0][0] * f[0][0], s[0][1] * f[0][1], s[1][0] * f[1][0], s[1][1] * f[1][1]),
                 e4m3x4(s[0][2] * f[0][0], s[0][3] * f[0][1], s[1][2] * f[1][0], s[1][3] * f[1][1]),
                 e4m3x4(s[2][0] * f[2][0], s[2][1] * f[2][1], s[3][0] * f[3][0], s[3][1] * f[3][1]),
                 e4m3x4(s[2][2] * f[2][0], s[2][3] * f[2][1], s[3][2] * f[3][0], s[3][3] * f[3][1])};
-            // o[16c + 2t] holds channels 16t + 4q + {0, 2}, o[16c + 2t + 1] channels 16t + 4q + {1, 3}.
+            // o[16c + u] holds channels 8u + 2q, 8u + 2q + 1 of the group.
             #pragma unroll
             for (uint32_t t = 0; t < 8; t++) {
                 uint32_t v[4];
                 const uint32_t chunk = (half * GLMVQ_FA_HALF + c * 128) / 16 + t;
-                glmvq_fa_ldsm4(v, stage + k_swz(lane, chunk), true);
-                mma8(o[16 * c + 2 * t], pa, __byte_perm(v[0], v[1], 0x6420), __byte_perm(v[2], v[3], 0x6420));
-                mma8(o[16 * c + 2 * t + 1], pa, __byte_perm(v[0], v[1], 0x7531), __byte_perm(v[2], v[3], 0x7531));
+                ldsm8t(v, stage + k_swz(pv_key, chunk));
+                mma8(o[16 * c + 2 * t], pa, v[0], v[2]);
+                mma8(o[16 * c + 2 * t + 1], pa, v[1], v[3]);
             }
         }
     }
 
     #pragma unroll
     for (uint32_t h = 0; h < 2; h++) {
-        __nv_bfloat16 *dst = out + (head_row + head0 + r + 8 * h) * LATENT + half * GLMVQ_FA_HALF + 4 * q4;
+        l[h] += __shfl_xor_sync(0xffffffffu, l[h], 1);
+        l[h] += __shfl_xor_sync(0xffffffffu, l[h], 2);
+    }
+    #pragma unroll
+    for (uint32_t h = 0; h < 2; h++) {
+        __nv_bfloat16 *dst = out + (head_row + head0 + r + 8 * h) * LATENT + half * GLMVQ_FA_HALF + 2 * q4;
         #pragma unroll
         for (uint32_t c = 0; c < 2; c++) {
             const float inv = l[h] > 0.f && pscale[c] > 0.f ? 1.f / (l[h] * pscale[c]) : 0.f;
             #pragma unroll
-            for (uint32_t t = 0; t < 8; t++) {
-                const float *even = o[16 * c + 2 * t], *odd = o[16 * c + 2 * t + 1];
-                const __nv_bfloat162 lo = __floats2bfloat162_rn(even[2 * h] * inv, odd[2 * h] * inv);
-                const __nv_bfloat162 hi = __floats2bfloat162_rn(even[2 * h + 1] * inv, odd[2 * h + 1] * inv);
-                *(uint2 *)(dst + c * 128 + t * 16) = make_uint2(*(const uint32_t *)&lo, *(const uint32_t *)&hi);
+            for (uint32_t u = 0; u < 16; u++) {
+                *(__nv_bfloat162 *)(dst + (16 * c + u) * 8) =
+                    __floats2bfloat162_rn(o[16 * c + u][2 * h] * inv, o[16 * c + u][2 * h + 1] * inv);
             }
         }
     }

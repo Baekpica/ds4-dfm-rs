@@ -47,3 +47,7 @@ For wide selected prefixes, read the original 656-byte latent rows in a sparse E
 ## Prepared Q4_K projections
 
 Wide aligned trunk projections use shared FP16 operands after checking the folded Q4_K scale range. Narrow rows, unsupported shapes and out-of-range weights use MMQ. With `DS4_XING41_Q4P` enabled, R6 (`bd59e0aac39e2e35`) reached 811.23 prefill at 4K and 700.04/20.37 at 64K. Relative to R5, the 256-token paired NLL SD was 0.24502 with 244 matching top picks.
+
+## Transposed value loads
+
+An 8-bit transposed matrix load supplies the value operand in the sparse MLA tile. R7 (`995b6b61c8ff2909`) at chunk 4096 reached 849.77 prefill at 4K and 724.70/20.30 at 64K. Versus R6, 252/256 top picks matched, paired NLL SD 0.18160. At chunk 8192 the same binary gained 1.3–1.7% at 16K–64K and reduced minimum available RAM from 21.78 to 18.95 GiB.

@@ -137,7 +137,7 @@ const INKLING2_NATIVE_MAX: u32 = 4096;
 const INKLING2_NATIVE_MIN: u32 = 2048;
 // C ERNIE_PREFILL / ERNIE_MAX_ROWS (ds4_ernie55.h).
 const ERNIE55_PREFILL_CHUNK_ENV: &str = "DS4_ERNIE55_PREFILL_CHUNK";
-const XING41_NATIVE_MAX: u32 = 4096;
+const XING41_NATIVE_MAX: u32 = 8192;
 const ERNIE55_NATIVE_DEFAULT: u32 = 2048;
 const ERNIE55_NATIVE_MAX: u32 = 2048;
 // C inkling2_resident_ctx: the largest context whose full-layer K/V stays
@@ -8663,7 +8663,7 @@ exit 1
     fn xing41_host_prices_batched_rows() {
         let caps = serving_caps(ModelFamily::Xing41Vq, Variant::Xing41PreviewVq);
         assert_eq!(family_native_chunk(caps, 256), 256);
-        assert_eq!(family_native_limit(caps), 4096);
+        assert_eq!(family_native_limit(caps), XING41_NATIVE_MAX);
     }
 
     /// The graph groups its Q4 projections and expert routes over a prefill
