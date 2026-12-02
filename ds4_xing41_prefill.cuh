@@ -213,12 +213,12 @@ static bool xing_dense_prefix(const xing_batch &b, const xing41::bf *weights, co
 
 // Wkv_b stores [128 heads][128 key + 128 value][512 latent] in Q8_0 or Q4_K.
 static bool xing_mla_rows(xing_gpu_graph *g, const xing_gpu_layer &w, const xing_batch &b,
-                          unsigned il, unsigned pos, unsigned n, const float2 *phases, cudaStream_t st) {
+                          unsigned il, unsigned pos, unsigned n, const float2 *phases, xing41::bf *nope, cudaStream_t st) {
     using namespace xing41;
     auto *keys = (byte *)g->keys->ptr + (size_t)il * g->ctx * XING_KEY;
     auto *latent = (byte *)g->pool->ptr + (size_t)il * g->hot * XING_LATENT;
-    // The lower half holds the index queries or projection operands.
-    auto *selected = (uint32_t *)(b.values + (size_t)g->cap * 8192);
+    // Index queries, optional packed Q and selected key IDs share the value workspace.
+    auto *selected = (uint32_t *)(b.values + (size_t)g->cap * (128 * 128 - XING_TOPK));
     index_pack<<<dim3(1, n), 128, 0, st>>>(keys + (size_t)pos * XING_KEY, b.ik);
     const unsigned extent = pos + n, oldest = extent > g->hot ? extent - g->hot : 0;
     if (oldest) {
@@ -275,7 +275,7 @@ static bool xing_mla_rows(xing_gpu_graph *g, const xing_gpu_layer &w, const xing
         }
     }
 
-    auto *weights = (bf *)b.up, *qb = (bf *)b.values;
+    auto *weights = (bf *)b.up, *qb = nope ? nope : (bf *)b.values;
     xing41::bf16_weights<<<XING_MLA_WEIGHTS / 256, 256, 0, st>>>(weights, w.kb, w.quant);
     static const bool dense = !ax_env_off("DS4_XING41_DENSE_PREFIX");
     // E4M3 tensor cores read the FP8 cache rows as stored (DS4_XING41_FA8=0: BF16 tile).
@@ -293,7 +293,7 @@ static bool xing_mla_rows(xing_gpu_graph *g, const xing_gpu_layer &w, const xing
     if (prefix) {
         return xing_dense_prefix(b, weights, latent, indexed_prefix ? selected : nullptr, pos, n, st);
     }
-    ax_bf16_rows<<<n * 64, 256, 0, st>>>(qb, b.q, 128, 192, (uint64_t)n * 128 * 128);
+    if (!nope) { ax_bf16_rows<<<n * 64, 256, 0, st>>>(qb, b.q, 128, 192, (uint64_t)n * 128 * 128); }
     static const bool expand = !ax_env_off("DS4_XING41_MLA_EXPAND");
     // The live residual, Q, absorbed Q and selected rows sit outside [x, phases).
     // Packing once saves a per-CTA conversion of each of the 2,048 selected values.
@@ -380,10 +380,6 @@ static bool xing_batch_block(xing_gpu_graph *g, const xing_gpu_layer &w, unsigne
     rms<<<n, 256, 0, st>>>(b.kv, b.kv, (const bf *)w.kn, 512, 1e-6f, 576, 576);
     // The indexer queries share the normalized q_a input once any row selects.
     const bool indexed = pos + n > XING_TOPK;
-    const uint8_t *up_w[] = {w.qb, w.iq};
-    float *up_out[] = {b.q, b.iq};
-    const int up_m[] = {128 * 192, 64 * 128};
-    if (!xing_rows_many(g, up_w, up_out, up_m, indexed ? 2 : 1, w.quant, b.qa, n, 1536, st, prep)) { return false; }
     // Batched prefill turns the rope pairs of Q and of the index queries where it reads them.
     const unsigned extent = pos + n;
     bool available = extent <= g->hot;
@@ -396,6 +392,27 @@ static bool xing_batch_block(xing_gpu_graph *g, const xing_gpu_layer &w, unsigne
     }
     const bool batched = mode == xing_batch_mode::prefill && g->batch_mla && n >= XING_MLA_MIN_ROWS &&
                          available && xing_mla_ready();
+    static const bool split_q = !ax_env_off("DS4_XING41_SPLIT_Q");
+    bf *nope = nullptr;
+    const uint8_t *up_w[] = {w.qb, w.iq};
+    float *up_out[] = {b.q, b.iq};
+    const int up_m[] = {128 * 192, 64 * 128};
+    if (split_q && fused && batched && extent > 2 * XING_TOPK && extent <= g->hot &&
+        n >= XING_TOPK && n % GLMVQ_Q4P_BN == 0) {
+        static const bool ready = cudaFuncSetAttribute(glmvq_q4p<false, float, GLMVQ_Q4P_XING_Q>,
+            cudaFuncAttributeMaxDynamicSharedMemorySize, GLMVQ_Q4P_SMEM) == cudaSuccess;
+        if (ready) {
+            // bx and the packed index queries each use the first 8 KiB per row.
+            nope = (bf *)b.values + (size_t)g->cap * XING_H;
+            const auto in = glmvq_q4p_layout(b.att, n, 1536);
+            glmvq_q4p<false, float, GLMVQ_Q4P_XING_Q><<<g_cuda_sm_count, GLMVQ_Q4P_THREADS, GLMVQ_Q4P_SMEM, st>>>(
+                w.qb, in.xh, in.xscale, b.q, up_m[0], 1536, n, nullptr, nope);
+            if (cudaGetLastError() != cudaSuccess) { return false; }
+        }
+    }
+    const unsigned skip = nope ? 1 : 0;
+    if (!xing_rows_many(g, up_w + skip, up_out + skip, up_m + skip, (indexed ? 2 : 1) - skip,
+                        w.quant, b.qa, n, 1536, st, prep)) { return false; }
     if (!batched) { rope<<<dim3(128, n), 32, 0, st>>>(b.q + 128, 192, pos, false, 128 * 192, phases); }
     rope<<<dim3(1, n), 32, 0, st>>>(b.kv + 512, 64, pos, false, 576, phases);
     const float one = 1.f, zero = 0.f;
@@ -416,7 +433,7 @@ static bool xing_batch_block(xing_gpu_graph *g, const xing_gpu_layer &w, unsigne
         if (!index_proj(b.iw, w.iw, 64)) { return false; }
     }
     if (batched) {
-        if (!xing_mla_rows(g, w, b, il, pos, n, phases, st)) { return false; }
+        if (!xing_mla_rows(g, w, b, il, pos, n, phases, nope, st)) { return false; }
     } else for (unsigned r = 0; r < n; r++) {
         xing_attn_row row{b.q + r * 128 * 192, b.kv + r * 576, b.iq + r * 64 * 128,
                           b.ik + r * 128, b.iw + r * 64, b.values + r * 128 * 128};

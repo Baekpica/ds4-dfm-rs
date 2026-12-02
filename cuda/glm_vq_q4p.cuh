@@ -165,7 +165,7 @@ __device__ __forceinline__ uint32_t glmvq_q4p_weight(uint32_t v, const glmvq_q4p
  * 128 x 128 block scales. The producer writes fp16(e4m3 * scale * 2^6), one
  * rounding of the exact F32 product, into the Q4_K fragment slots, so the
  * consumers and the 2^-6 epilogue are shared. */
-enum glmvq_q4p_kind { GLMVQ_Q4P_Q4K, GLMVQ_Q4P_FP8 };
+enum glmvq_q4p_kind { GLMVQ_Q4P_Q4K, GLMVQ_Q4P_FP8, GLMVQ_Q4P_XING_Q };
 static constexpr float GLMVQ_Q4P_FP8_SCALE_MAX = 65504.0f / (448.0f * (1u << GLMVQ_Q4P_SHIFT));
 
 // Sets *bad when a block scale would overflow the folded FP16 weight.
@@ -196,7 +196,7 @@ __device__ __forceinline__ void glmvq_q4p_mma(float c[4], const uint4 &a, uint32
 template <bool TAIL, typename OUT, glmvq_q4p_kind KIND = GLMVQ_Q4P_Q4K, bool ROW_TAIL = false>
 __global__ void __launch_bounds__(GLMVQ_Q4P_THREADS, 1) glmvq_q4p(const uint8_t *weight,
         const __half *xh, const float *xscale, OUT *out, uint32_t rows, uint32_t cols, uint32_t tokens,
-        const float *scales) {
+        const float *scales, __nv_bfloat16 *nope = nullptr) {
     constexpr uint32_t BM = GLMVQ_Q4P_BM, BN = GLMVQ_Q4P_BN, STAGES = GLMVQ_Q4P_STAGES;
     constexpr uint32_t NT = GLMVQ_Q4P_NT, CONSUMERS = GLMVQ_Q4P_CONSUMERS, PRODUCERS = GLMVQ_Q4P_PRODUCERS;
     extern __shared__ __align__(16) uint8_t q4p_shared[];
@@ -425,9 +425,20 @@ __global__ void __launch_bounds__(GLMVQ_Q4P_THREADS, 1) glmvq_q4p(const uint8_t 
                 const float s = xscale[token];
                 #pragma unroll
                 for (uint32_t mt = 0; mt < 2; mt++) {
-                    OUT *dst = out + (uint64_t)token * rows + m0 + wm * 32 + 16 * mt + g;
-                    dst[0] = glmvq_cast<OUT>(acc[mt][j][e] * s);
-                    dst[8] = glmvq_cast<OUT>(acc[mt][j][e + 2] * s);
+                    const unsigned row = m0 + wm * 32 + 16 * mt + g;
+                    const float lo = acc[mt][j][e] * s, hi = acc[mt][j][e + 2] * s;
+                    if constexpr (KIND == GLMVQ_Q4P_XING_Q) {
+                        // Absorb reads 128 BF16 coordinates. Rotary keeps the remaining 64 in F32.
+                        const unsigned channel = row % 192;
+                        if (channel < 128) {
+                            auto *dst = nope + ((size_t)token * (rows / 192) + row / 192) * 128 + channel;
+                            dst[0] = __float2bfloat16_rn(lo); dst[8] = __float2bfloat16_rn(hi);
+                            continue;
+                        }
+                    }
+                    OUT *dst = out + (size_t)token * rows + row;
+                    dst[0] = glmvq_cast<OUT>(lo);
+                    dst[8] = glmvq_cast<OUT>(hi);
                 }
             }
         }
