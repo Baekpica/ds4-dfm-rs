@@ -21,3 +21,5 @@ FP8 scoring reached 168 TFLOP/s, about 78% of this host's measured-clock FP8 pea
 ## Implementation and evidence
 
 [Scoring and attention](../../../cuda/ernie55_attn.cuh) · [Attention fixture](../../../tests/test_ernie55_attention.cu) · [GLM scoring fixture](../../../tests/test_glm_vq_index.cu) · [CPU comparison for ordered top-k](../../../tests/test_axk2_topk.cu) · [Consumer of selected latents](mla.md)
+
+For Xing’s 64 index heads and top-2,048 keys, compare the complete shortlist and exact rescore with the full FP8 selector at each live candidate count. The 4,096-key FP4 shortlist took 2.38 ms more per layer at 16K and 2.12 ms less at 64K. Over 512 real queries at 64K it retained 98.72% of selected FP8 keys. [Crossover and teacher receipts](../../evidence/campaigns/2026-12/xing41-optimization.md#index-score-and-selection-crossover)
