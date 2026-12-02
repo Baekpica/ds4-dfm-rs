@@ -53440,6 +53440,7 @@ static uint64_t step37_payload_body_bytes(uint32_t n, bool mtp) {
 #include "ds4_payload_state.inc"
 #include "ds4_hy4_payload.inc"
 #include "ds4_ernie55_payload.inc"
+#include "ds4_xing41_payload.inc"
 #include "ds4_inkling2_payload.inc"
 #include "ds4_beam_batch.inc"
 #include "ds4_minimax_batch.inc"
@@ -56632,7 +56633,9 @@ uint64_t ds4_session_payload_bytes(ds4_session *s) {
         return s->checkpoint_valid && s->axk2_graph_ready
             ? axk2_payload_bytes(&s->axk2_graph, (uint32_t)s->checkpoint.len) : 0;
     }
-    if (ds4_session_is_xing(s)) return 0;
+    if (ds4_session_is_xing(s)) {
+        return s->checkpoint_valid ? xing_payload_bytes(s->xing, (uint32_t)s->checkpoint.len) : 0;
+    }
     if (ds4_session_is_ernie(s)) {
         return s->checkpoint_valid && s->ernie.ready
             ? ernie_payload_bytes(&s->ernie, (uint32_t)s->checkpoint.len) : 0;
@@ -56851,8 +56854,11 @@ int ds4_session_stage_payload(ds4_session *s, ds4_session_payload_file *out,
 }
 
 int ds4_session_save_payload(ds4_session *s, FILE *fp, char *err, size_t errlen) {
-    if (ds4_session_is_xing(s)) { payload_set_err(err,errlen,"Xing snapshot support is unavailable"); return 1; }
 #ifndef DS4_NO_GPU
+    if (ds4_session_is_xing(s)) {
+        return xing_payload_save(s->xing, s->checkpoint.v, s->checkpoint_valid ? (uint32_t)s->checkpoint.len : 0,
+                                 s->logits, fp, err, errlen);
+    }
     if (ds4_session_is_gemma4(s)) {
         if (!ds4_session_payload_bytes(s)) {
             payload_set_err(err, errlen, "Gemma-4 has no snapshot-ready checkpoint");
@@ -57396,7 +57402,6 @@ static int session_solar_load_payload(ds4_session *s,
 #endif
 
 int ds4_session_load_payload(ds4_session *s, FILE *fp, uint64_t payload_bytes, char *err, size_t errlen) {
-    if (ds4_session_is_xing(s)) { payload_set_err(err,errlen,"Xing snapshot support is unavailable"); return 1; }
     if (!s || !fp) {
         payload_set_err(err, errlen, "invalid session payload load");
         return 1;
@@ -57419,6 +57424,14 @@ int ds4_session_load_payload(ds4_session *s, FILE *fp, uint64_t payload_bytes, c
         return 1;
     }
 #ifndef DS4_NO_GPU
+    if (ds4_session_is_xing(s)) {
+        s->checkpoint_valid = s->mtp_draft_valid = false;
+        s->checkpoint.len = 0;
+        if (s->xing) {
+            s->xing->position = s->xing->mtp_frontier = 0;
+            s->xing->resume_mtp = false;
+        }
+    }
     if (ds4_session_is_iquest(s)) {
         s->checkpoint_valid = false; s->checkpoint.len = 0; s->mtp_draft_valid = false;
         s->iquest_graph.failed = true; s->iquest_graph.position = 0; s->iquest_graph.trial_n = 0;
@@ -57583,6 +57596,8 @@ int ds4_session_load_payload(ds4_session *s, FILE *fp, uint64_t payload_bytes, c
             ? hy4_payload_restore(&s->hy4_graph, fp, &remaining, h, &tokens, new_logits, err, errlen)
             : ds4_session_is_axk2(s)
             ? axk2_payload_restore(&s->axk2_graph, fp, &remaining, h, &tokens, new_logits, err, errlen)
+            : ds4_session_is_xing(s)
+            ? xing_payload_restore(s->xing, fp, &remaining, h, &tokens, new_logits, err, errlen)
             : ds4_session_is_ernie(s)
             ? ernie_payload_restore(&s->ernie, fp, &remaining, h, &tokens, new_logits, err, errlen)
             : ds4_session_is_k2h(s)
@@ -58015,7 +58030,8 @@ int ds4_session_save_snapshot(ds4_session *s, ds4_session_snapshot *snap, char *
         return 1;
     }
 #if defined(__linux__) && !defined(DS4_NO_GPU)
-    if (ds4_session_is_minimax(s) && s->minimax_graph.kv.spill) {
+    if ((ds4_session_is_minimax(s) && s->minimax_graph.kv.spill) ||
+        (ds4_session_is_xing(s) && s->xing && s->xing->fd >= 0)) {
         char dir[PATH_MAX];
         if (minimax_kv_dir(dir, sizeof(dir))) {
             payload_set_err(err, errlen, "invalid SSD session snapshot directory");

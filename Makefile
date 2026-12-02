@@ -1086,7 +1086,8 @@ gate-inkling2: test-inkling2-sync-keep test-inkling2-banks test-inkling2-res tes
 gate-gemma4: test-gemma4-ring test-gemma4-memory test-gemma4-mtp-control
 
 .PHONY: gate-xing41
-gate-xing41: tests/test_xing41_cuda
+gate-xing41: tests/test_xing41_cuda tests/test_xing41_payload
+	./tests/test_xing41_payload
 	./tests/test_xing41_cuda .
 	cargo test -p ds4-core --lib xing41_vq::
 	cargo test -p ds4-server --test grouped_output xing41
@@ -2378,7 +2379,7 @@ ds4_cuda.o ds4_cuda_range_test.o: ds4_hy4.h ds4_hy4_gpu.cuh cuda/hy4_moe.cuh
 
 ds4.o ds4_cpu.o: ds4_ernie55.h ds4_ernie55_bind.inc ds4_ernie55_graph.inc ds4_ernie55_session.inc ds4_payload_state.inc \
 	ds4_ernie55_batch.inc ds4_ernie55_payload.inc ds4_ernie55_bank_payload.inc
-ds4.o ds4_cpu.o: ds4_xing41.h ds4_xing41_bind.inc ds4_xing41_session.inc ds4_xing41_io.h
+ds4.o ds4_cpu.o: ds4_xing41.h ds4_xing41_bind.inc ds4_xing41_session.inc ds4_xing41_io.h ds4_xing41_payload.inc
 ds4_cuda.o ds4_cuda_range_test.o: ds4_xing41.h ds4_xing41_gpu.cuh ds4_xing41_io.h cuda/xing41_kernels.cuh cuda/axk2_topk.cuh
 ds4_cuda.o ds4_cuda_range_test.o: ds4_ernie55.h ds4_ernie55_gpu.cuh cuda/ernie55_math.cuh cuda/ernie55_attn.cuh cuda/ernie55_moe.cuh cuda/ernie55_hca.cuh
 
@@ -2393,6 +2394,9 @@ K2H_NATIVE_DEPS = ds4_k2h.h ds4_k2h_bind.inc ds4_k2h_graph.inc ds4_k2h_payload.i
 ds4.o ds4_cpu.o: $(K2H_NATIVE_DEPS)
 ds4_cuda.o ds4_cuda_range_test.o: ds4_k2h.h ds4_k2h_gpu.cuh cuda/k2h_attn.cuh cuda/inkling2_attn.cuh \
 	cuda/minimax_mma8w.cuh cuda/glm_vq_decode.cuh cuda/glm_vq_ops.cuh
+
+tests/test_xing41_payload: tests/test_xing41_payload.c ds4.c ds4_xing41_payload.inc ds4_xing41_io.h ds4_payload_state.inc
+	$(CC) $(CFLAGS) -O0 -ffunction-sections -fdata-sections -Wno-unused-function -I. -o $@ $< -Wl,--gc-sections $(LDLIBS)
 
 tests/test_minimax_payload: tests/test_minimax_payload.c ds4.c ds4.h ds4_gpu.h ds4_snapshot.inc $(MINIMAX_NATIVE_DEPS)
 	$(CC) $(CFLAGS) -O0 -ffunction-sections -fdata-sections \
