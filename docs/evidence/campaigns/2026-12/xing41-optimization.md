@@ -39,3 +39,7 @@ Eight warps per head read Q4_K blocks for the absorbed key and value projections
 ## Shared decode activations
 
 The one-to-four-row MMVQ pair prepares the activation once. Its public native adapter also accepts one matrix. R4 (`5a64384ff322bbd9`) at chunk 4096 gave 728.27 prefill at 4K and 642.31/20.22 at 64K. The earlier R3 sweep used a different cap.
+
+## E4M3 sparse MLA
+
+For wide selected prefixes, read the original 656-byte latent rows in a sparse E4M3 tile. On the same R5 binary (`4d60ac2d28fff85a`) at chunk 4096, `DS4_XING41_FA8` off/on gave 665.35→686.64 prefill tok/s at 64K. On reached 792.51 prefill at 4K and 20.43 decode at 64K. The 256-token paired NLL SD was 0.25722 and 242 top picks matched. The CUDA check compares the tile with the BF16 operand reference.

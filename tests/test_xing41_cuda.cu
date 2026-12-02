@@ -45,6 +45,7 @@ static bool g_cuda_sm121;
 static int g_cuda_sm_count;
 extern "C" int ds4_cuda_q8_fold_take_q81(const void *, uint64_t, void *) { return 0; }
 #include "../ds4_xing41_gpu.cuh"
+#include "../cuda/xing41_fa8.cuh"
 
 #define CHECK(x)                                                                                                       \
     do {                                                                                                               \
@@ -165,6 +166,77 @@ static int check_q4k_mla() {
     return 0;
 }
 
+// The E4M3 tile follows the BF16 tile: two causal rows (2,047 and 2,048 keys)
+// and two rows reading 2,048 selected keys. Absorbed queries are E4M3 values
+// times 2^-6 with a +-7 in every 128-channel group, so they round exactly and
+// only P's E4M3 rounding separates the tiles; a misplaced key or channel
+// moves the output by its own size.
+static int check_fa8() {
+    constexpr unsigned keys = 4096, rows = 4, pos0 = 2046, row_bytes = xing_fa8::ROW;
+    constexpr size_t heads = size_t(rows) * 128;
+    srand(5);
+    auto uniform = [](float span) { return (rand() / float(RAND_MAX) * 2.f - 1.f) * span; };
+    std::vector<uint8_t> latent(size_t(keys) * row_bytes);
+    for (unsigned k = 0; k < keys; k++) {
+        uint8_t *row = &latent[size_t(k) * row_bytes];
+        for (unsigned c = 0; c < 512; c++) { row[c] = __nv_cvt_float_to_fp8(uniform(4.f), __NV_SATFINITE, __NV_E4M3); }
+        for (unsigned g = 0; g < 4; g++) {
+            const float scale = 0.05f + 0.25f * rand() / float(RAND_MAX);
+            memcpy(row + 512 + 4 * g, &scale, 4);
+        }
+        for (unsigned d = 0; d < 64; d++) {
+            const __nv_bfloat16 v = __float2bfloat16(uniform(1.f));
+            memcpy(row + 528 + 2 * d, &v, 2);
+        }
+    }
+    std::vector<uint32_t> selected(size_t(rows) * XING_TOPK);
+    for (unsigned r = 0; r < rows; r++) {
+        std::vector<uint32_t> ids(pos0 + r + 1);
+        for (unsigned i = 0; i < ids.size(); i++) { ids[i] = i; }
+        for (unsigned i = 0; i < XING_TOPK && i < ids.size(); i++) {
+            std::swap(ids[i], ids[i + rand() % (ids.size() - i)]);
+            selected[size_t(r) * XING_TOPK + i] = ids[i];
+        }
+    }
+    std::vector<float> q(heads * 192);
+    std::vector<__nv_bfloat16> qabs(heads * 512);
+    for (auto &v : q) { v = uniform(1.f); }
+    for (size_t i = 0; i < qabs.size(); i++) {
+        const float x = i % 128 == (i / 128 * 37) % 128 ? (rand() & 1 ? 7.f : -7.f) : uniform(3.f);
+        qabs[i] = __float2bfloat16(float(__nv_fp8_e4m3(x * 64.f)) / 64.f);
+    }
+    const size_t kv_bytes = size_t(keys) * (GLMVQ_FA_ROW + L31_FA_PE_ROW), out_bytes = heads * 512 * 2;
+    auto *t = ds4_gpu_tensor_alloc(latent.size() + kv_bytes + selected.size() * 4 + q.size() * 4 + 3 * out_bytes);
+    CHECK(t);
+    auto *lat = (uint8_t *)t->ptr, *kv = lat + latent.size();
+    auto *sel = (uint32_t *)(kv + kv_bytes);
+    auto *qd = (float *)(sel + selected.size());
+    auto *qa = (__nv_bfloat16 *)(qd + q.size()), *o16 = qa + heads * 512, *o8 = o16 + heads * 512;
+    CHECK(send(lat, latent) && send(sel, selected) && send(qd, q) && send(qa, qabs));
+    CHECK(cudaFuncSetAttribute(ax_fa_kernel<xing41::bf, ax_fa_keys::xing_bf16, xing41::bf>,
+                               cudaFuncAttributeMaxDynamicSharedMemorySize, ERNIE_FA_SMEM) == cudaSuccess);
+    CHECK(cudaFuncSetAttribute(xing_fa8::kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, xing_fa8::SMEM) == cudaSuccess);
+    xing_expand_latent<<<keys, 32>>>(kv, lat);
+    ax_fa_kernel<xing41::bf, ax_fa_keys::xing_bf16, xing41::bf><<<dim3(rows, 1, 2), GLMVQ_FA_THREADS, ERNIE_FA_SMEM>>>(
+        o16, nullptr, nullptr, qd, qa, {kv, nullptr}, nullptr, nullptr, sel, pos0, UINT32_MAX, xing41::mla_scale);
+    xing_fa8::kernel<<<dim3(rows, 1, 2), xing_fa8::THREADS, xing_fa8::SMEM>>>(o8, qd, qa, lat, sel, pos0, xing41::mla_scale);
+    std::vector<__nv_bfloat16> a(heads * 512), b(heads * 512);
+    CHECK(cudaMemcpy(a.data(), o16, out_bytes, cudaMemcpyDeviceToHost) == cudaSuccess);
+    CHECK(cudaMemcpy(b.data(), o8, out_bytes, cudaMemcpyDeviceToHost) == cudaSuccess);
+    double err = 0, ref = 0;
+    for (size_t i = 0; i < a.size(); i++) {
+        const double x = __bfloat162float(a[i]), y = __bfloat162float(b[i]);
+        CHECK(std::isfinite(y));
+        err += (x - y) * (x - y);
+        ref += x * x;
+    }
+    const double rel = std::sqrt(err / ref);
+    CHECK(ref > 0 && rel < 3e-2);
+    printf("Xing E4M3 sparse MLA PASS: relative RMS %.2e vs BF16 tile\n", rel);
+    ds4_gpu_tensor_free(t);
+    return 0;
+}
+
 // Parallel top-8 keeps the serial argmax order: higher rank first, ties to the lower ID.
 static int check_route() {
     std::vector<float> logits(XING_EXPERTS, 0.f), bias(XING_EXPERTS);
@@ -209,6 +281,7 @@ int main(int argc, char **argv) {
     CHECK(check_flash_policy() == 0);
     CHECK(check_q4k_linear() == 0);
     CHECK(check_q4k_mla() == 0);
+    CHECK(check_fa8() == 0);
     CHECK(check_route() == 0);
     auto *g = new xing_gpu_graph{};
     const unsigned pos = 2050;

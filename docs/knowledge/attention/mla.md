@@ -29,3 +29,5 @@ The 512-query, 64K-key replay saves 2.62 ms including conversion. [Xing expanded
 The 2K dense-prefix replay takes 5.85 ms versus 14.53 ms. [Xing dense causal prefix](../../evidence/campaigns/2026-12/xing41-optimization.md#dense-causal-prefix)
 
 The scalar-reference operator and 64K plain decode exercise this path. [Xing q4_k absorbed decode](../../evidence/campaigns/2026-12/xing41-optimization.md#q4_k-absorbed-decode)
+
+At 64K the same binary moves from 665.35 to 686.64 prefill tok/s. [Xing e4m3 sparse mla](../../evidence/campaigns/2026-12/xing41-optimization.md#e4m3-sparse-mla)

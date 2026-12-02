@@ -1,5 +1,6 @@
 /* Xing layer-major prefill. Q8_0 or Q4_K weights feed the shared MMQ backend. Keys and
  * latent rows are appended chronologically to preserve causality across chunks. */
+#include "cuda/xing41_fa8.cuh"
 // Matrices reading one activation share its Q8_1 copy. Products of finite
 // Q8_1 activations are finite, so wide chunks skip the output scrub.
 static bool xing_rows_many(xing_gpu_graph *g, const uint8_t *const *w, float *const *out, const int *m, int count,
@@ -79,6 +80,8 @@ static bool xing_mla_ready() {
                             cudaFuncAttributeMaxDynamicSharedMemorySize, ERNIE_FA_SMEM) == cudaSuccess &&
                         cudaFuncSetAttribute(ax_fa_kernel<xing41::bf, ax_fa_keys::xing_bf16, xing41::bf>,
                             cudaFuncAttributeMaxDynamicSharedMemorySize, ERNIE_FA_SMEM) == cudaSuccess &&
+                        cudaFuncSetAttribute(xing_fa8::kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                             xing_fa8::SMEM) == cudaSuccess &&
                         cudaFuncSetAttribute(ernie_score_fp8<4>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                              ernie_score_smem<4>()) == cudaSuccess;
         (void)cudaGetLastError();
@@ -149,19 +152,25 @@ static bool xing_mla_rows(xing_gpu_graph *g, const xing_gpu_layer &w, const xing
     }
     ax_bf16_rows<<<n * 64, 256, 0, st>>>(qb, b.q, 128, 192, (uint64_t)n * 128 * 128);
     static const bool expand = !ax_env_off("DS4_XING41_MLA_EXPAND");
+    // E4M3 tensor cores read the FP8 cache rows as stored (DS4_XING41_FA8=0: BF16 tile).
+    static const bool fa8 = !ax_env_off("DS4_XING41_FA8");
     // The live residual, Q, absorbed Q and selected rows sit outside [x, phases).
     // Packing once saves a per-CTA conversion of each of the 2,048 selected values.
     const auto packed_bytes = (size_t)(pos + n) * (GLMVQ_FA_ROW + L31_FA_PE_ROW);
-    const bool expanded = expand && packed_bytes <= (size_t)(b.phases - b.x) * sizeof(float);
+    const bool expanded = !fa8 && expand && packed_bytes <= (size_t)(b.phases - b.x) * sizeof(float);
     auto *qabs = (bf *)b.att, *att = (bf *)b.x;
     const float one = 1.f, zero = 0.f;
     constexpr long long head_stride = 256 * 512;
     if (!cublas_ok(cublasGemmStridedBatchedEx(g_cublas, CUBLAS_OP_N, CUBLAS_OP_N, 512, n, 128,
              &one, weights, CUDA_R_16BF, 512, head_stride, qb, CUDA_R_16BF, 128 * 128, 128,
-             &zero, b.att, expanded ? CUDA_R_16BF : CUDA_R_32F, 128 * 512, 512, 128, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
-             "Xing MLA key projection")) { return false; }
+             &zero, b.att, fa8 || expanded ? CUDA_R_16BF : CUDA_R_32F, 128 * 512, 512, 128, CUBLAS_COMPUTE_32F,
+             CUBLAS_GEMM_DEFAULT_TENSOR_OP), "Xing MLA key projection")) { return false; }
 
-    if (expanded) {
+    if (fa8) {
+        att = qabs + (size_t)g->cap * 128 * 512;
+        xing_fa8::kernel<<<dim3(n, 1, 2), GLMVQ_FA_THREADS, xing_fa8::SMEM, st>>>(
+            att, b.q, qabs, latent, selected, pos, mla_scale);
+    } else if (expanded) {
         auto *kv = (uint8_t *)b.x;
         xing_expand_latent<<<pos + n, 32, 0, st>>>(kv, latent);
         att = qabs + (size_t)g->cap * 128 * 512;

@@ -98,6 +98,17 @@ __global__ void __launch_bounds__(GLMVQ_FA_THREADS, 1) ax_fa_kernel(
         qa[k][3] = l31_fa_pack2(qrow + (uint64_t)(g + 8) * GLMVQ_FA_LATENT + col + 8);
     }
 
+    // Expanded Xing rows ring the selected ids of later tiles through the
+    // unused scale slots: copied two tiles ahead, they are in shared memory by
+    // the copy that needs them, where a global load there stalled every warp.
+    uint32_t *ring = (uint32_t *)kexp;
+    const bool ringed = expanded && position >= DS4_AXK2_TOPK;
+    auto ring_copy = [&](uint32_t tile) {
+        if (ringed && warp == 0 && lane < GLMVQ_FA_KEYS / 4 && tile < last) {
+            glmvq_fa_copy(ring + (tile % 3) * GLMVQ_FA_KEYS + 4 * lane, sel + tile * GLMVQ_FA_KEYS + 4 * lane, 16);
+        }
+    };
+
     // Warp w copies keys 4w..4w+3: an FP8 latent row as one 512-byte warp
     // copy into its stage and rope rows by lanes 0-7.
     auto issue = [&](uint32_t tile, uint32_t buf) {
@@ -115,7 +126,10 @@ __global__ void __launch_bounds__(GLMVQ_FA_THREADS, 1) ax_fa_kernel(
                     else if (slot < slots) { my_key = older <= DS4_AXK2_TOPK ? slot - recent : sel[slot - recent]; }
                 } else if constexpr (xing) {
                     // Every causal key competes, including the token itself.
-                    if (slot < slots) { my_key = position < DS4_AXK2_TOPK ? slot : sel[slot]; }
+                    if (slot < slots) {
+                        my_key = position < DS4_AXK2_TOPK ? slot
+                            : ringed && tile != first ? ring[(tile % 3) * GLMVQ_FA_KEYS + key_slot] : sel[slot];
+                    }
                 } else if constexpr (KEYS == ax_fa_keys::staged) {
                     if (sel) {
                         const ax_fa_key v = ((const ax_fa_key *)selected)[(uint64_t)row * DS4_AXK2_TOPK + slot];
@@ -178,6 +192,7 @@ __global__ void __launch_bounds__(GLMVQ_FA_THREADS, 1) ax_fa_kernel(
                 }
             }
         }
+        ring_copy(tile + 2);
         // Dense tiles copy their 32 row exponents at once (the cache starts
         // zeroed, so rows past the live keys hold finite exponents).
         if (!scaled && !sel && tid < GLMVQ_FA_KEYS / 16) {
@@ -196,6 +211,7 @@ __global__ void __launch_bounds__(GLMVQ_FA_THREADS, 1) ax_fa_kernel(
     }
     const float log2_scale = scale * 1.4426950408889634f;
     if (first < last) { issue(first, 0); }
+    ring_copy(first + 1);
     asm volatile("cp.async.commit_group;" ::: "memory");
     for (uint32_t tile = first; tile < last; tile++) {
         const uint32_t buf = (tile - first) & 1u;
@@ -305,9 +321,12 @@ __global__ void __launch_bounds__(GLMVQ_FA_THREADS, 1) ax_fa_kernel(
             sum[h] += __shfl_xor_sync(0xffffffffu, sum[h], 2);
             l[h] = l[h] * alpha[h] + sum[h];
         }
-        #pragma unroll
-        for (uint32_t t = 0; t < 32; t++) {
-            o[t][0] *= alpha[0]; o[t][1] *= alpha[0]; o[t][2] *= alpha[1]; o[t][3] *= alpha[1];
+        // Multiplying by exactly 1 changes nothing: Xing skips it warp-wide.
+        if (!xing || __any_sync(0xffffffffu, alpha[0] != 1.0f || alpha[1] != 1.0f)) {
+            #pragma unroll
+            for (uint32_t t = 0; t < 32; t++) {
+                o[t][0] *= alpha[0]; o[t][1] *= alpha[0]; o[t][2] *= alpha[1]; o[t][3] *= alpha[1];
+            }
         }
         #pragma unroll
         for (uint32_t kk = 0; kk < 2; kk++) {
