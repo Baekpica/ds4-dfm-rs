@@ -2,11 +2,13 @@
 use std::ops::Range;
 
 use crate::parse::{ToolCall, ToolSchemaOrder};
-use crate::render::{IQUEST_TOOL_CALL_END, IQUEST_TOOL_CALL_START};
+use crate::render::{
+    GLM_TOOL_CALL_END, GLM_TOOL_CALL_START, IQUEST_TOOL_CALL_END, IQUEST_TOOL_CALL_START,
+};
 use crate::tools::iquest::call_body;
 
 use super::{utf8_stream_safe_len, ChatFormat};
-use crate::tools::{ernie, hy4};
+use crate::tools::{ernie, hy4, xing41};
 use std::collections::VecDeque;
 
 #[derive(Debug)]
@@ -29,7 +31,7 @@ impl Channels {
         (enabled
             && matches!(
                 format,
-                ChatFormat::IQuestQ1 | ChatFormat::Hy4 | ChatFormat::Ernie
+                ChatFormat::IQuestQ1 | ChatFormat::Hy4 | ChatFormat::Ernie | ChatFormat::Xing41
             ))
         .then(|| Self {
             format: Some(format),
@@ -58,6 +60,7 @@ impl Channels {
         }
         let (start, end) = match self.format {
             Some(ChatFormat::Hy4) => (hy4::START, hy4::END),
+            Some(ChatFormat::Xing41) => (GLM_TOOL_CALL_START, GLM_TOOL_CALL_END),
             Some(ChatFormat::Ernie) => (ernie::START, ernie::END),
             _ => (IQUEST_TOOL_CALL_START, IQUEST_TOOL_CALL_END),
         };
@@ -78,7 +81,10 @@ impl Channels {
                         return None;
                     }
                     raw.len()
-                } else if let Some(rel) = raw[first..].windows(end.len()).position(|x| x == end) {
+                } else if let Some(rel) = match self.format {
+                    Some(ChatFormat::Xing41) => xing41::call_end(&raw[first..]),
+                    _ => raw[first..].windows(end.len()).position(|x| x == end),
+                } {
                     let close = first + rel;
                     let next = close + end.len();
                     let body = &raw[first..close];
@@ -86,6 +92,9 @@ impl Channels {
                         Some(ChatFormat::Hy4) => self
                             .pending
                             .extend(hy4::group(body, orders).into_iter().flatten()),
+                        Some(ChatFormat::Xing41) => {
+                            self.pending.extend(xing41::call_body(body, orders))
+                        }
                         _ => self.pending.extend(call_body(body, orders)),
                     }
                     if let Some(call) = self.next_call() {

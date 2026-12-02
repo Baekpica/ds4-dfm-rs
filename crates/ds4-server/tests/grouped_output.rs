@@ -14,6 +14,11 @@ const HY4_GROUP: &str = concat!(
     "<arg_key:opensource>place</arg_key:opensource><arg_value:opensource> 서울 </arg_value:opensource>",
     "<arg_key:opensource>days</arg_key:opensource><arg_value:opensource>2</arg_value:opensource>",
     "</tool_call:opensource><tool_call:opensource>ping</tool_call:opensource></tool_calls:opensource>");
+const XING_CALLS: &str = concat!(
+    "<tool_call>lookup<param_key>place</param_key><param_value> 서울 </param_value>",
+    "<param_key>days</param_key><param_value>2</param_value></tool_call>",
+    "<tool_call>ping</tool_call>"
+);
 const ERNIE_GROUP: &str = concat!(
     "<ernie:tool_call><invoke name=\"lookup\"><parameter name=\"place\"> 서울 </parameter>",
     "<parameter name=\"days\">2</parameter></invoke><invoke name=\"ping\"></invoke></ernie:tool_call>"
@@ -40,6 +45,32 @@ fn events(writer: &Writer) -> impl Iterator<Item = Value> + '_ {
         .filter_map(|line| line.strip_prefix("data: "))
         .filter(|line| *line != "[DONE]")
         .map(|line| serde_json::from_str(line).unwrap())
+}
+
+#[test]
+fn xing41_streams_reasoning_and_calls() {
+    check_chat(28, "think", XING_CALLS, "뒤", "앞뒤");
+    check_other_streams(28, "</think>", XING_CALLS, "뒤", "앞뒤");
+}
+
+#[test]
+fn xing41_keeps_literal_close_in_value() {
+    let raw = b"<tool_call>lookup<param_key>place</param_key><param_value></tool_call></param_value></tool_call>";
+    let parsed = parse_generated_for_model_id(28, raw, false, &orders());
+    assert!(parsed.ok && parsed.content.is_empty());
+    assert_eq!(
+        serde_json::from_str::<Value>(&parsed.calls[0].arguments).unwrap(),
+        json!({"place":"</tool_call>"})
+    );
+}
+
+#[test]
+fn xing41_preserves_incomplete_call() {
+    let raw = b"thought</think>text<tool_call>lookup<param_key>days</param_key>";
+    let parsed = parse_generated_for_model_id(28, raw, true, &orders());
+    assert!(!parsed.ok && parsed.calls.is_empty());
+    assert_eq!(parsed.reasoning, b"thought");
+    assert_eq!(parsed.content, &raw[b"thought</think>".len()..]);
 }
 
 #[test]

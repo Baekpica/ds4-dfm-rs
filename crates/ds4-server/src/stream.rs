@@ -39,6 +39,7 @@ pub enum ChatFormat {
     IQuestQ1,
     Hy4,
     Ernie,
+    Xing41,
     Beam,
     Minimax,
     Gemma4,

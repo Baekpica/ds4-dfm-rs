@@ -1149,6 +1149,7 @@ fn thinking_bank_retire_key(
             syntax,
             ModelSyntax::IQuestQ1
                 | ModelSyntax::Hy4
+                | ModelSyntax::Xing41
                 | ModelSyntax::Ling3Vl
                 | ModelSyntax::BeamVq
                 | ModelSyntax::MinimaxVq

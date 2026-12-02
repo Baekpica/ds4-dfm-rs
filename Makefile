@@ -1085,12 +1085,13 @@ gate-mimo2: test-mimo2-sync-keep
 gate-inkling2: test-inkling2-sync-keep test-inkling2-banks test-inkling2-res test-inkling2-attn test-inkling2-projections
 gate-gemma4: test-gemma4-ring test-gemma4-memory test-gemma4-mtp-control
 
-.PHONY: gate-ernie55
 .PHONY: gate-xing41
 gate-xing41: tests/test_xing41_cuda
-	./tests/test_xing41_cuda
+	./tests/test_xing41_cuda .
 	cargo test -p ds4-core --lib xing41_vq::
+	cargo test -p ds4-server --test grouped_output xing41
 
+.PHONY: gate-ernie55
 gate-ernie55: tests/test_ernie55_routes tests/test_ernie55_group tests/test_ernie55_attention
 	./tests/test_ernie55_routes
 	./tests/test_ernie55_group
