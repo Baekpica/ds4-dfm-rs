@@ -2381,7 +2381,7 @@ ds4.o ds4_cpu.o ds4_cuda.o ds4_cuda_range_test.o tests/test_xing41_cuda: native/
 ds4.o ds4_cpu.o: ds4_ernie55.h ds4_ernie55_bind.inc ds4_ernie55_graph.inc ds4_ernie55_session.inc ds4_payload_state.inc \
 	ds4_ernie55_batch.inc ds4_ernie55_payload.inc ds4_ernie55_bank_payload.inc
 ds4.o ds4_cpu.o: ds4_xing41.h ds4_xing41_bind.inc ds4_xing41_session.inc ds4_xing41_io.h ds4_xing41_payload.inc ds4_xing41_batch.inc ds4_xing41_bank_payload.inc
-ds4_cuda.o ds4_cuda_range_test.o: ds4_xing41.h ds4_xing41_gpu.cuh ds4_xing41_prefill.cuh ds4_xing41_io.h cuda/xing41_kernels.cuh cuda/xing41_fa8.cuh cuda/xing41_index4.cuh cuda/nvfp4_mma.cuh cuda/axk2_topk.cuh cuda/axk2_flash.cuh cuda/l31_flash.cuh cuda/glm_vq_flash.cuh
+ds4_cuda.o ds4_cuda_range_test.o: ds4_xing41.h ds4_xing41_gpu.cuh ds4_xing41_prefill.cuh ds4_xing41_io.h cuda/xing41_kernels.cuh cuda/xing41_fa8.cuh cuda/xing41_spill.cuh cuda/xing41_index4.cuh cuda/nvfp4_mma.cuh cuda/axk2_topk.cuh cuda/axk2_flash.cuh cuda/l31_flash.cuh cuda/glm_vq_flash.cuh
 ds4_cuda.o ds4_cuda_range_test.o: ds4_ernie55.h ds4_ernie55_gpu.cuh cuda/ernie55_math.cuh cuda/ernie55_attn.cuh cuda/ernie55_moe.cuh cuda/ernie55_hca.cuh
 
 AXK2_NATIVE_DEPS = ds4_axk2.h ds4_axk2_bind.inc ds4_axk2_graph.inc ds4_axk2_payload.inc ds4_axk2_session.inc \
@@ -2952,5 +2952,5 @@ clean:
 	rm -f $(BUILD_OBJECTS) $(BUILD_PROGRAMS) $(DEPFILES)
 
 # Standalone selected-row eviction and R13+8 CUDA projection checks.
-tests/test_xing41_cuda: tests/test_xing41_cuda.cu ds4_xing41_gpu.cuh ds4_xing41.h ds4_xing41_io.h cuda/xing41_kernels.cuh cuda/xing41_fa8.cuh cuda/xing41_index4.cuh cuda/nvfp4_mma.cuh cuda/axk2_topk.cuh cuda/axk2_flash.cuh cuda/l31_flash.cuh cuda/glm_vq_flash.cuh cuda/glm_vq_decode.cuh cuda/ernie55_attn.cuh cuda/ernie55_math.cuh $(MMQ_OBJS)
+tests/test_xing41_cuda: tests/test_xing41_cuda.cu ds4_xing41_gpu.cuh ds4_xing41.h ds4_xing41_io.h cuda/xing41_kernels.cuh cuda/xing41_fa8.cuh cuda/xing41_spill.cuh cuda/xing41_index4.cuh cuda/nvfp4_mma.cuh cuda/axk2_topk.cuh cuda/axk2_flash.cuh cuda/l31_flash.cuh cuda/glm_vq_flash.cuh cuda/glm_vq_decode.cuh cuda/ernie55_attn.cuh cuda/ernie55_math.cuh $(MMQ_OBJS)
 	$(NVCC) $(NVCCFLAGS) -I. $< $(MMQ_OBJS) -lcublas -o $@

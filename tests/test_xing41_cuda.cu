@@ -46,6 +46,7 @@ static int g_cuda_sm_count;
 extern "C" int ds4_cuda_q8_fold_take_q81(const void *, uint64_t, void *) { return 0; }
 #include "../ds4_xing41_gpu.cuh"
 #include "../cuda/xing41_fa8.cuh"
+#include "../cuda/xing41_spill.cuh"
 #ifdef DS4_CUDA_HAVE_MXF4
 #include "../cuda/xing41_index4.cuh"
 #endif
@@ -324,6 +325,57 @@ static int check_index_rope() {
 // only P's E4M3 rounding separates the tiles; a misplaced key or channel
 // moves the output by its own size. The E4M3 tile turns Q's rope pairs by
 // random phases itself; the BF16 tile reads them turned on the host.
+static int check_spill(const char *dir) {
+    constexpr unsigned rows = 2195, hot = 101, cold = rows - hot;
+    std::vector<float> kv(rows * 576);
+    for (unsigned i = 0; i < kv.size(); i++) { kv[i] = float(int((i * 37 + i / 576) % 251) - 125) / 128; }
+    auto *g = new xing_gpu_graph{};
+    g->ctx = rows;
+    g->hot = hot;
+    std::string path = std::string(dir) + "/xing-ring-XXXXXX";
+    g->fd = mkstemp(path.data());
+    CHECK(g->fd >= 0 && unlink(path.c_str()) == 0);
+
+    uint8_t *ring, *flat, *tile;
+    float *input;
+    uint32_t *ids, *bits;
+    CHECK(cudaMalloc(&input, kv.size() * sizeof(float)) == cudaSuccess && send(input, kv));
+    CHECK(cudaMalloc(&ring, hot * XING_LATENT) == cudaSuccess);
+    CHECK(cudaMalloc(&flat, rows * XING_LATENT) == cudaSuccess && cudaMalloc(&tile, cold * XING_LATENT) == cudaSuccess);
+    xing41::latent_pack<<<dim3(4, rows), 128>>>(flat, input);
+    CHECK(xing_store_ring(g, 1, 0, hot - 3, ring, input, nullptr));
+    CHECK(xing_store_ring(g, 1, hot - 3, rows - hot + 3, ring, input + (hot - 3) * 576, nullptr));
+    CHECK(g->evicted_rows == cold);
+    std::vector<uint8_t> ref(rows * XING_LATENT), disk(cold * XING_LATENT), slots(hot * XING_LATENT);
+    CHECK(cudaMemcpy(ref.data(), flat, ref.size(), cudaMemcpyDeviceToHost) == cudaSuccess);
+    CHECK(cudaMemcpy(slots.data(), ring, slots.size(), cudaMemcpyDeviceToHost) == cudaSuccess);
+    CHECK(xing_io(g->fd, XING_FILE_READ, disk.data(), disk.size(), (off_t)rows * XING_LATENT));
+    CHECK(memcmp(disk.data(), ref.data(), disk.size()) == 0);
+    for (unsigned t = cold; t < rows; ++t) {
+        CHECK(memcmp(ref.data() + t * XING_LATENT, slots.data() + t % hot * XING_LATENT, XING_LATENT) == 0);
+    }
+    // Distinct queries share one old page, skip a gap and touch both sides of the ring boundary.
+    std::vector<uint32_t> selected(2 * XING_TOPK, rows - 1);
+    selected[0] = 3;
+    selected[1] = cold;
+    selected[XING_TOPK] = 5;
+    selected[XING_TOPK + 1] = cold - 1;
+    CHECK(cudaMalloc(&ids, selected.size() * sizeof(*ids)) == cudaSuccess && send(ids, selected));
+    CHECK(cudaMalloc(&bits, ((cold + 1023) / 1024) * sizeof(*bits)) == cudaSuccess);
+    CHECK(cudaMemset(tile, 0xcc, disk.size()) == cudaSuccess);
+    CHECK(xing_load_cold(g, 1, cold, 2, tile, bits, ids, nullptr));
+    CHECK(cudaMemcpy(disk.data(), tile, disk.size(), cudaMemcpyDeviceToHost) == cudaSuccess);
+    const unsigned last = (cold - 1) / XING_SPILL_ROWS * XING_SPILL_ROWS;
+    CHECK(g->cold_reads == 2 && g->cold_bytes == (XING_SPILL_ROWS + cold - last) * XING_LATENT);
+    CHECK(memcmp(disk.data(), ref.data(), XING_SPILL_ROWS * XING_LATENT) == 0);
+    CHECK(memcmp(disk.data() + last * XING_LATENT, ref.data() + last * XING_LATENT, (cold - last) * XING_LATENT) == 0);
+    CHECK(disk[XING_SPILL_ROWS * XING_LATENT] == 0xcc);
+    cudaFree(bits); cudaFree(ids); cudaFree(input); cudaFree(tile); cudaFree(flat); cudaFree(ring);
+    close(g->fd); delete g;
+    puts("Xing batched disk rows, wrapped slots and selected cold pages PASS");
+    return 0;
+}
+
 static int check_fa8() {
     constexpr unsigned keys = 4096, rows = 4, pos0 = 2046, row_bytes = xing_fa8::ROW;
     constexpr size_t heads = size_t(rows) * 128;
@@ -419,6 +471,22 @@ static int check_fa8() {
         std::vector<__nv_bfloat16> a(heads * 512), b(heads * 512);
         CHECK(cudaMemcpy(a.data(), o16, out_bytes, cudaMemcpyDeviceToHost) == cudaSuccess);
         CHECK(cudaMemcpy(b.data(), o8, out_bytes, cudaMemcpyDeviceToHost) == cudaSuccess);
+        if (!common) {
+            // Remap the same selected logical IDs across an SSD prefix and a wrapped hot ring.
+            constexpr unsigned extent = pos0 + rows, hot = 97, oldest = extent - hot;
+            std::vector<uint8_t> ring(hot * row_bytes);
+            for (unsigned p = oldest; p < extent; ++p) {
+                memcpy(ring.data() + (p % hot) * row_bytes, latent.data() + p * row_bytes, row_bytes);
+            }
+            CHECK(send(kv, ring));
+            CHECK(cudaFuncSetAttribute(xing_fa8::kernel<false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                       xing_fa8::SMEM) == cudaSuccess);
+            xing_fa8::kernel<false, true><<<dim3(rows, 1, 2), xing_fa8::THREADS, xing_fa8::SMEM>>>(
+                o8, qd, qa, kv, sel, pos0, xing41::mla_scale, ph, 1.f, lat, oldest, hot, extent - extent % hot);
+            std::vector<__nv_bfloat16> spilled(b.size());
+            CHECK(cudaMemcpy(spilled.data(), o8, out_bytes, cudaMemcpyDeviceToHost) == cudaSuccess);
+            CHECK(memcmp(b.data(), spilled.data(), out_bytes) == 0);
+        }
         double err = 0, ref = 0;
         for (size_t i = 0; i < a.size(); i++) {
             const double x = __bfloat162float(a[i]), y = __bfloat162float(b[i]);
@@ -484,6 +552,7 @@ int main(int argc, char **argv) {
     CHECK(check_q4k_mla() == 0);
     CHECK(check_index_rope() == 0);
     CHECK(check_fa8() == 0);
+    CHECK(check_spill(argv[1]) == 0);
     CHECK(check_route() == 0);
     auto *g = new xing_gpu_graph{};
     const unsigned pos = 2050;

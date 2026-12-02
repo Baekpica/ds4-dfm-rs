@@ -1,6 +1,7 @@
 /* Xing layer-major prefill. Q8_0 or Q4_K weights feed the shared MMQ backend. Keys and
  * latent rows are appended chronologically to preserve causality across chunks. */
 #include "cuda/xing41_fa8.cuh"
+#include "cuda/xing41_spill.cuh"
 #ifdef DS4_CUDA_HAVE_MXF4
 #include "cuda/xing41_index4.cuh"
 #endif
@@ -219,7 +220,12 @@ static bool xing_mla_rows(xing_gpu_graph *g, const xing_gpu_layer &w, const xing
     // The lower half holds the index queries or projection operands.
     auto *selected = (uint32_t *)(b.values + (size_t)g->cap * 8192);
     index_pack<<<dim3(1, n), 128, 0, st>>>(keys + (size_t)pos * XING_KEY, b.ik);
-    latent_pack<<<dim3(4, n), 128, 0, st>>>(latent + (size_t)pos * XING_LATENT, b.kv);
+    const unsigned extent = pos + n, oldest = extent > g->hot ? extent - g->hot : 0;
+    if (oldest) {
+        if (!xing_store_ring(g, il, pos, n, latent, b.kv, st)) { return false; }
+    } else {
+        latent_pack<<<dim3(4, n), 128, 0, st>>>(latent + (size_t)pos * XING_LATENT, b.kv);
+    }
     if (pos + n > XING_TOPK) {
         auto *codes = (byte *)b.values;
         index_pack<true, true><<<dim3(64, n), 128, 0, st>>>(codes, b.iq, b.iw, phases, pos);
@@ -275,14 +281,13 @@ static bool xing_mla_rows(xing_gpu_graph *g, const xing_gpu_layer &w, const xing
     // E4M3 tensor cores read the FP8 cache rows as stored (DS4_XING41_FA8=0: BF16 tile).
     static const bool fa8 = !ax_env_off("DS4_XING41_FA8");
     static const bool masked = !ax_env_off("DS4_XING41_MASKED_PREFIX");
-    const unsigned extent = pos + n;
     // At 4K the 2,048 selected keys cover at least half the prefix. Expand once per layer;
     // every head and query then shares the same compact 192/128 K/V tiles.
     const uint64_t staging = (uint64_t)extent * (576 + 128 * 256) * sizeof(bf) +
                              (uint64_t)n * ((extent + 31) / 32) * sizeof(uint32_t);
     const bool indexed_prefix = masked && n >= XING_TOPK && extent > XING_TOPK && extent <= 2 * XING_TOPK &&
         staging <= (uint64_t)(b.phases - b.x) * sizeof(float);
-    const bool prefix = dense && ((n >= 512 && extent <= XING_TOPK && extent <= g->cap) || indexed_prefix);
+    const bool prefix = !oldest && dense && ((n >= 512 && extent <= XING_TOPK && extent <= g->cap) || indexed_prefix);
     // The E4M3 tile turns Q's rope pairs itself.
     if (prefix || !fa8) { rope<<<dim3(128, n), 32, 0, st>>>(b.q + 128, 192, pos, false, 128 * 192, phases); }
     if (prefix) {
@@ -307,7 +312,13 @@ static bool xing_mla_rows(xing_gpu_graph *g, const xing_gpu_layer &w, const xing
         static const bool common = !ax_env_off("DS4_XING41_FA8_COMMON");
         const auto bytes = (size_t)(pos + n) * xing_fa8::TILE_ROW;
         // Packing 64K rows costs 0.37 ms, recovered in about 320 queries on GB10.
-        if (common && n >= 128 && pos + n <= 128 * n && bytes <= (size_t)(b.phases - b.x) * sizeof(float)) {
+        if (oldest) {
+            auto *cold = (uint8_t *)b.x;
+            if (!xing_load_cold(g, il, oldest, n, cold, (uint32_t *)b.values, selected, st)) { return false; }
+            const unsigned wrap = extent - extent % g->hot;
+            xing_fa8::kernel<false, true><<<dim3(n, 1, 2), GLMVQ_FA_THREADS, xing_fa8::SMEM, st>>>(
+                att, b.q, qabs, latent, selected, pos, mla_scale, phases, 1.f, cold, oldest, g->hot, wrap);
+        } else if (common && n >= 128 && pos + n <= 128 * n && bytes <= (size_t)(b.phases - b.x) * sizeof(float)) {
             auto *tile = (uint8_t *)b.x;
             xing_fa8::pack<<<(pos + n + 7) / 8, 256, 0, st>>>(tile, latent, pos + n, w.latent_unit);
             xing_fa8::kernel<true><<<dim3(n, 1, 2), GLMVQ_FA_THREADS, xing_fa8::SMEM, st>>>(
@@ -374,8 +385,17 @@ static bool xing_batch_block(xing_gpu_graph *g, const xing_gpu_layer &w, unsigne
     const int up_m[] = {128 * 192, 64 * 128};
     if (!xing_rows_many(g, up_w, up_out, up_m, indexed ? 2 : 1, w.quant, b.qa, n, 1536, st, prep)) { return false; }
     // Batched prefill turns the rope pairs of Q and of the index queries where it reads them.
+    const unsigned extent = pos + n;
+    bool available = extent <= g->hot;
+    if (!available && mode == xing_batch_mode::prefill && pos >= XING_TOPK && g->fd >= 0) {
+        // The spill tile borrows dead projection storage. Smaller caps retain rowwise disk attention.
+        static const bool enabled = !ax_env_off("DS4_XING41_FA8") && !ax_env_off("DS4_XING41_SPILL_BATCH");
+        static const bool ready = cudaFuncSetAttribute(xing_fa8::kernel<false, true>,
+            cudaFuncAttributeMaxDynamicSharedMemorySize, xing_fa8::SMEM) == cudaSuccess;
+        available = enabled && ready && (size_t)(extent - g->hot) * XING_LATENT <= (size_t)(b.phases - b.x) * sizeof(float);
+    }
     const bool batched = mode == xing_batch_mode::prefill && g->batch_mla && n >= XING_MLA_MIN_ROWS &&
-                         pos + n <= g->hot && xing_mla_ready();
+                         available && xing_mla_ready();
     if (!batched) { rope<<<dim3(128, n), 32, 0, st>>>(b.q + 128, 192, pos, false, 128 * 192, phases); }
     rope<<<dim3(1, n), 32, 0, st>>>(b.kv + 512, 64, pos, false, 576, phases);
     const float one = 1.f, zero = 0.f;
