@@ -94,7 +94,7 @@ int main() {
     struct Case { uint32_t rows, cols, tokens; bool big; };
     for (Case c : {Case{2048, 1536, 640, false}, Case{512, 4096, 300, true}, Case{2048, 1536, 1000, false},
             Case{4096, 1280, 640, false}, Case{512, 768, 300, true}, Case{128, 256, 257, false},
-            Case{576, 4096, 257, true}, Case{576, 4096, 256, true}}) {
+            Case{576, 4096, 257, true}, Case{576, 4096, 256, true}, Case{384, 256, 256, false}}) {
         const bool tail = c.rows == 576;
         if (!tail && !glmvq_q4p_fits(c.rows, c.cols)) {
             printf("Q4_K block-aligned shape rejected: rows=%u cols=%u\n", c.rows, c.cols);
@@ -124,6 +124,29 @@ int main() {
         CK(gemm(dw, in, dy, c.rows, c.cols, c.tokens, 0));
         std::vector<float> y((size_t)c.tokens * c.rows);
         CK(cudaMemcpy(y.data(), dy, y.size() * 4, cudaMemcpyDeviceToHost));
+        if (c.rows == 384) {
+            // Two 192-channel heads cross weight tiles. Verify both destinations and skipped F32 channels.
+            __nv_bfloat16 *packed;
+            std::vector<__nv_bfloat16> nope(y.size() / 192 * 128);
+            std::vector<float> rope(y.size());
+            CK(cudaMalloc(&packed, nope.size() * sizeof(*packed)));
+            CK(cudaMemset(dy, 0, y.size() * sizeof(float)));
+            CK(cudaFuncSetAttribute(glmvq_q4p<false, float, GLMVQ_Q4P_XING_Q>,
+                                    cudaFuncAttributeMaxDynamicSharedMemorySize, GLMVQ_Q4P_SMEM));
+            glmvq_q4p<false, float, GLMVQ_Q4P_XING_Q><<<1, GLMVQ_Q4P_THREADS, GLMVQ_Q4P_SMEM>>>(
+                dw, in.xh, in.xscale, dy, c.rows, c.cols, c.tokens, nullptr, packed);
+            CK(cudaMemcpy(nope.data(), packed, nope.size() * sizeof(*packed), cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(rope.data(), dy, rope.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            for (size_t i = 0; i < y.size(); ++i) {
+                const unsigned channel = i % 192;
+                if (channel < 128) {
+                    failures += float(nope[i / 192 * 128 + channel]) != float(__float2bfloat16_rn(y[i])) || rope[i] != 0.f;
+                } else {
+                    failures += rope[i] != y[i];
+                }
+            }
+            CK(cudaFree(packed));
+        }
         // Sampled outputs plus every row of the big token.
         double err = 0, ref2 = 0;
         for (uint32_t i = 0; i < 2048 + (c.big ? c.rows : 0); i++) {

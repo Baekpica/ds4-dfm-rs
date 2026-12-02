@@ -86,10 +86,11 @@ __global__ void pack(uint8_t *out, const uint8_t *src, unsigned rows, float unit
     if (lane < 8) { ((uint4 *)(out + 512))[lane] = ((const uint4 *)(src + 528))[lane]; }
 }
 
-template<bool COMMON>
+template<bool COMMON, bool RING = false>
 __global__ void __launch_bounds__(THREADS, 1) kernel(
         __nv_bfloat16 *out, const float *q, const __nv_bfloat16 *q_abs, const uint8_t *latent,
-        const uint32_t *selected, uint32_t pos0, float scale, const float2 *phases, float unit) {
+        const uint32_t *selected, uint32_t pos0, float scale, const float2 *phases, float unit,
+        const uint8_t *cold = nullptr, unsigned oldest = 0, unsigned hot = 0, unsigned wrap = 0) {
     constexpr unsigned groups = COMMON ? 1 : 2, steps = 8 / groups;
     extern __shared__ __align__(16) uint8_t smem[];
     uint8_t *stages = smem;
@@ -197,7 +198,13 @@ __global__ void __launch_bounds__(THREADS, 1) kernel(
             const uint32_t key_slot = warp * per_warp + i;
             const uint32_t key = __shfl_sync(0xffffffffu, my_key, i);
             const uint32_t bytes = key == GLMVQ_FA_NONE ? 0 : 16;
-            const uint8_t *kv = latent + (uint64_t)(key == GLMVQ_FA_NONE ? 0 : key) * (COMMON ? TILE_ROW : ROW);
+            unsigned at = key == GLMVQ_FA_NONE ? 0 : key;
+            const uint8_t *base = latent;
+            if constexpr (RING) {
+                if (at < oldest) { base = cold; }
+                else { at = at >= wrap ? at - wrap : at + hot - wrap; }
+            }
+            const uint8_t *kv = base + (uint64_t)at * (COMMON ? TILE_ROW : ROW);
             glmvq_fa_copy(stage + k_swz(key_slot, lane), kv + lane * 16, bytes);
             if (lane < L31_FA_PE_ROW / 16) {
                 glmvq_fa_copy(pe + l31_fa_pe_swz(key_slot, lane), kv + (COMMON ? 512 : 528) + lane * 16, bytes);
