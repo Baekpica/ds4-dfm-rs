@@ -35,3 +35,7 @@ Projection pairs reading the same normalized activation prepare one Q8_1 operand
 ## Q4_K absorbed decode
 
 Eight warps per head read Q4_K blocks for the absorbed key and value projections in narrow decode. The operator fixture compares the pair with a scalar dequantized reference. R3 (`86a57b38487f689f`) at chunk 2048 gave 738.36 prefill tok/s at 4K and 614.32/19.50 tok/s at 64K.
+
+## Shared decode activations
+
+The one-to-four-row MMVQ pair prepares the activation once. Its public native adapter also accepts one matrix. R4 (`5a64384ff322bbd9`) at chunk 4096 gave 728.27 prefill at 4K and 642.31/20.22 at 64K. The earlier R3 sweep used a different cap.

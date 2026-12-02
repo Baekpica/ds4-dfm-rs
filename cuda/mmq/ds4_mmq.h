@@ -1522,6 +1522,13 @@ int ds4_mmq_q8_0_dense_vec_bf16_many(
     enum ds4_mmq_launch launch,
     enum ds4_mmq_rows rows);
 
+/* ds4_mmq_<type>_dense_vec for `count` matrices sharing X: one Q8_1 pass,
+ * FP32 rows written by MMVQ alone (no memset or scrub pass). */
+int ds4_mmq_q8_0_dense_vec_many(const void * const * W, float * const * out, const int * M, int count,
+    const float * X, int N, int K, cudaStream_t stream);
+int ds4_mmq_q4_K_dense_vec_many(const void * const * W, float * const * out, const int * M, int count,
+    const float * X, int N, int K, cudaStream_t stream);
+
 /* Q4_K MMVQ for decode rows (N <= MMVQ_MAX_BATCH_SIZE, K % 256 == 0). */
 int ds4_mmq_q4_K_dense_vec(
     const void  * W_q4_K,

@@ -377,15 +377,24 @@ static void xing_expert_row(const xing_gpu_layer &w, xing_work *s, const float *
     combine<<<16, 256, 0, stream>>>(h, shared, s->parts, s->weight);
 }
 
-static bool xing_linear(float *out, const uint8_t *w, uint32_t quant, const float *x, unsigned m, unsigned k,
-                        cudaStream_t st) {
+// Matrices reading one decode row share its Q8_1 copy.
+static bool xing_linear_many(float *const *out, const uint8_t *const *w, const int *m, int count, uint32_t quant,
+                             const float *x, unsigned k, cudaStream_t st) {
     static const bool enabled = [] { const char *v = getenv("DS4_XING41_DECODE_Q8"); return !v || strcmp(v, "0"); }();
     if (enabled && g_cuda_sm121) {
-        return (quant == XING_Q4_K ? ds4_mmq_q4_K_dense_vec(w, x, out, m, 1, k, st)
-                                   : ds4_mmq_q8_0_dense_vec(w, x, out, m, 1, k, st)) == 0;
+        const auto *weights = (const void *const *)w;
+        return (quant == XING_Q4_K ? ds4_mmq_q4_K_dense_vec_many(weights, out, m, count, x, 1, k, st)
+                                   : ds4_mmq_q8_0_dense_vec_many(weights, out, m, count, x, 1, k, st)) == 0;
     }
-    xing41::matvec<<<(m + 7) / 8, 256, 0, st>>>(out, w, x, m, k, quant);
+    for (int i = 0; i < count; i++) {
+        xing41::matvec<<<(m[i] + 7) / 8, 256, 0, st>>>(out[i], w[i], x, m[i], k, quant);
+    }
     return cudaGetLastError() == cudaSuccess;
+}
+static bool xing_linear(float *out, const uint8_t *w, uint32_t quant, const float *x, unsigned m, unsigned k,
+                        cudaStream_t st) {
+    const int rows = m;
+    return xing_linear_many(&out, &w, &rows, 1, quant, x, k, st);
 }
 
 static bool xing_split_ready() {
@@ -397,18 +406,24 @@ static bool xing_block(xing_gpu_graph *g, const xing_gpu_layer &w, unsigned il, 
                        cudaStream_t stream) {
     using namespace xing41;
     rms<<<1, 256, 0, stream>>>(s->x, s->h, (const bf *)w.an, 4096, 1e-5f);
-    if (!xing_linear(s->qa, w.qa, w.quant, s->x, 1536, 4096, stream)) { return false; }
+    float *const down_out[] = {s->qa, s->kv};
+    const uint8_t *const down_w[] = {w.qa, w.ka};
+    const int down_m[] = {1536, 576};
+    if (!xing_linear_many(down_out, down_w, down_m, 2, w.quant, s->x, 4096, stream)) { return false; }
     rms<<<1, 256, 0, stream>>>(s->qa, s->qa, (const bf *)w.qn, 1536, 1e-6f);
-    if (!xing_linear(s->kv, w.ka, w.quant, s->x, 576, 4096, stream)) { return false; }
     rms<<<1, 256, 0, stream>>>(s->kv, s->kv, (const bf *)w.kn, 512, 1e-6f);
-    if (!xing_linear(s->q, w.qb, w.quant, s->qa, 24576, 1536, stream)) { return false; }
+    // Index queries share the normalized q_a row once any key is dropped.
+    const bool indexed = pos + 1 > XING_TOPK;
+    float *const up_out[] = {s->q, s->iq};
+    const uint8_t *const up_w[] = {w.qb, w.iq};
+    const int up_m[] = {24576, 8192};
+    if (!xing_linear_many(up_out, up_w, up_m, indexed ? 2 : 1, w.quant, s->qa, 1536, stream)) { return false; }
     rope<<<128, 32, 0, stream>>>(s->q + 128, 192, pos, false);
     rope<<<1, 32, 0, stream>>>(s->kv + 512, 64, pos, false);
     matvec16<<<16, 256, 0, stream>>>(s->ik, (const bf *)w.ik, s->x, 128, 4096);
     index_norm<<<1, 128, 0, stream>>>(s->ik, (const float *)w.in, (const float *)w.ib);
     rope<<<1, 32, 0, stream>>>(s->ik, 128, pos, true);
-    if (pos + 1 > XING_TOPK) {
-        if (!xing_linear(s->iq, w.iq, w.quant, s->qa, 8192, 1536, stream)) { return false; }
+    if (indexed) {
         rope<<<64, 32, 0, stream>>>(s->iq, 128, pos, true);
         matvec16<<<8, 256, 0, stream>>>(s->iw, (const bf *)w.iw, s->x, 64, 4096);
     }
@@ -420,8 +435,10 @@ static bool xing_block(xing_gpu_graph *g, const xing_gpu_layer &w, unsigned il, 
     add<<<16, 256, 0, stream>>>(s->h, s->branch, 4096);
     rms<<<1, 256, 0, stream>>>(s->x, s->h, (const bf *)w.fn, 4096, 1e-5f);
     unsigned width = il < 3 ? 18432 : 2048;
-    if (!xing_linear(s->gate, il < 3 ? w.gate : w.shared_gate, w.quant, s->x, width, 4096, stream)) { return false; }
-    if (!xing_linear(s->up, il < 3 ? w.up : w.shared_up, w.quant, s->x, width, 4096, stream)) { return false; }
+    float *const ffn_out[] = {s->gate, s->up};
+    const uint8_t *const ffn_w[] = {il < 3 ? w.gate : w.shared_gate, il < 3 ? w.up : w.shared_up};
+    const int ffn_m[] = {(int)width, (int)width};
+    if (!xing_linear_many(ffn_out, ffn_w, ffn_m, 2, w.quant, s->x, 4096, stream)) { return false; }
     swiglu<<<width / 256, 256, 0, stream>>>(s->gate, s->up, width);
     if (!xing_linear(s->branch, il < 3 ? w.down : w.shared_down, w.quant, s->gate, 4096, width, stream)) { return false; }
     if (il < 3)

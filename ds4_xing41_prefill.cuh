@@ -5,18 +5,17 @@
 static bool xing_rows_many(xing_gpu_graph *g, const uint8_t *const *w, float *const *out, const int *m, int count,
                            uint32_t quant, const float *x, int n, int k, cudaStream_t st) {
     const bool q4k = quant == XING_Q4_K;
+    const auto *weights = (const void *const *)w;
     if (g->batch_q8 && n > 4) {
-        const auto *weights = (const void *const *)w;
         return !(q4k ? ds4_mmq_q4_K_dense_raw_many(weights, out, m, count, x, n, k, st)
                      : ds4_mmq_q8_0_dense_raw_many(weights, out, m, count, x, n, k, st));
     }
+    if (g->batch_q8) {
+        return !(q4k ? ds4_mmq_q4_K_dense_vec_many(weights, out, m, count, x, n, k, st)
+                     : ds4_mmq_q8_0_dense_vec_many(weights, out, m, count, x, n, k, st));
+    }
     for (int i = 0; i < count; i++) {
-        if (!g->batch_q8) {
-            xing41::matvec<<<dim3((m[i] + 7) / 8, n), 256, 0, st>>>(out[i], w[i], x, m[i], k, quant);
-            continue;
-        }
-        if ((q4k ? ds4_mmq_q4_K_dense_vec(w[i], x, out[i], m[i], n, k, st)
-                 : ds4_mmq_q8_0_dense_vec(w[i], x, out[i], m[i], n, k, st)) != 0) { return false; }
+        xing41::matvec<<<dim3((m[i] + 7) / 8, n), 256, 0, st>>>(out[i], w[i], x, m[i], k, quant);
     }
     return cudaGetLastError() == cudaSuccess;
 }

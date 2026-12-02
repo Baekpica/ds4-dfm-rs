@@ -21,3 +21,5 @@ Switching from Q8_1 activations to FP16 changes values. Check scale range, inter
 [Q4_K producer and consumers](../../../cuda/glm_vq_q4p.cuh) · [Arithmetic fixture](../../../tests/test_glm_vq_q4p.cu) · [GLM measurements and rejected pipeline depths](../../models/glm53-vq.md) · [One-row direct VQ decode](../../evidence/experiments/glm53-vq-decode-2026-10-16.md)
 
 R2 measures the Q4_K body, parallel router and paired projections together. [Xing shared prefill activations](../../evidence/campaigns/2026-12/xing41-optimization.md#shared-prefill-activations)
+
+R4 plain decode reaches 20.22 tok/s at 64K with chunk 4096. [Xing shared decode activations](../../evidence/campaigns/2026-12/xing41-optimization.md#shared-decode-activations)
