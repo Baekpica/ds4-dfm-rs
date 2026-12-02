@@ -2,15 +2,26 @@
  * latent rows are appended chronologically to preserve causality across chunks. */
 #include "cuda/xing41_fa8.cuh"
 #include "cuda/glm_vq_q4p.cuh"
+#include "cuda/minimax_rows.cuh"
+
+// Index-score bytes a top-k tile keeps in GB10's 24 MiB L2 beside the keys.
+static constexpr unsigned XING_SCORE_L2 = 12u << 20;
+
+// Whether x's FP16 copy for q4p is still to be made or a norm already landed it.
+enum class xing_q4p_x { raw, prepared };
+
+static bool xing_q4p_wide(const xing_gpu_graph *g, uint32_t quant, unsigned n) {
+    return quant == XING_Q4_K && g->q4p && n >= GLMVQ_Q4P_BN;
+}
 
 // Wide Q4_K chunks run glmvq_q4p: producer warps dequantize each weight once
 // into FP16 fragments where MMQ scales every k32 integer partial. One FP16
 // copy of x (in att, free around every projection) feeds all matrices; the
 // rows outside its 128-row tiles (kv_a's 576) stay on MMQ.
 static int xing_q4p_rows(xing_gpu_graph *g, const uint8_t *const *w, float *const *out, const int *m, int count,
-                         const float *x, int n, int k, cudaStream_t st, int *rest) {
+                         const float *x, int n, int k, cudaStream_t st, int *rest, xing_q4p_x prep) {
     const auto in = glmvq_q4p_layout(xing_batch_view(g).att, n, k);
-    bool prepared = false;
+    bool prepared = prep == xing_q4p_x::prepared;
     int left = 0;
     for (int i = 0; i < count; i++) {
         if (!glmvq_q4p_fits(m[i], k)) {
@@ -27,13 +38,14 @@ static int xing_q4p_rows(xing_gpu_graph *g, const uint8_t *const *w, float *cons
 // Matrices reading one activation share its Q8_1 copy. Products of finite
 // Q8_1 activations are finite, so wide chunks skip the output scrub.
 static bool xing_rows_many(xing_gpu_graph *g, const uint8_t *const *w, float *const *out, const int *m, int count,
-                           uint32_t quant, const float *x, int n, int k, cudaStream_t st) {
+                           uint32_t quant, const float *x, int n, int k, cudaStream_t st,
+                           xing_q4p_x prep = xing_q4p_x::raw) {
     const bool q4k = quant == XING_Q4_K;
     const uint8_t *rest_w[2];
     float *rest_out[2];
     int rest_m[2], rest[2];
-    if (q4k && g->q4p && n >= GLMVQ_Q4P_BN && count <= 2) {
-        const int left = xing_q4p_rows(g, w, out, m, count, x, n, k, st, rest);
+    if (xing_q4p_wide(g, quant, n) && count <= 2) {
+        const int left = xing_q4p_rows(g, w, out, m, count, x, n, k, st, rest, prep);
         if (left <= 0) { return left == 0; }
         for (int i = 0; i < left; i++) {
             rest_w[i] = w[rest[i]];
@@ -62,6 +74,46 @@ static bool xing_rows_many(xing_gpu_graph *g, const uint8_t *const *w, float *co
 static bool xing_rows(xing_gpu_graph *g, float *out, const uint8_t *w, uint32_t quant, const float *x,
                       int m, int n, int k, cudaStream_t stream) {
     return xing_rows_many(g, &w, &out, &m, 1, quant, x, n, k, stream);
+}
+
+// Prefill norm of 4,096 or 1,536 columns (rms<bf>'s sums and products).
+// With `branch`, h += branch first: the attention residual's add. With xh,
+// the row also lands as q4p's prepared input, which saved glmvq_q4p_prep's
+// pass re-reading each F32 row (72 ms per 2,048 rows at 64K); with xb, as
+// BF16 for the index projections (ax_bf16_rows' pass).
+template <unsigned COLS>
+__global__ void __launch_bounds__(MM_ROW_THREADS) xing_rms_q4p(float *out, float *h, const float *branch,
+        const xing41::bf *weight, float eps, glmvq_q4p_input prep, xing41::bf *xb) {
+    constexpr unsigned V = COLS / MM_ROW_THREADS;
+    __shared__ float sum[MM_ROW_THREADS];
+    const unsigned i = threadIdx.x;
+    const size_t base = size_t(blockIdx.x) * COLS;
+    float x[V], a = 0;
+    #pragma unroll
+    for (unsigned j = 0; j < V; j++) {
+        const size_t at = base + i + j * MM_ROW_THREADS;
+        x[j] = h[at];
+        if (branch) {
+            x[j] += branch[at];
+            h[at] = x[j];
+        }
+        a = fmaf(x[j], x[j], a);
+    }
+    sum[i] = a;
+    __syncthreads();
+    for (unsigned d = MM_ROW_THREADS / 2; d; d /= 2) {
+        if (i < d) { sum[i] += sum[i + d]; }
+        __syncthreads();
+    }
+    const float inv = rsqrtf(sum[0] / COLS + eps);
+    __syncthreads();
+    #pragma unroll
+    for (unsigned j = 0; j < V; j++) {
+        x[j] = x[j] * inv * float(weight[i + j * MM_ROW_THREADS]);
+        out[base + i + j * MM_ROW_THREADS] = x[j];
+        if (xb) { xb[base + i + j * MM_ROW_THREADS] = __float2bfloat16_rn(x[j]); }
+    }
+    if (prep.xh) { mm_row_q4p<V>(x, COLS, prep.xh, prep.xscale, sum); }
 }
 
 static bool xing_moe_ready() {
@@ -158,7 +210,7 @@ static bool xing_dense_prefix(const xing_batch &b, const xing41::bf *weights, co
 
 // Wkv_b stores [128 heads][128 key + 128 value][512 latent] in Q8_0 or Q4_K.
 static bool xing_mla_rows(xing_gpu_graph *g, const xing_gpu_layer &w, const xing_batch &b,
-                          unsigned il, unsigned pos, unsigned n, cudaStream_t st) {
+                          unsigned il, unsigned pos, unsigned n, const float2 *phases, cudaStream_t st) {
     using namespace xing41;
     auto *keys = (byte *)g->keys->ptr + (size_t)il * g->ctx * XING_KEY;
     auto *latent = (byte *)g->pool->ptr + (size_t)il * g->hot * XING_LATENT;
@@ -168,11 +220,15 @@ static bool xing_mla_rows(xing_gpu_graph *g, const xing_gpu_layer &w, const xing
     latent_pack<<<dim3(4, n), 128, 0, st>>>(latent + (size_t)pos * XING_LATENT, b.kv);
     if (pos + n > XING_TOPK) {
         auto *codes = (byte *)b.values;
-        index_pack<true><<<dim3(64, n), 128, 0, st>>>(codes, b.iq, b.iw);
+        index_pack<true, true><<<dim3(64, n), 128, 0, st>>>(codes, b.iq, b.iw, phases, pos);
         const unsigned stride = pos + n;
         // Score tiles borrow FFN scratch, bounded independently of the context.
-        const unsigned room = std::max(1u, g->cap * 18432 / stride);
-        const unsigned tile = stride >= 16384 && stride <= 131072 ? std::min(room, 32u) : room;
+        // From 16K to 128K keys a tile stays in L2 for top-k, whose launch runs
+        // one CTA per row: whole waves of SMs (32 rows left 16 of 48 idle).
+        const unsigned room = std::max(1u, g->cap * 18432 / stride), sms = g_cuda_sm_count;
+        const unsigned fit = XING_SCORE_L2 / (stride * (unsigned)sizeof(float));
+        const unsigned rows = fit >= sms ? fit / sms * sms : 32u;
+        const unsigned tile = stride >= 16384 && stride <= 131072 ? std::min(room, rows) : room;
         for (unsigned t = pos < XING_TOPK ? XING_TOPK - pos : 0; t < n; t += tile) {
             const unsigned count = std::min(tile, n - t), candidates = pos + t + count;
             auto rc = ernie_score_launch<4>(b.up, codes + (size_t)t * 8192, b.iw + t * 64,
@@ -186,13 +242,16 @@ static bool xing_mla_rows(xing_gpu_graph *g, const xing_gpu_layer &w, const xing
     auto *weights = (bf *)b.up, *qb = (bf *)b.values;
     xing41::bf16_weights<<<XING_MLA_WEIGHTS / 256, 256, 0, st>>>(weights, w.kb, w.quant);
     static const bool dense = !ax_env_off("DS4_XING41_DENSE_PREFIX");
-    if (dense && n >= 512 && pos + n <= XING_TOPK && pos + n <= g->cap) {
+    // E4M3 tensor cores read the FP8 cache rows as stored (DS4_XING41_FA8=0: BF16 tile).
+    static const bool fa8 = !ax_env_off("DS4_XING41_FA8");
+    const bool prefix = dense && n >= 512 && pos + n <= XING_TOPK && pos + n <= g->cap;
+    // The E4M3 tile turns Q's rope pairs itself.
+    if (prefix || !fa8) { rope<<<dim3(128, n), 32, 0, st>>>(b.q + 128, 192, pos, false, 128 * 192, phases); }
+    if (prefix) {
         return xing_dense_prefix(b, weights, latent, g->cap, pos, n, st);
     }
     ax_bf16_rows<<<n * 64, 256, 0, st>>>(qb, b.q, 128, 192, (uint64_t)n * 128 * 128);
     static const bool expand = !ax_env_off("DS4_XING41_MLA_EXPAND");
-    // E4M3 tensor cores read the FP8 cache rows as stored (DS4_XING41_FA8=0: BF16 tile).
-    static const bool fa8 = !ax_env_off("DS4_XING41_FA8");
     // The live residual, Q, absorbed Q and selected rows sit outside [x, phases).
     // Packing once saves a per-CTA conversion of each of the 2,048 selected values.
     const auto packed_bytes = (size_t)(pos + n) * (GLMVQ_FA_ROW + L31_FA_PE_ROW);
@@ -208,7 +267,7 @@ static bool xing_mla_rows(xing_gpu_graph *g, const xing_gpu_layer &w, const xing
     if (fa8) {
         att = qabs + (size_t)g->cap * 128 * 512;
         xing_fa8::kernel<<<dim3(n, 1, 2), GLMVQ_FA_THREADS, xing_fa8::SMEM, st>>>(
-            att, b.q, qabs, latent, selected, pos, mla_scale);
+            att, b.q, qabs, latent, selected, pos, mla_scale, phases);
     } else if (expanded) {
         auto *kv = (uint8_t *)b.x;
         xing_expand_latent<<<pos + n, 32, 0, st>>>(kv, latent);
@@ -244,25 +303,34 @@ static bool xing_batch_block(xing_gpu_graph *g, const xing_gpu_layer &w, unsigne
                              xing_batch_mode mode = xing_batch_mode::prefill) {
     using namespace xing41;
     auto *s = (xing_work *)g->work->ptr;
-    rms<<<n, 256, 0, st>>>(b.x, b.h, (const bf *)w.an, XING_H, 1e-5f, XING_H, XING_H);
+    static const bool matrix = !ax_env_off("DS4_XING41_BATCH_LINEAR");
+    const bool wide = matrix && n >= 128;
+    auto *bx = (bf *)b.values;
+    // Wide Q4_K chunks: the norms land q4p's FP16 inputs (in att) and x's BF16 copy for the index projections.
+    const bool fused = xing_q4p_wide(g, w.quant, n);
+    const auto prep = fused ? xing_q4p_x::prepared : xing_q4p_x::raw;
+    const glmvq_q4p_input none{}, hidden = fused ? glmvq_q4p_layout(b.att, n, XING_H) : none;
+    xing_rms_q4p<XING_H><<<n, MM_ROW_THREADS, 0, st>>>(b.x, b.h, nullptr, (const bf *)w.an, 1e-5f, hidden,
+                                                       wide ? bx : nullptr);
     const uint8_t *down_w[] = {w.qa, w.ka};
     float *down_out[] = {b.qa, b.kv};
     const int down_m[] = {1536, 576};
-    if (!xing_rows_many(g, down_w, down_out, down_m, 2, w.quant, b.x, n, XING_H, st)) { return false; }
-    rms<<<n, 256, 0, st>>>(b.qa, b.qa, (const bf *)w.qn, 1536, 1e-6f, 1536, 1536);
+    if (!xing_rows_many(g, down_w, down_out, down_m, 2, w.quant, b.x, n, XING_H, st, prep)) { return false; }
+    xing_rms_q4p<1536><<<n, MM_ROW_THREADS, 0, st>>>(b.qa, b.qa, nullptr, (const bf *)w.qn, 1e-6f,
+                                                     fused ? glmvq_q4p_layout(b.att, n, 1536) : none, nullptr);
     rms<<<n, 256, 0, st>>>(b.kv, b.kv, (const bf *)w.kn, 512, 1e-6f, 576, 576);
     // The indexer queries share the normalized q_a input once any row selects.
     const bool indexed = pos + n > XING_TOPK;
     const uint8_t *up_w[] = {w.qb, w.iq};
     float *up_out[] = {b.q, b.iq};
     const int up_m[] = {128 * 192, 64 * 128};
-    if (!xing_rows_many(g, up_w, up_out, up_m, indexed ? 2 : 1, w.quant, b.qa, n, 1536, st)) { return false; }
-    rope<<<dim3(128, n), 32, 0, st>>>(b.q + 128, 192, pos, false, 128 * 192, phases);
+    if (!xing_rows_many(g, up_w, up_out, up_m, indexed ? 2 : 1, w.quant, b.qa, n, 1536, st, prep)) { return false; }
+    // Batched prefill turns the rope pairs of Q and of the index queries where it reads them.
+    const bool batched = mode == xing_batch_mode::prefill && g->batch_mla && n >= XING_MLA_MIN_ROWS &&
+                         pos + n <= g->hot && xing_mla_ready();
+    if (!batched) { rope<<<dim3(128, n), 32, 0, st>>>(b.q + 128, 192, pos, false, 128 * 192, phases); }
     rope<<<dim3(1, n), 32, 0, st>>>(b.kv + 512, 64, pos, false, 576, phases);
-    static const bool matrix = !ax_env_off("DS4_XING41_BATCH_LINEAR");
-    const bool wide = matrix && n >= 128;
     const float one = 1.f, zero = 0.f;
-    auto *bx = (bf *)b.values;
     auto index_proj = [&](float *out, const uint8_t *weight, unsigned rows) {
         if (!wide) {
             matvec16<<<dim3(rows / 8, n), 256, 0, st>>>(out, (const bf *)weight, b.x, rows, XING_H);
@@ -272,18 +340,15 @@ static bool xing_batch_block(xing_gpu_graph *g, const xing_gpu_layer &w, unsigne
             &one, weight, CUDA_R_16BF, XING_H, bx, CUDA_R_16BF, XING_H, &zero, out, CUDA_R_32F, rows,
             CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP), "Xing index projection") != 0;
     };
-    if (wide) {
-        ax_bf16_rows<<<n * XING_H / 256, 256, 0, st>>>(bx, b.x, XING_H, XING_H, (uint64_t)n * XING_H);
-    }
     if (!index_proj(b.ik, w.ik, 128)) { return false; }
     index_norm<<<n, 128, 0, st>>>(b.ik, (const float *)w.in, (const float *)w.ib);
     rope<<<dim3(1, n), 32, 0, st>>>(b.ik, 128, pos, true, 128, phases);
     if (indexed) {
-        rope<<<dim3(64, n), 32, 0, st>>>(b.iq, 128, pos, true, 64 * 128, phases);
+        if (!batched) { rope<<<dim3(64, n), 32, 0, st>>>(b.iq, 128, pos, true, 64 * 128, phases); }
         if (!index_proj(b.iw, w.iw, 64)) { return false; }
     }
-    if (mode == xing_batch_mode::prefill && g->batch_mla && n >= XING_MLA_MIN_ROWS && pos + n <= g->hot && xing_mla_ready()) {
-        if (!xing_mla_rows(g, w, b, il, pos, n, st)) { return false; }
+    if (batched) {
+        if (!xing_mla_rows(g, w, b, il, pos, n, phases, st)) { return false; }
     } else for (unsigned r = 0; r < n; r++) {
         xing_attn_row row{b.q + r * 128 * 192, b.kv + r * 576, b.iq + r * 64 * 128,
                           b.ik + r * 128, b.iw + r * 64, b.values + r * 128 * 128};
@@ -293,13 +358,12 @@ static bool xing_batch_block(xing_gpu_graph *g, const xing_gpu_layer &w, unsigne
     }
 
     if (!xing_rows(g, b.branch, w.o, w.quant, b.values, XING_H, n, 16384, st)) { return false; }
-    add<<<n * XING_H / 256, 256, 0, st>>>(b.h, b.branch, n * XING_H);
-    rms<<<n, 256, 0, st>>>(b.x, b.h, (const bf *)w.fn, XING_H, 1e-5f, XING_H, XING_H);
+    xing_rms_q4p<XING_H><<<n, MM_ROW_THREADS, 0, st>>>(b.x, b.h, b.branch, (const bf *)w.fn, 1e-5f, hidden, nullptr);
     const unsigned width = il < 3 ? 18432 : 2048;
     const uint8_t *ffn_w[] = {il < 3 ? w.gate : w.shared_gate, il < 3 ? w.up : w.shared_up};
     float *ffn_out[] = {b.gate, b.up};
     const int ffn_m[] = {(int)width, (int)width};
-    if (!xing_rows_many(g, ffn_w, ffn_out, ffn_m, 2, w.quant, b.x, n, XING_H, st)) { return false; }
+    if (!xing_rows_many(g, ffn_w, ffn_out, ffn_m, 2, w.quant, b.x, n, XING_H, st, prep)) { return false; }
     swiglu<<<n * width / 256, 256, 0, st>>>(b.gate, b.up, n * width);
     if (!xing_rows(g, b.branch, il < 3 ? w.down : w.shared_down, w.quant, b.gate, XING_H, n, width, st)) { return false; }
     if (il < 3) {

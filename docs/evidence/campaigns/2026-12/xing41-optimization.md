@@ -51,3 +51,7 @@ Wide aligned trunk projections use shared FP16 operands after checking the folde
 ## Transposed value loads
 
 An 8-bit transposed matrix load supplies the value operand in the sparse MLA tile. R7 (`995b6b61c8ff2909`) at chunk 4096 reached 849.77 prefill at 4K and 724.70/20.30 at 64K. Versus R6, 252/256 top picks matched, paired NLL SD 0.18160. At chunk 8192 the same binary gained 1.3–1.7% at 16K–64K and reduced minimum available RAM from 21.78 to 18.95 GiB.
+
+## Fused prefill inputs
+
+The normalization pass prepares FP16 projection rows and BF16 index rows, including the attention residual when present. Consumers apply rotary phases. The FP8 selector tiles scores for L2. R8 (`bf9686006793d144`) reached 1057.05/22.07 at 2K, 873.31/21.88 at 4K and 751.92/20.30 at 64K at chunk 4096. Relative to R7, 254/256 top picks matched and paired NLL SD was 0.05399. At 64K, sparse MLA, routed experts, index scoring and Q4_K projections took 638, 603, 473 and 433 ms per 2,048 rows respectively.

@@ -166,11 +166,54 @@ static int check_q4k_mla() {
     return 0;
 }
 
+// index_pack<true, true> turns the query rope pairs as rope(half_split) then
+// index_pack<true> would: the same codes and folded weights, up to an ulp.
+static int check_index_rope() {
+    constexpr unsigned rows = 3, heads = 64, pos = 777;
+    srand(9);
+    std::vector<float> iq(rows * heads * 128), iw(rows * heads);
+    std::vector<float2> phases(rows * 32);
+    for (auto &v : iq) { v = (rand() / float(RAND_MAX) * 2.f - 1.f) * 4.f; }
+    for (auto &v : iw) { v = rand() / float(RAND_MAX); }
+    for (unsigned r = 0; r < rows; r++) {
+        for (unsigned j = 0; j < 32; j++) {
+            const float a = 0.37f * j + r;
+            phases[r * 32 + j] = make_float2(std::cos(a), std::sin(a));
+        }
+    }
+    const size_t floats = iq.size() + 2 * iw.size(), codes = iq.size();
+    auto *t = ds4_gpu_tensor_alloc(2 * floats * 4 + phases.size() * sizeof(float2) + 2 * codes);
+    CHECK(t);
+    auto *q = (float *)t->ptr, *w = q + iq.size(), *w2 = w + iw.size(), *q2 = w2 + iw.size();
+    auto *ph = (float2 *)(q2 + floats);
+    auto *c = (uint8_t *)(ph + phases.size()), *c2 = c + codes;
+    CHECK(send(q, iq) && send(q2, iq) && send(w, iw) && send(w2, iw) && send(ph, phases));
+    xing41::rope<<<dim3(heads, rows), 32>>>(q, 128, pos, true, heads * 128, ph);
+    xing41::index_pack<true><<<dim3(heads, rows), 128>>>(c, q, w);
+    xing41::index_pack<true, true><<<dim3(heads, rows), 128>>>(c2, q2, w2, ph, pos);
+    std::vector<uint8_t> a(codes), b(codes);
+    std::vector<float> wa(iw.size()), wb(iw.size());
+    CHECK(cudaMemcpy(a.data(), c, codes, cudaMemcpyDeviceToHost) == cudaSuccess);
+    CHECK(cudaMemcpy(b.data(), c2, codes, cudaMemcpyDeviceToHost) == cudaSuccess);
+    CHECK(cudaMemcpy(wa.data(), w, wa.size() * 4, cudaMemcpyDeviceToHost) == cudaSuccess);
+    CHECK(cudaMemcpy(wb.data(), w2, wb.size() * 4, cudaMemcpyDeviceToHost) == cudaSuccess);
+    // The two rotations may contract a * c - b * s differently: an ulp apart.
+    size_t codes_off = 0;
+    double weight_off = 0;
+    for (size_t i = 0; i < a.size(); i++) { codes_off += a[i] != b[i]; }
+    for (size_t i = 0; i < wa.size(); i++) { weight_off = std::max(weight_off, std::fabs((double)wa[i] - wb[i]) / wa[i]); }
+    CHECK(codes_off * 1000 <= a.size() && weight_off < 1e-6);
+    printf("Xing index query rope in index_pack PASS: %zu codes and %.1e weight apart\n", codes_off, weight_off);
+    ds4_gpu_tensor_free(t);
+    return 0;
+}
+
 // The E4M3 tile follows the BF16 tile: two causal rows (2,047 and 2,048 keys)
 // and two rows reading 2,048 selected keys. Absorbed queries are E4M3 values
 // times 2^-6 with a +-7 in every 128-channel group, so they round exactly and
 // only P's E4M3 rounding separates the tiles; a misplaced key or channel
-// moves the output by its own size.
+// moves the output by its own size. The E4M3 tile turns Q's rope pairs by
+// random phases itself; the BF16 tile reads them turned on the host.
 static int check_fa8() {
     constexpr unsigned keys = 4096, rows = 4, pos0 = 2046, row_bytes = xing_fa8::ROW;
     constexpr size_t heads = size_t(rows) * 128;
@@ -198,28 +241,46 @@ static int check_fa8() {
             selected[size_t(r) * XING_TOPK + i] = ids[i];
         }
     }
-    std::vector<float> q(heads * 192);
+    std::vector<float> q(heads * 192), turned;
     std::vector<__nv_bfloat16> qabs(heads * 512);
+    std::vector<float2> phases(rows * 32);
     for (auto &v : q) { v = uniform(1.f); }
+    for (auto &p : phases) {
+        const float angle = uniform(3.14159265f);
+        p = make_float2(std::cos(angle), std::sin(angle));
+    }
+    turned = q;
+    for (size_t h = 0; h < heads; h++) {
+        for (unsigned j = 0; j < 32; j++) {
+            const float2 cs = phases[h / 128 * 32 + j];
+            const float a = q[h * 192 + 128 + 2 * j], b = q[h * 192 + 129 + 2 * j];
+            turned[h * 192 + 128 + 2 * j] = a * cs.x - b * cs.y;
+            turned[h * 192 + 129 + 2 * j] = a * cs.y + b * cs.x;
+        }
+    }
     for (size_t i = 0; i < qabs.size(); i++) {
         const float x = i % 128 == (i / 128 * 37) % 128 ? (rand() & 1 ? 7.f : -7.f) : uniform(3.f);
         qabs[i] = __float2bfloat16(float(__nv_fp8_e4m3(x * 64.f)) / 64.f);
     }
     const size_t kv_bytes = size_t(keys) * (GLMVQ_FA_ROW + L31_FA_PE_ROW), out_bytes = heads * 512 * 2;
-    auto *t = ds4_gpu_tensor_alloc(latent.size() + kv_bytes + selected.size() * 4 + q.size() * 4 + 3 * out_bytes);
+    auto *t = ds4_gpu_tensor_alloc(latent.size() + kv_bytes + selected.size() * 4 + 2 * q.size() * 4 +
+                                   phases.size() * sizeof(float2) + 3 * out_bytes);
     CHECK(t);
     auto *lat = (uint8_t *)t->ptr, *kv = lat + latent.size();
     auto *sel = (uint32_t *)(kv + kv_bytes);
-    auto *qd = (float *)(sel + selected.size());
-    auto *qa = (__nv_bfloat16 *)(qd + q.size()), *o16 = qa + heads * 512, *o8 = o16 + heads * 512;
-    CHECK(send(lat, latent) && send(sel, selected) && send(qd, q) && send(qa, qabs));
+    auto *qd = (float *)(sel + selected.size()), *qt = qd + q.size();
+    auto *ph = (float2 *)(qt + q.size());
+    auto *qa = (__nv_bfloat16 *)(ph + phases.size()), *o16 = qa + heads * 512, *o8 = o16 + heads * 512;
+    CHECK(send(lat, latent) && send(sel, selected) && send(qd, q) && send(qt, turned) && send(ph, phases) &&
+          send(qa, qabs));
     CHECK(cudaFuncSetAttribute(ax_fa_kernel<xing41::bf, ax_fa_keys::xing_bf16, xing41::bf>,
                                cudaFuncAttributeMaxDynamicSharedMemorySize, ERNIE_FA_SMEM) == cudaSuccess);
     CHECK(cudaFuncSetAttribute(xing_fa8::kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, xing_fa8::SMEM) == cudaSuccess);
     xing_expand_latent<<<keys, 32>>>(kv, lat);
     ax_fa_kernel<xing41::bf, ax_fa_keys::xing_bf16, xing41::bf><<<dim3(rows, 1, 2), GLMVQ_FA_THREADS, ERNIE_FA_SMEM>>>(
-        o16, nullptr, nullptr, qd, qa, {kv, nullptr}, nullptr, nullptr, sel, pos0, UINT32_MAX, xing41::mla_scale);
-    xing_fa8::kernel<<<dim3(rows, 1, 2), xing_fa8::THREADS, xing_fa8::SMEM>>>(o8, qd, qa, lat, sel, pos0, xing41::mla_scale);
+        o16, nullptr, nullptr, qt, qa, {kv, nullptr}, nullptr, nullptr, sel, pos0, UINT32_MAX, xing41::mla_scale);
+    xing_fa8::kernel<<<dim3(rows, 1, 2), xing_fa8::THREADS, xing_fa8::SMEM>>>(o8, qd, qa, lat, sel, pos0,
+                                                                            xing41::mla_scale, ph);
     std::vector<__nv_bfloat16> a(heads * 512), b(heads * 512);
     CHECK(cudaMemcpy(a.data(), o16, out_bytes, cudaMemcpyDeviceToHost) == cudaSuccess);
     CHECK(cudaMemcpy(b.data(), o8, out_bytes, cudaMemcpyDeviceToHost) == cudaSuccess);
@@ -281,6 +342,7 @@ int main(int argc, char **argv) {
     CHECK(check_flash_policy() == 0);
     CHECK(check_q4k_linear() == 0);
     CHECK(check_q4k_mla() == 0);
+    CHECK(check_index_rope() == 0);
     CHECK(check_fa8() == 0);
     CHECK(check_route() == 0);
     auto *g = new xing_gpu_graph{};

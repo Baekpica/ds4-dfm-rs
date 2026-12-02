@@ -15,6 +15,8 @@ Ling-3.0-flash-VL, MiMo-V2.6-Flash and Naive-N0.5-Flash. Inclusion does not clas
 those source models as Korean DFM. The [repository README](../../README.md#supported-model-families)
 links the supported artifacts; this guide records their state and release limits.
 
+[Xing4.1-Preview hVQ](xing41-vq.md) serves text from 45 DSA/MLA layers with 42 routed MoE layers. Its separate predictor uses the serial lane. Two target-only banks can fork and restore logical histories from disk. [GB10 gates](../evidence/campaigns/2026-12/xing41-gb10.md)
+
 The reference target is one NVIDIA DGX Spark with a GB10 GPU and 128 GB of
 unified memory. Bonsai has separately recorded RTX 4070 SUPER gates; inherited
 Metal and other accelerator paths require their own checks.

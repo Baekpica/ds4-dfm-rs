@@ -2,6 +2,7 @@
 #define DS4_XING41_FA8_CUH
 
 #include "axk2_flash.cuh"
+#include "xing41_kernels.cuh"
 #include <cuda_fp8.h>
 
 /* Xing sparse MLA prefill on E4M3 tensor cores. The cache already stores each
@@ -13,7 +14,9 @@
  *   PV: the key's group scale folds into P, P * k_scale * 256 / tile_max
  *       rounds to E4M3, and O rescales by the tile factor with the softmax
  *       correction it already takes.
- * Rope scores stay BF16, softmax and O stay F32. Same CTA shape as the BF16
+ * Rope scores stay BF16, softmax and O stay F32; Q's rope pairs turn here by
+ * the row's phases (a separate pass read and wrote 128 x 64 F32 per token).
+ * Same CTA shape as the BF16
  * tile: one row, 64 heads, 8 warps = 4 head groups x 2 latent halves.
  * PV needs keys contiguous per channel: the 8-bit transposing ldmatrix
  * (m16n16.x2.trans.b8) hands each lane four keys of one channel, the B
@@ -61,7 +64,7 @@ __device__ __forceinline__ uint32_t k_swz(uint32_t key, uint32_t chunk) {
 
 __global__ void __launch_bounds__(THREADS, 1) kernel(
         __nv_bfloat16 *out, const float *q, const __nv_bfloat16 *q_abs, const uint8_t *latent,
-        const uint32_t *selected, uint32_t pos0, float scale) {
+        const uint32_t *selected, uint32_t pos0, float scale, const float2 *phases) {
     extern __shared__ __align__(16) uint8_t smem[];
     uint8_t *stages = smem;
     uint8_t *pe_tiles = stages + 2 * STAGE;
@@ -86,11 +89,21 @@ __global__ void __launch_bounds__(THREADS, 1) kernel(
     const uint32_t pv_row = lane & 15u;
     const uint32_t pv_key = 16u * (lane >> 4) + 8u * ((pv_row & 3u) >> 1) + 2u * (pv_row >> 2) + (pv_row & 1u);
 
+    // Pairs (2j, 2j + 1) turn by phase j, as xing41::rope(half_split = false).
     for (uint32_t i = tid; i < GLMVQ_FA_HEADS * (L31_FA_ROPE / 8); i += THREADS) {
         const uint32_t head = i / (L31_FA_ROPE / 8), chunk = i % (L31_FA_ROPE / 8);
         const float *src = q + (head_row + head) * L31_FA_KEY + L31_FA_NOPE + chunk * 8;
+        float v[8];
+        #pragma unroll
+        for (uint32_t p = 0; p < 4; p++) {
+            const uint32_t j = chunk * 4 + p;
+            const float2 cs = phases ? phases[row * 32 + j] : xing41::yarn_phase(j, position);
+            const float a = src[2 * p], b = src[2 * p + 1];
+            v[2 * p] = a * cs.x - b * cs.y;
+            v[2 * p + 1] = a * cs.y + b * cs.x;
+        }
         *(uint4 *)(qpe + l31_fa_pe_swz(head, chunk)) =
-            make_uint4(l31_fa_pack2(src), l31_fa_pack2(src + 2), l31_fa_pack2(src + 4), l31_fa_pack2(src + 6));
+            make_uint4(l31_fa_pack2(v), l31_fa_pack2(v + 2), l31_fa_pack2(v + 4), l31_fa_pack2(v + 6));
     }
 
     // Q fragments of this warp's 16 heads x 256 channels, one scale per (head, group).

@@ -173,12 +173,24 @@ __device__ inline float block_scale(float x, float *work) {
 
 // 128 E4M3FN codes plus one exact float scale (key). For queries the same scaled codes
 // can be unpacked in registers; no change of scale convention at the scoring boundary.
-template<bool FOLD = false>
-__global__ void index_pack(byte *out, const float *input, float *weights = nullptr) {
+// ROPE turns dims j and j + 32 (j < 32) first, as rope(half_split = true) on row blockIdx.y.
+template<bool FOLD = false, bool ROPE = false>
+__global__ void index_pack(byte *out, const float *input, float *weights = nullptr, const float2 *phases = nullptr,
+                           unsigned pos = 0) {
     __shared__ float v[128];
     const unsigned i = threadIdx.x;
     const unsigned h = blockIdx.y * gridDim.x + blockIdx.x;
     float x = input[h * 128 + i];
+    if constexpr (ROPE) {
+        const unsigned j = i & 31u;
+        const float2 cs = phases ? phases[blockIdx.y * 32 + j] : yarn_phase(j, pos + blockIdx.y);
+        const float other = i < 64 ? input[h * 128 + (i ^ 32u)] : 0.f;
+        if (i < 32) {
+            x = x * cs.x - other * cs.y;
+        } else if (i < 64) {
+            x = other * cs.y + x * cs.x;
+        }
+    }
     for (int d = 1; d < 128; d *= 2) {
         v[i] = x;
         __syncthreads();

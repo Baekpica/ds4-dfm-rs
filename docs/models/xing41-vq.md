@@ -1,6 +1,6 @@
 # Xing4.1-Preview R13+8 hVQ
 
-The single-CUDA reference path opens a named `xing41_vq` release directory and runs the 45-layer target one position at a time. The checkpoint has a 1,048,576-position limit. Context capacity, throughput and peak memory on GB10 still require measurements.
+The Rust CLI and HTTP server open the `xing41_vq` release directory on CUDA. The text model accepts chat messages, tool definitions and tool results through its released tokenizer and Jinja template. The checkpoint specifies 1,048,576 positions. [Release](https://huggingface.co/Baekpica/Xing4.1-Preview-VQ-GGUF) · [Measured workloads](../evidence/campaigns/2026-12/xing41-gb10.md)
 
 ## Checkpoint contract
 
@@ -8,21 +8,23 @@ The host pins the source revision, config, tokenizer and template. It verifies t
 
 The official Python helper specifies interleaved trunk RoPE, RMS epsilon `1e-6` at the two low-rank adapters and `1e-5` at the decoder norms. Its router ranks corrected sigmoid scores and weights the selected experts with their original scores, normalizes and applies the factor 2.5. The helper implements dense attention. The checkpoint supplies the extra per-layer indexer tensors and the separate predictor block at layer 45. The runtime catalog follows the source tensor names and dimensions. [Official modeling code](https://huggingface.co/XingChen-AGI/Xing4.1-Preview/blob/0b056837dd19d4348e8d71395b340e7af0236382/modeling_deepseek.py) · [Checkpoint weight map](https://huggingface.co/XingChen-AGI/Xing4.1-Preview/blob/0b056837dd19d4348e8d71395b340e7af0236382/model.safetensors.index.json)
 
-The Rust inventory maps the Q8_0/source-precision body, layers 03–44 and the BF16 input embedding. A full artifact probe or the opt-in MTP diagnostic inserts the MTP body and layer 45 before the embedding, yielding 46 parts and 67,009 stored tensors. Each expert projection has one GVQ1 13-bit stage, one GVR8 residual stage, eight-wide E4M3FN codewords and a per-output-row gain. The two layer-local codebooks resolve by name, ID and digest. The default body contains a separate Q8_0 output head.
+The Rust inventory maps the Q8_0/source-precision body, layers 03–44 and the BF16 input embedding. An embedded predictor adds the MTP body and layer 45, taking the inventory from 44 target parts and 65,448 tensors to 46 parts and 67,009 tensors. Each expert projection has one GVQ1 13-bit stage, one GVR8 residual stage, eight-wide E4M3FN codewords and a per-output-row gain. The two layer-local codebooks resolve by name, ID and digest. The default body contains a separate Q8_0 output head.
 
-## Exercise the port on Spark
+## Serving on Spark
 
-Download the [quantized release](https://huggingface.co/Baekpica/Xing4.1-Preview-VQ-GGUF) at one revision and set `XING41_VQ_MODEL` to its directory. The explicit `--ctx` keeps the smoke test small. Capturing logits also permits comparison to the released teacher and hVQ reference outputs at matching token positions.
+Build the Rust CUDA hosts and point `MODEL` at the complete release directory. The server accepts OpenAI chat completions, including streamed tool calls. The client executes each tool and sends its result in the next request.
 
 ```sh
-make CUDA_ARCH=sm_121 ds4
-cargo test -p ds4-core --lib xing41_vq::
-XING41_VQ_MODEL="$XING41_VQ_MODEL" cargo test -p ds4-core --lib \
-    xing41_vq::tests::all_release_parts_bind -- --ignored --exact
-./ds4 --cuda -m "$XING41_VQ_MODEL" --ctx 256 --mtp-draft 1 \
-    --temp 0 -n 1 -p 'Write the number three.'
+make cuda-spark
+./ds4-server --cuda -m "$MODEL" --ctx 256 --max-seqs 1 --mtp-mode on --mtp-draft 1 --port 8000
 ```
 
-The serial route uses a resident 132-byte index key per layer and token and a 656-byte latent row. Up to 196,608 latent rows per layer stay hot. With a larger configured context, set `DS4_KV_OFFLOAD_DIR` to an NVMe directory with space for `45 × context × 656` bytes. The target reads BF16 input embedding rows from their own part. The host memory quote includes a provisional 3 GiB workspace allowance. Banks, prefix reuse, disk snapshots and speculative execution have no qualified serving lane in this port.
+For two independent text histories, use `--max-seqs 2 --mtp-mode off --prefix-reuse partial`. The banks share forward scratch. Each owns its index, latent cache, token history and logits. Add `--kv-disk-dir` and `--kv-disk-space-mb` to enable persistent session checkpoints. `--check-config` prints the memory quote and effective options. [Common flags](../serving/contract.md) · [Bank and disk gates](../evidence/campaigns/2026-12/xing41-gb10.md#bank-state-and-disk-payloads)
 
-With `DS4_XING41_VERIFY_MTP=1`, the native session keeps the predictor cache and logits for teacher-forced comparisons. After committing token `t > 0`, its most recent predictor logits use that token’s embedding and the target final-normalized hidden state at `t − 1`. They predict token `t + 1`. Compare them with the MTP oracle recorded at target position `t − 1`. The diagnostic adds one cache layer and the two predictor weight parts. Contexts above the hot-row limit reserve `46 × context × 656` bytes on NVMe. Generation still uses target logits and draft width one. Build `make CUDA_ARCH=sm_121 tests/xing41_mtp_logits` and pass the release directory, a JSON array of token IDs and a new output directory to compare both vocabulary rows.
+## Cache and predictor
+
+Every layer retains a 132-byte DSA index key per token. A 656-byte MLA row contains 512 E4M3 codes, four F32 scales and 64 BF16 rotary coordinates. The index includes the current position. Before 2,049 positions it selects the whole causal prefix. Thereafter it selects the highest 2,048 scores, resolving cutoff ties by position.
+
+Each layer keeps up to 196,608 latent rows in memory. At larger capacities the runtime reserves a local spill file of `layers × context × 656` bytes per history and fetches selected older rows on demand. Set `DS4_KV_OFFLOAD_DIR` to an existing NVMe directory to choose the live spill location. At the native context the target reserves 28.83 GiB per history. The serial predictor raises this to 29.47 GiB. Persistent checkpoints have their own operator-configured budget. BF16 input embeddings are read by token from the embedding part. [DSA](../knowledge/attention/dsa.md) · [MLA](../knowledge/attention/mla.md) · [Disk KV](../knowledge/memory/disk-kv.md)
+
+The embedded predictor proposes one token. At target position `t`, it combines embedding `t` with the final normalized target hidden state at `t − 1` and advances its own KV at position `t − 1`. The target verifies the proposal with the request's sampler. A rejected or cut proposal restores both cache frontiers and the retained hidden state. `tests/xing41_mtp_logits` exports aligned target and predictor vocabulary rows for an exact token-ID input. [Sampling contract](../serving/speculative-sampling.md)
