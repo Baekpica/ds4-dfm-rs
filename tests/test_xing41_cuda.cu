@@ -128,6 +128,36 @@ static int check_q4k_linear() {
     return 0;
 }
 
+// Parallel top-8 keeps the serial argmax order: higher rank first, ties to the lower ID.
+static int check_route() {
+    std::vector<float> logits(XING_EXPERTS, 0.f), bias(XING_EXPERTS);
+    for (unsigned e = 0; e < XING_EXPERTS; e++) { bias[e] = float((e * 37) % 64) / 1024.f; }
+    for (unsigned e : {200u, 7u, 3u}) { bias[e] = 0.125f; }
+    std::vector<float> rank(XING_EXPERTS);
+    for (unsigned e = 0; e < XING_EXPERTS; e++) { rank[e] = 0.5f + bias[e]; }
+    unsigned want[XING_USED];
+    for (unsigned k = 0; k < XING_USED; k++) {
+        unsigned best = 0;
+        for (unsigned j = 1; j < XING_EXPERTS; j++) { best = rank[j] > rank[best] ? j : best; }
+        rank[best] = -INFINITY;
+        want[k] = best;
+    }
+    auto *t = ds4_gpu_tensor_alloc(2 * XING_EXPERTS * sizeof(float) + XING_USED * 8);
+    CHECK(t);
+    auto *l = (float *)t->ptr, *b = l + XING_EXPERTS, *w = b + XING_EXPERTS;
+    auto *ids = (uint32_t *)(w + XING_USED);
+    CHECK(send(l, logits) && send(b, bias));
+    xing41::route<<<1, XING_EXPERTS>>>(ids, w, l, b);
+    unsigned got[XING_USED];
+    float weight[XING_USED];
+    CHECK(cudaMemcpy(got, ids, sizeof(got), cudaMemcpyDeviceToHost) == cudaSuccess);
+    CHECK(cudaMemcpy(weight, w, sizeof(weight), cudaMemcpyDeviceToHost) == cudaSuccess);
+    for (unsigned k = 0; k < XING_USED; k++) { CHECK(got[k] == want[k] && weight[k] == 0.3125f); }
+    CHECK(got[0] == 3 && got[1] == 7 && got[2] == 200);
+    ds4_gpu_tensor_free(t);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     cudaDeviceProp prop{};
     CHECK(cudaGetDeviceProperties(&prop, 0) == cudaSuccess);
@@ -141,6 +171,7 @@ int main(int argc, char **argv) {
     }
     CHECK(check_flash_policy() == 0);
     CHECK(check_q4k_linear() == 0);
+    CHECK(check_route() == 0);
     auto *g = new xing_gpu_graph{};
     const unsigned pos = 2050;
     g->ctx = pos + 1;

@@ -23,3 +23,7 @@ A one-token proposal forms a two-row target verify. A cut retains the preceding 
 ## Q4_K body
 
 The Q4_K manifest SHA-256 is `69ccf7e6da58d8da4ed6f847cd969fc2001fe4c9626082690f0b956d3bdfc94b`. Its body is `278cbc3b27485b7e7b6be6bf23ee689fde71fc92d64c8e1fa4b4319e0b7aa9c5`. Only the body projection recipe changes. The Q8_0 predictor and expert books keep their own types. On 256 identical held-out tokens, Q8_0→Q4_K mean NLL went from 2.014264 to 1.945182, paired sample SD was 0.75119 and the top token matched 228/256. The Q8_0 chunk-2048/512 control had SD 0.45869 and 236/256 matches. This weight replacement exceeds the measured arithmetic floor.
+
+## Bias-corrected expert ranking
+
+Each of the 256 threads ranks one sigmoid score with its correction bias. Ties select the lower expert ID. The eight original sigmoid weights are normalized in selection order. The focused route fixture checks ties and IDs. R2 couples this change to the Q4_K body and shared prefill inputs. Its end-to-end score applies to the combined configuration.

@@ -308,24 +308,27 @@ __global__ void route(uint32_t *ids, float *weight, const float *logits, const f
     logits += blockIdx.x * XING_EXPERTS;
     // 256 source sigmoid scores. The correction bias selects IDs only.
     __shared__ float s[256], rank[256];
+    __shared__ unsigned top[XING_USED];
     const unsigned i = threadIdx.x;
     s[i] = 1.f / (1.f + expf(-logits[i]));
-    rank[i] = s[i] + bias[i];
+    const float r = s[i] + bias[i];
+    rank[i] = r == r ? r : -INFINITY;
+    __syncthreads();
+    // Each expert finds its place: higher rank first, ties to the lower ID (a serial argmax's order).
+    unsigned place = 0;
+    for (unsigned j = 0; j < XING_EXPERTS; ++j)
+        place += rank[j] > rank[i] || (rank[j] == rank[i] && j < i);
+    if (place < XING_USED)
+        top[place] = i;
     __syncthreads();
     if (!i) {
         float total = 0;
-        for (unsigned k = 0; k < 8; ++k) {
-            unsigned best = 0;
-            for (unsigned j = 1; j < 256; ++j)
-                if (rank[j] > rank[best])
-                    best = j;
-            rank[best] = -INFINITY;
-            ids[k] = best;
-            weight[k] = s[best];
-            total += s[best];
+        for (unsigned k = 0; k < XING_USED; ++k)
+            total += s[top[k]];
+        for (unsigned k = 0; k < XING_USED; ++k) {
+            ids[k] = top[k];
+            weight[k] = s[top[k]] * (2.5f / (total + 1e-20f));
         }
-        for (unsigned k = 0; k < 8; ++k)
-            weight[k] *= 2.5f / (total + 1e-20f);
     }
 }
 struct expert {
