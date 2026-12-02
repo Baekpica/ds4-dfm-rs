@@ -137,7 +137,7 @@ const INKLING2_NATIVE_MAX: u32 = 4096;
 const INKLING2_NATIVE_MIN: u32 = 2048;
 // C ERNIE_PREFILL / ERNIE_MAX_ROWS (ds4_ernie55.h).
 const ERNIE55_PREFILL_CHUNK_ENV: &str = "DS4_ERNIE55_PREFILL_CHUNK";
-const XING41_NATIVE_MAX: u32 = 1024;
+const XING41_NATIVE_MAX: u32 = 4096;
 const ERNIE55_NATIVE_DEFAULT: u32 = 2048;
 const ERNIE55_NATIVE_MAX: u32 = 2048;
 // C inkling2_resident_ctx: the largest context whose full-layer K/V stays
@@ -630,7 +630,7 @@ fn quote_native_rows(
             // xing_work, index scores and XING_BATCH_FLOATS plus the host's BF16 embedding rows.
             let rows = if cap > 1 {
                 // The MLA weight restore borrows the dense FFN up buffer.
-                let tail = if cap >= 16 { (32 * MIB).saturating_sub(cap * 18432 * SIZEOF_F32) } else { 0 };
+                let tail = if cap >= 2 { (32 * MIB).saturating_sub(cap * 18432 * SIZEOF_F32) } else { 0 };
                 cap * (166_464 * SIZEOF_F32 + 8192) + tail
             } else {
                 0
@@ -4326,7 +4326,7 @@ mod tests {
         let _env = lock_test_env();
         let _rows = EnvGuard::unset("DS4_GLMVQ_PREFILL_ROWS");
         let caps = serving_caps(ModelFamily::Glm53Vq, Variant::Glm53FlashVq);
-        assert_eq!(family_native_limit(caps), 1024);
+        assert_eq!(family_native_limit(caps), 4096);
         assert_eq!(family_native_chunk(caps, 1 << 20), 4096);
         assert_eq!(glm_vq_quote(8192, None).native_chunk, Some(4096));
         assert_eq!(glm_vq_quote(8192, Some(4096)).native_chunk, Some(4096));

@@ -9,6 +9,7 @@ and [model contracts](../models/README.md) for the artifact and serving defaults
 
 ### 2026-12
 
+- 2026-12-03 · [Xing4.1 Preview prefill and decode on GB10](campaigns/2026-12/xing41-optimization.md)
 - 2026-12-02 · [Xing4.1 Preview hVQ on GB10](campaigns/2026-12/xing41-gb10.md)
 
 ### 2026-11

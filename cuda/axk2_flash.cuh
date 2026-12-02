@@ -10,7 +10,7 @@
  * selected[row][i], skipped when it lies above the row's position (a row
  * that sees fewer than 2,048 keys selects every one of them plus masked
  * fillers). Sparse tiles gather each selected row's exponent. */
-enum class ax_fa_keys { serial, cooperative, staged, ernie, xing };
+enum class ax_fa_keys { serial, cooperative, staged, ernie, xing, xing_bf16 };
 
 struct ernie_fa_cache {
     const uint8_t *rows;
@@ -33,10 +33,22 @@ __global__ void ax_fa_pack_keys(ax_fa_key *out, const uint32_t *selected,
     }
 }
 
-template <typename T, ax_fa_keys KEYS = ax_fa_keys::serial>
+// Expand one layer into transient BF16 rows. The persistent four-scale cache stays packed.
+__global__ void xing_expand_latent(uint8_t *out, const uint8_t *packed) {
+    const unsigned t = blockIdx.x, lane = threadIdx.x;
+    const uint8_t *row = packed + (size_t)t * 656;
+    auto *dst = (uint4 *)(out + (size_t)t * (GLMVQ_FA_ROW + L31_FA_PE_ROW));
+    uint4 lo, hi;
+    l31_latent_bf16x16(((const uint4 *)row)[lane], ((const float *)(row + 512))[lane / 8], &lo, &hi);
+    dst[2 * lane] = lo;
+    dst[2 * lane + 1] = hi;
+    if (lane < L31_FA_PE_ROW / 16) { dst[GLMVQ_FA_ROW / 16 + lane] = ((const uint4 *)(row + 528))[lane]; }
+}
+
+template <typename T, ax_fa_keys KEYS = ax_fa_keys::serial, typename QAbs = float>
 __global__ void __launch_bounds__(GLMVQ_FA_THREADS, 1) ax_fa_kernel(
-        T *out, float *partial, float *stats, const float *q, const float *q_abs,
-        std::conditional_t<KEYS == ax_fa_keys::ernie || KEYS == ax_fa_keys::xing, ernie_fa_cache, const void *> latent,
+        T *out, float *partial, float *stats, const float *q, const QAbs *q_abs,
+        std::conditional_t<KEYS == ax_fa_keys::ernie || KEYS == ax_fa_keys::xing || KEYS == ax_fa_keys::xing_bf16, ernie_fa_cache, const void *> latent,
         const int8_t *exps, const __nv_bfloat16 *k_pe, const void *selected,
         uint32_t pos0, uint32_t tiles_per_split, float scale) {
     extern __shared__ __align__(16) uint8_t fa_shared[];
@@ -53,7 +65,8 @@ __global__ void __launch_bounds__(GLMVQ_FA_THREADS, 1) ax_fa_kernel(
     const uint32_t g = lane >> 2, q4 = lane & 3u, group = warp & 3u, half = warp >> 2;
     const uint32_t row = blockIdx.x, split = blockIdx.y;
     constexpr bool ernie = KEYS == ax_fa_keys::ernie;
-    constexpr bool xing = KEYS == ax_fa_keys::xing, scaled = ernie || xing;
+    constexpr bool expanded = KEYS == ax_fa_keys::xing_bf16;
+    constexpr bool xing = KEYS == ax_fa_keys::xing || expanded, scaled = ernie || xing;
     constexpr unsigned heads_per_row = xing ? 128 : GLMVQ_FA_HEADS;
     const unsigned head_base = xing ? blockIdx.z * GLMVQ_FA_HEADS : 0;
     const uint64_t head_row = (uint64_t)row * heads_per_row + head_base;
@@ -75,7 +88,7 @@ __global__ void __launch_bounds__(GLMVQ_FA_THREADS, 1) ax_fa_kernel(
         *(uint4 *)(qpe + l31_fa_pe_swz(head, chunk)) = v;
     }
     uint32_t qa[16][4];
-    const float *qrow = q_abs + (head_row + head0) * GLMVQ_FA_LATENT + half * GLMVQ_FA_HALF;
+    const QAbs *qrow = q_abs + (head_row + head0) * GLMVQ_FA_LATENT + half * GLMVQ_FA_HALF;
     #pragma unroll
     for (uint32_t k = 0; k < 16; k++) {
         const uint32_t col = k * 16 + 2 * q4;
@@ -136,7 +149,17 @@ __global__ void __launch_bounds__(GLMVQ_FA_THREADS, 1) ax_fa_kernel(
             }
             const uint32_t bytes = key == GLMVQ_FA_NONE ? 0 : 16;
             const uint64_t at = key == GLMVQ_FA_NONE ? 0 : key;
-            if constexpr (scaled) {
+            if constexpr (expanded) {
+                const uint8_t *kv = latent.rows + at * (GLMVQ_FA_ROW + L31_FA_PE_ROW);
+                uint8_t *target = tiles + buf * GLMVQ_FA_TILE;
+                #pragma unroll
+                for (unsigned col = lane; col < GLMVQ_FA_ROW / 16; col += 32) {
+                    glmvq_fa_copy(target + glmvq_fa_swz(key_slot, col), kv + col * 16, bytes);
+                }
+                if (lane < L31_FA_PE_ROW / 16) {
+                    glmvq_fa_copy(pe + l31_fa_pe_swz(key_slot, lane), kv + GLMVQ_FA_ROW + lane * 16, bytes);
+                }
+            } else if constexpr (scaled) {
                 const uint8_t *kv = latent.rows + at * 656;
                 glmvq_fa_copy(dst + key_slot * GLMVQ_FA_LATENT + lane * 16, kv + lane * 16, bytes);
                 if (lane < L31_FA_PE_ROW / 16) {
@@ -180,9 +203,9 @@ __global__ void __launch_bounds__(GLMVQ_FA_THREADS, 1) ax_fa_kernel(
         __syncthreads();
         if (tile + 1 < last) { issue(tile + 1, buf ^ 1u); }
         asm volatile("cp.async.commit_group;" ::: "memory");
-        const uint8_t *kt = tiles;
+        const uint8_t *kt = tiles + (expanded ? buf * GLMVQ_FA_TILE : 0);
         const uint8_t *pt = pe_tiles + buf * L31_FA_PE_TILE;
-        {
+        if constexpr (!expanded) {
             const uint8_t *stage = stages + buf * L31_FA8_STAGE;
             #pragma unroll
             for (uint32_t i = 0; i < GLMVQ_FA_KEYS * GLMVQ_FA_LATENT / 16 / GLMVQ_FA_THREADS; i++) {

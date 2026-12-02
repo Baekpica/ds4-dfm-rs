@@ -1,0 +1,9 @@
+# Xing4.1 Preview hVQ prefill and decode on GB10
+
+The Q8_0 release at `368d282630063b6c84ea2c7bf528e96f919c55cd` and the Q4_K body share 42 R13+8 expert layers, tokenizer, BF16 embedding and embedded predictor. Runtime measurements started at `9b4ceeab`. One GB10 used CUDA 13.5.37, driver 620.70.10 and a 300–2200 MHz clock policy. Busy clock samples reached 2184–2190 MHz. Each sweep used a fresh process with a 2 GiB memory reserve. [Initial port and independent reference](xing41-gb10.md)
+
+The incremental workload appends `speed-bench/promessi_sposi.txt` through 2K, 4K, 8K, 16K, 32K and 64K and generates 32 tokens at each frontier, with MTP off unless specified. The 4K rate covers 2,048 new rows. The 64K rate covers 32,768. Binary identifiers are SHA-256 prefixes. Isolated replay times cover the named layer and operands.
+
+## Expanded latent rows
+
+At 512 real queries against 65,536 layer-zero keys the packed BF16 path took 8.8408 ms. Expanding each canonical row once took 0.5023 ms and the attention took 5.7163 ms. The BF16 output matched across the replay. Expand when the reused activation scratch holds the whole prefix. The canonical 656-byte cache still serves snapshots and decode. `DS4_XING41_MLA_EXPAND=0` selects direct unpacking.

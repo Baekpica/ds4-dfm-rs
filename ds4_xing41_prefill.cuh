@@ -77,6 +77,8 @@ static bool xing_mla_ready() {
         if (!g_cuda_sm121) { return false; }
         const bool ok = cudaFuncSetAttribute(ax_fa_kernel<float, ax_fa_keys::xing>,
                             cudaFuncAttributeMaxDynamicSharedMemorySize, ERNIE_FA_SMEM) == cudaSuccess &&
+                        cudaFuncSetAttribute(ax_fa_kernel<xing41::bf, ax_fa_keys::xing_bf16, xing41::bf>,
+                            cudaFuncAttributeMaxDynamicSharedMemorySize, ERNIE_FA_SMEM) == cudaSuccess &&
                         cudaFuncSetAttribute(ernie_score_fp8<4>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                              ernie_score_smem<4>()) == cudaSuccess;
         (void)cudaGetLastError();
@@ -91,7 +93,8 @@ static bool xing_mla_rows(xing_gpu_graph *g, const xing_gpu_layer &w, const xing
     using namespace xing41;
     auto *keys = (byte *)g->keys->ptr + (size_t)il * g->ctx * XING_KEY;
     auto *latent = (byte *)g->pool->ptr + (size_t)il * g->hot * XING_LATENT;
-    auto *selected = (uint32_t *)b.gate;
+    // The lower half holds the index queries or projection operands.
+    auto *selected = (uint32_t *)(b.values + (size_t)g->cap * 8192);
     index_pack<<<dim3(1, n), 128, 0, st>>>(keys + (size_t)pos * XING_KEY, b.ik);
     latent_pack<<<dim3(4, n), 128, 0, st>>>(latent + (size_t)pos * XING_LATENT, b.kv);
     if (pos + n > XING_TOPK) {
@@ -113,20 +116,31 @@ static bool xing_mla_rows(xing_gpu_graph *g, const xing_gpu_layer &w, const xing
     auto *weights = (bf *)b.up, *qb = (bf *)b.values;
     ernie_group_weights<<<XING_MLA_WEIGHTS / 256, 256, 0, st>>>(weights, w.kb, XING_MLA_WEIGHTS);
     ax_bf16_rows<<<n * 64, 256, 0, st>>>(qb, b.q, 128, 192, (uint64_t)n * 128 * 128);
+    static const bool expand = !ax_env_off("DS4_XING41_MLA_EXPAND");
+    // The live residual, Q, absorbed Q and selected rows sit outside [x, phases).
+    // Packing once saves a per-CTA conversion of each of the 2,048 selected values.
+    const auto packed_bytes = (size_t)(pos + n) * (GLMVQ_FA_ROW + L31_FA_PE_ROW);
+    const bool expanded = expand && packed_bytes <= (size_t)(b.phases - b.x) * sizeof(float);
+    auto *qabs = (bf *)b.att, *att = (bf *)b.x;
     const float one = 1.f, zero = 0.f;
     constexpr long long head_stride = 256 * 512;
     if (!cublas_ok(cublasGemmStridedBatchedEx(g_cublas, CUBLAS_OP_N, CUBLAS_OP_N, 512, n, 128,
              &one, weights, CUDA_R_16BF, 512, head_stride, qb, CUDA_R_16BF, 128 * 128, 128,
-             &zero, b.att, CUDA_R_32F, 128 * 512, 512, 128, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+             &zero, b.att, expanded ? CUDA_R_16BF : CUDA_R_32F, 128 * 512, 512, 128, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
              "Xing MLA key projection")) { return false; }
 
-    // Each CTA reads and writes the same 64 heads, with no cross-CTA dependencies.
-    ax_fa_kernel<float, ax_fa_keys::xing><<<dim3(n, 1, 2), GLMVQ_FA_THREADS, ERNIE_FA_SMEM, st>>>(
-        b.att, nullptr, nullptr, b.q, b.att, {latent, nullptr}, nullptr, nullptr, selected, pos, UINT32_MAX, mla_scale);
-    // Q and the adjacent KV/index operands are dead after the flash kernel.
-    static_assert(128 * 192 + 576 + 64 * 128 >= 128 * 512 / 2);
-    auto *att = (bf *)b.q;
-    ax_bf16_rows<<<n * 256, 256, 0, st>>>(att, b.att, 512, 512, (uint64_t)n * 128 * 512);
+    if (expanded) {
+        auto *kv = (uint8_t *)b.x;
+        xing_expand_latent<<<pos + n, 32, 0, st>>>(kv, latent);
+        att = qabs + (size_t)g->cap * 128 * 512;
+        ax_fa_kernel<bf, ax_fa_keys::xing_bf16, bf><<<dim3(n, 1, 2), GLMVQ_FA_THREADS, ERNIE_FA_SMEM, st>>>(
+            att, nullptr, nullptr, b.q, qabs, {kv, nullptr}, nullptr, nullptr, selected, pos, UINT32_MAX, mla_scale);
+    } else {
+        // Each CTA reads and writes its own 64 heads. x..phases holds the converted output.
+        ax_fa_kernel<float, ax_fa_keys::xing><<<dim3(n, 1, 2), GLMVQ_FA_THREADS, ERNIE_FA_SMEM, st>>>(
+            b.att, nullptr, nullptr, b.q, b.att, {latent, nullptr}, nullptr, nullptr, selected, pos, UINT32_MAX, mla_scale);
+        ax_bf16_rows<<<n * 256, 256, 0, st>>>(att, b.att, 512, 512, (uint64_t)n * 128 * 512);
+    }
     return cuda_ok(cudaGetLastError(), "Xing sparse MLA") &&
         cublas_ok(cublasGemmStridedBatchedEx(g_cublas, CUBLAS_OP_T, CUBLAS_OP_N, 128, n, 512,
             &one, weights + 128 * 512, CUDA_R_16BF, 512, head_stride,
@@ -183,7 +197,7 @@ static bool xing_batch_block(xing_gpu_graph *g, const xing_gpu_layer &w, unsigne
         add<<<n * XING_H / 256, 256, 0, st>>>(b.h, b.branch, n * XING_H);
     } else {
         matvec<<<dim3(32, n), 256, 0, st>>>(b.router, (const float *)w.router, b.x, XING_EXPERTS, XING_H);
-        if (g->batch_moe && n >= 16 && xing_moe_ready()) { return xing_moe_rows(w, b, n, st); }
+        if (g->batch_moe && n >= 2 && xing_moe_ready()) { return xing_moe_rows(w, b, n, st); }
         for (unsigned r = 0; r < n; r++) {
             xing_expert_row(w, s, b.x + r * XING_H, b.h + r * XING_H, b.branch + r * XING_H,
                             b.router + r * XING_EXPERTS, st);
