@@ -66,8 +66,8 @@ extern "C" xing_gpu_weights *ds4_gpu_xing41_bind(const void *map, uint64_t size,
             xing41::expert table[XING_EXPERTS]{};
             for (unsigned e = 0; e < XING_EXPERTS; ++e)
                 for (unsigned p = 0; p < 3; ++p) {
-                    table[e].base[p] = get(l.expert[e][p]);
-                    table[e].res[p] = get(l.expert[e][p + 3]);
+                    table[e].slot[p] = get(l.expert[e][p]);
+                    table[e].slot[p + 3] = get(l.expert[e][p + 3]);
                 }
             g.expert = (const xing41::expert *)w->table->ptr + (i - 3) * 256;
             if (!ds4_gpu_tensor_write(w->table, (i - 3) * sizeof(table), table, sizeof(table)))
@@ -128,6 +128,8 @@ extern "C" xing_gpu_graph *ds4_gpu_xing41_create(uint32_t ctx, uint32_t cap, con
     g->cap = cap;
     const char *q8 = getenv("DS4_XING41_PREFILL_Q8");
     g->batch_q8 = !q8 || strcmp(q8, "0");
+    const char *moe = getenv("DS4_XING41_EXPERT_MMA");
+    g->batch_moe = !moe || strcmp(moe, "0");
     if (owner) {
         if (owner->ctx != ctx || owner->cap != cap || mtp) { delete g; return nullptr; }
         g->borrowed_work = true;

@@ -279,6 +279,9 @@ __global__ void attend(float *out, const byte *rows, const float *scores, unsign
 }
 
 __global__ void route(uint32_t *ids, float *weight, const float *logits, const float *bias) {
+    ids += blockIdx.x * XING_USED;
+    weight += blockIdx.x * XING_USED;
+    logits += blockIdx.x * XING_EXPERTS;
     // 256 source sigmoid scores. The correction bias selects IDs only.
     __shared__ float s[256], rank[256];
     const unsigned i = threadIdx.x;
@@ -302,7 +305,7 @@ __global__ void route(uint32_t *ids, float *weight, const float *logits, const f
     }
 }
 struct expert {
-    const byte *base[3], *res[3];
+    const byte *slot[6]; // Gate, up and down, then their three residuals.
 };
 template <unsigned P>
 __global__ void vq_dot(float *out, const float *x, const expert *table, const uint32_t *ids, const byte *book,
@@ -310,7 +313,7 @@ __global__ void vq_dot(float *out, const float *x, const expert *table, const ui
     constexpr unsigned cols = P == 2 ? 2048 : 4096, rows = P == 2 ? 4096 : 2048;
     const unsigned r = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x % 32, slot = blockIdx.y;
     const expert &e = table[ids[slot]];
-    const byte *b = e.base[P], *res = e.res[P] + 128;
+    const byte *b = e.slot[P], *res = e.slot[P + 3] + 128;
     // The Rust reader and native binder require canonical R13 geometry.
     constexpr unsigned header = 128, gain_bytes = 2 * rows, low_bytes = rows * cols * 3 / 16;
     const float gain = float(reinterpret_cast<const __half *>(b + header)[r]);

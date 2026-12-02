@@ -28,3 +28,13 @@ At 256 configured positions a fresh target-only HTTP session returned `5` in JSO
 ## Bank state and disk payloads
 
 With scalar prefill, 256 configured positions, a 22-token arithmetic prompt and two banks, `ds4 --serving-check` kept 21 prefix rows on warm, fork, partial-fork and disk admissions. Each produced the same 16 tokens as cold generation. Simultaneous admissions reproduced the single-bank streams (16/16 and 4/4 through stop). Serial memory and disk restores kept 38 rows and reproduced 17/17 frontier picks exactly. The small cache fixture also restores logical histories across hot capacities 3→5, 11→2 and 2→11 and forks nine rows back to seven with three hot slots. [Payload fixture](../../../../tests/test_xing41_payload.c)
+
+## Routed R13+8 prefill
+
+At `683527f6`, scalar expert projections occupied 86.4–86.8% of the 64/256-token Q8-prefill trace. A layer-three gate/down used 0.43–0.47 eligible warps per scheduler and about 48 GB/s. The tensor path groups the eight assignments per token by expert, streams both E4M3 books and restores the original slot order for the weighted sum. Its input uses per-128-channel E4M3 scales and its outputs round to BF16.
+
+With 64 varied rows derived from a stored hidden state and eight real expert matrices, the three projections, routing and sum took 90.77 ms with scalar dots and 0.678 ms grouped. The grouped output had 0.99926 of the reference norm and 0.03471 relative RMS error. On 64 and 256 story frontiers the same binary with grouping disabled gave 15.83 and 15.83 prefill tok/s. Grouping gave 99.00 and 109.43. Eight-token decode was 7.92/7.78 and 7.86/7.78 respectively. These legs used 128-row chunks, scalar attention and independent processes.
+
+Across 80 fixed next tokens in English, Chinese, code and tool transcripts, scalar experts had mean NLL 2.79424. Grouping gave 2.80418, paired mean absolute difference 0.17697 and 75/80 identical top picks. The accepted F32/Q8 activation control on the same rows moved NLL by 0.25142 absolute and retained 72/80 top picks. Twelve positions also have published BF16 teacher values. The remaining positions measure configuration sensitivity.
+
+An earlier candidate passed a zero SiLU clamp, erased the routed branch and gave frontier KL above 11. Its timings were discarded. The retained kernel uses unbounded SiLU. The route fixture checks both Xing and ERNIE worklist layouts. [Route fixture](../../../../tests/test_ernie55_routes.cu)

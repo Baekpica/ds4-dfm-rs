@@ -86,6 +86,59 @@ struct __align__(16) mw_item {
     uint64_t pad;
 };
 
+// Group token/top-k pairs by expert while retaining their inverse order for reduction.
+struct mw_device_count {
+    const uint32_t *value;
+    __device__ operator uint32_t() const { return *value; }
+};
+
+template<unsigned EXPERTS, unsigned USED, unsigned H, unsigned F, class Expert>
+__global__ void mw_routed_items(mw_item *items, uint32_t capacity, uint32_t *nitems, uint32_t *tokens,
+                                uint32_t *inverse, const int *ids, const Expert *experts, int pairs) {
+    __shared__ uint2 offsets[EXPERTS];
+    __shared__ uint32_t cursors[EXPERTS];
+    unsigned e = threadIdx.x;
+    cursors[e] = 0;
+    __syncthreads();
+    for (int i = e; i < pairs; i += EXPERTS) {
+        atomicAdd(cursors + ids[i], 1u);
+    }
+    __syncthreads();
+    unsigned count = cursors[e], tiles = (count + MW_BT - 1) / MW_BT;
+    offsets[e] = make_uint2(count, tiles);
+    for (unsigned step = 1; step < EXPERTS; step <<= 1) {
+        __syncthreads();
+        uint2 prev = e >= step ? offsets[e - step] : make_uint2(0, 0);
+        __syncthreads();
+        offsets[e].x += prev.x;
+        offsets[e].y += prev.y;
+    }
+    const uint32_t first_pair = offsets[e].x - count, first_item = offsets[e].y - tiles;
+    cursors[e] = first_pair;
+    if (e + 1 == EXPERTS) {
+        *nitems = offsets[e].y;
+    }
+    for (uint32_t j = 0; j < tiles; j++) {
+        for (int m = 0; m < 3; m++) {
+            const uint8_t *w = experts[e].slot[m];
+            const uint8_t *low = w + 128 + 2 * (m == 2 ? H : F);
+            items[m * capacity + first_item + j] = {first_pair + j * MW_BT,
+                                                    min((unsigned)MW_BT, count - j * MW_BT),
+                                                    (const __half *)(w + 128),
+                                                    low,
+                                                    low + H * F * 3 / 16,
+                                                    experts[e].slot[m + 3] + 128,
+                                                    0};
+        }
+    }
+    __syncthreads();
+    for (int i = e; i < pairs; i += EXPERTS) {
+        uint32_t packed = atomicAdd(cursors + ids[i], 1u);
+        inverse[i] = packed;
+        tokens[packed] = i / USED;
+    }
+}
+
 template <bool RES>
 __host__ __device__ constexpr uint32_t mw_index_bytes() { return mw_ix<RES>() + (RES ? MW_PL + MW_RS : 0u); }
 

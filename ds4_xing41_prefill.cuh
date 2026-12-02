@@ -24,6 +24,54 @@ static bool xing_q8_rows(xing_gpu_graph *g, float *out, const uint8_t *w, const 
     return cudaGetLastError() == cudaSuccess;
 }
 
+static bool xing_moe_ready() {
+    static const bool ready = [] {
+        if (!g_cuda_sm121) { return false; }
+        const bool ok = cudaFuncSetAttribute(mw_kernel<GLMVQ_MMA_GATE, true, mw_device_count>,
+                            cudaFuncAttributeMaxDynamicSharedMemorySize, mw_bytes<true>()) == cudaSuccess &&
+                        cudaFuncSetAttribute(mw_kernel<GLMVQ_MMA_DOWN, true, mw_device_count>,
+                            cudaFuncAttributeMaxDynamicSharedMemorySize, mw_bytes<true>()) == cudaSuccess;
+        (void)cudaGetLastError();
+        return ok;
+    }();
+    return ready;
+}
+
+__global__ void xing_moe_sum(float *h, const float *shared, const xing41::bf *down, const uint32_t *inverse,
+                             const float *weights) {
+    const unsigned t = blockIdx.y, d = blockIdx.x * blockDim.x + threadIdx.x;
+    float sum = 0.f;
+    for (unsigned k = 0; k < XING_USED; k++) {
+        unsigned pair = t * XING_USED + k;
+        sum = fmaf(weights[pair], float(down[(size_t)inverse[pair] * XING_H + d]), sum);
+    }
+    h[t * XING_H + d] += sum + shared[t * XING_H + d];
+}
+
+// After attention the same scratch holds packed pairs and BF16 expert results.
+static bool xing_moe_rows(const xing_gpu_layer &w, const xing_batch &b, unsigned n, cudaStream_t st) {
+    constexpr unsigned ffn = 2048;
+    const unsigned pairs = n * XING_USED, capacity = XING_EXPERTS + pairs / MW_BT;
+    auto *items = (mw_item *)b.values;
+    auto *count = (uint32_t *)b.kv, *ids = count + 1, *tokens = ids + pairs, *inverse = tokens + pairs;
+    auto *act = (uint8_t *)b.q, *mid = act + n * XING_H;
+    float *scales = b.iq, *midscales = scales + n * (XING_H / GLMVQ_MMA8_K);
+    auto *gate = (xing41::bf *)b.gate, *up = gate + (size_t)pairs * ffn, *down = (xing41::bf *)b.up;
+    xing41::route<<<n, XING_EXPERTS, 0, st>>>(ids, b.iw, b.router, (const float *)w.bias);
+    mw_routed_items<XING_EXPERTS, XING_USED, XING_H, ffn><<<1, XING_EXPERTS, 0, st>>>(
+        items, capacity, count, tokens, inverse, (const int *)ids, w.expert, pairs);
+    mw_quant<<<n * 4, 256, 0, st>>>(act, scales, b.x, n * (XING_H / GLMVQ_MMA8_K));
+    for (unsigned p = 0; p < 2; p++) {
+        mw_kernel<GLMVQ_MMA_GATE, true, mw_device_count><<<g_cuda_sm_count, MW_THREADS, mw_bytes<true>(), st>>>(
+            items + p * capacity, {count}, w.book, w.resbook, act, scales, tokens, p ? up : gate, nullptr, ffn, XING_H);
+    }
+    mw_swiglu_quant<GLMVQ_CLAMP_SILU><<<pairs * 2, 256, 0, st>>>(mid, midscales, gate, up, ffn, pairs, INFINITY);
+    mw_kernel<GLMVQ_MMA_DOWN, true, mw_device_count><<<g_cuda_sm_count, MW_THREADS, mw_bytes<true>(), st>>>(
+        items + 2 * capacity, {count}, w.book, w.resbook, mid, midscales, tokens, nullptr, down, XING_H, ffn);
+    xing_moe_sum<<<dim3(XING_H / 256, n), 256, 0, st>>>(b.h, b.branch, down, inverse, b.iw);
+    return cudaGetLastError() == cudaSuccess;
+}
+
 static bool xing_batch_block(xing_gpu_graph *g, const xing_gpu_layer &w, unsigned il, unsigned pos,
                              unsigned n, const xing_batch &b, cudaStream_t st) {
     using namespace xing41;
@@ -62,6 +110,7 @@ static bool xing_batch_block(xing_gpu_graph *g, const xing_gpu_layer &w, unsigne
         add<<<n * XING_H / 256, 256, 0, st>>>(b.h, b.branch, n * XING_H);
     } else {
         matvec<<<dim3(32, n), 256, 0, st>>>(b.router, (const float *)w.router, b.x, XING_EXPERTS, XING_H);
+        if (g->batch_moe && n >= 16 && xing_moe_ready()) { return xing_moe_rows(w, b, n, st); }
         for (unsigned r = 0; r < n; r++) {
             xing_expert_row(w, s, b.x + r * XING_H, b.h + r * XING_H, b.branch + r * XING_H,
                             b.router + r * XING_EXPERTS, st);

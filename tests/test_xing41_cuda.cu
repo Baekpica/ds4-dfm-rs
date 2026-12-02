@@ -160,8 +160,8 @@ int main(int argc, char **argv) {
     CHECK(send((byte *)packed[0]->ptr, base) && send((byte *)packed[1]->ptr, res));
     CHECK(send((byte *)packed[2]->ptr, book) && send((byte *)packed[3]->ptr, rb));
     expert e{};
-    e.base[0] = (byte *)packed[0]->ptr;
-    e.res[0] = (byte *)packed[1]->ptr;
+    e.slot[0] = (byte *)packed[0]->ptr;
+    e.slot[3] = (byte *)packed[1]->ptr;
     CHECK(ds4_gpu_tensor_write(packed[4], 0, &e, sizeof(e)));
     CHECK(send(s->x, std::vector<float>(4096, 1.f)));
     vq_dot<0>
