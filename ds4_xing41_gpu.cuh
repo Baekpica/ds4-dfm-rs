@@ -106,13 +106,15 @@ extern "C" void ds4_gpu_xing41_free(xing_gpu_graph *g) {
     ds4_gpu_tensor_free(g->keys);
     ds4_gpu_tensor_free(g->pool);
     ds4_gpu_tensor_free(g->work);
+    ds4_gpu_tensor_free(g->batch);
+    delete[] g->host_embed;
     ds4_gpu_tensor_free(g->mtp_work);
     delete[] g->mtp_logits;
     ds4_gpu_tensor_free(g->scores);
     delete g;
 }
-extern "C" xing_gpu_graph *ds4_gpu_xing41_create(uint32_t ctx, const char *dir, bool mtp) {
-    if (!ctx || ctx > XING_CTX)
+extern "C" xing_gpu_graph *ds4_gpu_xing41_create(uint32_t ctx, uint32_t cap, const char *dir, bool mtp) {
+    if (!ctx || ctx > XING_CTX || !cap || cap > ctx || cap > XING_MAX_CHUNK)
         return nullptr;
     auto *g = new (std::nothrow) xing_gpu_graph{};
     if (!g)
@@ -120,6 +122,14 @@ extern "C" xing_gpu_graph *ds4_gpu_xing41_create(uint32_t ctx, const char *dir, 
     g->fd = -1;
     const unsigned layers = XING_LAYERS + (mtp ? 1 : 0);
     g->ctx = ctx;
+    g->cap = cap;
+    const char *q8 = getenv("DS4_XING41_PREFILL_Q8");
+    g->batch_q8 = !q8 || strcmp(q8, "0");
+    if (cap > 1) {
+        g->batch = ds4_gpu_tensor_alloc((uint64_t)cap * XING_ROW_FLOATS * sizeof(float));
+        g->host_embed = new (std::nothrow) uint16_t[(size_t)cap * XING_H];
+        if (!g->batch || !g->host_embed) { ds4_gpu_xing41_free(g); return nullptr; }
+    }
     g->hot = std::min<unsigned>(ctx, XING_HOT);
     const char *trace = getenv("DS4_XING41_TRACE_CACHE");
     g->trace = trace && !strcmp(trace, "1");
@@ -163,7 +173,11 @@ extern "C" xing_gpu_graph *ds4_gpu_xing41_create(uint32_t ctx, const char *dir, 
     return g;
 }
 
-static bool xing_cache(xing_gpu_graph *g, unsigned il, unsigned pos, xing_work *s, cudaStream_t stream) {
+struct xing_attn_row {
+    float *q, *kv, *iq, *ik, *iw, *values;
+};
+static bool xing_cache(xing_gpu_graph *g, unsigned il, unsigned pos, xing_work *s, const xing_attn_row &row,
+                       cudaStream_t stream) {
     using namespace xing41;
     auto *keys = (byte *)g->keys->ptr + size_t(il) * g->ctx * XING_KEY;
     auto *pool = (byte *)g->pool->ptr + size_t(il) * g->hot * XING_LATENT;
@@ -179,13 +193,13 @@ static bool xing_cache(xing_gpu_graph *g, unsigned il, unsigned pos, xing_work *
             return false;
         ++g->evicted_rows;
     }
-    latent_pack<<<4, 128, 0, stream>>>(slot, s->kv);
-    index_pack<<<1, 128, 0, stream>>>(keys + size_t(pos) * XING_KEY, s->ik);
+    latent_pack<<<4, 128, 0, stream>>>(slot, row.kv);
+    index_pack<<<1, 128, 0, stream>>>(keys + size_t(pos) * XING_KEY, row.ik);
     if (pos + 1 <= XING_TOPK)
         consecutive<<<(n + 255) / 256, 256, 0, stream>>>(s->selected, n);
     else {
-        index_pack<<<64, 128, 0, stream>>>(s->query, s->iq);
-        index_scores<<<(pos + 8) / 8, 256, 0, stream>>>(scores, s->query, keys, s->iw, pos + 1);
+        index_pack<<<64, 128, 0, stream>>>(s->query, row.iq);
+        index_scores<<<(pos + 8) / 8, 256, 0, stream>>>(scores, s->query, keys, row.iw, pos + 1);
         axk2_topk_kernel<2048><<<1, AXK2_TOPK_THREADS, 0, stream>>>(s->selected, scores, pos + 1, pos + 1);
     }
     const unsigned oldest = pos + 1 > g->hot ? pos + 1 - g->hot : 0;
@@ -222,6 +236,31 @@ static bool xing_cache(xing_gpu_graph *g, unsigned il, unsigned pos, xing_work *
     gather<<<n, 128, 0, stream>>>(s->rows, pool, s->selected, g->hot, oldest);
     return cudaGetLastError() == cudaSuccess;
 }
+static bool xing_attend_row(xing_gpu_graph *g, const xing_gpu_layer &w, unsigned il, unsigned pos,
+                            xing_work *s, const xing_attn_row &row, cudaStream_t stream) {
+    using namespace xing41;
+    if (!xing_cache(g, il, pos, s, row, stream))
+        return false;
+    unsigned n = std::min<unsigned>(pos + 1, XING_TOPK);
+    absorb<<<dim3(4, 128), 128, 0, stream>>>(s->qlat, row.q, w.kb);
+    mla_scores<<<dim3((n + 7) / 8, 128), 256, 0, stream>>>(s->attention_scores, s->rows, s->qlat, row.q, n);
+    softmax<<<128, 256, 0, stream>>>(s->attention_scores, n);
+    attend<<<dim3(4, 128), 128, 0, stream>>>(s->att, s->rows, s->attention_scores, n);
+    value_proj<<<dim3(16, 128), 256, 0, stream>>>(row.values, s->att, w.kb);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+static void xing_expert_row(const xing_gpu_layer &w, xing_work *s, const float *input, float *h, const float *shared,
+                            const float *router, cudaStream_t stream) {
+    using namespace xing41;
+    route<<<1, 256, 0, stream>>>(s->ids, s->weight, router, (const float *)w.bias);
+    vq_dot<0><<<dim3(256, 8), 256, 0, stream>>>(s->gate, input, w.expert, s->ids, w.book, w.resbook);
+    vq_dot<1><<<dim3(256, 8), 256, 0, stream>>>(s->up, input, w.expert, s->ids, w.book, w.resbook);
+    swiglu<<<64, 256, 0, stream>>>(s->gate, s->up, 8 * 2048);
+    vq_dot<2><<<dim3(512, 8), 256, 0, stream>>>(s->parts, s->gate, w.expert, s->ids, w.book, w.resbook);
+    combine<<<16, 256, 0, stream>>>(h, shared, s->parts, s->weight);
+}
+
 static bool xing_block(xing_gpu_graph *g, const xing_gpu_layer &w, unsigned il, unsigned pos, xing_work *s,
                        cudaStream_t stream) {
     using namespace xing41;
@@ -244,14 +283,8 @@ static bool xing_block(xing_gpu_graph *g, const xing_gpu_layer &w, unsigned il, 
         rope<<<64, 32, 0, stream>>>(s->iq, 128, pos, true);
         matvec<<<8, 256, 0, stream>>>(s->iw, (const bf *)w.iw, s->x, 64, 4096);
     }
-    if (!xing_cache(g, il, pos, s, stream))
-        return false;
-    unsigned n = std::min<unsigned>(pos + 1, XING_TOPK);
-    absorb<<<dim3(4, 128), 128, 0, stream>>>(s->qlat, s->q, w.kb);
-    mla_scores<<<dim3((n + 7) / 8, 128), 256, 0, stream>>>(s->attention_scores, s->rows, s->qlat, s->q, n);
-    softmax<<<128, 256, 0, stream>>>(s->attention_scores, n);
-    attend<<<dim3(4, 128), 128, 0, stream>>>(s->att, s->rows, s->attention_scores, n);
-    value_proj<<<dim3(16, 128), 256, 0, stream>>>(s->values, s->att, w.kb);
+    xing_attn_row row{s->q, s->kv, s->iq, s->ik, s->iw, s->values};
+    if (!xing_attend_row(g, w, il, pos, s, row, stream)) { return false; }
     linear(s->branch, w.o, s->values, 4096, 16384);
     add<<<16, 256, 0, stream>>>(s->h, s->branch, 4096);
     rms<<<1, 256, 0, stream>>>(s->x, s->h, (const bf *)w.fn, 4096, 1e-5f);
@@ -264,12 +297,7 @@ static bool xing_block(xing_gpu_graph *g, const xing_gpu_layer &w, unsigned il, 
         add<<<16, 256, 0, stream>>>(s->h, s->branch, 4096);
     else {
         matvec<<<32, 256, 0, stream>>>(s->router, (const float *)w.router, s->x, 256, 4096);
-        route<<<1, 256, 0, stream>>>(s->ids, s->weight, s->router, (const float *)w.bias);
-        vq_dot<0><<<dim3(256, 8), 256, 0, stream>>>(s->gate, s->x, w.expert, s->ids, w.book, w.resbook);
-        vq_dot<1><<<dim3(256, 8), 256, 0, stream>>>(s->up, s->x, w.expert, s->ids, w.book, w.resbook);
-        swiglu<<<64, 256, 0, stream>>>(s->gate, s->up, 8 * 2048);
-        vq_dot<2><<<dim3(512, 8), 256, 0, stream>>>(s->parts, s->gate, w.expert, s->ids, w.book, w.resbook);
-        combine<<<16, 256, 0, stream>>>(s->h, s->branch, s->parts, s->weight);
+        xing_expert_row(w, s, s->x, s->h, s->branch, s->router, stream);
     }
     return cudaGetLastError() == cudaSuccess;
 }

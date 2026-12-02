@@ -76715,7 +76715,7 @@ static int ds4_session_alloc_graph(ds4_session *s) {
         if (ctx>XING_HOT && minimax_kv_dir(dir,sizeof(dir))) return 1;
         ds4_gov_publish_use(DS4_GOVC_SERIAL_SESSION,estimate,0);
         ds4_gpu_mem_scope_begin(DS4_MEMC_SESSION_TENSORS);
-        if (estimate && session_cuda_fit_bytes(e,estimate,NULL)) s->xing=ds4_gpu_xing41_create(ctx,dir,e->weights.xing->mtp);
+        if (estimate && session_cuda_fit_bytes(e,estimate,NULL)) s->xing=ds4_gpu_xing41_create(ctx,s->prefill_cap,dir,e->weights.xing->mtp);
         ds4_gpu_mem_scope_end();
         s->graph_alloc_bytes=s->xing ? estimate : 0;
         ds4_gov_publish_use(DS4_GOVC_SERIAL_SESSION,s->graph_alloc_bytes,s->graph_alloc_bytes);
@@ -77428,7 +77428,7 @@ int ds4_session_create(ds4_session **out, ds4_engine *e, int ctx_size) {
         if ((uint32_t)ctx_size>XING_CTX || e->backend!=DS4_BACKEND_CUDA || !e->metal_ready ||
             !e->weights.xing || !e->weights.xing->device) return 1;
         ds4_session *s=xcalloc(1,sizeof(*s));
-        s->engine=e; s->ctx_size=ctx_size; s->generation=1; s->prefill_cap=1;
+        s->engine=e; s->ctx_size=ctx_size; s->generation=1; s->prefill_cap=xing_prefill_cap((uint32_t)ctx_size);
         s->logits=xmalloc(XING_VOCAB*sizeof(float));
         if (ds4_session_lazy_graph_enabled()) s->graph_pending=true;
         else if (ds4_session_alloc_graph(s)) {free(s->logits); free(s); return 1;}

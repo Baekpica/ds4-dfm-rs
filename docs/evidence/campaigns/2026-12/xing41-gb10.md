@@ -1,0 +1,26 @@
+# Xing4.1 Preview hVQ on GB10
+
+The release contains a Q8_0 body, BF16 embedding, 42 R13+8 expert layers and one embedded predictor. The 46 part files total 101,888,558,720 bytes. The measurements use the public release at `368d282630063b6c84ea2c7bf528e96f919c55cd` and the source at `0b056837dd19d4348e8d71395b340e7af0236382`. [GGUF revision](https://huggingface.co/Baekpica/Xing4.1-Preview-VQ-GGUF/tree/368d282630063b6c84ea2c7bf528e96f919c55cd) · [Source revision](https://huggingface.co/XingChen-AGI/Xing4.1-Preview/tree/0b056837dd19d4348e8d71395b340e7af0236382)
+
+One DGX Spark ran CUDA 13.5.37, driver 620.70.10 and `sm_121a`. The clock service held 300–2200 MHz and busy samples reached 2190 MHz. Each throughput run used a fresh process, the 2 GiB host reserve and trip floor, one GPU owner and the repository's `speed-bench/promessi_sposi.txt`. Benchmark rates exclude weight loading and snapshot I/O. Prefill counts the suffix since the preceding frontier. Decode rates below count all eight outputs.
+
+## Scalar execution and Q8_0 batching
+
+At `1a330e27` the 64-token scalar prefill took 7,919 ms in the CUDA/NVTX trace. Scalar Q8 projections took 44.5% of wall time and the three routed expert projections took another 44.2%. In eight decode steps the same operations took 45.9% and 42.4%. The 4,096 × 16,384 layer-three output projection reads 71,303,168 bytes. Its one-row scalar kernel took 667 µs under NCU, with 0.31 eligible warps per scheduler. At 241–246 GB/s, a single weight read costs 290–296 µs. [GB10 limits](../../../hardware/gb10.md)
+
+At 64 rows, the scalar projection took 38.51 ms. The existing Q8_0 × Q8_1 MMQ implementation took 0.448 ms. At 512 rows the pair took 301.91 and 2.415 ms. Activation quantization produced relative RMS error 0.00292–0.00295 on this matrix. The layer-major schedule can also retain F32 activations with `DS4_XING41_PREFILL_Q8=0`. That control reproduced every scalar frontier logit at 64 tokens with a 32-row chunk.
+
+| Frontier | New input | Prefill scalar | Prefill MMQ | Decode scalar | Decode after MMQ |
+|---:|---:|---:|---:|---:|---:|
+| 64 | 64 | 8.13–8.14 | 15.80–15.85 | 7.82–7.85 | 7.84–7.89 |
+| 256 | 192 | 8.08–8.08 | 15.82–15.84 | 7.77–7.79 | 7.73–7.74 |
+
+The four fresh processes ran scalar, MMQ, MMQ, scalar at 320 allocated positions with a 128-row MMQ cap. All four had 2190 MHz busy samples. The second run included Nsight Systems. The scalar and MMQ full-vocabulary rows had KL 0.06536 at 64 and 0.02309 at 256. Both retained the same top token at both frontiers. Later greedy tokens diverged. The decode kernel remained the scalar implementation and followed each run's generated history.
+
+An independent PyTorch 2.11.0+cu130 decoder reconstructed the same GGUF weights in F32 with TF32 disabled. At the identical 64 story tokens, the scalar and MMQ rows had KL 0.01918 and 0.06978 against its single-chunk distribution. The reference itself moved by KL 0.53276 when split into two 32-row appends. This is a single reference comparison. Native execution used system cuBLAS 13.10.0.20 and the Python reference used its bundled CUDA libraries.
+
+## Input, target and predictor
+
+At 18 rendered arithmetic tokens the native and independent F32 decoder both predicted token 28 (`5`) from target and predictor. Full-vocabulary KL was 0.00000188 for the target and 0.00000759 for the predictor. The latter pairs the final token's embedding with the normalized hidden state from the preceding target position.
+
+At 256 configured positions a fresh target-only HTTP session returned `5` in JSON and again in a streamed resend. A streamed tool request emitted `get_weather` with `{"city":"Seoul"}` and finished with `tool_calls`. After the client returned 16 °C and sunny weather in the next request, the model's 19-token answer reported both values.

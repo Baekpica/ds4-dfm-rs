@@ -19,7 +19,10 @@ __device__ inline float warp_sum(float x) {
 
 // One 256-thread CTA for each independent norm. Supports out==input.
 template <typename Norm>
-__global__ void rms(float *out, const float *input, const Norm *weight, unsigned n, float eps) {
+__global__ void rms(float *out, const float *input, const Norm *weight, unsigned n, float eps,
+                    unsigned input_stride = 0, unsigned output_stride = 0) {
+    input += size_t(blockIdx.x) * input_stride;
+    out += size_t(blockIdx.x) * output_stride;
     __shared__ float sum[256];
     const unsigned i = threadIdx.x;
     float a = 0;
@@ -45,6 +48,8 @@ __device__ inline float q8(const byte *w, size_t i) {
 
 // Typed weight reads, FP32 accumulator and residual path as in the portable oracle.
 template <typename W> __global__ void matvec(float *out, const W *w, const float *x, unsigned m, unsigned k) {
+    x += size_t(blockIdx.y) * k;
+    out += size_t(blockIdx.y) * m;
     const unsigned lane = threadIdx.x % 32, row = blockIdx.x * 8 + threadIdx.x / 32;
     if (row >= m)
         return;
@@ -62,10 +67,9 @@ template <typename W> __global__ void matvec(float *out, const W *w, const float
     if (!lane)
         out[row] = acc;
 }
-__global__ void embed(float *x, const bf *w) {
+__global__ void embed(float *x, const bf *w, unsigned count = XING_H) {
     const unsigned j = blockIdx.x * blockDim.x + threadIdx.x;
-    if (j < XING_H)
-        x[j] = float(w[j]);
+    if (j < count) { x[j] = float(w[j]); }
 }
 __global__ void add(float *x, const float *y, unsigned n) {
     const unsigned j = blockIdx.x * blockDim.x + threadIdx.x;
@@ -80,7 +84,9 @@ __global__ void swiglu(float *gate, const float *up, unsigned n) {
 
 // config.json YaRN x32: correction dimensions floor(14.1575), ceil(23.7905).
 // Every head rotates 64 dimensions. Indexer uses two halves, the MLA branch interleaves adjacent pairs.
-__global__ void rope(float *x, unsigned stride, unsigned pos, bool half_split) {
+__global__ void rope(float *x, unsigned stride, unsigned pos, bool half_split, unsigned row_stride = 0) {
+    pos += blockIdx.y;
+    x += size_t(blockIdx.y) * row_stride;
     const unsigned j = threadIdx.x;
     x += size_t(blockIdx.x) * stride;
     const unsigned l = half_split ? j : 2 * j, r = half_split ? j + 32 : 2 * j + 1;
@@ -94,6 +100,7 @@ __global__ void rope(float *x, unsigned stride, unsigned pos, bool half_split) {
 }
 
 __global__ void index_norm(float *key, const float *w, const float *b) {
+    key += blockIdx.x * 128;
     __shared__ float v[128];
     const unsigned i = threadIdx.x;
     const float x = key[i];

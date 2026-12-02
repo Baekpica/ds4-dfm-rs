@@ -70,15 +70,26 @@ static void xing_bind(ds4_weights *w, const ds4_model *m) {
     model->valid = model->mtp == xing_mtp_requested();
 }
 
+static uint32_t xing_prefill_cap(uint32_t ctx) {
+    const char *value = getenv("DS4_XING41_PREFILL_CHUNK");
+    char *end = NULL;
+    unsigned long parsed = value ? strtoul(value, &end, 10) : 0;
+    uint32_t cap = value && *value && !*end && parsed && parsed <= XING_MAX_CHUNK ? (uint32_t)parsed : 512;
+    return ctx < cap ? ctx : cap;
+}
+
 static ds4_context_memory xing_memory(uint32_t ctx, bool mtp) {
     ds4_context_memory m = {0};
     if (!ctx || ctx > XING_CTX)
         return m;
     const uint32_t hot = ctx < XING_HOT ? ctx : XING_HOT;
     m.raw_cap = ctx;
-    m.prefill_cap = 1;
+    m.prefill_cap = xing_prefill_cap(ctx);
     m.raw_bytes = (uint64_t)(XING_LAYERS + (mtp ? 1 : 0)) * ((uint64_t)ctx * XING_KEY + (uint64_t)hot * XING_LATENT);
     m.scratch_bytes = 8 * UINT64_C(1048576) + (uint64_t)ctx * sizeof(float);
+    if (m.prefill_cap > 1) {
+        m.scratch_bytes += (uint64_t)m.prefill_cap * (XING_ROW_FLOATS * sizeof(float) + XING_H * sizeof(uint16_t));
+    }
     if (mtp)
         m.scratch_bytes += (3 * XING_H + XING_VOCAB) * sizeof(float);
     m.total_bytes = m.raw_bytes + m.scratch_bytes;

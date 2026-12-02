@@ -65,11 +65,25 @@ static int xing_session_sync(ds4_session *s, const ds4_tokens *p, char *err, siz
         }
         session_rewound(s, (uint32_t)keep);
     }
-    for (int i = keep; i < p->len; ++i) {
-        if (xing_run(s, p->v[i], i, i + 1 == p->len, err, errlen))
-            return 1;
-        if (s->progress)
-            s->progress(s->progress_ud, "prefill_chunk", i + 1, p->len);
+    for (int i = keep; i < p->len;) {
+        uint32_t rows = (uint32_t)(p->len - i);
+        if (rows > s->xing->cap) { rows = s->xing->cap; }
+        bool last = i + (int)rows == p->len;
+#ifndef __APPLE__
+        if (rows > 1) {
+            const ds4_weights *w = &s->engine->weights;
+            const uint16_t *embed = (const uint16_t *)(s->engine->model.map + w->token_embd->abs_offset);
+            if (!ds4_gpu_xing41_prefill(s->xing, w->xing->device, (uint32_t)i, p->v + i, rows, embed,
+                                        last ? s->logits : NULL) || (last && !xing_finite_row(s->logits))) {
+                ds4_session_invalidate(s);
+                payload_set_err(err, errlen, "Xing prefill or cache transfer failed");
+                return 1;
+            }
+        } else
+#endif
+        if (xing_run(s, p->v[i], i, last, err, errlen)) { return 1; }
+        i += (int)rows;
+        if (s->progress) { s->progress(s->progress_ud, "prefill_chunk", i, p->len); }
     }
     ds4_tokens_copy(&s->checkpoint, p);
     s->checkpoint_valid = true;

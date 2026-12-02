@@ -17,6 +17,14 @@ enum {
     XING_KEY = 132,
     XING_LATENT = 656
 };
+/* Contiguous rows per operand let Q8_0 projections reuse weights across the chunk. */
+#define XING_BATCH_FLOATS(X) \
+    X(h, XING_H) X(x, XING_H) X(branch, XING_H) X(qa, 1536) X(q, 128 * 192) X(kv, 576) \
+    X(iq, 64 * 128) X(ik, 128) X(iw, 64) X(values, 128 * 128) X(gate, 18432) X(up, 18432) X(router, XING_EXPERTS)
+#define XING_COUNT(field, cols) + (cols)
+enum { XING_ROW_FLOATS = 0 XING_BATCH_FLOATS(XING_COUNT), XING_MAX_CHUNK = 1024 };
+#undef XING_COUNT
+
 #define XING_BASE(X)                                                                                                   \
     X(an, "input_layernorm.weight", 30u, 8192u)                                                                        \
     X(fn, "post_attention_layernorm.weight", 30u, 8192u)                                                               \
@@ -64,12 +72,13 @@ typedef struct {
 typedef struct xing_gpu_weights xing_gpu_weights;
 typedef struct ds4_gpu_tensor ds4_gpu_tensor;
 typedef struct xing_gpu_graph {
-    ds4_gpu_tensor *keys, *pool, *work, *scores, *mtp_work;
+    ds4_gpu_tensor *keys, *pool, *work, *scores, *mtp_work, *batch;
+    uint16_t *host_embed;
     float *mtp_logits;
-    uint32_t ctx, hot, position, mtp_frontier;
+    uint32_t ctx, hot, cap, position, mtp_frontier;
     uint64_t cold_reads, cold_bytes, evicted_rows;
     int fd;
-    bool trace, resume_mtp;
+    bool trace, resume_mtp, batch_q8;
     uint32_t selected[XING_TOPK];
     uint8_t packed[XING_TOPK * XING_LATENT];
 } xing_gpu_graph;
@@ -84,7 +93,9 @@ extern "C" {
 #endif
 xing_gpu_weights *ds4_gpu_xing41_bind(const void *map, uint64_t size, const xing_weights *host);
 void ds4_gpu_xing41_unbind(xing_gpu_weights *w);
-xing_gpu_graph *ds4_gpu_xing41_create(uint32_t ctx, const char *scratch_dir, bool mtp);
+xing_gpu_graph *ds4_gpu_xing41_create(uint32_t ctx, uint32_t cap, const char *scratch_dir, bool mtp);
+bool ds4_gpu_xing41_prefill(xing_gpu_graph *g, const xing_gpu_weights *w, uint32_t pos, const int *ids,
+                            uint32_t rows, const uint16_t *embedding, float *logits);
 void ds4_gpu_xing41_free(xing_gpu_graph *g);
 bool ds4_gpu_xing41_mtp_logits(const xing_gpu_graph *g, uint32_t frontier, float *out);
 bool ds4_gpu_xing41_token(xing_gpu_graph *g, const xing_gpu_weights *w, uint32_t pos, const void *embedding_bf16,

@@ -88,7 +88,8 @@ int main(int argc, char **argv) {
     k[0] = 5000;
     weight[0] = 1;
     CHECK(send(s->iq, q) && send(s->ik, k) && send(s->iw, weight) && send(s->kv, kv));
-    CHECK(xing_cache(g, 0, pos, s, nullptr));
+    xing_attn_row row{s->q, s->kv, s->iq, s->ik, s->iw, s->values};
+    CHECK(xing_cache(g, 0, pos, s, row, nullptr));
     CHECK(cudaDeviceSynchronize() == cudaSuccess);
     std::vector<unsigned> selected(XING_TOPK);
     std::vector<byte> gathered(XING_TOPK * XING_LATENT);
@@ -127,7 +128,7 @@ int main(int argc, char **argv) {
     CHECK(cudaMemcpy(hot, g->pool->ptr, sizeof(hot), cudaMemcpyDeviceToHost) == cudaSuccess);
     CHECK(!memcmp(hot, rows.data() + 8 * XING_LATENT, XING_LATENT));
     CHECK(!memcmp(hot + XING_LATENT, rows.data() + 7 * XING_LATENT, XING_LATENT));
-    CHECK(xing_cache(g, 0, 9, s, nullptr));
+    CHECK(xing_cache(g, 0, 9, s, row, nullptr));
     CHECK(xing_io(g->fd, XING_FILE_READ, victim, sizeof(victim), 7 * XING_LATENT));
     CHECK(!memcmp(victim, rows.data() + 7 * XING_LATENT, sizeof(victim)));
 
