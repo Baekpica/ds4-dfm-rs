@@ -159,9 +159,9 @@ extern "C" ernie_device_model *ds4_gpu_ernie55_bind(const void *map, uint64_t si
     const char *mma = getenv("DS4_ERNIE55_EXPERT_MMA");
     const bool tensor_experts =
         g_cuda_sm_count > 0 && (!mma || strcmp(mma, "0")) &&
-        cudaFuncSetAttribute(mw_kernel<GLMVQ_MMA_GATE, true, ernie_mw_count>,
+        cudaFuncSetAttribute(mw_kernel<GLMVQ_MMA_GATE, true, mw_device_count>,
                              cudaFuncAttributeMaxDynamicSharedMemorySize, mw_bytes<true>()) == cudaSuccess &&
-        cudaFuncSetAttribute(mw_kernel<GLMVQ_MMA_DOWN, true, ernie_mw_count>,
+        cudaFuncSetAttribute(mw_kernel<GLMVQ_MMA_DOWN, true, mw_device_count>,
                              cudaFuncAttributeMaxDynamicSharedMemorySize, mw_bytes<true>()) == cudaSuccess;
     (void)cudaGetLastError();
     for (unsigned il = 0; il < blocks && ok; il++) {
@@ -679,18 +679,18 @@ static bool ernie_moe_tensor(ernie_work &s, const ernie_gpu_layer &l, int n, cud
     float *scale = s.idx_q, *midscale = scale + n * 16;
     auto *gate = (ernie_bf *)s.mid, *up = gate + (size_t)pairs * 2048, *down = (ernie_bf *)s.down;
     const auto *book = (const uint8_t *)l.book, *book8 = (const uint8_t *)l.book8;
-    ernie_moe_items<<<1, ERNIE_EXPERTS, 0, stream>>>(items, capacity, count, tokens, inverse,
+    mw_routed_items<ERNIE_EXPERTS, ERNIE_USED, 2048, 2048><<<1, ERNIE_EXPERTS, 0, stream>>>(items, capacity, count, tokens, inverse,
                                                      (const int *)s.ids, l.expert, pairs);
     mw_quant<<<n * 2, 256, 0, stream>>>(input, scale, s.latent, n * 16);
     const int blocks = g_cuda_sm_count;
     for (int proj = 0; proj < 2; proj++) {
-        mw_kernel<GLMVQ_MMA_GATE, true, ernie_mw_count><<<blocks, MW_THREADS, mw_bytes<true>(), stream>>>(
+        mw_kernel<GLMVQ_MMA_GATE, true, mw_device_count><<<blocks, MW_THREADS, mw_bytes<true>(), stream>>>(
             items + proj * capacity, {count}, book, book8, input, scale, tokens, proj ? up : gate, nullptr,
             2048, 2048);
     }
     mw_swiglu_quant<GLMVQ_CLAMP_SOFTCAP>
         <<<pairs * 2, 256, 0, stream>>>(mid, midscale, gate, up, 2048, pairs, 0.f);
-    mw_kernel<GLMVQ_MMA_DOWN, true, ernie_mw_count><<<blocks, MW_THREADS, mw_bytes<true>(), stream>>>(
+    mw_kernel<GLMVQ_MMA_DOWN, true, mw_device_count><<<blocks, MW_THREADS, mw_bytes<true>(), stream>>>(
         items + 2 * capacity, {count}, book, book8, mid, midscale, tokens, nullptr, down, 2048, 2048);
     ernie_moe_gather<<<dim3(n, 8), 256, 0, stream>>>(s.latent, down, inverse, s.probs);
     return cuda_ok(cudaGetLastError(), "ERNIE routed tensor cores");

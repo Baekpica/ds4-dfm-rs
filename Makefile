@@ -542,6 +542,13 @@ test-iquest-primitives: tests/test_iquest_primitives
 test-iquest-dispatch: tests/test_iquest_dispatch
 	./tests/test_iquest_dispatch
 
+tests/xing41_mtp_logits: $(DS4_RS_SOURCES) native/bridge/ds4_bridge.o $(CORE_OBJS)
+	cargo rustc -p ds4-cli --example xing41_mtp_logits --release --features native -- \
+		-C metadata=$(DS4_RS_LINK_FINGERPRINT) \
+		$(patsubst %,-C link-arg=$(DS4_RS_ROOT)/%,$(DS4_RS_LINK_OBJS)) \
+		$(DS4_RS_LIBS)
+	cp -f "$(DS4_RS_TARGET_DIR)/release/examples/xing41_mtp_logits" $@
+
 tests/iquest_verify: $(DS4_RS_SOURCES) native/bridge/ds4_bridge.o $(CORE_OBJS)
 	cargo rustc -p ds4-cli --example iquest_verify --release --features native -- \
 		-C metadata=$(DS4_RS_LINK_FINGERPRINT) \
@@ -1077,6 +1084,13 @@ gate-glm53: test-glm53-fit test-vit-image
 gate-mimo2: test-mimo2-sync-keep
 gate-inkling2: test-inkling2-sync-keep test-inkling2-banks test-inkling2-res test-inkling2-attn test-inkling2-projections
 gate-gemma4: test-gemma4-ring test-gemma4-memory test-gemma4-mtp-control
+
+.PHONY: gate-xing41
+gate-xing41: tests/test_xing41_cuda tests/test_xing41_payload
+	./tests/test_xing41_payload
+	./tests/test_xing41_cuda .
+	cargo test -p ds4-core --lib xing41_vq::
+	cargo test -p ds4-server --test grouped_output xing41
 
 .PHONY: gate-ernie55
 gate-ernie55: tests/test_ernie55_routes tests/test_ernie55_group tests/test_ernie55_attention
@@ -1967,7 +1981,7 @@ tests/inkling2_quality: $(DS4_RS_SOURCES) native/bridge/ds4_bridge.o $(CORE_OBJS
 tests/test_hy4_cuda: tests/test_hy4_cuda.cu ds4_hy4.h ds4_gpu.h $(DS4_CUDA_CORE_OBJS)
 	$(NVCC) $(NVCCFLAGS) -std=c++17 -I. -o $@ $< $(DS4_CUDA_CORE_OBJS) $(CUDA_LDLIBS)
 
-tests/minimax_quality tests/hy4_quality tests/ernie55_quality: tests/%: $(DS4_RS_SOURCES) native/bridge/ds4_bridge.o $(CORE_OBJS)
+tests/minimax_quality tests/hy4_quality tests/ernie55_quality tests/xing41_quality: tests/%: $(DS4_RS_SOURCES) native/bridge/ds4_bridge.o $(CORE_OBJS)
 	cargo rustc -p ds4-cli --example $* --release --features native -- \
 		-C metadata=$(DS4_RS_LINK_FINGERPRINT) \
 		$(patsubst %,-C link-arg=$(DS4_RS_ROOT)/%,$(DS4_RS_LINK_OBJS)) \
@@ -2363,8 +2377,11 @@ ds4_cuda.o ds4_cuda_range_test.o: ds4_inkling2.h ds4_inkling2_gpu.cuh cuda/inkli
 ds4.o ds4_cpu.o: ds4_hy4.h ds4_hy4_bind.inc ds4_hy4_vision.inc ds4_hy4_graph.inc ds4_hy4_payload.inc ds4_hy4_session.inc ds4_hy4_draft.inc ds4_hy4_batch.inc ds4_hy4_bank_payload.inc
 ds4_cuda.o ds4_cuda_range_test.o: ds4_hy4.h ds4_hy4_gpu.cuh cuda/hy4_moe.cuh
 
+ds4.o ds4_cpu.o ds4_cuda.o ds4_cuda_range_test.o tests/test_xing41_cuda: native/mapped_rows.h
 ds4.o ds4_cpu.o: ds4_ernie55.h ds4_ernie55_bind.inc ds4_ernie55_graph.inc ds4_ernie55_session.inc ds4_payload_state.inc \
 	ds4_ernie55_batch.inc ds4_ernie55_payload.inc ds4_ernie55_bank_payload.inc
+ds4.o ds4_cpu.o: ds4_xing41.h ds4_xing41_bind.inc ds4_xing41_session.inc ds4_xing41_io.h ds4_xing41_payload.inc ds4_xing41_batch.inc ds4_xing41_bank_payload.inc
+ds4_cuda.o ds4_cuda_range_test.o: ds4_xing41.h ds4_xing41_gpu.cuh ds4_xing41_prefill.cuh ds4_xing41_io.h cuda/xing41_kernels.cuh cuda/xing41_fa8.cuh cuda/xing41_spill.cuh cuda/xing41_s8.cuh cuda/xing41_index4.cuh cuda/nvfp4_mma.cuh cuda/axk2_topk.cuh cuda/axk2_flash.cuh cuda/l31_flash.cuh cuda/glm_vq_flash.cuh
 ds4_cuda.o ds4_cuda_range_test.o: ds4_ernie55.h ds4_ernie55_gpu.cuh cuda/ernie55_math.cuh cuda/ernie55_attn.cuh cuda/ernie55_moe.cuh cuda/ernie55_hca.cuh
 
 AXK2_NATIVE_DEPS = ds4_axk2.h ds4_axk2_bind.inc ds4_axk2_graph.inc ds4_axk2_payload.inc ds4_axk2_session.inc \
@@ -2378,6 +2395,9 @@ K2H_NATIVE_DEPS = ds4_k2h.h ds4_k2h_bind.inc ds4_k2h_graph.inc ds4_k2h_payload.i
 ds4.o ds4_cpu.o: $(K2H_NATIVE_DEPS)
 ds4_cuda.o ds4_cuda_range_test.o: ds4_k2h.h ds4_k2h_gpu.cuh cuda/k2h_attn.cuh cuda/inkling2_attn.cuh \
 	cuda/minimax_mma8w.cuh cuda/glm_vq_decode.cuh cuda/glm_vq_ops.cuh
+
+tests/test_xing41_payload: tests/test_xing41_payload.c ds4.c ds4_xing41_payload.inc ds4_xing41_batch.inc ds4_xing41_io.h ds4_payload_state.inc
+	$(CC) $(CFLAGS) -O0 -ffunction-sections -fdata-sections -Wno-unused-function -I. -o $@ $< -Wl,--gc-sections $(LDLIBS)
 
 tests/test_minimax_payload: tests/test_minimax_payload.c ds4.c ds4.h ds4_gpu.h ds4_snapshot.inc $(MINIMAX_NATIVE_DEPS)
 	$(CC) $(CFLAGS) -O0 -ffunction-sections -fdata-sections \
@@ -2898,6 +2918,7 @@ BUILD_PROGRAMS := \
     tests/test_ling31_stop tests/test_ling3vl_matmul tests/test_ling3vl_media tests/test_ling3vl_mla \
     tests/test_ling3vl_mla_expand tests/test_ling3vl_moefuse tests/test_ling3vl_primitives \
     tests/test_ling3vl_q5pair tests/test_ling3vl_vision tests/test_minimax_artifacts \
+    tests/test_xing41_cuda tests/test_xing41_payload tests/xing41_mtp_logits tests/xing41_quality \
     tests/test_ernie55_routes tests/test_ernie55_group tests/test_ernie55_attention tests/test_minimax_decode tests/test_minimax_mma8w tests/test_minimax_rows tests/test_minimax_reduce tests/test_minimax_payload \
     tests/test_mmid_fast tests/test_mmq_parity tests/test_model_family_kernels \
     tests/test_model_range tests/test_motif3_batch tests/test_motif3_cuda tests/test_motif3_loader \
@@ -2929,3 +2950,7 @@ DEPFILES := $(addsuffix .d,$(BUILD_OBJECTS))
 
 clean:
 	rm -f $(BUILD_OBJECTS) $(BUILD_PROGRAMS) $(DEPFILES)
+
+# Standalone selected-row eviction and R13+8 CUDA projection checks.
+tests/test_xing41_cuda: tests/test_xing41_cuda.cu ds4_xing41_gpu.cuh ds4_xing41.h ds4_xing41_io.h cuda/xing41_kernels.cuh cuda/xing41_fa8.cuh cuda/xing41_spill.cuh cuda/xing41_s8.cuh cuda/xing41_index4.cuh cuda/nvfp4_mma.cuh cuda/axk2_topk.cuh cuda/axk2_flash.cuh cuda/l31_flash.cuh cuda/glm_vq_flash.cuh cuda/glm_vq_decode.cuh cuda/ernie55_attn.cuh cuda/ernie55_math.cuh $(MMQ_OBJS)
+	$(NVCC) $(NVCCFLAGS) -I. $< $(MMQ_OBJS) -lcublas -o $@

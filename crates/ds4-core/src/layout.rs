@@ -56,6 +56,8 @@ pub enum TypeClass {
     GlmDense,
     /// GVQ1 keeps its original type or uses the named nonexpert Q4_K recipe.
     GlmVqNative(u32),
+    /// Xing4.1 trunk matrix: Q8_0, or Q4_K in the Q4_K body (release.json pins which one).
+    Xing41Native(u32),
     /// Ling-3.1 v1 type or its v2 recipe's (the recipe pins which one).
     Ling31Native(u32, u32),
     /// Hy4 MQ-Q5 type or its MQ-Q5-Q8 derivation's (the release manifest
@@ -97,6 +99,7 @@ impl TypeClass {
             TypeClass::QwenMtpRouted => "qwen-mtp-routed".into(),
             TypeClass::GlmDense => "glm-dense".into(),
             TypeClass::GlmVqNative(t) => format!("glm-vq-native:{}|q4_K", tensor_type_name(t)),
+            TypeClass::Xing41Native(t) => format!("xing41-native:{}|q4_K", tensor_type_name(t)),
             TypeClass::Hy4Native(t, q8) => {
                 format!(
                     "hy4-native:{}|{}",
@@ -208,7 +211,7 @@ fn is_nextn(shape: &Shape, il: u32) -> bool {
 fn type_ok(class: TypeClass, typ: u32) -> bool {
     match class {
         TypeClass::Exact(t) | TypeClass::OptionalExact(t) => typ == t,
-        TypeClass::GlmVqNative(t) => typ == t || typ == T_Q4_K,
+        TypeClass::GlmVqNative(t) | TypeClass::Xing41Native(t) => typ == t || typ == T_Q4_K,
         TypeClass::Ling31Native(t, v2) | TypeClass::Hy4Native(t, v2) => typ == t || typ == v2,
         TypeClass::Ling31Scale => typ == T_F32,
         TypeClass::Plain => typ == T_F16 || typ == T_F32,
@@ -3814,6 +3817,7 @@ pub fn expected_layouts(shape: &Shape) -> Vec<LayoutSpec> {
         ModelFamily::MinimaxVq => crate::minimax_vq::layouts(),
         ModelFamily::Inkling2Vq => crate::inkling2_vq::layouts(),
         ModelFamily::Axk2Vq => crate::axk2_vq::layouts(),
+        ModelFamily::Xing41Vq => crate::xing41_vq::layouts(),
         ModelFamily::Ernie55Vq => crate::ernie55_vq::layouts(),
         ModelFamily::K2hVq => crate::k2h_vq::layouts(),
         ModelFamily::Gemma4Vq => crate::gemma4_vq::layouts(),

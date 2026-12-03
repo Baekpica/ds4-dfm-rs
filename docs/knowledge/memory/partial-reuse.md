@@ -12,6 +12,8 @@ A checkpoint at or below the shared prefix restores otherwise lost state. Replay
 
 Motif-3 stored only the 39 SWA layers' 128-row windows (5.48 MiB per slot) and copied full-attention prefix rows from the source bank on fork. Its wrapped-window test compared restored results with cold generation. MiMo's extend-only serial path missed re-rendered answers. It now rebuilds drafter state below the reusable frontier while the live SWA window permits it.
 
+Xing's DSA index keys retain every position. A fork copies the retained key prefix and the corresponding 656-byte latent rows. If the destination's hot window begins earlier than the source's, it refills those rows from the source spill file. A two-bank scalar gate kept 21 rows and reproduced 16 of 16 cold tokens on warm, fork and partial-fork admissions. [Bank implementation](../../../ds4_xing41_batch.inc) · [GB10 run](../../evidence/campaigns/2026-12/xing41-gb10.md)
+
 ## Numerical constraints and performance bound
 
 Compare reused and cold next-token results, restore payloads and cached/computed token counts. Test identical resends and actual client continuations. A recurrent snapshot containing only its final state can accelerate a prompt extending that history. Bound net TTFT savings by skipped prefill minus restore, copy and replay time.

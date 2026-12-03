@@ -7,6 +7,11 @@ and [model contracts](../models/README.md) for the artifact and serving defaults
 
 ## Campaigns
 
+### 2026-12
+
+- 2026-12-03 · [Xing4.1 Preview prefill and decode on GB10](campaigns/2026-12/xing41-optimization.md)
+- 2026-12-02 · [Xing4.1 Preview hVQ on GB10](campaigns/2026-12/xing41-gb10.md)
+
 ### 2026-11
 
 - 2026-11-30 · [ERNIE 5.5 Flash Preview hVQ on GB10: DSpark verify and host-gap levers](campaigns/2026-11/ernie55-optimization-2026-11-30-r4.md) · [ERNIE 5.5 Flash Preview hVQ on GB10: prefill, decode and DSpark rounds](campaigns/2026-11/ernie55-optimization-2026-11-30-r3.md) · [ERNIE 5.5 Flash Preview hVQ on GB10 at long context](campaigns/2026-11/ernie55-optimization-2026-11-30-r2.md) · [ERNIE 5.5 Flash Preview hVQ on GB10](campaigns/2026-11/ernie55-optimization-2026-11-30.md)

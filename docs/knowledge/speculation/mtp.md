@@ -12,6 +12,8 @@ A draft block trained with context needs its prompt history. MiMo retains the la
 
 On the UNCENSORED release, two drafts and 512 greedy tokens, supplying the window raised the code case from 2.667 to 2.813 tokens per cycle and 34.26 to 35.96 tok/s. Changing the tap to the final-normalized hidden row lowered acceptance on all four tested workloads. The corpus and starting frontier affect whether faster verification pays. [Prompt, release and measurements](../../evidence/campaigns/2026-10/mimo2-vq-optimization-2026-10-31.md)
 
+Xing’s single future-token head combines the current embedding with the **preceding** normalized target hidden row. Its layer cache is one position behind the target cache. A rejection must restore that hidden row, the predictor frontier and the target frontier. Test an accepted two-token block, a cut after its first token and sampled replay at the same temperature. [Xing predictor gate](../../evidence/campaigns/2026-12/xing41-gb10.md#embedded-predictor)
+
 ## Numerical constraints and performance bound
 
 Match proposals to target draws under the request sampler. Spend the trial draws and test stop/control cuts and the following continuation. Compare verifier arithmetic at matched width when batched reductions differ. For mean kept tokens per trial `k`, drafting pays when total trial time divided by `k` is below ordinary step time. Measure draft, target verify, sampling and commit separately. [Policy and distribution checks](../../serving/speculative-sampling.md)
@@ -19,3 +21,5 @@ Match proposals to target draws under the request sampler. Spend the trial draws
 ## Implementation and evidence
 
 [MiMo native MTP](../../../ds4_mimo2_mtp.inc) · [Rust sampler](../../../crates/ds4-core/src/sample.rs) · [Ling MTP gate](../../../crates/ds4-cli/examples/ling31_mtp_gate.rs) · [MiMo campaign, baseline 446951cc](../../evidence/campaigns/2026-10/mimo2-vq-optimization-2026-10-31.md)
+
+The real Q4_K checklist covers sampled draws and both prefix lengths. [Xing two-row target verification](../../evidence/campaigns/2026-12/xing41-optimization.md#two-row-target-verification)

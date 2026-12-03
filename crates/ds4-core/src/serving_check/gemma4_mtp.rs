@@ -55,7 +55,13 @@ const MTP_TOP_P: f32 = 0.95;
 const MTP_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
 /// A verify block worth the stop check: the stop has at least one draft
 /// behind it in the accepted prefix.
-pub(super) const MTP_BLOCK_MIN: usize = 3;
+pub(super) fn mtp_block_min(family: ModelFamily) -> usize {
+    if family == ModelFamily::Xing41Vq {
+        2
+    } else {
+        3
+    }
+}
 const MTP_IO_BYTES: usize = 65536;
 
 fn mtp_scratch(tag: &str) -> PathBuf {
@@ -192,7 +198,7 @@ fn mtp_capture(
         if accepted.is_empty() {
             return Err(fail("the speculative step accepted no token"));
         }
-        if !taken && accepted.len() >= MTP_BLOCK_MIN {
+        if !taken && accepted.len() >= mtp_block_min(model.family()) {
             taken = true;
             block = Some((frontier, accepted.clone()));
         }
@@ -472,9 +478,10 @@ pub(super) fn sidecar_gate(model: &Model, prompt: &[i32], ctx: i32, n: usize) ->
     if prompt.len() < 2 {
         return Err(fail("the MTP gate needs a prompt of at least two tokens"));
     }
-    if n < MTP_BLOCK_MIN {
+    let block_min = mtp_block_min(model.family());
+    if n < block_min {
         return Err(fail(format!(
-            "the MTP gate needs at least {MTP_BLOCK_MIN} tokens"
+            "the MTP gate needs at least {block_min} tokens"
         )));
     }
     let buf = TokenBuffer::from_tokens(prompt.to_vec());
@@ -494,7 +501,10 @@ pub(super) fn sidecar_gate(model: &Model, prompt: &[i32], ctx: i32, n: usize) ->
         min_p: 0.0,
     };
     let sampled_n = (n / 2).max(4);
-    let replay = if matches!(model.family(), ModelFamily::Hy4 | ModelFamily::Ernie55Vq) {
+    let replay = if matches!(
+        model.family(),
+        ModelFamily::Hy4 | ModelFamily::Ernie55Vq | ModelFamily::Xing41Vq
+    ) {
         Some((
             replay_verify_rows(model, &buf, ctx, n, crate::Sampler::GREEDY)?,
             replay_verify_rows(model, &buf, ctx, sampled_n, sampler)?,
@@ -539,19 +549,22 @@ pub(super) fn sidecar_gate(model: &Model, prompt: &[i32], ctx: i32, n: usize) ->
             }
             let mut stop = mtp_replay(model, &buf, ctx, frontier, route)?;
             let first = stop.argmax();
-            let stop_accepted = stop.eval_speculative_argmax(first, budget, tokens[1])?;
-            if stop_accepted != tokens[..2] {
+            // Keep a suffix behind the stop even for a one-proposal predictor.
+            let stop_len = (tokens.len() - 1).min(2);
+            let stop_accepted =
+                stop.eval_speculative_argmax(first, budget, tokens[stop_len - 1])?;
+            if stop_accepted != tokens[..stop_len] {
                 return Err(fail(format!(
                     "the stop round accepted {:?}, want {:?}",
                     stop_accepted,
-                    &tokens[..2]
+                    &tokens[..stop_len]
                 )));
             }
             let stop_logits = stop.copy_logits(vocab)?;
             let (stop_max_abs, stop_rel_l2, stop_pick, stop_payload_equal) = mtp_compare(
                 &mut stop,
                 &cap.snap,
-                &tokens[..2],
+                &tokens[..stop_len],
                 &stop_logits,
                 vocab,
                 "stop",

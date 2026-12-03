@@ -202,6 +202,7 @@ pub enum ModelSyntax {
     Gemma4 = 23,
     Hy4 = 25,
     Ernie = 27,
+    Xing41 = 28,
 }
 
 /// C `server_model_syntax_for_engine`.
@@ -230,6 +231,7 @@ pub fn syntax_for_model_id(model_id: i32) -> ModelSyntax {
         15 => ModelSyntax::IQuestQ1,
         25 => ModelSyntax::Hy4,
         27 => ModelSyntax::Ernie,
+        28 => ModelSyntax::Xing41,
         19 => ModelSyntax::BeamVq,
         20 => ModelSyntax::MinimaxVq,
         21 => ModelSyntax::Axk2Vq,
@@ -249,7 +251,7 @@ pub fn tool_start_marker(syntax: ModelSyntax) -> &'static str {
         | ModelSyntax::Mimo2
         | ModelSyntax::Qwen35
         | ModelSyntax::NaiveN05 => QWEN_TOOL_CALL_START,
-        ModelSyntax::Glm53 | ModelSyntax::Ling3Vl => GLM_TOOL_CALL_START,
+        ModelSyntax::Glm53 | ModelSyntax::Ling3Vl | ModelSyntax::Xing41 => GLM_TOOL_CALL_START,
         ModelSyntax::K2Horizon => K2_TOOL_CALLS_START,
         ModelSyntax::Inkling => inkling::INVOKE,
         ModelSyntax::IQuestQ1 => IQUEST_TOOL_CALL_START,
@@ -2487,6 +2489,9 @@ pub fn render_chat_choice_ex(
         ModelSyntax::Ernie => Err(RenderError(
             "ERNIE chat requires structured protocol segments",
         )),
+        ModelSyntax::Xing41 => Err(RenderError(
+            "Xing4.1 input requires its official Jinja template",
+        )),
         ModelSyntax::Hy4 => Err(RenderError(
             "Hy4 input requires its official Jinja template",
         )),
@@ -2586,6 +2591,11 @@ pub fn render_live_tool_tail(
         }
         ModelSyntax::Ernie => {
             return Err(RenderError("ERNIE tool results require structured history"))
+        }
+        ModelSyntax::Xing41 => {
+            return Err(RenderError(
+                "Xing4.1 tool results require structured history",
+            ))
         }
         ModelSyntax::Hy4 => {
             return Err(RenderError(

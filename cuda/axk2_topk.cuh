@@ -36,7 +36,7 @@ __device__ __forceinline__ uint32_t axk2_warp_scan(uint32_t v, uint32_t lane) {
     return v;
 }
 
-template <uint32_t K>
+template <uint32_t K, bool PHYSICAL_ORDER = false>
 __global__ void __launch_bounds__(AXK2_TOPK_THREADS) axk2_topk_kernel(uint32_t *selected, const float *scores,
         uint32_t n, uint32_t stride) {
     __shared__ uint32_t hist[AXK2_TOPK_WARPS][AXK2_TOPK_BINS], total[AXK2_TOPK_BINS];
@@ -110,10 +110,16 @@ __global__ void __launch_bounds__(AXK2_TOPK_THREADS) axk2_topk_kernel(uint32_t *
         const bool g = i < hi && key > prefix, e = i < hi && key == prefix;
         const uint32_t gb = __ballot_sync(0xffffffffu, g), eb = __ballot_sync(0xffffffffu, e);
         const uint32_t below = (1u << lane) - 1u;
-        if (g) { out[gt_at + __popc(gb & below)] = i; }
-        if (e) {
-            const uint32_t rank = eq_at + __popc(eb & below);
-            if (rank < need) { out[ties_at + rank] = i; }
+        if constexpr (PHYSICAL_ORDER) {
+            // A second selection must break its ties by original key ID.
+            const uint32_t greater = gt_at + __popc(gb & below), tie = eq_at + __popc(eb & below);
+            if (g || (e && tie < need)) { out[greater + min(tie, need)] = i; }
+        } else {
+            if (g) { out[gt_at + __popc(gb & below)] = i; }
+            if (e) {
+                const uint32_t rank = eq_at + __popc(eb & below);
+                if (rank < need) { out[ties_at + rank] = i; }
+            }
         }
         gt_at += __popc(gb);
         eq_at += __popc(eb);

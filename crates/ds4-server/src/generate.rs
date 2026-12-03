@@ -1363,6 +1363,7 @@ pub fn chat_format_for_syntax(syntax: ModelSyntax) -> ChatFormat {
         ModelSyntax::IQuestQ1 => ChatFormat::IQuestQ1,
         ModelSyntax::Ernie => ChatFormat::Ernie,
         ModelSyntax::Hy4 => ChatFormat::Hy4,
+        ModelSyntax::Xing41 => ChatFormat::Xing41,
         ModelSyntax::BeamVq => ChatFormat::Beam,
         ModelSyntax::MinimaxVq => ChatFormat::Minimax,
         ModelSyntax::Gemma4 => ChatFormat::Gemma4,
@@ -1487,6 +1488,7 @@ pub(crate) fn thinking_visible_key(
             | ModelSyntax::IQuestQ1
             | ModelSyntax::Hy4
             | ModelSyntax::Ernie
+            | ModelSyntax::Xing41
             | ModelSyntax::BeamVq
             | ModelSyntax::Axk2Vq
     ) {
@@ -4387,6 +4389,7 @@ fn serial_mtp_ready(family: ds4_core::ModelFamily, sidecar: bool, dots3: bool, d
             (2..=ds4_core::IQuestPlan::MAX_MTP_DRAFT as i32).contains(&draft)
         }
         ds4_core::ModelFamily::Dots3Note => dots3,
+        ds4_core::ModelFamily::Xing41Vq => draft == 1,
         ds4_core::ModelFamily::Hy4 => sidecar && (1..=5).contains(&draft),
         ds4_core::ModelFamily::Inkling
         | ds4_core::ModelFamily::Step37

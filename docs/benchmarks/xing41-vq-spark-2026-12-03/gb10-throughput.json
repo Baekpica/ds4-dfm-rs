@@ -1,0 +1,64 @@
+{
+  "source": "0976648a9f90aed1d4211b9762f76d8801aecb4a",
+  "bench_sha256": "fd408ffe0d2751138b3d9e6804668245e50d1a4aae6b723a80de71cb7f772ffa",
+  "corpus_sha256": "f53e0d80cb2d4492d24ebd63c7000c397b16ae70f9bf09b3763e5d8323ec209f",
+  "device": "NVIDIA GB10, DGX Spark",
+  "cuda": "13.5.37",
+  "driver": "620.70.10",
+  "clock_policy_mhz": [
+    300,
+    2200
+  ],
+  "reserve_gib": 2,
+  "trip_gib": 2,
+  "runs": [
+    {
+      "body": "Q8_0",
+      "run": "a",
+      "minimum_available_gib": 15.029,
+      "maximum_psi_full_avg10": 0.0,
+      "busy_sm_mhz": [
+        2184,
+        2190
+      ],
+      "guard_status": 0,
+      "generate": 32
+    },
+    {
+      "body": "Q8_0",
+      "run": "b",
+      "minimum_available_gib": 15.046,
+      "maximum_psi_full_avg10": 0.0,
+      "busy_sm_mhz": [
+        2177,
+        2190
+      ],
+      "guard_status": 0,
+      "generate": 32
+    },
+    {
+      "body": "Q4_K",
+      "run": "a",
+      "minimum_available_gib": 19.46,
+      "maximum_psi_full_avg10": 0.0,
+      "busy_sm_mhz": [
+        2177,
+        2190
+      ],
+      "guard_status": 0,
+      "generate": 32
+    },
+    {
+      "body": "Q4_K",
+      "run": "b",
+      "minimum_available_gib": 19.447,
+      "maximum_psi_full_avg10": 0.0,
+      "busy_sm_mhz": [
+        2177,
+        2190
+      ],
+      "guard_status": 0,
+      "generate": 32
+    }
+  ]
+}

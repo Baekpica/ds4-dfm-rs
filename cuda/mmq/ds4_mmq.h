@@ -135,6 +135,10 @@ int ds4_mmq_ling31_prefill_attn_pipe(
         int n_query, int query_pos0, int n_kv, int kv_pos0,
         int n_head, int qk_dim, int v_dim, float scale, int merge, cudaStream_t stream);
 
+// BF16 [K_nope,V] projections and shared rotary rows, optionally masked by DSA membership.
+int ds4_mmq_xing_prefix_attn(float *out, const float *q, const void *joined, const void *latent,
+        const uint32_t *mask, unsigned rows, unsigned pos, unsigned heads, float scale, cudaStream_t stream);
+
 // dots3-note latent (absorbed-MLA) attention for prefill widths: one token's
 // heads against that token's DSA top-k list (selected != NULL, gathered) or
 // its causal / sliding-window range, both geometries (latent 512 / 1024,
@@ -1521,6 +1525,13 @@ int ds4_mmq_q8_0_dense_vec_bf16_many(
     cudaStream_t  stream,
     enum ds4_mmq_launch launch,
     enum ds4_mmq_rows rows);
+
+/* ds4_mmq_<type>_dense_vec for `count` matrices sharing X: one Q8_1 pass,
+ * FP32 rows written by MMVQ alone (no memset or scrub pass). */
+int ds4_mmq_q8_0_dense_vec_many(const void * const * W, float * const * out, const int * M, int count,
+    const float * X, int N, int K, cudaStream_t stream);
+int ds4_mmq_q4_K_dense_vec_many(const void * const * W, float * const * out, const int * M, int count,
+    const float * X, int N, int K, cudaStream_t stream);
 
 /* Q4_K MMVQ for decode rows (N <= MMVQ_MAX_BATCH_SIZE, K % 256 == 0). */
 int ds4_mmq_q4_K_dense_vec(

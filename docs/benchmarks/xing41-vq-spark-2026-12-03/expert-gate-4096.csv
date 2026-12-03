@@ -1,0 +1,3 @@
+encoding,gate_ms,registers_per_thread,allocated_shared_KB,tensor_pipe_percent,L2_throughput_percent,L2_hit_percent,issue_percent,eligible_warps_per_scheduler,warp_instructions,extra_shared_load_wavefronts,shared_load_wavefronts,effective_Top_s,effective_percent_of_2190MHz_peak,unrounded_tensor_arithmetic_ms_at_2190MHz
+two E4M3 products,8.902400,238,98.944000,60.721922,60.256274,89.404475,24.036292,0.264373,884460025.000000,181622258,373271907,61.7537,28.6427,5.0998
+joined S8 product,8.149344,250,98.944000,33.181367,65.839202,89.815674,25.549704,0.280083,967025269.000000,181484810,373115625,67.4601,31.2895,2.5499

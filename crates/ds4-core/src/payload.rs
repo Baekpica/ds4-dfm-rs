@@ -44,6 +44,7 @@ const LAYOUT_MINIMAX: u32 = u32::from_le_bytes(*b"MMX1");
 const LAYOUT_MINIMAX_DRAFT: u32 = u32::from_le_bytes(*b"MMX2");
 const LAYOUT_AXK2: u32 = u32::from_le_bytes(*b"AXK1");
 const LAYOUT_K2H: u32 = u32::from_le_bytes(*b"K2H1");
+const LAYOUT_XING41: u32 = u32::from_le_bytes(*b"XG41");
 const LAYOUT_ERNIE55: u32 = u32::from_le_bytes(*b"ER51");
 const LAYOUT_HY4: u32 = u32::from_le_bytes(*b"HYF1");
 // Inkling-2: IK22 carries the drafter's context rows (words 8 and 9 count
@@ -80,6 +81,7 @@ pub enum PayloadLayout {
     Inkling2Vq,
     Hy4,
     Ernie55Vq,
+    Xing41Vq,
     K2hVq,
 }
 
@@ -107,6 +109,7 @@ impl PayloadLayout {
             LAYOUT_MINIMAX | LAYOUT_MINIMAX_DRAFT => Self::MinimaxVq,
             LAYOUT_AXK2 => Self::Axk2Vq,
             LAYOUT_K2H => Self::K2hVq,
+            LAYOUT_XING41 => Self::Xing41Vq,
             LAYOUT_ERNIE55 => Self::Ernie55Vq,
             LAYOUT_HY4 => Self::Hy4,
             LAYOUT_GEMMA4 => Self::Gemma4Vq,
@@ -136,6 +139,7 @@ impl PayloadLayout {
             Self::MinimaxVq => ModelFamily::MinimaxVq,
             Self::Axk2Vq => ModelFamily::Axk2Vq,
             Self::Hy4 => ModelFamily::Hy4,
+            Self::Xing41Vq => ModelFamily::Xing41Vq,
             Self::Ernie55Vq => ModelFamily::Ernie55Vq,
             Self::Gemma4Vq => ModelFamily::Gemma4Vq,
             Self::Inkling2Vq => ModelFamily::Inkling2Vq,
@@ -160,6 +164,7 @@ impl PayloadLayout {
                         | Self::MinimaxVq
                         | Self::Axk2Vq
                         | Self::Hy4
+                        | Self::Xing41Vq
                         | Self::Ernie55Vq
                         | Self::Gemma4Vq
                         | Self::Inkling2Vq
@@ -370,6 +375,23 @@ fn validate_layout(p: &HostPrefix) -> Result<(), PayloadError> {
         | PayloadLayout::K2hVq => {
             if p.fields[12] != p.fields[7] {
                 return Err(err("session payload token count does not match live rows"));
+            }
+        }
+        PayloadLayout::Xing41Vq => {
+            let h = &p.fields;
+            if p.version() != VERSION
+                || p.tokens.is_empty()
+                || p.token_count() > p.ctx()
+                || p.ctx() > 1_048_576
+                || h[3] == 0
+                || h[3] > p.ctx().min(196_608)
+                || h[4] != 45
+                || h[6] > 1
+                || h[8..12] != [132, 656, 4096, 131072]
+                || h[12] != p.token_count()
+                || p.tokens.iter().any(|&token| token >= h[11])
+            {
+                return Err(err("invalid Xing session payload prefix"));
             }
         }
         layout @ (PayloadLayout::Hy4 | PayloadLayout::Ernie55Vq) => {
@@ -593,6 +615,7 @@ impl SessionLedger {
                 | PayloadLayout::Inkling2Vq
                 | PayloadLayout::Hy4
                 | PayloadLayout::Ernie55Vq
+                | PayloadLayout::Xing41Vq
         ) {
             validate_layout(prefix)?;
         }
@@ -1013,6 +1036,43 @@ mod tests {
         let mut bad = prefix.clone();
         bad.fields[12] = 2;
         assert!(read(&bad, ModelFamily::BeamVq, 1048576).is_err());
+    }
+
+    #[test]
+    fn xing41_disk_prefix() {
+        let mut p = HostPrefix {
+            fields: [
+                MAGIC,
+                VERSION,
+                4096,
+                4096,
+                45,
+                LAYOUT_XING41,
+                0,
+                3,
+                132,
+                656,
+                4096,
+                131072,
+                3,
+            ],
+            tokens: vec![7, 8, 131071],
+        };
+        let read = |p: &HostPrefix, family, ctx| {
+            let bytes = p.encode();
+            read_prefix_range(&mut Cursor::new(&bytes), 0, bytes.len() as u64, family, ctx)
+        };
+        for draft in [0, 1] {
+            p.fields[6] = draft;
+            assert_eq!(read(&p, ModelFamily::Xing41Vq, 3).unwrap().tokens, p.tokens);
+        }
+        assert!(read(&p, ModelFamily::DeepSeek4, 4096).is_err());
+        assert!(read(&p, ModelFamily::Xing41Vq, 2).is_err());
+        for (word, value) in [(3, 4097), (4, 46), (6, 2), (8, 128), (9, 512), (12, 4)] {
+            let mut bad = p.clone();
+            bad.fields[word] = value;
+            assert!(read(&bad, ModelFamily::Xing41Vq, 4096).is_err());
+        }
     }
 
     #[test]

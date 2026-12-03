@@ -201,6 +201,9 @@ pub fn identify_file(g: &GgufFile) -> Result<Identified, IdentifyError> {
 
 pub fn identify_gguf(path: &Path) -> Result<Identified, IdentifyError> {
     if path.is_dir() {
+        if crate::xing41_vq::is_release(path) {
+            return crate::xing41_vq::identify(path);
+        }
         if crate::ernie55_vq::is_release(path) {
             return crate::ernie55_vq::identify(path);
         }

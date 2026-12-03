@@ -12,6 +12,10 @@ When both key absorption and value expansion use slices of one Q8 matrix, decode
 
 In ERNIE's 512-row layer-seven replay, key and value projections dropped from 6.31–7.99 and 25.67–27.25 ms to 1.25–1.31 and 1.11–1.19 ms. The cold 8K pair rose from 516.04 to 626.05 prefill tok/s. Each scalar CTA's repeated weight loads had produced 97.2% L2 hits yet poor issue utilization. For fewer than 32 rows, commit `c650bec0` split the MLA tile. Its six sparse layers' decode attention fell from 2.06 to 0.21 ms/token. Decode key absorption and value expansion then read 34-byte Q8_0 blocks in strided pieces, again for each verify row; staging each weight slice once per CTA (`DS4_ERNIE55_MLA_ROWS`) cut value expansion from 67 to 44 µs per layer, bit-identically (+0.3% decode, [rounds](../../evidence/campaigns/2026-11/ernie55-optimization-2026-11-30-r3.md#decode-rounds)). [Projection and tile evidence](../../evidence/campaigns/2026-11/ernie55-optimization-2026-11-30.md) · [Decode split and long-prefix checks](../../evidence/campaigns/2026-11/ernie55-optimization-2026-11-30-r2.md)
 
+Xing has 128 heads, 512 latent channels with four independent scales, and 64 rotary channels. Two groups of 64 heads share the existing flash tile with a distinct causal policy. At a 2,304-token frontier the two projections plus scalar MLA scores and value sums consumed 88.8% of prefill wall time. Fused attention and strided projections raised prefill from 38.82 to 391.87 tok/s. [Xing attention replay and frontier](../../evidence/campaigns/2026-12/xing41-gb10.md#sparse-mla-and-index-scoring)
+
+For a stack with the same YaRN parameters, cache the 32 phase pairs per position across attention heads, index heads and layers. Give shifted predictor positions a separate table. Xing’s 512-row replay preserved every rotated element and removed 1.45 ms from the repeated query rotation. [YaRN replay and full prefill](../../evidence/campaigns/2026-12/xing41-gb10.md#reusing-yarn-phases)
+
 ## Numerical constraints and performance bound
 
 The layer's two 512-row projections require 15.03 GFLOP, about 0.14 ms at GB10's 108 BF16 TFLOP/s before packing and dispatch. BF16 rounding of the value input moved replay RMS by 0.00148 relative. Check paired NLL and top-1 on long prefixes when rounding Q or probabilities or changing the merge order. Preserve the rotary slice exactly through cache layout conversions.
@@ -19,3 +23,27 @@ The layer's two 512-row projections require 15.03 GFLOP, about 0.14 ms at GB10's
 ## Implementation and evidence
 
 [ERNIE attention and grouped GEMM](../../../cuda/ernie55_attn.cuh) · [Attention comparison](../../../tests/test_ernie55_attention.cu) · [Grouped projection fixture](../../../tests/test_ernie55_group.cu) · [Sparse index selection](dsa.md)
+
+The 512-query, 64K-key replay saves 2.62 ms including conversion. [Xing expanded latent rows](../../evidence/campaigns/2026-12/xing41-optimization.md#expanded-latent-rows)
+
+The 2K dense-prefix replay takes 5.85 ms versus 14.53 ms. [Xing dense causal prefix](../../evidence/campaigns/2026-12/xing41-optimization.md#dense-causal-prefix)
+
+The scalar-reference operator and 64K plain decode exercise this path. [Xing q4_k absorbed decode](../../evidence/campaigns/2026-12/xing41-optimization.md#q4_k-absorbed-decode)
+
+At 64K the same binary moves from 665.35 to 686.64 prefill tok/s. [Xing e4m3 sparse mla](../../evidence/campaigns/2026-12/xing41-optimization.md#e4m3-sparse-mla)
+
+The 4096-row sweep reaches 724.70/20.30 at 64K. [Xing transposed value loads](../../evidence/campaigns/2026-12/xing41-optimization.md#transposed-value-loads)
+
+Two matched fresh-process pairs improve 4K and 64K prefill. [Xing layer-wide e4m3 scaling](../../evidence/campaigns/2026-12/xing41-optimization.md#layer-wide-e4m3-scaling)
+
+In wide short prefixes with at least 50% key density, a per-query selection bitmap lets the expanded BF16 attention tile share the K/V projection. The complete 4K layer replay saved 1.4–2.5 ms. At 8K a 4,096-row Q4_K append took 6.1–7.2 ms longer with the joined mask in all six pairs. [Xing campaign](../../evidence/campaigns/2026-12/xing41-optimization.md#selected-keys-in-short-prefixes)
+
+Read per-head K and V from their projection layout and share the rotary suffix. Eliminating the split copies saved 121.57 ms in the 4K trace. [Xing campaign](../../evidence/campaigns/2026-12/xing41-optimization.md#joined-short-prefix-projections)
+
+On Xing’s 512-channel latent at 64K, swapping the PV operands cost 0.09–0.28 ms per 2,048 queries. Keeping the whole latent in each eight-head warp or splitting the work among 16 warps cost 3.5–6.3 ms on the common-scale tile. The reference maps a 16-head group to two warps, each holding half the latent. [Tile shapes and replay receipts](../../evidence/campaigns/2026-12/xing41-optimization.md#sparse-attention-tile-comparisons)
+
+On 128 heads selecting 2,048 keys, count the 512-channel E4M3 QK and PV and the 64-channel BF16 rotary QK on the same tensor pipe. Across 45 layers, the GB10 arithmetic floor was 258.18 ms per 2,048 queries. The 64K trace took 549.67 ms. [Xing arithmetic and counters](../../evidence/campaigns/2026-12/xing41-optimization.md#sparse-mla-and-index-work-at-64k)
+
+For Q8_0 MLA, a bank can reuse rows originally computed at a different matrix width. On Xing the 22-token prompt reproduced only 2/16 generated tokens after a partial fork with batched MLA. Running appends below 64 rows through the decode arithmetic restored all 16 and passed a second prompt crossing the cutoff. [Width comparison, cost and common serving checks](../../evidence/campaigns/2026-12/xing41-optimization.md#q8-prefix-arithmetic-at-bank-forks)
+
+When the Q4_K projection feeds separate BF16 non-rotary and FP32 rotary query operands, direct stores remove a wide conversion. Both full-model pairs matched every frontier logit. [GB10 measurements](../../evidence/campaigns/2026-12/xing41-optimization.md#release-prefill-paths)

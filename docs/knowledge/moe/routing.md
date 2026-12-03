@@ -19,3 +19,5 @@ Small logit changes near the top-k boundary can change expert traffic and output
 ## Implementation and evidence
 
 [Ling routing](../../../cuda/ling3vl_primitives.cuh) · [Routing primitive tests](../../../tests/test_ling3vl_primitives.cu) · [ERNIE assignment worklists](../../../cuda/ernie55_moe.cuh) · [Expert batching](expert-batching.md)
+
+Preserve the lower-ID tie break and original sigmoid weights. [Xing bias-corrected expert ranking](../../evidence/campaigns/2026-12/xing41-optimization.md#bias-corrected-expert-ranking)

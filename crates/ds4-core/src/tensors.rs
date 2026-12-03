@@ -31,6 +31,7 @@ pub enum TensorError {
     Inkling2Vq(&'static str),
     K2hVq(&'static str),
     Ernie55Vq(String),
+    Xing41Vq(String),
     Hy4(String),
 }
 
@@ -55,6 +56,7 @@ impl TensorError {
             TensorError::Gemma4Vq(reason) => format!("gemma4-vq {reason}"),
             TensorError::Hy4(reason) => format!("hy4 {reason}"),
             TensorError::Inkling2Vq(reason) => format!("inkling2-vq {reason}"),
+            TensorError::Xing41Vq(reason) => format!("xing41-vq {reason}"),
             TensorError::Ernie55Vq(reason) => format!("ernie55-vq {reason}"),
             TensorError::K2hVq(reason) => format!("k2h-vq {reason}"),
         }
@@ -328,7 +330,9 @@ fn parse_one(
     }
     // K2-Horizon, Inkling-2, MiMo, A.X-K2, MiniMax and Beam parts carry GVQ1
     // tensors GLM's validator would claim.
-    if g.get_string("general.architecture") == Some(b"ernie55_vq") {
+    if g.get_string("general.architecture") == Some(b"xing41_vq") {
+        crate::xing41_vq::part_layout(g, &mut tensors, data_pos)?;
+    } else if g.get_string("general.architecture") == Some(b"ernie55_vq") {
         crate::ernie55_vq::part_layout(g, &mut tensors, data_pos)?;
     } else if crate::k2h_vq::requested(g) {
         crate::k2h_vq::validate_part(g, &mut tensors, pos, data_pos)?;
@@ -400,6 +404,9 @@ fn file_len(path: &Path) -> Result<u64, TensorError> {
 impl TensorInventory {
     pub fn open(path: &Path) -> Result<Self, TensorError> {
         if path.is_dir() {
+            if crate::xing41_vq::is_release(path) {
+                return crate::xing41_vq::inventory(path, false);
+            }
             if crate::ernie55_vq::is_release(path) {
                 return crate::ernie55_vq::inventory(path, false);
             }

@@ -91,35 +91,38 @@ static void check_decode_experts() {
     }
 }
 
-int main() {
-    constexpr unsigned rows = 137, pairs = rows * ERNIE_USED, capacity = ERNIE_EXPERTS + pairs / MW_BT;
-    auto *experts = managed<ernie_expert>(ERNIE_EXPERTS);
-    auto *mock = managed<uint8_t>(856192 + 6 * ERNIE_EXPERTS * 8);
+template<unsigned experts_n, unsigned used, unsigned hidden, unsigned ffn>
+static void check_routes() {
+    constexpr unsigned rows = 137, pairs = rows * used, capacity = experts_n + pairs / MW_BT;
+    auto *experts = managed<ernie_expert>(experts_n);
+    auto *mock = managed<uint8_t>(128 + 2 * hidden + hidden * ffn * 3 / 16 + 6 * experts_n * 8);
     auto *ids = managed<int>(pairs);
     auto *items = managed<mw_item>(3 * capacity);
     auto *count = managed<uint32_t>(1), *tokens = managed<uint32_t>(pairs), *inverse = managed<uint32_t>(pairs);
-    unsigned counts[ERNIE_EXPERTS] = {};
-    for (unsigned e = 0; e < ERNIE_EXPERTS; e++) {
+    unsigned counts[experts_n] = {};
+    for (unsigned e = 0; e < experts_n; e++) {
         for (int slot = 0; slot < 6; slot++) {
             experts[e].slot[slot] = mock + (e * 6 + slot) * 8;
         }
     }
     for (unsigned p = 0; p < pairs; p++) {
-        const unsigned k = p % ERNIE_USED;
-        ids[p] = k < 2 ? k : 2 + ((p / ERNIE_USED) * 13 + k) % 300;
+        const unsigned k = p % used;
+        ids[p] = k < 2 ? k : 2 + ((p / used) * 13 + k) % (experts_n - used);
         counts[ids[p]]++;
     }
-    ernie_moe_items<<<1, ERNIE_EXPERTS>>>(items, capacity, count, tokens, inverse, ids, experts, pairs);
+    mw_routed_items<experts_n, used, hidden, ffn><<<1, experts_n>>>(items, capacity, count, tokens, inverse, ids, experts, pairs);
     assert(cudaDeviceSynchronize() == cudaSuccess);
-    std::vector<unsigned> owner(pairs, ERNIE_EXPERTS);
+    std::vector<unsigned> owner(pairs, experts_n);
     unsigned index = 0, first = 0;
-    for (unsigned e = 0; e < ERNIE_EXPERTS; e++) {
+    for (unsigned e = 0; e < experts_n; e++) {
         for (unsigned off = 0; off < counts[e]; off += MW_BT, index++) {
             unsigned take = std::min(unsigned(MW_BT), counts[e] - off);
             for (unsigned m = 0; m < 3; m++) {
                 auto &item = items[m * capacity + index];
                 assert(item.offset == first + off && item.tokens == take);
                 assert((const uint8_t *)item.gain == experts[e].slot[m] + 128);
+                assert(item.main == experts[e].slot[m] + 128 + 2 * (m == 2 ? hidden : ffn));
+                assert(item.plane == item.main + hidden * ffn * 3 / 16);
                 assert(item.res == experts[e].slot[m + 3] + 128);
             }
             std::fill_n(owner.begin() + first + off, take, e);
@@ -127,14 +130,19 @@ int main() {
         first += counts[e];
     }
     assert(index == *count && first == pairs);
-    auto *down = managed<ernie_bf>(pairs * 2048);
-    auto *weights = managed<float>(pairs), *out = managed<float>(rows * 2048);
     std::vector<bool> visited(pairs);
     for (unsigned p = 0; p < pairs; p++) {
         const unsigned packed = inverse[p];
         assert(packed < pairs && !visited[packed] && owner[packed] == unsigned(ids[p]));
-        assert(tokens[packed] == p / ERNIE_USED);
+        assert(tokens[packed] == p / used);
         visited[packed] = true;
+    }
+    if constexpr (hidden != 2048) { return; }
+
+    auto *down = managed<ernie_bf>(pairs * 2048);
+    auto *weights = managed<float>(pairs), *out = managed<float>(rows * 2048);
+    for (unsigned p = 0; p < pairs; p++) {
+        const unsigned packed = inverse[p];
         weights[p] = float((p % ERNIE_USED) + 1) / 32;
         for (unsigned d = 0; d < 2048; d++) {
             down[packed * 2048 + d] = __float2bfloat16(float((p + d) % 29) - 14);
@@ -154,5 +162,10 @@ int main() {
     }
     std::printf("ERNIE routes: %u pairs, %u tiles, gather agrees\n", pairs, *count);
     check_verify_tiles(experts, mock, ids);
+}
+
+int main() {
+    check_routes<ERNIE_EXPERTS, ERNIE_USED, 2048, 2048>();
+    check_routes<256, 8, 4096, 2048>();
     check_decode_experts();
 }

@@ -6,7 +6,11 @@ own n_tok=1 mmvq decode path, optionally captures the decode-block kernel
 sequence into a `cudaGraphExec_t`, and can either allocate weight memory
 in-process (default) or import it from the `ds4_weight_server` sidecar.
 
-Every CUDA-specific env var is below, with the intent behind each default.
+The sections below describe the CUDA defaults and link family-specific controls.
+
+## Xing4.1 VQ
+
+The Xing runtime contract lists its prefill, decode, cache and predictor controls. [Xing CUDA runtime controls](../docs/models/xing41-vq.md#runtime-controls)
 
 ## MiniMax VQ residual storage
 
