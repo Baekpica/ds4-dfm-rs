@@ -17,6 +17,16 @@ for exact provenance. Historical entries retain their original scope.
   `DS4_GEMMA4_NO_GRAPH=1` runs every step direct.
   [Family guide](docs/gemma4-vq.md). (JLFN)
 
+- Gemma-4 26B A4B hVQ gained an opt-in FP8 gate/up for the routed experts:
+  `DS4_GEMMA4_VQ_FP8=1` feeds the 13-bit E4M3 codewords to the E4M3 tensor
+  cores through a Gemma-owned copy of MiniMax's warp-specialized kernel with
+  a 64-row partial tile, so the shared kernel stays untouched. On an RTX 4070
+  SUPER, 8K prefill rises from 2,413 to 3,340 tok/s and 2K from 2,197 to
+  3,056; the layer-0 GLU is 2.1 percent relL2 against the WMMA arm. Draft
+  acceptance falls (47 to 56 verify rounds per 128 tokens at 8K, decode 110.9
+  to 92.8), so it stays opt-in pending the family's teacher-forced NLL/KL
+  gate. [Family guide](docs/gemma4-vq.md). (JLFN)
+
 - Added CUDA serving for Xing4.1-Preview R13+8 hVQ with published Q8_0
   and Q4_K bodies. The Rust hosts support the released chat
   template, streamed tool calls and the one-token embedded predictor.

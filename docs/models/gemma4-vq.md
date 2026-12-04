@@ -86,6 +86,17 @@ runs on tensor cores from 16 rows (`cuda/gemma4_attn_mma.cuh`: one CTA per KV
 head and row tile, 32-key tiles, F32 online softmax, P in BF16); the 2–8-row
 verify blocks of the drafter keep the tile kernel.
 
+**FP8 gate/up (opt-in).** `DS4_GEMMA4_VQ_FP8=1` feeds the 13-bit E4M3
+codewords to `mma.m16n8k32.e4m3` through the family's own copy of MiniMax's
+warp-specialized kernel (`cuda/gemma4_mma8w.cuh`), with the 64-row partial
+tile handled in the copy so the shared kernel stays untouched. Activations
+quantize to E4M3 with one amax scale per 128. On an RTX 4070 SUPER, 2K
+prefill moves 2,197 to 3,056 tok/s (+39%) and 8K 2,413 to 3,340 (+38%); the
+layer-0 GLU is 2.1% relL2 against the WMMA arm. Draft acceptance pays for it:
+at 8K the drafter keeps 47 verify rounds per 128 tokens on the WMMA arm and
+56 on the FP8 arm, so decode reads 110.9 against 92.8 tok/s. It stays opt-in
+until the family has a teacher-forced NLL/KL gate.
+
 **KV.** A sliding layer keeps `window + max(chunk, 7)` rows (at most the
 context) written at `position % rows`, so a chunk never overwrites a slot one of its earlier
 rows still reads; a full layer keeps the context. BF16 rows are 8,192 bytes
@@ -479,6 +490,8 @@ Values and opt-ins:
 | Variable | Effect |
 |---|---|
 | `DS4_GEMMA4_VQ_WMMA=1` | BF16 tensor-core tiles for direct expert prefill. The default uses scalar FMA. See the [paired quality results](../evidence/campaigns/2026-12/gemma4-hvq-review.md). |
+| `DS4_GEMMA4_VQ_FP8=1` | opt-in E4M3 tensor-core gate/up for the routed experts (`cuda/gemma4_mma8w.cuh`); unset keeps the BF16 WMMA GLU |
+| `DS4_GEMMA4_VQ_FP8_VERIFY=1` | print the layer-0 FP8 GLU's relL2 and max error against the WMMA GLU |
 | `DS4_GEMMA4_NO_GRAPH=1` | run every decode and verify step by direct dispatch instead of replaying its captured graph |
 | `DS4_GEMMA4_PREFILL_CHUNK` | prefill rows per forward, 1–8,192 (default 512; `--native-chunk` sets it) |
 | `DS4_GEMMA4_Q8_DOWN_TOK` | dense-down token tile: 4 (default, bit-identical), 8, 16 or 32 (opt-in; reassociates the fp32 sum) |

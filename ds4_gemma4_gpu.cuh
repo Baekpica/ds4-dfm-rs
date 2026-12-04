@@ -19,6 +19,7 @@
 #include "cuda/gemma4_attn_tile.cuh"
 #include "cuda/gemma_vq_decode.cuh"
 #include "cuda/gemma_vq_prefill.cuh"
+#include "cuda/gemma4_mma8w.cuh"
 #include "cuda/gemma4_attn_mma.cuh"
 #include "cuda/gemma4_attn_split.cuh"
 #include "cuda/gemma4_attn_split_mma.cuh"
@@ -64,6 +65,13 @@ struct ds4_g4_moe {
     g4_vqp_item *hitems;        /* host staging for the same list */
     glmvq_matrix *hqmat;        /* host staging for the matrix table */
     uint32_t items_cap;
+    /* FP8 gate/up (cuda/gemma4_mma8w.cuh), opt-in DS4_GEMMA4_VQ_FP8=1: two
+     * item lists, the pair -> token map, the E4M3 activation and its scales,
+     * and the two BF16 projection rows. */
+    ds4_gpu_tensor *fp8_items, *fp8_token, *fp8_x8, *fp8_xs, *fp8_gate, *fp8_up;
+    ds4_gpu_tensor *fp8_ref;    /* DS4_GEMMA4_VQ_FP8_VERIFY=1 only: WMMA GLU reference */
+    mw_item *hfp8_items;
+    uint32_t fp8_items_cap;
     /* Persistent decode (cuda/gemma4_moe_persist.cuh): the gate/up output in
      * BF16, the per-layer matrix table uploaded on its first decode call,
      * and the host copy of each layer's indices that decides when to upload
@@ -1055,7 +1063,11 @@ uint64_t ds4_gpu_g4_moe_bytes(uint32_t chunk) {
         pairs * sizeof(uint32_t) + pairs * G4_USED * sizeof(uint32_t) +
         pairs * sizeof(int32_t) + pairs * sizeof(float) +
         (uint64_t)G4_LAYERS * 3u * G4_EXPERTS * sizeof(glmvq_matrix) +
-        (uint64_t)G4_USED * G4_FF * sizeof(__nv_bfloat16);
+        (uint64_t)G4_USED * G4_FF * sizeof(__nv_bfloat16) +
+        /* FP8 gate/up scratch (cuda/gemma4_mma8w.cuh). */
+        pairs * G4_FF * sizeof(__nv_bfloat16) * 2u + pairs * sizeof(uint32_t) +
+        (uint64_t)chunk * G4_EMBED + (uint64_t)chunk * (G4_EMBED / 128u) * sizeof(float) +
+        (uint64_t)(pairs / MW_BT + G4_EXPERTS) * 2u * sizeof(mw_item);
 }
 
 ds4_g4_moe *ds4_gpu_g4_moe_create(ds4_gvq_ctx *gvq, uint32_t chunk) {
@@ -1087,6 +1099,15 @@ ds4_g4_moe *ds4_gpu_g4_moe_create(ds4_gvq_ctx *gvq, uint32_t chunk) {
     m->qmat = ds4_gpu_tensor_alloc(3u * G4_EXPERTS * sizeof(glmvq_matrix));
     m->hitems = (g4_vqp_item *)calloc(m->items_cap, sizeof(g4_vqp_item));
     m->hqmat = (glmvq_matrix *)calloc(3u * G4_EXPERTS, sizeof(glmvq_matrix));
+    const uint32_t fp8_cap = (uint32_t)(pairs / MW_BT) + G4_EXPERTS;
+    m->fp8_items_cap = fp8_cap;
+    m->fp8_items = ds4_gpu_tensor_alloc((uint64_t)2u * fp8_cap * sizeof(mw_item));
+    m->fp8_token = ds4_gpu_tensor_alloc(pairs * sizeof(uint32_t));
+    m->fp8_x8 = ds4_gpu_tensor_alloc((uint64_t)chunk * G4_EMBED);
+    m->fp8_xs = ds4_gpu_tensor_alloc((uint64_t)chunk * (G4_EMBED / 128u) * sizeof(float));
+    m->fp8_gate = ds4_gpu_tensor_alloc(pairs * G4_FF * sizeof(__nv_bfloat16));
+    m->fp8_up = ds4_gpu_tensor_alloc(pairs * G4_FF * sizeof(__nv_bfloat16));
+    m->hfp8_items = (mw_item *)calloc((size_t)2u * fp8_cap, sizeof(mw_item));
     m->pmid = ds4_gpu_tensor_alloc((uint64_t)G4_USED * G4_FF * sizeof(__nv_bfloat16));
     m->ptab = ds4_gpu_tensor_alloc((uint64_t)G4_LAYERS * 3u * G4_EXPERTS *
         sizeof(glmvq_matrix));
@@ -1095,7 +1116,9 @@ ds4_g4_moe *ds4_gpu_g4_moe_create(ds4_gvq_ctx *gvq, uint32_t chunk) {
         sizeof(const uint8_t *));
     if (!m->in || !m->out || !m->gate || !m->up || !m->mid || !m->order ||
         !m->routes || !m->grouped || !m->tokpair || !m->htokpair || !m->items || !m->qmat ||
-        !m->hitems || !m->hqmat || !m->pmid || !m->ptab || !m->hbind || !m->hptab_main) {
+        !m->hitems || !m->hqmat || !m->pmid || !m->ptab || !m->hbind || !m->hptab_main ||
+        !m->fp8_items || !m->fp8_token || !m->fp8_x8 || !m->fp8_xs || !m->fp8_gate ||
+        !m->fp8_up || !m->hfp8_items) {
         ds4_gpu_g4_moe_free(m);
         return nullptr;
     }
@@ -1115,10 +1138,18 @@ void ds4_gpu_g4_moe_free(ds4_g4_moe *m) {
     ds4_gpu_tensor_free(m->qmat);
     ds4_gpu_tensor_free(m->pmid);
     ds4_gpu_tensor_free(m->ptab);
+    ds4_gpu_tensor_free(m->fp8_items);
+    ds4_gpu_tensor_free(m->fp8_token);
+    ds4_gpu_tensor_free(m->fp8_x8);
+    ds4_gpu_tensor_free(m->fp8_xs);
+    ds4_gpu_tensor_free(m->fp8_gate);
+    ds4_gpu_tensor_free(m->fp8_up);
+    ds4_gpu_tensor_free(m->fp8_ref);
     free(m->routes);
     free(m->grouped);
     free(m->htokpair);
     free(m->hitems);
+    free(m->hfp8_items);
     free(m->hqmat);
     free(m->hbind);
     free(m->hptab_main);
@@ -1344,6 +1375,112 @@ static void g4_moe_verify_pair(const char *what, const ds4_gpu_tensor *got,
         what, sqrt(num / (den > 0.0 ? den : 1.0)), mx, a[0], b[0]);
 }
 
+/* FP8 gate/up for the 13-bit R13+8 GVQ1 experts (cuda/gemma4_mma8w.cuh).
+ * Opt-in until gated: DS4_GEMMA4_VQ_FP8=1. Every routed matrix must be E4M3
+ * with a 13th-bit plane and a residual stage, 704 x 2,816, with 16-byte
+ * aligned streams (the kernel's cp.async windows); otherwise 0 and the WMMA
+ * arm runs, so a 12-bit or differently aligned record can never take it. */
+static int g4_fp8_matrix_ok(const glmvq_matrix &m) {
+    const bool res = m.res != NULL;
+    return m.precision == GLMVQ_E4M3 && m.plane && m.rows == G4_FF && m.cols == G4_EMBED &&
+        (!res || m.res_book) &&
+        !((uintptr_t)m.main % 16u) && !((uintptr_t)m.plane % 4u) &&
+        (!res || !((uintptr_t)m.res % 16u)) && !((uintptr_t)m.book % 16u) &&
+        (!res || !((uintptr_t)m.res_book % 16u)) && !((uintptr_t)m.gain % 4u);
+}
+
+static int g4_vq_fp8_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("DS4_GEMMA4_VQ_FP8");
+        on = v && v[0] == '1' && !v[1];
+    }
+    return on != 0;
+}
+
+/* One line on the first decision either way: a silent fallback must never
+ * read as a working arm. */
+static void g4_fp8_refuse(const char *why) {
+    static int once = 0;
+    if (!once) { once = 1; fprintf(stderr, "ds4: [gemma4-fp8] gate/up not taken: %s\n", why); }
+}
+
+static void g4_fp8_refuse_matrix(const glmvq_matrix &m) {
+    static int once = 0;
+    if (once) { return; }
+    once = 1;
+    fprintf(stderr, "ds4: [gemma4-fp8] first routed matrix %ux%u prec=%u plane=%p res=%p "
+        "rbook=%p main%%16=%u plane%%16=%u res%%16=%u book%%16=%u rbook%%16=%u gain%%4=%u\n",
+        m.rows, m.cols, (unsigned)m.precision, (const void *)m.plane, (const void *)m.res,
+        (const void *)m.res_book, (unsigned)((uintptr_t)m.main % 16u),
+        (unsigned)((uintptr_t)m.plane % 16u), (unsigned)((uintptr_t)m.res % 16u),
+        (unsigned)((uintptr_t)m.book % 16u), (unsigned)((uintptr_t)m.res_book % 16u),
+        (unsigned)((uintptr_t)m.gain % 4u));
+}
+
+static void g4_fp8_active(void) {
+    static int once = 0;
+    if (!once) { once = 1; fprintf(stderr, "ds4: [gemma4-fp8] gate/up active (E4M3 13-bit, 704-row tail)\n"); }
+}
+
+static int g4_fp8_gate_up(ds4_g4_moe *m, const uint32_t *counts, const uint32_t *offsets,
+        uint32_t rows, const ds4_gpu_tensor *input, uint64_t pairs, cudaStream_t stream) {
+    if (!m || !counts || !offsets || !rows || !input || (G4_FF & 1u) || !m->fp8_x8) {
+        g4_fp8_refuse("scratch or geometry");
+        return 0;
+    }
+    uint32_t nit = 0, e0 = G4_EXPERTS;
+    for (uint32_t e = 0; e < G4_EXPERTS; e++) {
+        if (!counts[e]) { continue; }
+        if (!g4_fp8_matrix_ok(m->hqmat[e]) || !g4_fp8_matrix_ok(m->hqmat[G4_EXPERTS + e])) {
+            g4_fp8_refuse_matrix(m->hqmat[e]);
+            g4_fp8_refuse("a routed matrix is not 13-bit E4M3 704x2816, aligned");
+            return 0;
+        }
+        if (e0 == G4_EXPERTS) { e0 = e; }
+        nit += (counts[e] + MW_BT - 1u) / MW_BT;
+    }
+    if (!nit || e0 == G4_EXPERTS || nit > m->fp8_items_cap) {
+        g4_fp8_refuse("no routed expert or the item list is over capacity");
+        return 0;
+    }
+    /* Gate at [0, nit), up at [nit, 2nit): one item per expert pair group. */
+    uint32_t k = 0;
+    for (uint32_t mat = 0; mat < 2u; mat++) {
+        for (uint32_t e = 0; e < G4_EXPERTS; e++) {
+            if (!counts[e]) { continue; }
+            const glmvq_matrix &mx = m->hqmat[mat * G4_EXPERTS + e];
+            for (uint32_t t0 = 0; t0 < counts[e]; t0 += MW_BT) {
+                const uint32_t nt = counts[e] - t0 < MW_BT ? counts[e] - t0 : MW_BT;
+                m->hfp8_items[k++] = {offsets[e] + t0, nt, mx.gain, mx.main, mx.plane,
+                    mx.res, 0u};
+            }
+        }
+    }
+    if (!ds4_gpu_tensor_write(m->fp8_items, 0, m->hfp8_items, (uint64_t)k * sizeof(mw_item))) {
+        return 0;
+    }
+    const glmvq_matrix &g0 = m->hqmat[e0], &u0 = m->hqmat[G4_EXPERTS + e0];
+    if (!g4_mw_gate_up((const mw_item *)m->fp8_items->ptr, nit,
+            (const uint8_t *)g0.book, (const uint8_t *)g0.res_book,
+            (const uint8_t *)u0.book, (const uint8_t *)u0.res_book, g0.res != NULL,
+            (const float *)input->ptr, (uint8_t *)m->fp8_x8->ptr, (float *)m->fp8_xs->ptr,
+            rows, G4_EMBED, (const uint32_t *)m->order->ptr, (uint32_t *)m->fp8_token->ptr,
+            (uint32_t)pairs, (__nv_bfloat16 *)m->fp8_gate->ptr,
+            (__nv_bfloat16 *)m->fp8_up->ptr, G4_FF, G4_EMBED, stream)) {
+        return 0;
+    }
+    /* Gemma's routed FFN is tanh-GELU; the down projection stays on WMMA. */
+    const uint64_t count = pairs * G4_FF;
+    g4_mw_gelu_kernel<<<(uint32_t)((count + GLMVQ_THREADS - 1u) / GLMVQ_THREADS),
+        GLMVQ_THREADS, 0, stream>>>((float *)m->mid->ptr,
+        (const __nv_bfloat16 *)m->fp8_gate->ptr, (const __nv_bfloat16 *)m->fp8_up->ptr,
+        count);
+    if (!cuda_ok(cudaGetLastError(), "Gemma-4 FP8 GLU")) { return 0; }
+    g4_fp8_active();
+    return 1;
+}
+
 /* Direct VQ prefill for the whole layer: gather every route row once, run
  * the fused gate/up over all experts' work items in one launch, then the
  * down projection, then scatter every route once. Returns 0 without touching
@@ -1409,9 +1546,34 @@ static int g4_moe_run_prefill(ds4_g4_moe *m, ds4_gpu_tensor *out, const ds4_gpu_
     }
     /* G4_USED routes per token, so order[token] / G4_USED is a >> 3. */
     static_assert(G4_USED == 8, "the fused gather shift assumes eight routes per token");
+    const uint64_t pairs = (uint64_t)rows * G4_USED;
+    /* The opt-in FP8 gate/up writes m->mid itself; its absence keeps the
+     * WMMA GLU below. The down projection always uses the WMMA arm. */
+    int fp8 = 0;
+    if (g4_vq_fp8_on() && g4_vq_prefill()) {
+        fp8 = g4_fp8_gate_up(m, counts, offsets, rows, input, pairs, ds4_current_stream());
+        /* One-shot layer-0 diagnostic: the same GLU on the WMMA arm, then
+         * relL2/max of the two m->mid buffers. */
+        const char *venv = getenv("DS4_GEMMA4_VQ_FP8_VERIFY");
+        static int verified = 0;
+        if (fp8 && !verified && venv && venv[0] == '1' && !venv[1]) {
+            verified = 1;
+            if (!m->fp8_ref) {
+                m->fp8_ref = ds4_gpu_tensor_alloc(pairs * G4_FF * sizeof(float));
+            }
+            if (!m->fp8_ref || !g4_vq_gemm_items((const g4_vqp_item *)m->items->ptr, count_glu,
+                    (const glmvq_matrix *)m->qmat->ptr, (const uint32_t *)m->order->ptr, 3u, true,
+                    (const float *)input->ptr, G4_EMBED, (float *)m->fp8_ref->ptr, G4_FF,
+                    ds4_current_stream())) {
+                fprintf(stderr, "ds4: [gemma4-fp8] verify reference failed\n");
+            } else {
+                g4_moe_verify_pair("fp8 glu", m->mid, m->fp8_ref, pairs * G4_FF);
+            }
+        }
+    }
     const uint32_t scatter_blocks = (uint32_t)(((uint64_t)rows * G4_EMBED + GLMVQ_THREADS - 1) /
         GLMVQ_THREADS);
-    if (!g4_vq_gemm_items((const g4_vqp_item *)m->items->ptr, count_glu,
+    if (!fp8 && !g4_vq_gemm_items((const g4_vqp_item *)m->items->ptr, count_glu,
             (const glmvq_matrix *)m->qmat->ptr, (const uint32_t *)m->order->ptr, 3u, true,
             (const float *)input->ptr, G4_EMBED,
             (float *)m->mid->ptr, G4_FF, ds4_current_stream())) {
