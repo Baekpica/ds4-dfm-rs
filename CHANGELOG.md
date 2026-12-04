@@ -10,10 +10,12 @@ for exact provenance. Historical entries retain their original scope.
 
 - Gemma-4 decode and MTP verify steps replay as CUDA graphs, one instance per
   row width and 1,024-position bucket after that width has walked direct. On
-  GB10, plain decode at 2K rose 38.96 to 41.51 tok/s and MTP draft 2 at 2K/8K
-  rose 52.97/52.81 to 55.62/55.28, with byte-identical tokens and frontier
-  logits. A failed capture retires only its lane. `DS4_GEMMA4_NO_GRAPH=1`
-  runs every step direct. [Family guide](docs/gemma4-vq.md). (JLFN)
+  GB10 with MTP draft 2, decode rose 56.37 to 59.80 tok/s at 2K, 52.85 to
+  56.22 at 8K, 31.59 to 33.21 at 32K and 26.58 to 27.25 at 128K; prefill is
+  unchanged within 0.8%, and greedy tokens and frontier logits are
+  byte-identical. A failed capture retires only its lane.
+  `DS4_GEMMA4_NO_GRAPH=1` runs every step direct.
+  [Family guide](docs/gemma4-vq.md). (JLFN)
 
 - Added CUDA serving for Xing4.1-Preview R13+8 hVQ with published Q8_0
   and Q4_K bodies. The Rust hosts support the released chat
