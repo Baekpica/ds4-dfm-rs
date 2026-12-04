@@ -1087,6 +1087,23 @@ static void attn_test() {
         G4_REF_GLOBAL_KV_HEADS,G4_REF_GLOBAL_HEAD_DIM,0,0u,0u,64u,true,true);
     attn_split_device_case("attn_split_device_regime_ring",3,1023,G4_REF_HEADS,
         G4_REF_KV_HEADS,G4_REF_HEAD_DIM,G4_REF_WINDOW,1025,1023u,64u,false,true);
+    /* Every verify width the capture records, at the bucket ceiling where its
+     * grid is widest. Rows 1, 2 and 3 need 32, 33 and 33 splits at span 32,
+     * so a sizing that rounds from `hi + rows` instead of `hi + rows - 1`
+     * runs one split past the buffer: rows 2 and 8 were uncovered here while
+     * a 2-row captured verify wrote 63 KiB out of bounds in serving-check. */
+    attn_split_device_case("attn_split_device_regime_rows1",1,1023,G4_REF_HEADS,
+        G4_REF_KV_HEADS,G4_REF_HEAD_DIM,G4_REF_WINDOW,1025,0u,32u,false,true);
+    attn_split_device_case("attn_split_device_regime_rows2",2,1023,G4_REF_HEADS,
+        G4_REF_KV_HEADS,G4_REF_HEAD_DIM,G4_REF_WINDOW,1025,0u,32u,false,true);
+    attn_split_device_case("attn_split_mma_device_regime_rows2",2,8190,G4_REF_HEADS,
+        G4_REF_GLOBAL_KV_HEADS,G4_REF_GLOBAL_HEAD_DIM,0,0u,0u,32u,true,true);
+    attn_split_device_case("attn_split_mma_device_regime_rows3",3,8190,G4_REF_HEADS,
+        G4_REF_GLOBAL_KV_HEADS,G4_REF_GLOBAL_HEAD_DIM,0,0u,0u,32u,true,true);
+    attn_split_device_case("attn_split_device_regime_rows8",8,1023,G4_REF_HEADS,
+        G4_REF_KV_HEADS,G4_REF_HEAD_DIM,G4_REF_WINDOW,1025,0u,32u,false,true);
+    attn_split_device_case("attn_split_mma_device_regime_rows8",8,8190,G4_REF_HEADS,
+        G4_REF_GLOBAL_KV_HEADS,G4_REF_GLOBAL_HEAD_DIM,0,0u,0u,32u,true,true);
 }
 
 int main(int argc,char **argv) {

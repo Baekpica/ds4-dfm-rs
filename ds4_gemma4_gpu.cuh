@@ -781,12 +781,18 @@ enum { G4_GRAPH_BUCKET = 1024u };
 static int g4_split_scratch_pinned = 0;
 static uint64_t g4_split_scratch_pin_bytes = 0;
 
-/* The split count a decode reaches inside the position bucket `first` belongs
- * to, at its ceiling: full layers pass window 0, so this is the widest of the
- * 30. */
+/* The split count a decode reaches inside the bucket `first` belongs to, at
+ * its ceiling. The launch computes `(pos + span) / span` for the widest row,
+ * and under a capture that row sits at `bucket_hi + rows - 1`; sizing from
+ * `bucket_hi + rows` floors one split short for every width above one and the
+ * replay then writes past the buffer (measured: a 2-row captured verify,
+ * 63,233 bytes past a 1-row-sized allocation, cuda/gemma4_attn_split_mma.cuh).
+ * Full layers pass window 0, so this is the widest of the 30. */
 static uint32_t g4_split_bucket_splits(uint32_t first, uint32_t rows) {
+    const uint32_t span = g4_split_span();
     const uint32_t bucket_hi = (first / G4_GRAPH_BUCKET) * G4_GRAPH_BUCKET + (G4_GRAPH_BUCKET - 1u);
-    return (bucket_hi + rows) / g4_split_span();
+    const uint32_t last = rows ? bucket_hi + rows - 1u : bucket_hi;
+    return last / span + 1u;
 }
 
 /* Bytes for `rows` rows at the bucket's ceiling, at the full layer's width,
