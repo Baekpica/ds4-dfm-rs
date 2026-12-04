@@ -749,9 +749,13 @@ template <bool FP8>
 static bool g4_split_mma_ready(uint32_t dim) {
     static int ready = -1;
     if (ready < 0) {
-        ready = cudaFuncSetAttribute(g4_attn_split_mma_kernel<FP8>,
-            cudaFuncAttributeMaxDynamicSharedMemorySize,
-            g4_split_mma_shared(dim)) == cudaSuccess;
+        const cudaError_t status = cudaFuncSetAttribute(g4_attn_split_mma_kernel<FP8>,
+            cudaFuncAttributeMaxDynamicSharedMemorySize, g4_split_mma_shared(dim));
+        ready = status == cudaSuccess;
+        /* The scalar fallback checks its own launch error. */
+        if (status == cudaErrorInvalidValue || status == cudaErrorNotSupported) {
+            (void)cudaGetLastError();
+        }
     }
     return ready != 0;
 }
@@ -856,7 +860,11 @@ extern "C" int ds4_gpu_g4_attn_split_fp8(ds4_gpu_tensor *out, const ds4_gpu_tens
         const uint32_t s_r = (last_r - begin_r + span) / span;
         if (s_r > max_splits) { max_splits = s_r; }
     }
-    if (max_splits > 65535u || span > 65535u || !g4_split_mma_ready<true>(dim)) { return 0; }
+    if (max_splits > 65535u || span > 65535u) { return 0; }
+    if (!g4_split_mma_ready<true>(dim)) {
+        return ds4_gpu_g4_attn_fp8(out, query, kv, positions, rows, first, heads,
+            kv_heads, dim, window, ring, keys, row_bytes);
+    }
     const uint32_t splits_arg = rows == 1u ? max_splits : (max_splits | (span << 16));
     const uint32_t combine_shared = max_splits * (uint32_t)sizeof(float);
     if (combine_shared > 48u * 1024u && !g4_split_combine_ready()) { return 0; }

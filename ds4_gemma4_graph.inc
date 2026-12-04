@@ -24,6 +24,16 @@ static bool g4_attn_mma(void);
 static bool g4_attn_split(void);
 static bool g4_attn_split_mma(void);
 
+/* The drafter and trunk read the same packed full-layer rows at decode widths. */
+static bool gemma4_fp8_decode(ds4_gpu_tensor *out, const ds4_gpu_tensor *q,
+        const ds4_gpu_tensor *cache, const ds4_gpu_tensor *positions,
+        uint32_t rows, uint32_t first, uint32_t heads, uint32_t keys) {
+    return (g4_attn_split() && g4_attn_split_mma()
+        ? ds4_gpu_g4_attn_split_fp8 : ds4_gpu_g4_attn_fp8)(
+            out, q, cache, positions, rows, first, heads, G4_GLOBAL_KV_HEADS,
+            G4_GLOBAL_HEAD_DIM, 0u, 0u, keys, ds4_gemma4_full_kv_row());
+}
+
 /* cuda/gemma4_q8_down.cuh: the dense-down Q8_0 twin. */
 int ds4_gpu_gemma4_q8_down_batch(ds4_gpu_tensor *out, const void *model_map,
         uint64_t model_size, uint64_t weight_offset, uint64_t in_dim, uint64_t out_dim,
@@ -1019,9 +1029,9 @@ static bool gemma4_layer(ds4_gemma4_graph *g, ds4_model *m, ds4_weights *w,
          * scalar kernel otherwise. */
         const uint64_t row_bytes = ds4_gemma4_full_kv_row();
         if ((rows == 1u || (rows <= (uint32_t)G4_HEAD_ROWS && !gemma4_exact_prefill())) &&
-            kv == 2u && dim == 512u && g4_attn_split() && g4_attn_split_mma()) {
-            G4_STEP(ds4_gpu_g4_attn_split_fp8(g->attn, g->q, g->fkcache[il],
-                g->positions, rows, first, G4_HEADS, kv, dim, 0u, ring, 0u, row_bytes),
+            kv == G4_GLOBAL_KV_HEADS && dim == G4_GLOBAL_HEAD_DIM) {
+            G4_STEP(gemma4_fp8_decode(g->attn, g->q, g->fkcache[il],
+                g->positions, rows, first, G4_HEADS, 0u),
                 "attention");
         } else if (rows >= 16u && kv == 2u && dim == 512u && g4_attn_mma()) {
             G4_STEP(ds4_gpu_g4_attn_mma_fp8(g->attn, g->q, g->fkcache[il],

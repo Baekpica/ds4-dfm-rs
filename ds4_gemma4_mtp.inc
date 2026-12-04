@@ -301,11 +301,8 @@ static bool gemma4_mtp_step(ds4_gemma4_mtp_runtime *r, const ds4_model *m,
         /* `keys = start`: the trunk holds rows 0..start-1 (candidate_generator
          * .py:1316-1319), the window is relative to the query at `start`. */
         if (full && g->full_fp8) {
-            /* The full layer stores combined E4M3 rows; the trunk decodes
-             * them in the same split kernel at decode widths. */
-            G4M_STEP(ds4_gpu_g4_attn_split_fp8(r->attn, r->q, gemma4_shared_fp8(g),
-                g->positions, 1u, start, G4_MTP_HEADS, kv_heads, dim, 0u, ring, start,
-                ds4_gemma4_full_kv_row()), "shared attention (E4M3)");
+            G4M_STEP(gemma4_fp8_decode(r->attn, r->q, gemma4_shared_fp8(g),
+                r->positions, 1u, start, G4_MTP_HEADS, start), "shared attention (E4M3)");
         } else if (g4_attn_split()) {
             G4M_STEP(ds4_gpu_g4_attn_split(r->attn, r->q, gemma4_shared_k(g, full),
                 gemma4_shared_v(g, full), g->positions, 1u, start, G4_MTP_HEADS, kv_heads,

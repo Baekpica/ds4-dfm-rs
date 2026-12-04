@@ -17,6 +17,9 @@ enable = engine[start:end]
 source = (repo / "ds4_gemma4_mtp.inc").read_text()
 start = source.index("static int ds4_session_gemma4_trial(")
 trial = source[start:source.index("\n}\n", start) + 3]
+graph = (repo / "ds4_gemma4_graph.inc").read_text()
+start = graph.index("static bool gemma4_fp8_decode(")
+fp8_decode = graph[start:graph.index("\n}\n", start) + 3]
 code = r'''
 #include <assert.h>
 #include <stdbool.h>
@@ -26,6 +29,23 @@ code = r'''
 #include <stdlib.h>
 #include <string.h>
 #include "ds4_gemma4_plan.h"
+
+typedef void ds4_gpu_tensor;
+static bool split_on, mma_on;
+static int route;
+static bool g4_attn_split(void) { return split_on; }
+static bool g4_attn_split_mma(void) { return mma_on; }
+static uint64_t ds4_gemma4_full_kv_row(void) { return 2056u; }
+#define FP8_STUB(name, value) static int name(void *out, const void *q, const void *kv, \
+        const void *pos, uint32_t rows, uint32_t first, uint32_t heads, uint32_t kv_heads, \
+        uint32_t dim, uint32_t window, uint32_t ring, uint32_t keys, uint64_t bytes) { \
+    route = value; \
+    return rows == 1 && heads == G4_MTP_HEADS && kv_heads == G4_GLOBAL_KV_HEADS && \
+        dim == G4_GLOBAL_HEAD_DIM && !window && !ring && keys == first && bytes == 2056u; \
+}
+FP8_STUB(ds4_gpu_g4_attn_fp8, 0)
+FP8_STUB(ds4_gpu_g4_attn_split_fp8, 1)
+FP8_DECODE
 
 enum { DS4_MODEL_FAMILY_GEMMA4, DS4_BACKEND_CUDA };
 #define DS4_MODEL_FAMILY DS4_MODEL_FAMILY_GEMMA4
@@ -132,6 +152,12 @@ static bool check(unsigned drafts, int limit, int capacity, uint32_t remaining,
     return armed;
 }
 int main(void) {
+    for (int flags = 0; flags < 4; flags++) {
+        split_on = flags & 1;
+        mma_on = flags & 2;
+        assert(gemma4_fp8_decode(NULL, NULL, NULL, NULL, 1u, 4096u, G4_MTP_HEADS, 4096u));
+        assert(route == (split_on && mma_on));
+    }
     unsetenv("DS4_MTP_SPEC_DISABLE");
     bool ok = true;
     for (unsigned d = 0; d <= G4_MTP_DRAFTS; d++) {
@@ -158,7 +184,7 @@ int main(void) {
     if (ok) { puts("gemma4 MTP controls: ok"); }
     return ok ? 0 : 1;
 }
-'''.replace("ENABLE", enable).replace("TRIAL", trial)
+'''.replace("ENABLE", enable).replace("TRIAL", trial).replace("FP8_DECODE", fp8_decode)
 with tempfile.TemporaryDirectory() as tmp:
     path = Path(tmp)
     (path / "mtp.c").write_text(code)
