@@ -25,6 +25,11 @@ static void gemma4_capture_free(struct ds4_gemma4_graph *g);
  * spelled out because the typedef above is not in scope yet. */
 static int gemma4_capture_step(struct ds4_gemma4_graph *g, ds4_model *m, ds4_weights *w,
         int token, int *next);
+/* The MTP verify block, recorded as one graph over the drafter's device token
+ * rows (ds4_gemma4_capture.inc). 0 leaves the caller on the direct sequence. */
+static int gemma4_capture_verify_step(struct ds4_gemma4_graph *g, ds4_model *m,
+        ds4_weights *w, const ds4_gpu_tensor *tok_dev, ds4_gpu_tensor *verify,
+        ds4_gpu_tensor *next, uint32_t n, uint32_t pos, int32_t *target);
 static int gemma4_capture_argmax(const struct ds4_gemma4_graph *g, int32_t *next);
 static void gemma4_capture_note_direct(struct ds4_gemma4_graph *g);
 

@@ -389,14 +389,21 @@ static bool gemma4_mtp_verify(ds4_gemma4_mtp_runtime *r, ds4_model *m, ds4_weigh
     }
     const bool dev_tokens = (r->step_idx + 1u == n);
     r->step_idx = 0u;
-    if (dev_tokens) {
+    /* A captured verify records the sequence below -- the body over the
+     * candidate block, the fused tied-table head, the per-row argmax -- and
+     * replays it as one launch. It needs the block on the device, which
+     * dev_tokens guarantees; on any refusal the direct sequence runs here. */
+    const int captured = dev_tokens &&
+        gemma4_capture_verify_step(g, m, w, r->tokens, r->verify, r->next,
+            n, pos, target);
+    if (!captured && dev_tokens) {
         if (!ds4_gpu_tensor_copy(g->tokens, 0, r->tokens, 0,
                 (uint64_t)n * sizeof(int32_t)) ||
             !gemma4_forward(g, m, w, NULL, n, pos, false, pos)) {
             fprintf(stderr, "ds4: Gemma-4 drafter verify forward failed\n");
             return false;
         }
-    } else {
+    } else if (!captured) {
         uint32_t ids[G4_MTP_DRAFTS + 1];
         for (uint32_t i = 0; i < n; i++) { ids[i] = (uint32_t)tokens[i]; }
         if (!gemma4_forward(g, m, w, ids, n, pos, false, pos)) {
@@ -404,11 +411,15 @@ static bool gemma4_mtp_verify(ds4_gemma4_mtp_runtime *r, ds4_model *m, ds4_weigh
             return false;
         }
     }
+    /* A verify round that ran direct is the warm step the next one may be
+     * captured after: it built every lazy allocation and bound the routed
+     * MoE tables for this graph (ds4_gemma4_capture.inc). */
+    if (!captured) { gemma4_capture_note_direct(g); }
     /* One fused pass over the tied table for every verify row: the weight is
      * read once, not once per row, and each row keeps the one-row head's
      * exact FMA chain and reduction. The per-row shared linear stays the
      * fallback for a record the fused head cannot take. */
-    if (!ds4_gpu_g4_head_rows(g->gvq, r->verify, gemma4_index(m, w->token_embd),
+    if (!captured && !ds4_gpu_g4_head_rows(g->gvq, r->verify, gemma4_index(m, w->token_embd),
             g->norm, n, G4_SOFTCAP)) {
         for (uint32_t row = 0; row < n; row++) {
             ds4_gpu_tensor *in = ds4_gpu_tensor_view(g->norm,
@@ -433,11 +444,12 @@ static bool gemma4_mtp_verify(ds4_gemma4_mtp_runtime *r, ds4_model *m, ds4_weigh
     /* The drafted token ids (from r->tokens[1..n-1]) and target ids come back
      * from the device together after verify finishes; the logits are read only
      * when the sampler needs them, and the commit reads the one row it
-     * keeps. */
-    if (!ds4_gpu_argmax_rows_tensor(r->next, r->verify, G4_VOCAB, n) ||
+     * keeps. A captured replay already landed every target id in pinned
+     * memory, so only the drafted ids are read here. */
+    if ((!captured && !ds4_gpu_argmax_rows_tensor(r->next, r->verify, G4_VOCAB, n)) ||
         (dev_tokens && n > 1u && !ds4_gpu_tensor_read(r->tokens, sizeof(int32_t),
             tokens + 1u, (uint64_t)(n - 1u) * sizeof(int32_t))) ||
-        !ds4_gpu_tensor_read(r->next, 0, target, (uint64_t)n * sizeof(int32_t))) {
+        (!captured && !ds4_gpu_tensor_read(r->next, 0, target, (uint64_t)n * sizeof(int32_t)))) {
         fprintf(stderr, "ds4: Gemma-4 verify argmax failed\n");
         return false;
     }

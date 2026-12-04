@@ -48,8 +48,9 @@ typedef struct ds4_gemma4_capture {
     uint64_t gen[G4_HEAD_ROWS + 1]; /* split-scratch generation at capture */
     int32_t *tokv;                  /* pinned [rows]: the zero-copy token upload's source */
     uint32_t *posv;                 /* pinned [rows]: positions, same upload path */
-    int32_t *nextv;                 /* pinned [1]: the argmax landing */
-    uint32_t steps;                 /* replayed one-row steps */
+    int32_t *nextv;                 /* pinned [G4_HEAD_ROWS]: the argmax landing, one per verify row */
+    uint32_t steps;                 /* replayed steps */
+    uint32_t vsteps;                /* of those, verify-width steps */
     uint32_t captures;              /* instances captured (incl. re-captures) */
     double t_capture;               /* cumulative host time spent capturing */
     int off;                        /* a capture failed: this graph walks direct */
@@ -76,12 +77,10 @@ static void gemma4_capture_free(struct ds4_gemma4_graph *g) {
             ds4_gpu_g4_graph_free(cap->exec[rows]);
             cap->exec[rows] = NULL;
         }
-        if (cap->steps || cap->captures) {
-            fprintf(stderr, "ds4: [gemma4-graph] replayed %u steps in %u captures (%u widths), "
-                "capture host time %.1f ms, %.2f steps/capture\n",
-                cap->steps, cap->captures, (unsigned)G4_HEAD_ROWS,
-                cap->t_capture * 1e3,
-                cap->captures ? (double)cap->steps / (double)cap->captures : 0.0);
+        if (cap->steps || cap->vsteps || cap->captures) {
+            fprintf(stderr, "ds4: [gemma4-graph] replayed %u decode and %u verify steps "
+                "in %u captures, capture host time %.1f ms\n",
+                cap->steps, cap->vsteps, cap->captures, cap->t_capture * 1e3);
         }
         ds4_gpu_host_free(cap->tokv);
         ds4_gpu_host_free(cap->posv);
@@ -100,7 +99,7 @@ static ds4_gemma4_capture *gemma4_capture_alloc(ds4_gemma4_graph *g) {
     if (!cap) { return NULL; }
     cap->tokv = (int32_t *)ds4_gpu_host_alloc((uint64_t)G4_HEAD_ROWS * sizeof(int32_t));
     cap->posv = (uint32_t *)ds4_gpu_host_alloc((uint64_t)G4_HEAD_ROWS * sizeof(uint32_t));
-    cap->nextv = (int32_t *)ds4_gpu_host_alloc(sizeof(int32_t));
+    cap->nextv = (int32_t *)ds4_gpu_host_alloc((uint64_t)G4_HEAD_ROWS * sizeof(int32_t));
     if (!cap->tokv || !cap->posv || !cap->nextv) {
         if (cap->tokv) { ds4_gpu_host_free(cap->tokv); }
         if (cap->posv) { ds4_gpu_host_free(cap->posv); }
@@ -166,9 +165,22 @@ static int gemma4_capture_ready(const ds4_gemma4_graph *g, uint32_t first, uint3
 
 /* Capture one instance for (rows, bucket holding `first`), or report that this
  * width walks direct. Never leaves a partial graph: a voided capture returns 0
- * and no instance. */
+ * and no instance.
+ *
+ * Two shapes are recorded, distinguished by `verify`:
+ *   - NULL: the one-row decode step. `tokens` is copied into the pinned buffer
+ *     and the recorded upload reads it; the body ends with the tied head and
+ *     its argmax, which the body itself issues when want_logits is true.
+ *   - non-NULL: the MTP verify block. `tok_dev` holds the drafter's candidate
+ *     rows on the device, so the recorded upload is a D2D copy, and the body
+ *     is entered logits-free exactly as the direct verify does; the fused
+ *     `verify`-row head and its argmax are this function's, because a captured
+ *     step cannot return to the host between the body and the head.
+ * Positions always come from the host: they are a function of the bucket. */
 static int gemma4_capture_begin(ds4_gemma4_capture *cap, ds4_gemma4_graph *g,
-        ds4_model *m, ds4_weights *w, const uint32_t *tokens, uint32_t rows,
+        ds4_model *m, ds4_weights *w, const uint32_t *tokens,
+        const ds4_gpu_tensor *tok_dev, ds4_gpu_tensor *verify,
+        ds4_gpu_tensor *next, uint32_t rows,
         uint32_t first, uint32_t want_logits) {
     uint32_t lo = 0, hi = 0;
     gemma4_capture_span(g, first, rows, &lo, &hi);
@@ -188,15 +200,19 @@ static int gemma4_capture_begin(ds4_gemma4_capture *cap, ds4_gemma4_graph *g,
         fprintf(stderr, "ds4: [gemma4-graph] split scratch pin failed for [%u, %u]\n", lo, hi);
         return 0;
     }
-    /* The uploads are recorded, so they must be the pinned zero-copy kernels
-     * whose source addresses are stable across replays. */
+    /* The uploads are recorded, so they must be stable across replays: a
+     * pinned host buffer for the host-fed row, a D2D copy from the drafter's
+     * token tensor for the verify block. */
     for (uint32_t r = 0; r < rows; r++) {
         cap->tokv[r] = tokens ? (int32_t)tokens[r] : 0;
         cap->posv[r] = first + r;
     }
     __sync_synchronize();
     if (!ds4_gpu_g4_graph_capture_begin(g->gvq)) { return 0; }
-    if (!ds4_gpu_tensor_write_zerocopy(g->tokens, 0, cap->tokv, (uint64_t)rows * sizeof(int32_t)) ||
+    const int tok_ok = tok_dev
+        ? ds4_gpu_tensor_copy(g->tokens, 0, tok_dev, 0, (uint64_t)rows * sizeof(int32_t)) != 0
+        : ds4_gpu_tensor_write_zerocopy(g->tokens, 0, cap->tokv, (uint64_t)rows * sizeof(int32_t)) != 0;
+    if (!tok_ok ||
         !ds4_gpu_tensor_write_zerocopy(g->positions, 0, cap->posv, (uint64_t)rows * sizeof(uint32_t))) {
         void *discard = ds4_gpu_g4_graph_capture_end();
         ds4_gpu_g4_graph_free(discard);
@@ -208,13 +224,26 @@ static int gemma4_capture_begin(ds4_gemma4_capture *cap, ds4_gemma4_graph *g,
      * zero-copy kernel, and gemma4_forward's own upload is a blocking memcpy
      * that would void the capture. */
     if (first + rows > g->high) { g->high = first + rows; }
-    const int ok = gemma4_forward_body(g, m, w, rows, first, want_logits != 0u, hi);
-    /* Land the argmax in pinned memory inside the graph: the host reads it
-     * after the sync with no cudaMemcpy. */
-    const int landed = ok && want_logits &&
-        ds4_gpu_tensor_read_zerocopy(cap->nextv, g->next, 0, sizeof(int32_t)) != 0;
+    int ok = gemma4_forward_body(g, m, w, rows, first, want_logits != 0u, hi);
+    /* The verify shape's head: the trunk's tied table, one fused pass, and
+     * the per-row argmax. Identical to gemma4_mtp_verify's own sequence
+     * (ds4_gemma4_mtp.inc), including its destination: the ids land in the
+     * runtime's own `next` tensor, which is what the commit reads. */
+    ds4_gpu_tensor *ids = g->next;
+    if (ok && verify) {
+        ids = next ? next : g->next;
+        ok = ds4_gpu_g4_head_rows(g->gvq, verify, gemma4_index(m, w->token_embd),
+                g->norm, rows, G4_SOFTCAP) != 0 &&
+            ds4_gpu_argmax_rows_tensor(ids, verify, G4_VOCAB, rows) != 0;
+    }
+    /* Land the ids in pinned memory inside the graph: the host reads them
+     * after the sync with no cudaMemcpy. A verify block lands one id per row,
+     * a decode step one. */
+    const int landed = ok &&
+        ds4_gpu_tensor_read_zerocopy(cap->nextv, ids, 0,
+            (uint64_t)rows * sizeof(int32_t)) != 0;
     void *exec = ds4_gpu_g4_graph_capture_end();
-    if (!ok || (want_logits && !landed) || !exec) {
+    if (!ok || !landed || !exec) {
         ds4_gpu_g4_graph_free(exec);
         g->position = pos_before;
         g->high = high_before;
@@ -249,7 +278,8 @@ static int gemma4_capture_step(ds4_gemma4_graph *g, ds4_model *m, ds4_weights *w
     }
     if (!cap->exec[1]) {
         const uint32_t ids[1] = {(uint32_t)token};
-        if (!gemma4_capture_begin(cap, g, m, w, ids, 1u, first, 1)) {
+        if (!gemma4_capture_begin(cap, g, m, w, ids, NULL, NULL, NULL,
+                1u, first, 1)) {
             /* Latch this request to direct. The step never ran, so the caller
              * re-runs it at the same position. */
             cap->off = 1;
@@ -281,6 +311,69 @@ static int gemma4_capture_step(ds4_gemma4_graph *g, ds4_model *m, ds4_weights *w
     g->host_logits_valid = false;
     g->last_argmax = *next;
     cap->steps++;
+    return 1;
+}
+
+/* One captured MTP verify step: the trunk body over the drafter's `n`-row
+ * candidate block, then the fused tied-table head and the per-row argmax ---
+ * the same sequence gemma4_mtp_verify runs directly, recorded as one graph.
+ * `tok_dev` is the drafter's device token tensor (r->tokens), so the recorded
+ * upload is a D2D copy; `verify` is the head's `n`-row output buffer and
+ * `target` receives the `n` row ids from the pinned landing.
+ *
+ * The body is entered logits-free, exactly as the direct verify does, so the
+ * frontier state it writes (g->position, g->high) is the same. A 0 return
+ * means this round was not captured (or the replay failed its range check),
+ * and the caller must run the whole direct sequence at the same position. */
+static int gemma4_capture_verify_step(ds4_gemma4_graph *g, ds4_model *m,
+        ds4_weights *w, const ds4_gpu_tensor *tok_dev, ds4_gpu_tensor *verify,
+        ds4_gpu_tensor *next, uint32_t n, uint32_t pos, int32_t *target) {
+    if (n < 1u || n > (uint32_t)G4_HEAD_ROWS) { return 0; }
+    if (!gemma4_capture_ready(g, pos, n)) { return 0; }
+    ds4_gemma4_capture *cap = gemma4_capture_alloc(g);
+    if (!cap) { return 0; }
+    const uint32_t first = pos;
+    if (cap->exec[n] &&
+        (first < cap->lo[n] || first > cap->hi[n] ||
+         cap->gen[n] != ds4_gpu_g4_split_scratch_generation())) {
+        ds4_gpu_g4_graph_free(cap->exec[n]);
+        cap->exec[n] = NULL;
+    }
+    if (!cap->exec[n]) {
+        if (!gemma4_capture_begin(cap, g, m, w, NULL, tok_dev, verify, next,
+                n, first, 0)) {
+            cap->off = 1;
+            fprintf(stderr, "ds4: [gemma4-graph] verify capture failed: this request walks direct\n");
+            return 0;
+        }
+    } else {
+        /* The candidate block moved: re-stage it for this round. The tokens
+         * live on the device, so this copy sits on the capture stream and
+         * orders ahead of the graph's first node. */
+        for (uint32_t r = 0; r < n; r++) { cap->posv[r] = first + r; }
+        __sync_synchronize();
+        if (!ds4_gpu_tensor_copy(g->tokens, 0, tok_dev, 0, (uint64_t)n * sizeof(int32_t)) ||
+            !ds4_gpu_tensor_write_zerocopy(g->positions, 0, cap->posv,
+                (uint64_t)n * sizeof(uint32_t))) {
+            return 0;
+        }
+    }
+    /* The capture only recorded the sequence; execute it once. */
+    if (!ds4_gpu_g4_graph_launch(cap->exec[n])) { return 0; }
+    ds4_gpu_g4_graph_sync();
+    for (uint32_t r = 0; r < n; r++) {
+        if (cap->nextv[r] < 0 || (uint32_t)cap->nextv[r] >= DS4_N_VOCAB) { return 0; }
+        target[r] = cap->nextv[r];
+    }
+    g->position = first + n;
+    if (g->position > g->high) { g->high = g->position; }
+    /* The body was logits-free, so the previous frontier no longer describes
+     * this forward; commit republishes `logits_src` for the kept row. */
+    g->logits_src = NULL;
+    g->logits_src_off = 0;
+    g->last_argmax = -1;
+    g->host_logits_valid = false;
+    cap->vsteps++;
     return 1;
 }
 
