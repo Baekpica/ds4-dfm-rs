@@ -37516,7 +37516,7 @@ static uint64_t ling3vl_session_bytes(const ds4_engine *e, uint32_t ctx,
                                       uint32_t cap);
 static bool ling3vl_session_fit(const ds4_engine *e, uint32_t ctx, uint32_t cap,
                                 ds4_session_graph_fit_quote *q);
-static ds4_context_memory gemma4_session_memory(uint32_t ctx, uint32_t cap);
+static ds4_context_memory gemma4_session_memory(uint32_t ctx, uint32_t cap, uint32_t drafts);
 static uint32_t gemma4_prefill_cap(uint32_t ctx);
 static bool gemma4_session_fit(const ds4_engine *e, uint32_t ctx, uint32_t cap,
                                ds4_session_graph_fit_quote *q);
@@ -37534,7 +37534,7 @@ ds4_context_memory ds4_context_memory_estimate(ds4_backend backend, int ctx_size
         return backend == DS4_BACKEND_CUDA && ctx_size > 0 ? ling31_memory(ctx, ling31_prefill_cap(ctx)) : m;
     }
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_GEMMA4) {
-        return backend == DS4_BACKEND_CUDA && ctx_size > 0 ? gemma4_session_memory(ctx, gemma4_prefill_cap(ctx)) : m;
+        return backend == DS4_BACKEND_CUDA && ctx_size > 0 ? gemma4_session_memory(ctx, gemma4_prefill_cap(ctx), 0u) : m;
     }
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_BEAM_VQ) {
         return backend == DS4_BACKEND_CUDA && ctx_size > 0 ? beam_memory(ctx, beam_prefill_cap(ctx)) : m;
@@ -63377,7 +63377,7 @@ static int gemma4_batch_ctx_create_impl(ds4_engine *e, int ctx_size, int max_seq
     }
     const uint32_t ctx = (uint32_t)ctx_size;
     const uint32_t cap = gemma4_prefill_cap(ctx);
-    const ds4_context_memory mem = gemma4_session_memory(ctx, cap);
+    const ds4_context_memory mem = gemma4_session_memory(ctx, cap, 0u);
     if (!mem.total_bytes) {
         G4BC_ERR("batch_ctx_create: Gemma-4 needs a valid context (ctx=%d)", ctx_size);
         return 1;
@@ -76310,9 +76310,10 @@ static bool iquest_session_fit(const ds4_engine *e, unsigned ctx, unsigned cap,
  * engine holds the part. The fit check, the governor's quote and the
  * allocator all read this one function, so they cannot drift. */
 static uint64_t gemma4_session_bytes(const ds4_engine *e, uint32_t ctx, uint32_t cap) {
-    return gemma4_session_memory(ctx, cap).total_bytes +
-        (e && e->mtp_weights.gemma4_mtp ? gemma4_mtp_scratch_bytes() +
-            ds4_gpu_gvq_workspace_linear(1u) : 0u);
+    const uint32_t drafts = e ? (uint32_t)ds4_engine_mtp_draft_tokens((ds4_engine *)e) : 0u;
+    return gemma4_session_memory(ctx, cap, drafts).total_bytes +
+        (drafts ? gemma4_mtp_scratch_bytes() + ds4_gpu_gvq_workspace_linear(1u) +
+            gemma4_drafter_device_bytes(e->mtp_model.size) : 0u);
 }
 
 /* Fails closed like every VQ family: a CUDA backend and the whole quote in
@@ -76351,10 +76352,11 @@ static bool gemma4_session_fit(const ds4_engine *e, uint32_t ctx, uint32_t cap,
         static int said = 0;
         if (!said || said_ctx != ctx || said_cap != cap) {
             said = 1; said_ctx = ctx; said_cap = cap;
-            const ds4_context_memory mem = gemma4_session_memory(ctx, cap);
+            const uint32_t drafts = (uint32_t)ds4_engine_mtp_draft_tokens((ds4_engine *)e);
+            const ds4_context_memory mem = gemma4_session_memory(ctx, cap, drafts);
             fprintf(stderr,
                 "ds4: Gemma-4 session does not fit: ctx=%u chunk=%u need=%.2f GiB "
-                "(KV %.2f GiB + workspace %.1f MiB: activation %.1f + linear %.1f + moe %.1f) "
+                "(KV %.2f GiB + workspace %.1f MiB: activation %.1f + linear %.1f + moe %.1f + split growth %.1f) "
                 "+ margin %.0f MiB > free %.2f MiB (deficit %.1f MiB); "
                 "lower the context, the prefill chunk or the expert pool\n",
                 ctx, cap, (double)need / 1073741824.0,
@@ -76363,6 +76365,7 @@ static bool gemma4_session_fit(const ds4_engine *e, uint32_t ctx, uint32_t cap,
                 (double)gemma4_activation_bytes(cap) / 1048576.0,
                 (double)ds4_gpu_gvq_workspace_linear(gemma4_token_rows(cap)) / 1048576.0,
                 (double)ds4_gpu_g4_moe_bytes(gemma4_token_rows(cap)) / 1048576.0,
+                (double)ds4_gpu_g4_split_growth(gemma4_split_peak(ctx, cap, drafts)) / 1048576.0,
                 (double)margin / 1048576.0, (double)available / 1048576.0,
                 (double)(ask - available) / 1048576.0);
         }
@@ -76689,7 +76692,8 @@ static int ds4_session_alloc_graph(ds4_session *s) {
         const uint64_t before = session_tensors_census_live();
         ds4_gpu_mem_scope_begin(DS4_MEMC_SESSION_TENSORS);
         bool ok = gemma4_session_fit(e, ctx, s->prefill_cap, NULL) &&
-            (s->gemma4_graph = gemma4_graph_create(&e->model, &e->weights, ctx, s->prefill_cap)) != NULL;
+            (s->gemma4_graph = gemma4_graph_create(&e->model, &e->weights, ctx, s->prefill_cap,
+                (uint32_t)ds4_engine_mtp_draft_tokens(e))) != NULL;
         /* The drafter is armed only when `--mtp` bound its part (has_mtp);
          * the serial lane speculates through it. A failed allocation fails
          * the session rather than silently turning drafting off. */

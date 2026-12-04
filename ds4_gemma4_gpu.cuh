@@ -756,21 +756,14 @@ static bool g4_split_mma_ready(uint32_t dim) {
     return ready != 0;
 }
 
-/* Split scratch: one process-wide buffer, grown to the largest geometry the
- * session asks for (the engine serializes calls). Shared by the bf16 split
- * and the E4M3 full-layer split, which use the same partial/stats layout. */
-static float *g4_split_scratch(uint64_t partial_count, uint64_t stats_count) {
-    static float *scratch = nullptr;
-    static uint64_t scratch_floats = 0;
-    if (partial_count + stats_count > scratch_floats) {
-        if (scratch) { cudaFree(scratch); scratch = nullptr; }
-        if (cudaMalloc((void **)&scratch,
-                (partial_count + stats_count) * sizeof(float)) != cudaSuccess) {
-            return nullptr;
-        }
-        scratch_floats = partial_count + stats_count;
-    }
-    return scratch;
+/* The split and combine kernels use the process scratch consecutively on the
+ * same stream. Admission pays only growth beyond its existing allocation. */
+extern "C" uint64_t ds4_gpu_g4_split_growth(uint64_t bytes) {
+    return bytes > g_cuda_tmp_bytes ? bytes - g_cuda_tmp_bytes : 0;
+}
+
+extern "C" int ds4_gpu_g4_split_reserve(uint64_t bytes) {
+    return !bytes || cuda_tmp_alloc(bytes, "Gemma-4 split attention");
 }
 
 /* Split-K decode / verify attention (cuda/gemma4_attn_split.cuh): the fast
@@ -808,7 +801,8 @@ extern "C" int ds4_gpu_g4_attn_split(ds4_gpu_tensor *out, const ds4_gpu_tensor *
     if (combine_shared > 48u * 1024u && !g4_split_combine_ready()) { return 0; }
     const uint64_t partial_count = (uint64_t)rows * max_splits * heads * dim;
     const uint64_t stats_count = (uint64_t)rows * max_splits * heads * 2u;
-    float *scratch = g4_split_scratch(partial_count, stats_count);
+    float *scratch = (float *)cuda_tmp_alloc((partial_count + stats_count) * sizeof(float),
+        "Gemma-4 split attention");
     if (!scratch) { return 0; }
     float *partial = scratch;
     float *stats = scratch + partial_count;
@@ -868,7 +862,8 @@ extern "C" int ds4_gpu_g4_attn_split_fp8(ds4_gpu_tensor *out, const ds4_gpu_tens
     if (combine_shared > 48u * 1024u && !g4_split_combine_ready()) { return 0; }
     const uint64_t partial_count = (uint64_t)rows * max_splits * heads * dim;
     const uint64_t stats_count = (uint64_t)rows * max_splits * heads * 2u;
-    float *scratch = g4_split_scratch(partial_count, stats_count);
+    float *scratch = (float *)cuda_tmp_alloc((partial_count + stats_count) * sizeof(float),
+        "Gemma-4 split attention");
     if (!scratch) { return 0; }
     float *partial = scratch;
     float *stats = scratch + partial_count;

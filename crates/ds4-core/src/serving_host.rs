@@ -271,6 +271,7 @@ const GEMMA4_WINDOW: u64 = 1024;
 /// `G4_MTP_DRAFTS` (ds4_gemma4_plan.h): one verify block is drafts + 1 rows,
 /// and the sliding ring must be that much wider than the window.
 const GEMMA4_MTP_DRAFTS: u32 = 6;
+const GEMMA4_HEAD_ROWS: u32 = 8;
 const GEMMA4_MTP_EMBED: u64 = 1024;
 const GEMMA4_MTP_FFN: u64 = 8192;
 const GEMMA4_SLIDING_KV_HEADS: u64 = 8;
@@ -881,11 +882,8 @@ fn quote_native_rows(
             )
         }
         (ModelFamily::Gemma4Vq, _) => {
-            // ds4_gemma4_bind.inc:283-290 gemma4_session_memory: the session
-            // is activation set + KV rows + linear workspace + routed-expert
-            // scratch, and gemma4_graph_bytes allocates exactly that. The KV
-            // rows are `kv` (bank_kv_bytes); the other three are the graph's
-            // workspace and used to be priced at zero.
+            // Each bank owns KV. The graph owns the projection and expert
+            // workspace, and split attention shares one process buffer.
             let cap = native.min(ctx_tokens).max(1);
             let pool_mib = gemma4_env_count(GEMMA4_CACHE_MIB_ENV);
             if !req.ssd_streaming && pool_mib > 0 {
@@ -896,10 +894,33 @@ fn quote_native_rows(
                 // because on a discrete card `available` is VRAM.
                 facts.gemma4_pool_bytes = Some(u64::from(pool_mib) << 20);
             }
+            let drafts = if mtp_on {
+                draft.clamp(1, GEMMA4_MTP_DRAFTS as i32) as u32
+            } else {
+                0
+            };
+            let mtp = if mtp_on {
+                let promoted = if matches!(
+                    std::env::var("DS4_GEMMA4_DRAFTER_DEVICE").as_deref(),
+                    Ok("1" | "true" | "on")
+                ) {
+                    // A private session copy still exists when weight IPC credits the mapping.
+                    if host.mtp_bytes == 0 {
+                        artifact_span_bytes(req.mtp_path.as_deref().map(Path::new))
+                    } else {
+                        host.mtp_bytes
+                    }
+                } else {
+                    0
+                };
+                gemma4_mtp_bytes().saturating_add(promoted)
+            } else {
+                0
+            };
             (
                 kv,
-                gemma4_workspace_bytes(cap),
-                if mtp_on { gemma4_mtp_bytes() } else { 0 },
+                gemma4_workspace_bytes(cap) + gemma4_split_peak(ctx_tokens, cap, drafts),
+                mtp,
                 0,
             )
         }
@@ -3831,6 +3852,42 @@ fn gemma4_env_count(name: &str) -> u32 {
         .ok()
         .and_then(|v| v.trim().parse().ok())
         .unwrap_or(0)
+}
+
+/// Peak shared split/softmax buffer. Match the native geometry and its strtol span.
+fn gemma4_split_peak(ctx: u32, cap: u32, drafts: u32) -> u64 {
+    let off = |name| matches!(std::env::var(name).as_deref(), Ok("0" | "false" | "off"));
+    if off("DS4_GEMMA4_ATTN_SPLIT") {
+        return 0;
+    }
+    let exact = matches!(
+        std::env::var("DS4_GEMMA4_EXACT_PREFILL").as_deref(),
+        Ok("1" | "true" | "on")
+    );
+    let rows = if exact {
+        1
+    } else {
+        cap.max(drafts + 1).min(GEMMA4_HEAD_ROWS).min(ctx)
+    };
+    let sliding_only = std::env::var("DS4_GEMMA4_FULL_KV").as_deref() == Ok("fp8")
+        && off("DS4_GEMMA4_ATTN_SPLIT_MMA");
+    let (keys, dim) = if sliding_only {
+        (u64::from(ctx).min(GEMMA4_WINDOW), GEMMA4_SLIDING_HEAD_DIM)
+    } else {
+        (u64::from(ctx), GEMMA4_FULL_HEAD_DIM)
+    };
+    let raw = std::env::var("DS4_GEMMA4_ATTN_SPLIT_SPAN").unwrap_or_default();
+    let start = raw.trim_start();
+    let span = start
+        .strip_prefix('+')
+        .unwrap_or(start)
+        .bytes()
+        .take_while(u8::is_ascii_digit)
+        .fold(0u64, |n, digit| {
+            (n * 10 + u64::from(digit - b'0')).min(4096)
+        });
+    let span = if span == 0 { 64 } else { span.max(16) };
+    u64::from(rows) * keys.div_ceil(span) * GEMMA4_HEADS * (dim + 2) * SIZEOF_F32
 }
 
 /// The Gemma-4 session graph's non-KV half, term for term
@@ -8574,6 +8631,10 @@ exit 1
     fn gemma4_quote_prices_the_graph_workspace_and_the_slot_pool() {
         let _env = lock_test_env();
         let _kv = EnvGuard::set("DS4_GEMMA4_FULL_KV", "fp8");
+        let _split = EnvGuard::set("DS4_GEMMA4_ATTN_SPLIT", "1");
+        let _mma = EnvGuard::set("DS4_GEMMA4_ATTN_SPLIT_MMA", "1");
+        let _span = EnvGuard::set("DS4_GEMMA4_ATTN_SPLIT_SPAN", "64");
+        let _exact = EnvGuard::unset("DS4_GEMMA4_EXACT_PREFILL");
         let shape = crate::shape::SHAPE_GEMMA4_A4B_VQ;
         let caps = serving_caps(ModelFamily::Gemma4Vq, Variant::Gemma4A4bVq);
         let host = QuoteHost {
@@ -8593,7 +8654,7 @@ exit 1
         fill_quote_facts(&mut facts, &req, caps, Some(shape), host);
         drop(pool);
         // gemma4_session_memory's scratch terms at rows 4096, byte for byte.
-        assert_eq!(facts.scratch_bytes, Some(1_724_379_648));
+        assert_eq!(facts.scratch_bytes, Some(1_724_379_648 + 33_685_504));
         assert_eq!(facts.gemma4_pool_bytes, Some(6144 * MIB));
         // The KV rows stay in the bank term.
         assert_eq!(facts.per_bank_bytes, Some(1_132_789_760));
@@ -8612,7 +8673,31 @@ exit 1
             host,
         );
         assert_eq!(facts.gemma4_pool_bytes, None);
-        assert_eq!(facts.scratch_bytes, Some(1_724_379_648));
+        assert_eq!(facts.scratch_bytes, Some(1_724_379_648 + 33_685_504));
+    }
+
+    #[test]
+    fn gemma4_quote_prices_split_at_the_active_width() {
+        let _env = lock_test_env();
+        let _split = EnvGuard::set("DS4_GEMMA4_ATTN_SPLIT", "1");
+        let _span = EnvGuard::set("DS4_GEMMA4_ATTN_SPLIT_SPAN", "64");
+        let _kv = EnvGuard::unset("DS4_GEMMA4_FULL_KV");
+        let _exact = EnvGuard::unset("DS4_GEMMA4_EXACT_PREFILL");
+        let per_row = 4096 * 16 * (512 + 2) * SIZEOF_F32;
+        assert_eq!(gemma4_split_peak(262144, 1, 0), per_row);
+        assert_eq!(gemma4_split_peak(262144, 1, 2), 3 * per_row);
+        assert_eq!(gemma4_split_peak(262144, 1, 6), 7 * per_row);
+        assert_eq!(gemma4_split_peak(262144, 512, 0), 8 * per_row);
+        let _exact = EnvGuard::set("DS4_GEMMA4_EXACT_PREFILL", "1");
+        assert_eq!(gemma4_split_peak(262144, 512, 0), per_row);
+        let _kv = EnvGuard::set("DS4_GEMMA4_FULL_KV", "fp8");
+        let _mma = EnvGuard::set("DS4_GEMMA4_ATTN_SPLIT_MMA", "0");
+        assert_eq!(
+            gemma4_split_peak(262144, 512, 0),
+            16 * 16 * 258 * SIZEOF_F32
+        );
+        let _split = EnvGuard::set("DS4_GEMMA4_ATTN_SPLIT", "off");
+        assert_eq!(gemma4_split_peak(262144, 1, 6), 0);
     }
 
     #[test]
@@ -8621,12 +8706,17 @@ exit 1
         let caps = serving_caps(ModelFamily::Gemma4Vq, Variant::Gemma4A4bVq);
         let host = QuoteHost {
             weights_bytes: 0,
-            mtp_bytes: 0,
+            mtp_bytes: 621_995_136,
             available_bytes: 11 * 1024 * MIB,
             native_chunk: None,
             vision: false,
         };
-        for (mode, bytes) in [(MtpMode::On, 42_164_316), (MtpMode::Off, 0)] {
+        for (mode, promote, bytes) in [
+            (MtpMode::On, "0", 42_164_316),
+            (MtpMode::On, "1", 42_164_316 + host.mtp_bytes),
+            (MtpMode::Off, "1", 0),
+        ] {
+            let _promote = EnvGuard::set("DS4_GEMMA4_DRAFTER_DEVICE", promote);
             let mut facts = EngineFacts::default();
             fill_quote_facts(
                 &mut facts,

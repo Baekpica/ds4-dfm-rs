@@ -20,6 +20,10 @@ extern "C" {
 
 typedef struct ds4_g4_moe ds4_g4_moe;
 
+/* Split attention borrows the CUDA process scratch shared by serialized forwards. */
+uint64_t ds4_gpu_g4_split_growth(uint64_t bytes);
+int ds4_gpu_g4_split_reserve(uint64_t bytes);
+
 /* Routed-expert scratch for `chunk` tokens (the engine's prefill chunk). */
 uint64_t ds4_gpu_g4_moe_bytes(uint32_t chunk);
 ds4_g4_moe *ds4_gpu_g4_moe_create(ds4_gvq_ctx *gvq, uint32_t chunk);
@@ -141,7 +145,7 @@ int ds4_gpu_g4_attn_mma(ds4_gpu_tensor *out, const ds4_gpu_tensor *query,
     uint32_t heads, uint32_t kv_heads, uint32_t dim, uint32_t window,
     uint32_t ring, uint32_t keys);
 
-/* Split-K decode attention (cuda/gemma4_attn_split.cuh): one row, the key
+/* Split-K decode/verify attention (cuda/gemma4_attn_split.cuh): 1..8 rows, the key
  * range divided across CTAs and joined by a combine kernel. The per-key
  * arithmetic is the fast kernel's; the softmax combine order differs. */
 int ds4_gpu_g4_attn_split(ds4_gpu_tensor *out, const ds4_gpu_tensor *query,

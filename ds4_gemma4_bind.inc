@@ -275,8 +275,8 @@ static uint32_t gemma4_prefill_cap(uint32_t ctx) {
 
 /* The session's device footprint, term for term the graph's own allocation:
  * `gemma4_activation_bytes`, the KV layout from ds4_gemma4.h, the linear
- * workspace and the routed-expert scratch. */
-static ds4_context_memory gemma4_session_memory(uint32_t ctx, uint32_t cap) {
+ * workspace, routed-expert scratch and any growth of the shared split buffer. */
+static ds4_context_memory gemma4_session_memory(uint32_t ctx, uint32_t cap, uint32_t drafts) {
     ds4_context_memory m = {0};
     if (!ctx || !cap || cap > ctx || ctx > G4_CONTEXT || cap > G4_PREFILL_MAX) {
         return m;
@@ -286,7 +286,8 @@ static ds4_context_memory gemma4_session_memory(uint32_t ctx, uint32_t cap) {
     m.raw_bytes = ds4_gemma4_kv_bytes(ctx, cap);
     m.scratch_bytes = gemma4_activation_bytes(cap) +
         ds4_gpu_gvq_workspace_linear(gemma4_token_rows(cap)) +
-        ds4_gpu_g4_moe_bytes(gemma4_token_rows(cap));
+        ds4_gpu_g4_moe_bytes(gemma4_token_rows(cap)) +
+        ds4_gpu_g4_split_growth(gemma4_split_peak(ctx, cap, drafts));
     m.total_bytes = m.raw_bytes + m.scratch_bytes;
     return m;
 }

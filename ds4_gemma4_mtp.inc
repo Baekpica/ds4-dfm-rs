@@ -181,13 +181,11 @@ static ds4_gemma4_mtp_runtime *gemma4_mtp_create(ds4_gemma4_graph *g,
     }
     r->model = ds4_gpu_gvq_bind(m->map, m->size, records, count);
     free(records);
-    /* Default on for the drafter's ~0.58 GiB device copy so discrete cards do
-     * not read host-mapped weights over PCIe every step (DS4_GEMMA4_DRAFTER_DEVICE=0
-     * keeps the host map). */
-    if (r->model && !ds4_gemma4_knob_off("DS4_GEMMA4_DRAFTER_DEVICE")) {
-        r->weights = ds4_gpu_tensor_alloc(m->size);
-        if (!r->weights || !ds4_gpu_tensor_write(r->weights, 0, m->map, m->size) ||
-            !ds4_gemma4_hvq_promote_linear(r->model, r->weights, m->size)) {
+    const uint64_t device_bytes = gemma4_drafter_device_bytes(m->size);
+    if (r->model && device_bytes) {
+        r->weights = ds4_gpu_tensor_alloc(device_bytes);
+        if (!r->weights || !ds4_gpu_tensor_write(r->weights, 0, m->map, device_bytes) ||
+            !ds4_gemma4_hvq_promote_linear(r->model, r->weights, device_bytes)) {
             fprintf(stderr, "ds4: Gemma-4 drafter device promotion failed\n");
             gemma4_mtp_runtime_free(r);
             return NULL;

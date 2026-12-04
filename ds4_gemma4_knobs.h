@@ -27,6 +27,10 @@ static inline int ds4_gemma4_knob_drafter_device(void) {
     return ds4_gemma4_knob_bool("DS4_GEMMA4_DRAFTER_DEVICE");
 }
 
+static inline uint64_t gemma4_drafter_device_bytes(uint64_t map_size) {
+    return ds4_gemma4_knob_drafter_device() ? map_size : 0;
+}
+
 /* Keys per split-K CTA: 64 by default (the GB10 span sweep), 16..4096. */
 static inline uint32_t ds4_gemma4_knob_split_span(void) {
     const char *v = getenv("DS4_GEMMA4_ATTN_SPLIT_SPAN");

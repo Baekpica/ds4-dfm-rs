@@ -107,6 +107,25 @@ static inline bool gemma4_full_kv_fp8(void) {
     return ds4_gemma4_knob_full_kv_fp8() != 0;
 }
 
+/* A split holds one FP32 value per head dimension and two softmax statistics.
+ * Size for the widest eligible prefill tail or verify block at the context limit. */
+static inline uint64_t gemma4_split_peak(uint32_t ctx, uint32_t cap, uint32_t drafts) {
+    if (!ctx || !cap || ds4_gemma4_knob_off("DS4_GEMMA4_ATTN_SPLIT")) { return 0; }
+    uint32_t rows = drafts + 1u > cap ? drafts + 1u : cap;
+    if (rows > G4_HEAD_ROWS) { rows = G4_HEAD_ROWS; }
+    if (rows > ctx) { rows = ctx; }
+    if (ds4_gemma4_knob_bool("DS4_GEMMA4_EXACT_PREFILL")) { rows = 1u; }
+    uint32_t dim = G4_GLOBAL_HEAD_DIM;
+    if (gemma4_full_kv_fp8() && ds4_gemma4_knob_off("DS4_GEMMA4_ATTN_SPLIT_MMA")) {
+        /* Only the sliding BF16 layers can still dispatch split attention. */
+        if (ctx > G4_WINDOW) { ctx = G4_WINDOW; }
+        dim = G4_HEAD_DIM;
+    }
+    const uint32_t span = ds4_gemma4_knob_split_span();
+    const uint32_t splits = (ctx + span - 1u) / span;
+    return (uint64_t)rows * splits * G4_HEADS * (dim + 2u) * sizeof(float);
+}
+
 /* One K or V row of a bf16 layer. */
 static inline uint64_t ds4_gemma4_kv_row(unsigned layer) {
     return (uint64_t)gemma4_kv_heads(layer) * gemma4_head_dim(layer) * sizeof(uint16_t);
