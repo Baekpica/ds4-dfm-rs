@@ -30,8 +30,8 @@ void ds4_gpu_g4_moe_free(ds4_g4_moe *moe);
 int ds4_gpu_g4_moe_run(ds4_g4_moe *moe, ds4_gpu_tensor *out, const ds4_gpu_tensor *input,
     const ds4_gpu_tensor *selected, const ds4_gpu_tensor *weights,
     const uint32_t *matrices, uint32_t rows, uint32_t layer);
-/* The same run with the route ids already on the host (the SSD stage reads
- * them once); `routes` is rows * G4_USED expert indices. */
+/* For one CPU-miss row, -1 omits a route computed on the host. The
+ * selected-tensor entry takes the router's unmodified top-k from the SSD stage. */
 int ds4_gpu_g4_moe_run_ids(ds4_g4_moe *moe, ds4_gpu_tensor *out, const ds4_gpu_tensor *input,
     const ds4_gpu_tensor *weights, const uint32_t *matrices,
     const int32_t *routes, uint32_t rows, uint32_t layer);

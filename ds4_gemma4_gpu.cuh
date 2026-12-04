@@ -1304,16 +1304,23 @@ static bool g4_moe_persist_on(void) {
 }
 
 static int g4_moe_persist_stream_routes(ds4_g4_moe *m, ds4_gpu_tensor *out,
-        const ds4_gpu_tensor *input, const ds4_gpu_tensor *selected_opt,
-        const ds4_gpu_tensor *weights, const uint32_t *matrices, const int32_t *routes,
+        const ds4_gpu_tensor *input, const ds4_gpu_tensor *selected,
+        const ds4_gpu_tensor *weights, const uint32_t *matrices,
         const uint32_t *counts, uint32_t rows, uint32_t layer);
+
+static int g4_moe_check_persist(ds4_g4_moe *m, const ds4_gpu_tensor *out,
+        const ds4_gpu_tensor *input, const ds4_gpu_tensor *selected,
+        const ds4_gpu_tensor *weights, const uint32_t *matrices, uint32_t rows, uint32_t layer);
+
+enum g4_moe_path { G4_GROUPED, G4_CPU_MISSES, G4_PER_EXPERT };
 
 static int g4_moe_run_routes(ds4_g4_moe *m, ds4_gpu_tensor *out, const ds4_gpu_tensor *input,
         const ds4_gpu_tensor *selected_opt, const ds4_gpu_tensor *weights,
-        const uint32_t *matrices, const int32_t *routes, uint32_t rows, uint32_t layer) {
+        const uint32_t *matrices, const int32_t *routes, uint32_t rows, uint32_t layer,
+        g4_moe_path path) {
     if (!m || !out || !input || !weights || !matrices || !routes || !rows ||
         rows > m->chunk) { return 0; }
-    if (gemma4_cpu_moe_on()) {
+    if (path == G4_GROUPED && gemma4_cpu_moe_on()) {
         /* Host experts: the records stay in the model mmap and never reach
          * the device, so the GPU grouping and every expert launch are
          * skipped (cuda/gemma4_cpu_moe.cuh). */
@@ -1326,21 +1333,25 @@ static int g4_moe_run_routes(ds4_g4_moe *m, ds4_gpu_tensor *out, const ds4_gpu_t
     uint32_t counts[G4_EXPERTS] = {}, offsets[G4_EXPERTS + 1] = {}, cursor[G4_EXPERTS];
     for (uint64_t i = 0; i < pairs; i++) {
         const int32_t expert = m->routes[i];
+        if (path == G4_CPU_MISSES && rows == 1u && expert == -1) { continue; }
         if (expert < 0 || expert >= G4_EXPERTS) { return 0; }
         counts[expert]++;
     }
-    if (rows <= (uint32_t)G4_HEAD_ROWS && (!g4_exact_prefill() || rows == 1u) &&
+    if (selected_opt && rows <= (uint32_t)G4_HEAD_ROWS && (!g4_exact_prefill() || rows == 1u) &&
         g4_moe_persist_on() &&
         g4_moe_persist_stream_routes(m, out, input, selected_opt, weights, matrices,
-            m->routes, counts, rows, layer)) {
-        return 1;
+            counts, rows, layer)) {
+        return g4_moe_check_persist(m, out, input, selected_opt, weights, matrices, rows, layer);
     }
     for (uint32_t e = 0; e < G4_EXPERTS; e++) {
         offsets[e + 1] = offsets[e] + counts[e];
         cursor[e] = offsets[e];
     }
-    for (uint64_t i = 0; i < pairs; i++) { m->grouped[cursor[m->routes[i]]++] = (uint32_t)i; }
-    if (!ds4_gpu_tensor_write(m->order, 0, m->grouped, pairs * sizeof(uint32_t))) { return 0; }
+    for (uint64_t i = 0; i < pairs; i++) {
+        if (m->routes[i] >= 0) { m->grouped[cursor[m->routes[i]]++] = (uint32_t)i; }
+    }
+    if (!ds4_gpu_tensor_write(m->order, 0, m->grouped,
+            (uint64_t)offsets[G4_EXPERTS] * sizeof(uint32_t))) { return 0; }
     /* Per token, its grouped rows in the order the reference adds them: the
      * grouped list is expert-major, so walking it in index order appends
      * each token's experts in ascending expert id. Only the direct prefill
@@ -1386,7 +1397,7 @@ static int g4_moe_run_routes(ds4_g4_moe *m, ds4_gpu_tensor *out, const ds4_gpu_t
         }
         return 1;
     }
-    if (rows > 1 && g4_vq_prefill()) {
+    if (path == G4_GROUPED && rows > 1 && g4_vq_prefill()) {
         /* The whole layer in one pass: one gather, one gate/up launch over
          * every expert's work items, one down launch, one scatter. */
         if (g4_moe_run_prefill(m, out, input, weights, matrices, rows, counts, offsets)) {
@@ -1480,21 +1491,21 @@ extern "C" int ds4_gpu_g4_moe_run(ds4_g4_moe *m, ds4_gpu_tensor *out,
     if (!ds4_gpu_tensor_read(selected, 0, m->routes, pairs * sizeof(int32_t))) {
         return 0;
     }
-    return g4_moe_run_routes(m, out, input, selected, weights, matrices, m->routes, rows, layer);
+    return g4_moe_run_routes(m, out, input, nullptr, weights, matrices, m->routes, rows, layer, G4_GROUPED);
 }
 
 extern "C" int ds4_gpu_g4_moe_run_ids(ds4_g4_moe *m, ds4_gpu_tensor *out,
         const ds4_gpu_tensor *input, const ds4_gpu_tensor *weights,
         const uint32_t *matrices, const int32_t *routes, uint32_t rows,
         uint32_t layer) {
-    return g4_moe_run_routes(m, out, input, nullptr, weights, matrices, routes, rows, layer);
+    return g4_moe_run_routes(m, out, input, nullptr, weights, matrices, routes, rows, layer, G4_CPU_MISSES);
 }
 
 extern "C" int ds4_gpu_g4_moe_run_ids_sel(ds4_g4_moe *m, ds4_gpu_tensor *out,
         const ds4_gpu_tensor *input, const ds4_gpu_tensor *selected,
         const ds4_gpu_tensor *weights, const uint32_t *matrices,
         const int32_t *routes, uint32_t rows, uint32_t layer) {
-    return g4_moe_run_routes(m, out, input, selected, weights, matrices, routes, rows, layer);
+    return g4_moe_run_routes(m, out, input, selected, weights, matrices, routes, rows, layer, G4_GROUPED);
 }
 
 /* The host arm for one layer (DS4_GEMMA4_MOE_CPU_LAYERS=N): the same route
@@ -1890,16 +1901,17 @@ static int g4_moe_persist_rows_issue(ds4_g4_moe *m, ds4_gpu_tensor *out,
 }
 
 static int g4_moe_persist_stream_routes(ds4_g4_moe *m, ds4_gpu_tensor *out,
-        const ds4_gpu_tensor *input, const ds4_gpu_tensor *selected_opt,
-        const ds4_gpu_tensor *weights, const uint32_t *matrices, const int32_t *routes,
+        const ds4_gpu_tensor *input, const ds4_gpu_tensor *selected,
+        const ds4_gpu_tensor *weights, const uint32_t *matrices,
         const uint32_t *counts, uint32_t rows, uint32_t layer) {
     if (!m || !m->gvq || !m->ptab || !m->hqmat || !m->hptab_main || !out || !input ||
-        !weights || !matrices || !routes || !counts || !rows ||
+        !weights || !matrices || !selected || !counts || !rows ||
         rows > (uint32_t)G4_HEAD_ROWS || layer >= G4_LAYERS) {
         return 0;
     }
     if (out->bytes < (uint64_t)rows * G4_EMBED * sizeof(float) ||
         input->bytes < (uint64_t)rows * G4_EMBED * sizeof(float) ||
+        selected->bytes < (uint64_t)rows * G4_USED * sizeof(uint32_t) ||
         weights->bytes < (uint64_t)rows * G4_USED * sizeof(float) ||
         !m->mid || !m->pmid || !g4_moe_persist_rows_shared()) {
         return 0;
@@ -1980,17 +1992,8 @@ static int g4_moe_persist_stream_routes(ds4_g4_moe *m, ds4_gpu_tensor *out,
             }
         }
     }
-    const uint32_t *sel = nullptr;
-    if (selected_opt && selected_opt->bytes >= (uint64_t)rows * G4_USED * sizeof(uint32_t)) {
-        sel = (const uint32_t *)selected_opt->ptr;
-    } else {
-        if (!ds4_gpu_tensor_write(m->order, 0, routes,
-                (uint64_t)rows * G4_USED * sizeof(int32_t))) {
-            return 0;
-        }
-        sel = (const uint32_t *)m->order->ptr;
-    }
-    return g4_moe_persist_rows_issue(m, out, input, sel, weights, rows, layer);
+    return g4_moe_persist_rows_issue(m, out, input, (const uint32_t *)selected->ptr,
+        weights, rows, layer);
 }
 
 extern "C" int ds4_gpu_g4_moe_run_persist_rows(ds4_g4_moe *m, ds4_gpu_tensor *out,
@@ -2013,43 +2016,54 @@ extern "C" int ds4_gpu_g4_moe_run_persist_rows(ds4_g4_moe *m, ds4_gpu_tensor *ou
         return 0;
     }
     return g4_moe_persist_rows_issue(m, out, input, (const uint32_t *)selected->ptr,
-        weights, rows, layer);
+        weights, rows, layer) &&
+        g4_moe_check_persist(m, out, input, selected, weights, matrices, rows, layer);
 }
 
 extern "C" int ds4_gpu_g4_moe_run_persist(ds4_g4_moe *m, ds4_gpu_tensor *out,
         const ds4_gpu_tensor *input, const ds4_gpu_tensor *selected,
         const ds4_gpu_tensor *weights, const uint32_t *matrices, uint32_t layer) {
-    if (!g4_moe_persist_verify()) {
-        return g4_moe_persist_launch(m, out, input, selected, weights, matrices, layer);
-    }
-    static ds4_gpu_tensor *ref = nullptr;
-    static float *a = nullptr, *b = nullptr;
-    if (!ref) {
-        ref = ds4_gpu_tensor_alloc((uint64_t)G4_EMBED * sizeof(float));
-        a = (float *)malloc((size_t)G4_EMBED * sizeof(float));
-        b = (float *)malloc((size_t)G4_EMBED * sizeof(float));
-    }
-    if (!ref || !a || !b ||
-        !ds4_gpu_g4_moe_run(m, ref, input, selected, weights, matrices, 1u, layer) ||
-        !g4_moe_persist_launch(m, out, input, selected, weights, matrices, layer) ||
-        !ds4_gpu_tensor_read(ref, 0, a, (uint64_t)G4_EMBED * sizeof(float)) ||
-        !ds4_gpu_tensor_read(out, 0, b, (uint64_t)G4_EMBED * sizeof(float))) {
+    return g4_moe_persist_launch(m, out, input, selected, weights, matrices, layer) &&
+        g4_moe_check_persist(m, out, input, selected, weights, matrices, 1u, layer);
+}
+
+static int g4_moe_check_persist(ds4_g4_moe *m, const ds4_gpu_tensor *out,
+        const ds4_gpu_tensor *input, const ds4_gpu_tensor *selected,
+        const ds4_gpu_tensor *weights, const uint32_t *matrices, uint32_t rows, uint32_t layer) {
+    if (!g4_moe_persist_verify()) { return 1; }
+    const uint32_t count = rows * G4_EMBED;
+    const uint64_t bytes = (uint64_t)count * sizeof(float);
+    ds4_gpu_tensor *ref = ds4_gpu_tensor_alloc(bytes);
+    std::vector<float> a(count), b(count);
+    const bool ok = ref && ds4_gpu_tensor_read(selected, 0, m->routes,
+        (uint64_t)rows * G4_USED * sizeof(int32_t)) &&
+        g4_moe_run_routes(m, ref, input, nullptr, weights, matrices, m->routes, rows,
+            layer, G4_PER_EXPERT) &&
+        ds4_gpu_tensor_read(ref, 0, a.data(), bytes) && ds4_gpu_tensor_read(out, 0, b.data(), bytes);
+    ds4_gpu_tensor_free(ref);
+    if (!ok) {
+        fprintf(stderr, "ds4: G4 MoE persist L%u rows=%u per-expert comparison failed\n", layer, rows);
         return 0;
     }
-    static uint32_t reports = 0;
-    if (reports < G4_LAYERS) {
-        double num = 0.0, den = 0.0, mx = 0.0;
-        uint32_t same = 0;
-        for (uint32_t i = 0; i < G4_EMBED; i++) {
-            const double d = (double)b[i] - (double)a[i];
-            num += d * d;
-            den += (double)a[i] * a[i];
-            if (fabs(d) > mx) { mx = fabs(d); }
-            same += a[i] == b[i];
+    double num = 0.0, den = 0.0, mx = 0.0;
+    uint32_t same = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        if (!isfinite(a[i]) || !isfinite(b[i])) {
+            fprintf(stderr, "ds4: G4 MoE persist L%u rows=%u nonfinite at %u\n", layer, rows, i);
+            return 0;
         }
-        reports++;
-        fprintf(stderr, "ds4: G4 MoE persist L%u relL2 %.3e max %.3e exact %u/%u\n",
-            layer, sqrt(num / (den > 0.0 ? den : 1.0)), mx, same, G4_EMBED);
+        const double d = (double)b[i] - a[i];
+        num += d * d;
+        den += (double)a[i] * a[i];
+        if (fabs(d) > mx) { mx = fabs(d); }
+        same += a[i] == b[i];
+    }
+    static uint32_t reported[G4_HEAD_ROWS] = {};
+    const uint32_t bit = 1u << layer;
+    if (!(reported[rows - 1u] & bit)) {
+        reported[rows - 1u] |= bit;
+        fprintf(stderr, "ds4: G4 MoE persist L%u rows=%u vs per-expert relL2 %.3e max %.3e exact %u/%u\n",
+            layer, rows, sqrt(num / (den > 0.0 ? den : 1.0)), mx, same, count);
     }
     return 1;
 }

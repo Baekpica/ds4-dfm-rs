@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <cstdlib>
 #include <vector>
 #include <cuda_fp16.h>
@@ -153,13 +154,20 @@ int main(void) {
 
     double worst = 0.0, scale = 0.0;
     for (size_t i = 0; i < ha.size(); i++) {
+        if (!std::isfinite(ha[i]) || !std::isfinite(hb[i])) {
+            printf("FAIL: nonfinite output at %zu: reference %g, candidate %g\n", i, ha[i], hb[i]);
+            return 1;
+        }
         worst = std::max(worst, (double)std::fabs(hb[i] - ha[i]));
         scale = std::max(scale, (double)std::fabs(ha[i]));
     }
     printf("gemma4 q8 down: %u rows x %u blocks x %u tokens, max abs diff %.3g, peak %.3g\n",
            (unsigned)OUT_DIM, (unsigned)BLOCKS, (unsigned)TOKENS, worst, scale);
     if (!(scale > 0.0)) { printf("FAIL: reference output is zero\n"); return 1; }
-    if (worst != 0.0) { printf("FAIL: twin is not bit-identical at tile 4\n"); return 1; }
+    if (std::memcmp(ha.data(), hb.data(), ha.size() * sizeof(float)) != 0) {
+        printf("FAIL: twin is not bit-identical at tile 4\n");
+        return 1;
+    }
     printf("PASS\n");
 
     CK(cudaFree(w));

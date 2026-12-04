@@ -809,9 +809,8 @@ static bool g4_moe_persist(void) {
 
 /* Cache-miss fallback (DS4_GEMMA4_MOE_MISS=cpu): a route whose expert is
  * absent while the slot pool is full is computed on the host instead of
- * evicting a resident one. The GPU chunk sees a zero-weight stand-in for it
- * (a no-op in the ordered scatter), and the host contribution is added with
- * the same rounding right after the chunk. */
+ * evicting a resident one. Only selected resident or newly staged experts
+ * enter the GPU sum. Host contributions retain the ordered rounded add. */
 static bool gemma4_moe_miss_cpu(void) {
     static int on = -1;
     if (on < 0) { on = ds4_gemma4_knob_miss_cpu(); }
@@ -820,61 +819,51 @@ static bool gemma4_moe_miss_cpu(void) {
 
 static bool gemma4_moe_run_mix(ds4_gemma4_graph *g, const ds4_model *m,
         const ds4_weights *w, uint32_t il, const uint32_t *experts) {
-    static ds4_gpu_tensor *mix_ids, *mix_w, *mix_d;
-    static float hx[G4_EMBED], hd[G4_EMBED];
     int32_t ids[G4_USED], gids[G4_USED];
-    float ws[G4_USED], gws[G4_USED];
+    float ws[G4_USED], hx[G4_EMBED], hd[G4_EMBED];
     uint32_t cpu[G4_USED], ncpu = 0;
     if (!g->stream ||
         !ds4_gpu_tensor_read(g->selected, 0, ids, sizeof(ids)) ||
         !ds4_gpu_tensor_read(g->weights, 0, ws, sizeof(ws))) {
         return false;
     }
-    int32_t stand_in = -1;
+    uint32_t free_slots = g->stream->free_slots;
+    int32_t first_gpu = -1;
     for (uint32_t i = 0; i < G4_USED; i++) {
         if (ids[i] < 0 || (uint32_t)ids[i] >= G4_EXPERTS) { return false; }
-        if (gemma4_stream_slot_of(g->stream, il, (uint32_t)ids[i]) >= 0 ||
-            gemma4_stream_has_free(g->stream)) {
-            gids[i] = ids[i];
-            gws[i] = ws[i];
-            continue;
+        if (gemma4_stream_find(g->stream, il, (uint32_t)ids[i]) < 0) {
+            if (!free_slots) { cpu[ncpu++] = i; continue; }
+            free_slots--; /* Each top-k expert occurs once in this row. */
         }
-        if (stand_in < 0) { stand_in = gemma4_stream_any_resident(g->stream, il); }
-        if (stand_in < 0) {
-            gids[i] = ids[i];
-            gws[i] = ws[i];
-            continue;
-        }
-        gids[i] = stand_in;
-        gws[i] = 0.0f;
-        cpu[ncpu++] = i;
+        gids[i] = ids[i];
+        first_gpu = ids[i];
     }
-    if (!mix_ids) {
-        mix_ids = ds4_gpu_tensor_alloc((uint64_t)G4_USED * sizeof(int32_t));
-        mix_w = ds4_gpu_tensor_alloc((uint64_t)G4_USED * sizeof(float));
-        mix_d = ds4_gpu_tensor_alloc((uint64_t)G4_EMBED * sizeof(float));
-        if (!mix_ids || !mix_w || !mix_d) { return false; }
-    }
-    if (!ds4_gpu_tensor_write(mix_ids, 0, gids, sizeof(gids)) ||
-        !ds4_gpu_tensor_write(mix_w, 0, gws, sizeof(gws))) {
-        return false;
-    }
-    const uint32_t chunk = gemma4_stream_stage(g->stream, m, w, il, mix_ids, 0, 1);
     ds4_gpu_g4_moe_note_routes(il, ids, G4_USED);
-    if (!chunk ||
-        !ds4_gpu_g4_moe_run_ids(g->moe, g->exp_acc, g->norm, mix_w, experts,
-                                g->stream->ids, chunk, il)) {
-        return false;
+    if (!ncpu) {
+        return gemma4_stream_stage(g->stream, m, w, il, NULL, 0, 1, ids) &&
+            ds4_gpu_g4_moe_run_ids_sel(g->moe, g->exp_acc, g->norm, g->selected,
+                g->weights, experts, g->stream->ids, 1u, il);
     }
-    if (!ncpu) { return true; }
+    if (first_gpu < 0) {
+        if (!ds4_gpu_tensor_fill_f32(g->exp_acc, 0.0f, G4_EMBED)) { return false; }
+    } else {
+        /* Stage a whole row with repeats, then omit CPU lanes from the
+         * per-expert gather/scatter. A repeat is never a second GPU route. */
+        for (uint32_t k = 0; k < ncpu; k++) { gids[cpu[k]] = first_gpu; }
+        if (!gemma4_stream_stage(g->stream, m, w, il, NULL, 0, 1, gids)) { return false; }
+        for (uint32_t k = 0; k < ncpu; k++) { gids[cpu[k]] = -1; }
+        if (!ds4_gpu_g4_moe_run_ids(g->moe, g->exp_acc, g->norm, g->weights,
+                experts, gids, 1u, il)) { return false; }
+    }
     if (!ds4_gpu_tensor_read(g->norm, 0, hx, (uint64_t)G4_EMBED * sizeof(float))) {
         return false;
     }
+    /* The attention output has already been projected into the residual. */
     for (uint32_t k = 0; k < ncpu; k++) {
         const uint32_t i = cpu[k];
         if (!ds4_gpu_g4_cpu_moe_expert(g->gvq, experts, (uint32_t)ids[i], hx, hd) ||
-            !ds4_gpu_tensor_write(mix_d, 0, hd, (uint64_t)G4_EMBED * sizeof(float)) ||
-            !ds4_gpu_g4_moe_add_one(g->exp_acc, mix_d, ws[i], G4_EMBED)) {
+            !ds4_gpu_tensor_write(g->attn, 0, hd, sizeof(hd)) ||
+            !ds4_gpu_g4_moe_add_one(g->exp_acc, g->attn, ws[i], G4_EMBED)) {
             return false;
         }
     }
@@ -924,7 +913,7 @@ static bool gemma4_moe_run(ds4_gemma4_graph *g, const ds4_model *m,
     }
     for (uint32_t done = 0; done < rows;) {
         const uint32_t chunk = gemma4_stream_stage(g->stream, m, w, il,
-            g->selected, done, rows - done);
+            g->selected, done, rows - done, NULL);
         if (!chunk) { return false; }
         ds4_gpu_tensor *out = ds4_gpu_tensor_view(g->exp_acc,
             (uint64_t)done * G4_EMBED * sizeof(float),

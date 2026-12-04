@@ -66,7 +66,7 @@ struct ds4_gemma4_stream {
      * not resident. It replaces the linear walk over `slots` that used to
      * resolve every route id: at a 2,048-row chunk that walk cost 2.2 s of a
      * 12.3 s prefill (measured 2026-11-05). `free_slots` counts slots never
-     * used yet, so has_free stays O(1). */
+     * used yet, for CPU-miss routing. */
     int32_t *slot_map;
     uint32_t free_slots;
     uint8_t *seen;
@@ -235,29 +235,6 @@ static int gemma4_stream_victim(const ds4_gemma4_stream_slot *slots,
         if (victim < 0 || slots[i].used < slots[victim].used) { victim = (int)i; }
     }
     return victim;
-}
-
-/* Cache-miss fallback (DS4_GEMMA4_MOE_MISS=cpu): is the expert resident in
- * this layer, does the pool still have a free slot, and which expert of the
- * layer is resident (the zero-weight stand-in a host-computed route is
- * mapped to in the GPU chunk)? */
-static int gemma4_stream_slot_of(const ds4_gemma4_stream *s, uint32_t layer,
-        uint32_t expert) {
-    return gemma4_stream_find(s, layer, expert);
-}
-
-static bool gemma4_stream_has_free(const ds4_gemma4_stream *s) {
-    return s && s->free_slots > 0u;
-}
-
-static int32_t gemma4_stream_any_resident(const ds4_gemma4_stream *s, uint32_t layer) {
-    if (!s || !s->slot_map || layer >= G4_LAYERS) { return -1; }
-    for (uint32_t e = 0; e < G4_EXPERTS; e++) {
-        if (s->slot_map[(uint64_t)layer * G4_EXPERTS + e] >= 0) {
-            return (int32_t)e;
-        }
-    }
-    return -1;
 }
 
 static void gemma4_stream_report(const ds4_gemma4_stream *s) {
@@ -819,9 +796,9 @@ static bool gemma4_stream_load(ds4_gemma4_stream *s, const ds4_gemma4_layer *l,
  * same prefix with the ids left in s->ids. */
 static uint32_t gemma4_stream_stage(ds4_gemma4_stream *s, const ds4_model *m,
         const ds4_weights *w, uint32_t il, const ds4_gpu_tensor *selected,
-        uint32_t first, uint32_t rows) {
+        uint32_t first, uint32_t rows, const int32_t *host_ids) {
     if (!s || !s->plan || !m || !w || !w->gemma4 || il >= G4_LAYERS ||
-        !selected || !rows) { return 0u; }
+        (!selected && !host_ids) || !rows) { return 0u; }
     const uint64_t count = (uint64_t)rows * G4_USED;
     if (count > s->ids_cap) {
         int32_t *ids = realloc(s->ids, (size_t)count * sizeof(*ids));
@@ -829,7 +806,9 @@ static uint32_t gemma4_stream_stage(ds4_gemma4_stream *s, const ds4_model *m,
         s->ids = ids;
         s->ids_cap = (uint32_t)count;
     }
-    if (!ds4_gpu_tensor_read(selected,
+    if (host_ids) {
+        memcpy(s->ids, host_ids, count * sizeof(int32_t));
+    } else if (!ds4_gpu_tensor_read(selected,
             (uint64_t)first * G4_USED * sizeof(int32_t), s->ids,
             count * sizeof(int32_t))) { return 0u; }
     const uint32_t chunk = gemma4_stream_rows(s->ids, rows, G4_USED, G4_EXPERTS, s->count);
