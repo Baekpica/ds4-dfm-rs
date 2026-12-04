@@ -28,10 +28,17 @@ static bool g4_attn_split_mma(void);
 static bool gemma4_fp8_decode(ds4_gpu_tensor *out, const ds4_gpu_tensor *q,
         const ds4_gpu_tensor *cache, const ds4_gpu_tensor *positions,
         uint32_t rows, uint32_t first, uint32_t heads, uint32_t keys) {
-    return (g4_attn_split() && g4_attn_split_mma()
-        ? ds4_gpu_g4_attn_split_fp8 : ds4_gpu_g4_attn_fp8)(
-            out, q, cache, positions, rows, first, heads, G4_GLOBAL_KV_HEADS,
-            G4_GLOBAL_HEAD_DIM, 0u, 0u, keys, ds4_gemma4_full_kv_row());
+    /* The split kernel reads the live position on the device, which is what a
+     * captured step needs. The scalar fallback keeps the host arithmetic; a
+     * capture is only admitted on the split path. */
+    if (g4_attn_split() && g4_attn_split_mma()) {
+        return ds4_gpu_g4_attn_split_fp8(out, q, cache, positions, rows, first,
+            heads, G4_GLOBAL_KV_HEADS, G4_GLOBAL_HEAD_DIM, 0u, 0u, keys,
+            ds4_gemma4_full_kv_row(), G4_POS_DEVICE);
+    }
+    return ds4_gpu_g4_attn_fp8(out, q, cache, positions, rows, first, heads,
+        G4_GLOBAL_KV_HEADS, G4_GLOBAL_HEAD_DIM, 0u, 0u, keys,
+        ds4_gemma4_full_kv_row());
 }
 
 /* cuda/gemma4_q8_down.cuh: the dense-down Q8_0 twin. */
@@ -1126,7 +1133,7 @@ static bool gemma4_layer(ds4_gemma4_graph *g, ds4_model *m, ds4_weights *w,
             g4_attn_split()) {
             G4_STEP(ds4_gpu_g4_attn_split(g->attn, g->q, g->kcache[il], g->vcache[il],
                 g->positions, rows, first, G4_HEADS, kv, dim, full ? 0u : G4_WINDOW,
-                ring, 0u), "attention");
+                ring, 0u, G4_POS_DEVICE), "attention");
         } else if (rows == 1u && g4_attn_fast()) {
             G4_STEP(ds4_gpu_g4_attn_fast(g->attn, g->q, g->kcache[il], g->vcache[il],
                 g->positions, rows, first, G4_HEADS, kv, dim, full ? 0u : G4_WINDOW,

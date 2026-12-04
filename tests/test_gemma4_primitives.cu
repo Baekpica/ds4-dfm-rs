@@ -95,6 +95,26 @@ static void check_abs(const char *name,const std::vector<float>& expected,const 
     if(bad) { failures++; }
 }
 
+/* Host-to-host identity, for two runs of the same kernel that must agree
+ * exactly (the position modes). check_abs reads a device pointer, so it
+ * cannot express this. */
+static void check_same(const char *name,const std::vector<float>& a,
+        const std::vector<float>& b) {
+    unsigned long same=0; unsigned bad=0;
+    float maximum=0;
+    for(unsigned i=0;i<a.size()&&i<b.size();i++) {
+        if(!std::isfinite(a[i])||!std::isfinite(b[i])) {
+            std::fprintf(stderr,"%s nonfinite at %u\n",name,i); failures++; return;
+        }
+        same+=a[i]==b[i];
+        maximum=std::max(maximum,std::fabs(a[i]-b[i]));
+        bad+=a[i]!=b[i];
+    }
+    std::printf("{\"primitive\":\"%s\",\"max_error\":%.9g,\"exact\":%lu,\"count\":%zu,"
+        "\"outside\":%u,\"tolerance\":0}\n",name,maximum,same,a.size(),bad);
+    if(bad||a.size()!=b.size()) { failures++; }
+}
+
 static void rms_test() {
     const unsigned rows=3, width=G4_REF_EMBED;
     std::vector<float> in(rows*width),weight(width),expected(rows*width);
@@ -439,7 +459,7 @@ static void attn_split_case(const char *name,unsigned first,unsigned heads,
     const unsigned group=heads/kv_heads;
     const unsigned shared=2u*G4_SPLIT_TILE*dim*sizeof(__nv_bfloat16);
     g4_attn_split_kernel<G4_SPLIT_TILE><<<dim3(kv_heads,splits),group*32u,shared>>>(
-        dpartial,dstats,dq,dk,dv,first,heads,kv_heads,dim,window,ring,keys,stride,splits);
+        dpartial,dstats,dq,dk,dv,first,heads,kv_heads,dim,window,ring,keys,stride,splits,nullptr);
     CUDA_OK(cudaGetLastError());
     g4_attn_split_combine_kernel<<<heads,256,splits*sizeof(float)>>>(out,dpartial,dstats,heads,dim,splits);
     CUDA_OK(cudaGetLastError());
@@ -497,7 +517,7 @@ static void attn_split_mma_case(const char *name,unsigned first,unsigned heads,
     CUDA_OK(cudaFuncSetAttribute(g4_attn_split_mma_kernel<false>,
         cudaFuncAttributeMaxDynamicSharedMemorySize,shared));
     g4_attn_split_mma_kernel<false><<<dim3(kv_heads,splits),G4_SMMA_THREADS,shared>>>(
-        dpartial,dstats,dq,dk,dv,nullptr,0u,first,heads,kv_heads,dim,0u,ring,keys,stride,splits);
+        dpartial,dstats,dq,dk,dv,nullptr,0u,first,heads,kv_heads,dim,0u,ring,keys,stride,splits,nullptr);
     CUDA_OK(cudaGetLastError());
     g4_attn_split_combine_kernel<<<heads,256,splits*sizeof(float)>>>(out,dpartial,dstats,heads,dim,splits);
     CUDA_OK(cudaGetLastError());
@@ -639,7 +659,7 @@ static void attn_split_mma_fp8_case(const char *name,unsigned first,unsigned hea
         cudaFuncAttributeMaxDynamicSharedMemorySize,shared));
     g4_attn_split_mma_kernel<true><<<dim3(kv_heads,splits),G4_SMMA_THREADS,shared>>>(
         dpartial,dstats,dq,nullptr,nullptr,dkv,row_bytes,first,heads,kv_heads,dim,0u,ring,
-        keys,0u,splits);
+        keys,0u,splits,nullptr);
     CUDA_OK(cudaGetLastError());
     g4_attn_split_combine_kernel<<<heads,256,splits*sizeof(float)>>>(out,dpartial,dstats,heads,dim,splits);
     CUDA_OK(cudaGetLastError());
@@ -687,7 +707,7 @@ static void attn_split_rows_case(const char *name,unsigned rows,unsigned first,u
     const unsigned group=heads/kv_heads;
     const unsigned shared=2u*G4_SPLIT_TILE*dim*sizeof(__nv_bfloat16);
     g4_attn_split_kernel<G4_SPLIT_TILE><<<dim3(kv_heads,splits,rows),group*32u,shared>>>(
-        dpartial,dstats,dq,dk,dv,first,heads,kv_heads,dim,window,ring,keys,stride,splits_arg);
+        dpartial,dstats,dq,dk,dv,first,heads,kv_heads,dim,window,ring,keys,stride,splits_arg,nullptr);
     CUDA_OK(cudaGetLastError());
     g4_attn_split_combine_kernel<<<dim3(heads,rows),256,splits*sizeof(float)>>>(
         out,dpartial,dstats,heads,dim,splits_arg);
@@ -734,7 +754,7 @@ static void attn_split_mma_rows_case(const char *name,unsigned rows,unsigned fir
     CUDA_OK(cudaFuncSetAttribute(g4_attn_split_mma_kernel<false>,
         cudaFuncAttributeMaxDynamicSharedMemorySize,shared));
     g4_attn_split_mma_kernel<false><<<dim3(kv_heads,splits,rows),G4_SMMA_THREADS,shared>>>(
-        dpartial,dstats,dq,dk,dv,nullptr,0u,first,heads,kv_heads,dim,0u,ring,keys,stride,splits_arg);
+        dpartial,dstats,dq,dk,dv,nullptr,0u,first,heads,kv_heads,dim,0u,ring,keys,stride,splits_arg,nullptr);
     CUDA_OK(cudaGetLastError());
     g4_attn_split_combine_kernel<<<dim3(heads,rows),256,splits*sizeof(float)>>>(
         out,dpartial,dstats,heads,dim,splits_arg);
@@ -742,6 +762,169 @@ static void attn_split_mma_rows_case(const char *name,unsigned rows,unsigned fir
     check_abs(name,expected,out,2.5e-3f);
     CUDA_OK(cudaFree(dq)); CUDA_OK(cudaFree(dk)); CUDA_OK(cudaFree(dv)); CUDA_OK(cudaFree(out));
     CUDA_OK(cudaFree(dpartial)); CUDA_OK(cudaFree(dstats));
+}
+
+/* Device positions (ds4_g4_pos_mode = G4_POS_DEVICE): the split kernels read
+ * a row's position from the position tensor instead of adding it to `first`.
+ *
+ * Two claims are load-bearing for a captured decode step, and neither is
+ * covered by the cases above, which all pass dev_positions = nullptr:
+ *
+ *  1. Reading the position on the device is bit-identical to adding it on the
+ *     host, for both split kernels. Otherwise a captured step could not
+ *     replay the same arithmetic the eager path runs.
+ *  2. A grid sized for the widest position in a regime is bit-identical to a
+ *     grid sized for the row. A capture cannot re-size a launch per token, so
+ *     it launches max_splits CTAs at the regime's high position; the extra
+ *     CTAs must land in the same early exit an unused split takes (-INFINITY,
+ *     0.0f) and the combine must skip them (w == 0.0f).
+ *
+ * Rows 1..G4_HEAD_ROWS share one launch (the verify shape), and the regime
+ * bound is the last row's position, so row 0's kernel sees more CTAs than its
+ * own range needs. */
+static void attn_split_device_case(const char *name,unsigned rows,unsigned first,unsigned heads,
+        unsigned kv_heads,unsigned dim,unsigned window,unsigned ring,unsigned keys,
+        unsigned span,bool mma,bool bound_by_regime) {
+    const unsigned capacity=ring?ring:first+rows;
+    const uint64_t stride=(uint64_t)kv_heads*dim;
+    std::vector<float> keys_(capacity*stride),values(capacity*stride);
+    std::vector<float> query((uint64_t)rows*heads*dim),expected((uint64_t)rows*heads*dim);
+    std::vector<__nv_bfloat16> key16(keys_.size()),value16(values.size());
+    const unsigned filled=keys?keys:first+rows;
+    const unsigned oldest=(ring&&filled>ring)?filled-ring:0u;
+    for(unsigned p=oldest;p<filled;p++) {
+        const uint64_t slot=ring?p%capacity:p;
+        for(uint64_t j=0;j<stride;j++) {
+            const uint64_t k=(uint64_t)p*stride+j;
+            keys_[slot*stride+j]=g4_ref_bf16(value((unsigned)(k%65536))*1.1f);
+            values[slot*stride+j]=g4_ref_bf16(value((unsigned)((k+7)%65536))*0.9f);
+            key16[slot*stride+j]=__float2bfloat16_rn(keys_[slot*stride+j]);
+            value16[slot*stride+j]=__float2bfloat16_rn(values[slot*stride+j]);
+        }
+    }
+    for(uint64_t i=0;i<query.size();i++) { query[i]=g4_ref_bf16(value((unsigned)((i+3)%65536))*1.4f); }
+    g4_ref_attn(expected.data(),query.data(),keys_.data(),values.data(),rows,first,heads,
+        kv_heads,dim,window,capacity,ring,keys);
+
+    float *dq=device(query),*out;
+    __nv_bfloat16 *dk=device(key16),*dv=device(value16);
+    std::vector<uint32_t> pos(rows);
+    for(unsigned r=0;r<rows;r++) { pos[r]=first+r; }
+    uint32_t *dpos=nullptr;
+    CUDA_OK(cudaMalloc(&dpos,pos.size()*sizeof(uint32_t)));
+    CUDA_OK(cudaMemcpy(dpos,pos.data(),pos.size()*sizeof(uint32_t),cudaMemcpyHostToDevice));
+    CUDA_OK(cudaMalloc(&out,expected.size()*sizeof(float)));
+
+    /* Max splits over the rows the launch covers, as the host computes it
+     * (ds4_gemma4_gpu.cuh). `bound_by_regime` sizes the grid from the last
+     * row's position only, the captured-launch shape. */
+    unsigned max_splits=1u;
+    for(unsigned r=0;r<rows;r++) {
+        const unsigned pos_r=bound_by_regime?first+rows-1u:first+r;
+        const unsigned begin=window&&pos_r+1u>window?pos_r+1u-window:0u;
+        const unsigned last=keys&&keys<=pos_r?keys-1u:pos_r;
+        const unsigned s=begin<=last?(last-begin+span)/span:1u;
+        if(s>max_splits) { max_splits=s; }
+    }
+    if(max_splits<1u) { max_splits=1u; }
+    const unsigned splits_arg=max_splits|(span<<16);
+    float *dpartial,*dstats;
+    CUDA_OK(cudaMalloc(&dpartial,(size_t)rows*max_splits*heads*dim*sizeof(float)));
+    CUDA_OK(cudaMalloc(&dstats,(size_t)rows*max_splits*heads*2*sizeof(float)));
+    if(mma) {
+        const unsigned shared=(16u*dim+G4_SMMA_TK*dim+G4_SMMA_GROUP*G4_SMMA_TK)
+            *sizeof(__nv_bfloat16)+2u*8u*8u*sizeof(float);
+        CUDA_OK(cudaFuncSetAttribute(g4_attn_split_mma_kernel<false>,
+            cudaFuncAttributeMaxDynamicSharedMemorySize,shared));
+        g4_attn_split_mma_kernel<false><<<dim3(kv_heads,max_splits,rows),G4_SMMA_THREADS,shared>>>(
+            dpartial,dstats,dq,dk,dv,nullptr,0u,first,heads,kv_heads,dim,window,ring,keys,
+            stride,splits_arg,dpos);
+    } else {
+        const unsigned group=heads/kv_heads;
+        const unsigned shared=2u*G4_SPLIT_TILE*dim*sizeof(__nv_bfloat16);
+        g4_attn_split_kernel<G4_SPLIT_TILE><<<dim3(kv_heads,max_splits,rows),group*32u,shared>>>(
+            dpartial,dstats,dq,dk,dv,first,heads,kv_heads,dim,window,ring,keys,stride,
+            splits_arg,dpos);
+    }
+    CUDA_OK(cudaGetLastError());
+    g4_attn_split_combine_kernel<<<dim3(heads,rows),256,max_splits*sizeof(float)>>>(
+        out,dpartial,dstats,heads,dim,splits_arg);
+    CUDA_OK(cudaGetLastError());
+    check_abs(name,expected,out,mma?2.5e-3f:1.0e-4f);
+    CUDA_OK(cudaFree(dq)); CUDA_OK(cudaFree(dk)); CUDA_OK(cudaFree(dv)); CUDA_OK(cudaFree(out));
+    CUDA_OK(cudaFree(dpos));
+    CUDA_OK(cudaFree(dpartial)); CUDA_OK(cudaFree(dstats));
+}
+
+/* Bit-identity of the two position modes: the same launch with dev_positions
+ * and with `first`, compared element for element. Tolerance zero, because a
+ * difference here means the device path attended over a different key range. */
+static void attn_split_pos_mode_case(const char *name,unsigned first,unsigned heads,
+        unsigned kv_heads,unsigned dim,unsigned window,unsigned ring,unsigned keys,
+        unsigned span,bool mma) {
+    const unsigned rows=1;
+    const unsigned capacity=ring?ring:first+rows;
+    const uint64_t stride=(uint64_t)kv_heads*dim;
+    std::vector<float> keys_(capacity*stride),values(capacity*stride);
+    std::vector<float> query((uint64_t)rows*heads*dim);
+    std::vector<__nv_bfloat16> key16(keys_.size()),value16(values.size());
+    const unsigned filled=keys?keys:first+rows;
+    const unsigned oldest=(ring&&filled>ring)?filled-ring:0u;
+    for(unsigned p=oldest;p<filled;p++) {
+        const uint64_t slot=ring?p%capacity:p;
+        for(uint64_t j=0;j<stride;j++) {
+            const uint64_t k=(uint64_t)p*stride+j;
+            keys_[slot*stride+j]=g4_ref_bf16(value((unsigned)(k%65536))*1.1f);
+            values[slot*stride+j]=g4_ref_bf16(value((unsigned)((k+7)%65536))*0.9f);
+            key16[slot*stride+j]=__float2bfloat16_rn(keys_[slot*stride+j]);
+            value16[slot*stride+j]=__float2bfloat16_rn(values[slot*stride+j]);
+        }
+    }
+    for(uint64_t i=0;i<query.size();i++) { query[i]=g4_ref_bf16(value((unsigned)((i+3)%65536))*1.4f); }
+    float *dq=device(query);
+    __nv_bfloat16 *dk=device(key16),*dv=device(value16);
+    uint32_t *dpos=nullptr;
+    const uint32_t pos0=first;
+    CUDA_OK(cudaMalloc(&dpos,sizeof(uint32_t)));
+    CUDA_OK(cudaMemcpy(dpos,&pos0,sizeof(uint32_t),cudaMemcpyHostToDevice));
+
+    const unsigned begin=window&&first+1u>window?first+1u-window:0u;
+    const unsigned last=keys&&keys<=first?keys-1u:first;
+    unsigned splits=begin<=last?(last-begin+span)/span:1u;
+    if(splits<1u) { splits=1u; }
+    const unsigned splits_arg=splits|(span<<16);
+    const unsigned group=heads/kv_heads;
+
+    std::vector<float> host_mode((uint64_t)rows*heads*dim),device_mode((uint64_t)rows*heads*dim);
+    for(int mode=0;mode<2;mode++) {
+        float *out=nullptr,*dpartial=nullptr,*dstats=nullptr;
+        CUDA_OK(cudaMalloc(&out,(size_t)rows*heads*dim*sizeof(float)));
+        CUDA_OK(cudaMalloc(&dpartial,(size_t)rows*splits*heads*dim*sizeof(float)));
+        CUDA_OK(cudaMalloc(&dstats,(size_t)rows*splits*heads*2*sizeof(float)));
+        if(mma) {
+            const unsigned shared=(16u*dim+G4_SMMA_TK*dim+G4_SMMA_GROUP*G4_SMMA_TK)
+                *sizeof(__nv_bfloat16)+2u*8u*8u*sizeof(float);
+            CUDA_OK(cudaFuncSetAttribute(g4_attn_split_mma_kernel<false>,
+                cudaFuncAttributeMaxDynamicSharedMemorySize,shared));
+            g4_attn_split_mma_kernel<false><<<dim3(kv_heads,splits,rows),G4_SMMA_THREADS,shared>>>(
+                dpartial,dstats,dq,dk,dv,nullptr,0u,first,heads,kv_heads,dim,window,ring,keys,
+                stride,splits_arg,mode?dpos:nullptr);
+        } else {
+            const unsigned shared=2u*G4_SPLIT_TILE*dim*sizeof(__nv_bfloat16);
+            g4_attn_split_kernel<G4_SPLIT_TILE><<<dim3(kv_heads,splits,rows),group*32u,shared>>>(
+                dpartial,dstats,dq,dk,dv,first,heads,kv_heads,dim,window,ring,keys,stride,
+                splits_arg,mode?dpos:nullptr);
+        }
+        CUDA_OK(cudaGetLastError());
+        g4_attn_split_combine_kernel<<<dim3(heads,rows),256,splits*sizeof(float)>>>(
+            out,dpartial,dstats,heads,dim,splits_arg);
+        CUDA_OK(cudaGetLastError());
+        CUDA_OK(cudaMemcpy(mode?device_mode.data():host_mode.data(),out,
+            (size_t)rows*heads*dim*sizeof(float),cudaMemcpyDeviceToHost));
+        CUDA_OK(cudaFree(out)); CUDA_OK(cudaFree(dpartial)); CUDA_OK(cudaFree(dstats));
+    }
+    check_same(name,host_mode,device_mode);
+    CUDA_OK(cudaFree(dq)); CUDA_OK(cudaFree(dk)); CUDA_OK(cudaFree(dv)); CUDA_OK(cudaFree(dpos));
 }
 
 static void attn_test() {
@@ -883,6 +1066,27 @@ static void attn_test() {
         G4_REF_GLOBAL_KV_HEADS,G4_REF_GLOBAL_HEAD_DIM,0,0u,64u);
     attn_split_mma_rows_case("attn_split_mma_rows3_split_edge",3,63,G4_REF_HEADS,
         G4_REF_GLOBAL_KV_HEADS,G4_REF_GLOBAL_HEAD_DIM,0,0u,64u);
+
+    /* Device positions: the captured decode form. The first pair is the
+     * bit-identity of the two position modes at one row; the rest run the
+     * split kernels with rows 1..3 reading their own position while the grid
+     * is sized from the regime's last row, the shape a capture replays. */
+    attn_split_pos_mode_case("attn_split_device_matches_host_sliding",4096,
+        G4_REF_HEADS,G4_REF_KV_HEADS,G4_REF_HEAD_DIM,G4_REF_WINDOW,0,0u,64u,false);
+    attn_split_pos_mode_case("attn_split_mma_device_matches_host_full",8192,
+        G4_REF_HEADS,G4_REF_GLOBAL_KV_HEADS,G4_REF_GLOBAL_HEAD_DIM,0,0,0u,64u,true);
+    attn_split_device_case("attn_split_device_sliding",1,4096,G4_REF_HEADS,
+        G4_REF_KV_HEADS,G4_REF_HEAD_DIM,G4_REF_WINDOW,0,0u,64u,false,false);
+    attn_split_device_case("attn_split_device_full",1,8192,G4_REF_HEADS,
+        G4_REF_GLOBAL_KV_HEADS,G4_REF_GLOBAL_HEAD_DIM,0,0,0u,64u,false,false);
+    attn_split_device_case("attn_split_mma_device_full",1,8192,G4_REF_HEADS,
+        G4_REF_GLOBAL_KV_HEADS,G4_REF_GLOBAL_HEAD_DIM,0,0,0u,64u,true,false);
+    attn_split_device_case("attn_split_device_regime_bound_rows3",3,1023,G4_REF_HEADS,
+        G4_REF_KV_HEADS,G4_REF_HEAD_DIM,G4_REF_WINDOW,1025,0u,64u,false,true);
+    attn_split_device_case("attn_split_mma_device_regime_bound_rows3",3,8190,G4_REF_HEADS,
+        G4_REF_GLOBAL_KV_HEADS,G4_REF_GLOBAL_HEAD_DIM,0,0u,0u,64u,true,true);
+    attn_split_device_case("attn_split_device_regime_ring",3,1023,G4_REF_HEADS,
+        G4_REF_KV_HEADS,G4_REF_HEAD_DIM,G4_REF_WINDOW,1025,1023u,64u,false,true);
 }
 
 int main(int argc,char **argv) {

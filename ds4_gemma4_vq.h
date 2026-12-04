@@ -145,6 +145,14 @@ int ds4_gpu_g4_attn_mma(ds4_gpu_tensor *out, const ds4_gpu_tensor *query,
     uint32_t heads, uint32_t kv_heads, uint32_t dim, uint32_t window,
     uint32_t ring, uint32_t keys);
 
+/* Where the split-K kernels take a row's position from. Device reads
+ * `positions[row]` on the GPU, the form a captured step needs because a
+ * replay keeps one baked `first`; Host adds `row` to `first`. Device is the
+ * eager default as well, so the captured and eager launches are the same
+ * kernel, and the host bound (`first`) only sizes the grid and the combine's
+ * shared memory. */
+typedef enum { G4_POS_DEVICE, G4_POS_HOST } ds4_g4_pos_mode;
+
 /* Split-K decode/verify attention (cuda/gemma4_attn_split.cuh): 1..8 rows, the key
  * range divided across CTAs and joined by a combine kernel. The per-key
  * arithmetic is the fast kernel's; the softmax combine order differs. */
@@ -152,7 +160,7 @@ int ds4_gpu_g4_attn_split(ds4_gpu_tensor *out, const ds4_gpu_tensor *query,
     const ds4_gpu_tensor *key, const ds4_gpu_tensor *value,
     const ds4_gpu_tensor *positions, uint32_t rows, uint32_t first,
     uint32_t heads, uint32_t kv_heads, uint32_t dim, uint32_t window,
-    uint32_t ring, uint32_t keys);
+    uint32_t ring, uint32_t keys, ds4_g4_pos_mode pos_mode);
 
 /* The two tensor-core paths over the full layers' combined E4M3 rows
  * (ds4_gpu_g4_attn_fp8's cache): the prefill kernel decodes the tile to f16
@@ -166,7 +174,8 @@ int ds4_gpu_g4_attn_mma_fp8(ds4_gpu_tensor *out, const ds4_gpu_tensor *query,
 int ds4_gpu_g4_attn_split_fp8(ds4_gpu_tensor *out, const ds4_gpu_tensor *query,
     const ds4_gpu_tensor *kv, const ds4_gpu_tensor *positions, uint32_t rows,
     uint32_t first, uint32_t heads, uint32_t kv_heads, uint32_t dim,
-    uint32_t window, uint32_t ring, uint32_t keys, uint64_t row_bytes);
+    uint32_t window, uint32_t ring, uint32_t keys, uint64_t row_bytes,
+    ds4_g4_pos_mode pos_mode);
 
 /* Primitives as tensor calls (cuda/gemma4_primitives.cuh owns the kernels). */
 int ds4_gpu_g4_rms(ds4_gvq_ctx *ctx, ds4_gpu_tensor *out, const ds4_gpu_tensor *in,

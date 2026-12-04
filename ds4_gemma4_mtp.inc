@@ -302,14 +302,18 @@ static bool gemma4_mtp_step(ds4_gemma4_mtp_runtime *r, const ds4_model *m,
                 1u, G4_MTP_HEADS, dim, gemma4_mtp_rot(il)), "query rope");
         }
         /* `keys = start`: the trunk holds rows 0..start-1 (candidate_generator
-         * .py:1316-1319), the window is relative to the query at `start`. */
+         * .py:1316-1319), the window is relative to the query at `start`. The
+         * row's position is `g->positions`, whose row 0 is `g->position`; it
+         * is not `start`, which is the row index being committed, so the
+         * shared attention passes that tensor with G4_POS_DEVICE. */
         if (full && g->full_fp8) {
             G4M_STEP(gemma4_fp8_decode(r->attn, r->q, gemma4_shared_fp8(g),
                 r->positions, 1u, start, G4_MTP_HEADS, start), "shared attention (E4M3)");
         } else if (g4_attn_split()) {
             G4M_STEP(ds4_gpu_g4_attn_split(r->attn, r->q, gemma4_shared_k(g, full),
                 gemma4_shared_v(g, full), g->positions, 1u, start, G4_MTP_HEADS, kv_heads,
-                dim, full ? 0u : G4_WINDOW, ring, start), "shared attention");
+                dim, full ? 0u : G4_WINDOW, ring, start, G4_POS_DEVICE),
+                "shared attention");
         } else if (g4_attn_fast()) {
             G4M_STEP(ds4_gpu_g4_attn_fast(r->attn, r->q, gemma4_shared_k(g, full),
                 gemma4_shared_v(g, full), g->positions, 1u, start, G4_MTP_HEADS, kv_heads,

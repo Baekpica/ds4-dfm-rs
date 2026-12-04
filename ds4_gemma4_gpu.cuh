@@ -777,7 +777,7 @@ extern "C" int ds4_gpu_g4_attn_split(ds4_gpu_tensor *out, const ds4_gpu_tensor *
         const ds4_gpu_tensor *key, const ds4_gpu_tensor *value,
         const ds4_gpu_tensor *positions, uint32_t rows, uint32_t first,
         uint32_t heads, uint32_t kv_heads, uint32_t dim, uint32_t window,
-        uint32_t ring, uint32_t keys) {
+        uint32_t ring, uint32_t keys, ds4_g4_pos_mode pos_mode) {
     if (!out || !query || !key || !value || !positions || !rows || rows > (uint32_t)G4_HEAD_ROWS ||
         !heads || !kv_heads || !dim || dim > 512u || (heads % kv_heads)) { return 0; }
     const uint32_t group = heads / kv_heads;
@@ -790,6 +790,10 @@ extern "C" int ds4_gpu_g4_attn_split(ds4_gpu_tensor *out, const ds4_gpu_tensor *
         value->bytes < capacity * kv_stride * sizeof(__nv_bfloat16) ||
         positions->bytes < (uint64_t)rows * sizeof(uint32_t)) { return 0; }
     const uint32_t span = g4_split_span();
+    /* `first` is the row-0 position, or -- under a capture -- the regime's
+     * highest position: the grid and the combine's shared memory are then
+     * sized for the widest row the graph can replay, and each row derives its
+     * own split bounds from the position the kernel reads. */
     uint32_t max_splits = 1u;
     for (uint32_t r = 0; r < rows; r++) {
         const uint32_t pos_r = first + r;
@@ -800,7 +804,9 @@ extern "C" int ds4_gpu_g4_attn_split(ds4_gpu_tensor *out, const ds4_gpu_tensor *
         if (s_r > max_splits) { max_splits = s_r; }
     }
     if (max_splits > 65535u || span > 65535u) { return 0; }
-    const uint32_t splits_arg = rows == 1u ? max_splits : (max_splits | (span << 16));
+    /* The kernel re-derives a row's split count only when it is given the
+     * span; pass it always so the two position modes launch the same code. */
+    const uint32_t splits_arg = max_splits | (span << 16);
     const uint32_t combine_shared = max_splits * (uint32_t)sizeof(float);
     if (combine_shared > 48u * 1024u && !g4_split_combine_ready()) { return 0; }
     const uint64_t partial_count = (uint64_t)rows * max_splits * heads * dim;
@@ -810,6 +816,7 @@ extern "C" int ds4_gpu_g4_attn_split(ds4_gpu_tensor *out, const ds4_gpu_tensor *
     if (!scratch) { return 0; }
     float *partial = scratch;
     float *stats = scratch + partial_count;
+    const uint32_t *dev_positions = pos_mode == G4_POS_DEVICE ? (const uint32_t *)positions->ptr : nullptr;
     /* Full layers (D = 512, group = 8 or 4) can run the split on tensor cores;
      * the split count, the scratch layout and the combine are the scalar
      * path's, so the option only swaps the per-split kernel. */
@@ -819,7 +826,7 @@ extern "C" int ds4_gpu_g4_attn_split(ds4_gpu_tensor *out, const ds4_gpu_tensor *
             g4_split_mma_shared(dim), ds4_current_stream()>>>(partial, stats,
             (const float *)query->ptr, (const __nv_bfloat16 *)key->ptr,
             (const __nv_bfloat16 *)value->ptr, nullptr, 0u, first, heads, kv_heads, dim,
-            window, ring, keys, kv_stride, splits_arg);
+            window, ring, keys, kv_stride, splits_arg, dev_positions);
         if (!cuda_ok(cudaGetLastError(), "Gemma-4 split MMA attention")) { return 0; }
         g4_attn_split_combine_kernel<<<dim3(heads, rows), 256u, combine_shared,
             ds4_current_stream()>>>((float *)out->ptr, partial, stats, heads, dim, splits_arg);
@@ -829,7 +836,7 @@ extern "C" int ds4_gpu_g4_attn_split(ds4_gpu_tensor *out, const ds4_gpu_tensor *
     g4_attn_split_kernel<G4_SPLIT_TILE><<<dim3(kv_heads, max_splits, rows), group * 32u,
         shared, ds4_current_stream()>>>(partial, stats, (const float *)query->ptr,
         (const __nv_bfloat16 *)key->ptr, (const __nv_bfloat16 *)value->ptr,
-        first, heads, kv_heads, dim, window, ring, keys, kv_stride, splits_arg);
+        first, heads, kv_heads, dim, window, ring, keys, kv_stride, splits_arg, dev_positions);
     if (!cuda_ok(cudaGetLastError(), "Gemma-4 split attention")) { return 0; }
     g4_attn_split_combine_kernel<<<dim3(heads, rows), 256u, combine_shared,
         ds4_current_stream()>>>((float *)out->ptr, partial, stats, heads, dim, splits_arg);
@@ -840,7 +847,8 @@ extern "C" int ds4_gpu_g4_attn_split(ds4_gpu_tensor *out, const ds4_gpu_tensor *
 extern "C" int ds4_gpu_g4_attn_split_fp8(ds4_gpu_tensor *out, const ds4_gpu_tensor *query,
         const ds4_gpu_tensor *kv, const ds4_gpu_tensor *positions, uint32_t rows,
         uint32_t first, uint32_t heads, uint32_t kv_heads, uint32_t dim,
-        uint32_t window, uint32_t ring, uint32_t keys, uint64_t row_bytes) {
+        uint32_t window, uint32_t ring, uint32_t keys, uint64_t row_bytes,
+        ds4_g4_pos_mode pos_mode) {
     if (!out || !query || !kv || !positions || !rows || rows > (uint32_t)G4_HEAD_ROWS ||
         heads != 16u || kv_heads != 2u || dim != 512u || !row_bytes) { return 0; }
     const uint64_t kv_dim = (uint64_t)kv_heads * dim;
@@ -865,7 +873,7 @@ extern "C" int ds4_gpu_g4_attn_split_fp8(ds4_gpu_tensor *out, const ds4_gpu_tens
         return ds4_gpu_g4_attn_fp8(out, query, kv, positions, rows, first, heads,
             kv_heads, dim, window, ring, keys, row_bytes);
     }
-    const uint32_t splits_arg = rows == 1u ? max_splits : (max_splits | (span << 16));
+    const uint32_t splits_arg = max_splits | (span << 16);
     const uint32_t combine_shared = max_splits * (uint32_t)sizeof(float);
     if (combine_shared > 48u * 1024u && !g4_split_combine_ready()) { return 0; }
     const uint64_t partial_count = (uint64_t)rows * max_splits * heads * dim;
@@ -875,10 +883,11 @@ extern "C" int ds4_gpu_g4_attn_split_fp8(ds4_gpu_tensor *out, const ds4_gpu_tens
     if (!scratch) { return 0; }
     float *partial = scratch;
     float *stats = scratch + partial_count;
+    const uint32_t *dev_positions = pos_mode == G4_POS_DEVICE ? (const uint32_t *)positions->ptr : nullptr;
     g4_attn_split_mma_kernel<true><<<dim3(kv_heads, max_splits, rows), G4_SMMA_THREADS,
         g4_split_mma_shared(dim), ds4_current_stream()>>>(partial, stats,
         (const float *)query->ptr, nullptr, nullptr, (const uint8_t *)kv->ptr, row_bytes,
-        first, heads, kv_heads, dim, window, ring, keys, 0u, splits_arg);
+        first, heads, kv_heads, dim, window, ring, keys, 0u, splits_arg, dev_positions);
     if (!cuda_ok(cudaGetLastError(), "Gemma-4 split MMA attention (E4M3 rows)")) { return 0; }
     g4_attn_split_combine_kernel<<<dim3(heads, rows), 256u, combine_shared,
         ds4_current_stream()>>>((float *)out->ptr, partial, stats, heads, dim, splits_arg);

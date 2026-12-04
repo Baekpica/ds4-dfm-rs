@@ -36,6 +36,8 @@ static int route;
 static bool g4_attn_split(void) { return split_on; }
 static bool g4_attn_split_mma(void) { return mma_on; }
 static uint64_t ds4_gemma4_full_kv_row(void) { return 2056u; }
+/* The split kernel takes the position mode; the scalar fallback does not. */
+typedef enum { G4_POS_DEVICE, G4_POS_HOST } ds4_g4_pos_mode;
 #define FP8_STUB(name, value) static int name(void *out, const void *q, const void *kv, \
         const void *pos, uint32_t rows, uint32_t first, uint32_t heads, uint32_t kv_heads, \
         uint32_t dim, uint32_t window, uint32_t ring, uint32_t keys, uint64_t bytes) { \
@@ -43,8 +45,17 @@ static uint64_t ds4_gemma4_full_kv_row(void) { return 2056u; }
     return rows == 1 && heads == G4_MTP_HEADS && kv_heads == G4_GLOBAL_KV_HEADS && \
         dim == G4_GLOBAL_HEAD_DIM && !window && !ring && keys == first && bytes == 2056u; \
 }
+#define FP8_SPLIT_STUB(name, value) static int name(void *out, const void *q, const void *kv, \
+        const void *pos, uint32_t rows, uint32_t first, uint32_t heads, uint32_t kv_heads, \
+        uint32_t dim, uint32_t window, uint32_t ring, uint32_t keys, uint64_t bytes, \
+        ds4_g4_pos_mode pos_mode) { \
+    route = value; \
+    return pos_mode == G4_POS_DEVICE && rows == 1 && heads == G4_MTP_HEADS && \
+        kv_heads == G4_GLOBAL_KV_HEADS && dim == G4_GLOBAL_HEAD_DIM && !window && !ring && \
+        keys == first && bytes == 2056u; \
+}
 FP8_STUB(ds4_gpu_g4_attn_fp8, 0)
-FP8_STUB(ds4_gpu_g4_attn_split_fp8, 1)
+FP8_SPLIT_STUB(ds4_gpu_g4_attn_split_fp8, 1)
 FP8_DECODE
 
 enum { DS4_MODEL_FAMILY_GEMMA4, DS4_BACKEND_CUDA };

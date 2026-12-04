@@ -43,13 +43,22 @@ __device__ __forceinline__ float g4_split_warp_sum(float value) {
 
 /* One (KV head, key range) CTA. `k0..k1` are absolute keys; `ring` wraps the
  * slot, `keys` caps the producer's written rows. Writes the unnormalized
- * accumulator and the (m, l) stats for this split. */
+ * accumulator and the (m, l) stats for this split.
+ *
+ * `dev_positions`, when given, is the [rows] position tensor and is read on
+ * the device: `first + row` is only the fallback for callers that keep the
+ * position on the host. A captured graph replays with one baked `first`, so
+ * the decode path must read the live position here or a replay would attend
+ * at the captured token's position. The split bounds derive from that
+ * position, and a split that falls outside the row's range writes the same
+ * (-INFINITY, 0.0f) an unused split writes, so a grid sized for the widest
+ * position in the regime is bit-identical to one sized for this row. */
 template <uint32_t TILE>
 __global__ static void g4_attn_split_kernel(float *partial, float *stats,
         const float *query, const __nv_bfloat16 *key, const __nv_bfloat16 *value,
         uint32_t first, uint32_t heads, uint32_t kv_heads, uint32_t dim,
         uint32_t window, uint32_t ring, uint32_t keys, uint64_t kv_stride,
-        uint32_t splits) {
+        uint32_t splits, const uint32_t *dev_positions) {
     extern __shared__ __align__(16) __nv_bfloat16 tile[];
     const uint32_t kv_head = blockIdx.x, split = blockIdx.y, row = blockIdx.z;
     const uint32_t max_splits = splits & 0xffffu;
@@ -58,7 +67,7 @@ __global__ static void g4_attn_split_kernel(float *partial, float *stats,
     const uint32_t warp = threadIdx.x / 32u;
     const uint32_t lane = threadIdx.x % 32u;
     const uint32_t head = kv_head * group + warp;
-    const uint32_t position = first + row;
+    const uint32_t position = dev_positions ? dev_positions[row] : first + row;
     const uint32_t begin = window && position + 1u > window ? position + 1u - window : 0u;
     const uint32_t last = keys && keys <= position ? keys - 1u : position;
     uint32_t row_splits = (host_span && last >= begin) ? (last - begin + host_span) / host_span : max_splits;
