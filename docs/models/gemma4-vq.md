@@ -121,10 +121,10 @@ reference renders it must reproduce. Reasoning is the
 `<|channel>thought\n … <channel|>` channel, which the template opens only
 when thinking is requested: a request thinks when it asks (any
 `reasoning_effort` but `none`, or Anthropic `thinking`), and an omitted
-effort does not. The channel never reaches `content` in any of the three
-stream protocols, wherever the model opens it: an agent tool turn may write
-content first and open the channel after it, and a header naming another
-channel is dropped. Tool calls are `<|tool_call>call:NAME{args}<tool_call|>`
+effort does not. All three stream protocols keep a template-form thought
+channel out of `content`, including when a tool turn opens it after visible
+text. A header naming another channel is dropped. Tool calls are
+`<|tool_call>call:NAME{args}<tool_call|>`
 with the template's argument syntax (bare keys, `<|"|>`-quoted strings);
 `crates/ds4-server/src/tools/gemma4.rs` turns them into JSON arguments. A
 call that does not parse is returned as text: the shared malformed-call
@@ -492,6 +492,12 @@ Set diagnostic switches before starting a fresh process.
 
 ## Limits and next levers
 
+- hVQ can emit malformed control text. A space in place of the newline
+  after `<|channel>thought` can put reasoning in the visible answer.
+  A premature `<tool_call|>` inside a function name can leave a turn
+  without a structured call. The contribution's 128K trace exhibited
+  both. Their frequency relative to the original weights is unmeasured.
+  [Trace and replay](../evidence/campaigns/2026-12/gemma4-hvq-review.md#malformed-model-output)
 - The drafter is qualified on the 4070 SUPER at 2K–16K: draft 2 beats plain
   decode (8K 109.20 against 63.47 tok/s, 16K 88.65 against 61.39), the MTP
   lossless gate passes (streams equal, max accepted 3, max_abs 0), and the

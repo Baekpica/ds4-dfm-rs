@@ -99,6 +99,18 @@ The full `make cuda CUDA_ARCH=sm_89` build completed and `cuobjdump` found
 the Ada cubin in `ds4-server`. The final GB10 CLI generated
 `The capital of France is Paris.` with the R13+8 release.
 
+## Malformed model output
+
+The hVQ trunk's embedded template writes a newline after
+`<|channel>thought`. In a contributor's 128K trace the model sampled a
+space there and also emitted a call terminator inside a function name.
+On the reviewed host at `44b51204`, replaying
+`\n<|channel>thought plan\nsecond line<channel|>Stockholm` returned
+`\nsecond lineStockholm` as visible content. The eight existing
+channel regressions passed. The numerical comparison below uses the same
+hVQ weights on both sides and cannot attribute the malformed generations
+to quantization. [Contributor's trace](https://github.com/JLFN/ds4-dfm-rs/commit/88d0e320ed1387f84f40738719b395b599b08a39) · [Whitespace follow-up](https://github.com/JLFN/ds4-dfm-rs/commit/35f64fc3fedb57ba0ffdef2ff719e9a4a063d7d7)
+
 ## Reproducing the numerical comparison
 
 Use the same hVQ release and tokenizer for both binaries. The timed input is
