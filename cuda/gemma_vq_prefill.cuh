@@ -489,7 +489,7 @@ __global__ __launch_bounds__(THREADS, 2) void g4_vq_gemm_kernel(glmvq_matrix m,
 }
 
 /* Tensor Core WMMA is the default. DS4_GEMMA4_VQ_WMMA=0 keeps the scalar FMA
- * micro-tile as the kill switch (docs/gemma4-vq.md, Diagnostic switches). */
+ * micro-tile as the kill switch (docs/models/gemma4-vq.md, Diagnostic switches). */
 static inline int g4_vq_prefill_wmma(void) {
     return !ds4_gemma4_knob_off("DS4_GEMMA4_VQ_WMMA");
 }

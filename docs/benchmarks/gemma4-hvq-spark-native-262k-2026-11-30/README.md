@@ -46,18 +46,19 @@ capacity decision on this host, not a limit.
 ## Command
 
 ```
+PROMPT=$(mktemp)
+cat speed-bench/promessi_sposi.txt speed-bench/promessi_sposi.txt > "$PROMPT"
 python3 tools/host_memory_guard.py --max-gib 120 --high-gib 118 \
   --reserve-gib 2 --trip-gib 2 --psi-full-limit 0 --timeout 0 \
   --log memory.jsonl -- env \
   DS4_GEMMA4_PREFILL_CHUNK=2048 DS4_GEMMA4_Q8_DOWN_TOK=32 \
   DS4_GEMMA4_DRAFTER_DEVICE=1 \
-  ./ds4-bench --cuda -m $MODEL_DIR --prompt-file /tmp/aug2.txt \
+  ./ds4-bench --cuda -m "$MODEL_DIR" --prompt-file "$PROMPT" \
     --ctx-start 262144 --ctx-max 262144 --gen-tokens 0 \
     --dump-frontier-logits-dir logits --csv run.csv
 ```
 
-`/tmp/aug2.txt` is the tracked corpus followed by one appended copy of
-itself, 2,658,278 bytes, SHA-256
+The doubled corpus has 2,658,278 bytes, SHA-256
 `249d9819548c72d7d379f5e56624512323caff606d38030821b78e0d25bc2dae`, which
 tokenizes past 262,144 so the frontier is reachable. It is built on the host
 and never enters the tree; the tracked corpus hash is in the 128K record.

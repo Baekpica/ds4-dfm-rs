@@ -47,8 +47,9 @@ for exact provenance. Historical entries retain their original scope.
 - Gemma-4 26B A4B hVQ is accepted under format version 1. The container is
   the plain 13-bit payload with the routed experts' indices and row gains
   refitted, so the loader, kernels and tensor inventory are unchanged and
-  only `gemma4_vq.recipe_id` distinguishes it. [Family guide](docs/models/gemma4-vq.md).
-  (JLFN)
+  each GGUF format version and recipe must match the enclosing release.
+  Contributed by jlFN. [PR #163](https://github.com/Baekpica/ds4-dfm-rs/pull/163) ·
+  [Family guide](docs/models/gemma4-vq.md).
 - Gemma-4 26B A4B hVQ's MTP drafter now beats plain decode on an RTX 4070
   SUPER: draft 2 decodes 109.20 tok/s at 8K against 63.47 plain (2.72 kept
   tokens per round), 92.78 at 2K and 88.65 at 16K, with the drafter copied to

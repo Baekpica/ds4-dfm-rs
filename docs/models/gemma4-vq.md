@@ -36,12 +36,14 @@ embed × √2816 ─▶ [ rms ─▶ GQA (sliding 1,024 or full) ─▶ +h
 | Embedding and head | 262,144 × 2,816, tied | BF16 `embedding` part, device-mapped: the gather and the head read one table |
 | Drafter (`mtp` part) | 4 layers at hidden 1,024 (3 sliding, 1 full), FF 8,192, own 262,144 × 1,024 head, 5,632→1,024 and 1,024→2,816 projections; it reads the trunk's KV of layers 28 and 29 | Q4_K, BF16 norms |
 
-The release is a directory: `release.json` names three GGUF parts with their
-roles, SHA-256 and source revisions (trunk 8,588,461,824 bytes, embedding
-1,476,395,648, mtp 621,995,136; 23,805 tensors). The trunk part carries the
-tokenizer and the official chat template; `config.json` is the checkpoint's
-own. The host checks the recipe, the revisions, every part's digest and every
-GVQ1 header, then binds the HF tensor names. The residual stage lowers the
+Each release declares the role, SHA-256, source revision and recipe of its
+three GGUF parts in `release.json`. Both use a 1,476,395,648-byte embedding
+part and a 621,995,136-byte assistant. The hVQ trunk is 5,730,270,592 bytes
+(12,225 tensors across all parts). The R13+8 trunk is 8,588,461,824 bytes
+(23,805 tensors across all parts). The trunk contains the tokenizer and the
+official chat template. The loader checks each part's format version and
+recipe against its release, then verifies the digest and GVQ1 headers.
+The residual stage lowers the
 converter's expert weight error from 39.29% to 23.38% mean relL2 at the cost
 of one byte per 8 weights.
 
@@ -293,7 +295,9 @@ expert pool. Decode tracks draft acceptance, so 32K (68.4) reads below 64K
 The resident full-prompt record is the
 [2K–128K campaign](../benchmarks/gemma4-hvq-spark-128k-2026-11-29/README.md):
 the whole release in unified memory, no `--ssd-streaming` flag,
-MTP draft 2, 128 greedy tokens and three fresh processes per frontier. Decode
+2,048-row prefill, `DS4_GEMMA4_Q8_DOWN_TOK=32`,
+`DS4_GEMMA4_DRAFTER_DEVICE=1`, MTP draft 2, 128 greedy tokens and three
+fresh processes per frontier. Decode
 peaks at **62.4 tok/s at 8K**; the median of the three run means is **1,540.02
 prefill / 44.30 decode** tok/s, with 1,236.9 prefill and 22.9 decode at 128K.
 Busy SM clocks held 2,190 MHz under the 300–2,200 MHz policy.
@@ -470,7 +474,7 @@ Values and opt-ins:
 | `DS4_GEMMA4_MOE_TRACE=1`, `DS4_GEMMA4_MOE_STAGING_TRACE=1` | routing histogram at exit; the mapping's read rate |
 | `DS4_GEMMA4_VQ_VERIFY`, `DS4_GEMMA4_MOE_PERSIST_VERIFY`, `DS4_GEMMA4_Q4_DECODE_VERIFY`, `DS4_GEMMA4_ATTN_CMP` | compare a fast path with its reference in the running model |
 | `DS4_GEMMA4_DEBUG=1`, `DS4_GEMMA4_HASH_LAYER=N`, `DS4_GEMMA4_HASH_LAYERS=all` | stage probes and row hashes (each a host readback) |
-| `DS4_GEMMA4_DRAFTER_DEVICE=0` | keep the drafter on its host map; the default copies its 0.58 GiB part to device memory at MTP create, measured on the 4070 SUPER, not yet on GB10 |
+| `DS4_GEMMA4_DRAFTER_DEVICE=1` | copy the mapped assistant to device memory per MTP graph (0.58 GiB). The default uses the existing map. |
 
 Set diagnostic switches before starting a fresh process.
 

@@ -129,9 +129,9 @@ span 2,184–2,190 MHz under the 300–2,200 MHz policy and PSI stayed 0. The
 
 On one DGX Spark / GB10, the current full-prompt record is the
 [2K–128K campaign](gemma4-hvq-spark-128k-2026-11-29/README.md):
-the whole release resident in unified memory, no
-`--ssd-streaming` flag, MTP draft 2 and 128 greedy tokens, three fresh
-processes per frontier. Decode peaks at **62.4 tok/s at 8K**; the median of
+the release resident in unified memory with 2,048-row prefill,
+`DS4_GEMMA4_Q8_DOWN_TOK=32`, `DS4_GEMMA4_DRAFTER_DEVICE=1`, MTP draft 2
+and 128 greedy tokens in three fresh processes per frontier. Decode peaks at **62.4 tok/s at 8K**; the median of
 the three run means is **1,540.02 prefill / 44.30 decode** tok/s, with 1,236.9
 prefill and 22.9 decode at 128K. Busy SM clocks held 2,190 MHz under the
 300–2,200 MHz policy.
