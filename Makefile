@@ -1084,6 +1084,7 @@ gate-glm53: test-glm53-fit test-vit-image
 gate-mimo2: test-mimo2-sync-keep
 gate-inkling2: test-inkling2-sync-keep test-inkling2-banks test-inkling2-res test-inkling2-attn test-inkling2-projections
 gate-gemma4: test-gemma4-ring test-gemma4-memory test-gemma4-mtp-control test-gemma4-recipe test-gemma4-drafter-knob test-gemma4-q8-down test-gemma4-head-rows test-gemma4-moe-persist test-gemma4-q4-decode test-gemma4-primitives
+	python3 tests/test_gemma4_mix.py
 
 .PHONY: gate-xing41
 gate-xing41: tests/test_xing41_cuda tests/test_xing41_payload
@@ -1999,7 +2000,7 @@ tests/inkling2_quality: $(DS4_RS_SOURCES) native/bridge/ds4_bridge.o $(CORE_OBJS
 tests/test_hy4_cuda: tests/test_hy4_cuda.cu ds4_hy4.h ds4_gpu.h $(DS4_CUDA_CORE_OBJS)
 	$(NVCC) $(NVCCFLAGS) -std=c++17 -I. -o $@ $< $(DS4_CUDA_CORE_OBJS) $(CUDA_LDLIBS)
 
-tests/minimax_quality tests/hy4_quality tests/ernie55_quality tests/xing41_quality: tests/%: $(DS4_RS_SOURCES) native/bridge/ds4_bridge.o $(CORE_OBJS)
+tests/minimax_quality tests/gemma4_quality tests/hy4_quality tests/ernie55_quality tests/xing41_quality: tests/%: $(DS4_RS_SOURCES) native/bridge/ds4_bridge.o $(CORE_OBJS)
 	cargo rustc -p ds4-cli --example $* --release --features native -- \
 		-C metadata=$(DS4_RS_LINK_FINGERPRINT) \
 		$(patsubst %,-C link-arg=$(DS4_RS_ROOT)/%,$(DS4_RS_LINK_OBJS)) \
@@ -2889,7 +2890,7 @@ BUILD_PROGRAMS := \
     tests/libglm_vq_decode.so tests/libglm_vq_fp8.so tests/libglm_vq_index.so \
     tests/libglm_vq_linear.so tests/libglm_vq_mma.so tests/libglm_vq_test.so tests/ling31_mtp_gate \
     tests/gemma4_head_rows tests/gemma4_moe_persist tests/gemma4_mtp_gate tests/gemma4_q4_decode \
-    tests/gemma4_ring tests/gemma4_drafter_knob tests/gemma4_q8_down_gate tests/ling31_quality tests/minimax_quality tests/hy4_quality tests/ernie55_quality tests/test_hy4_cuda tests/minimax_state tests/minimax_vision tests/axk2_quality tests/k2h_quality tests/mimo2_vq_quality tests/mimo2_ga8 \
+    tests/gemma4_ring tests/gemma4_drafter_knob tests/gemma4_q8_down_gate tests/ling31_quality tests/minimax_quality tests/gemma4_quality tests/hy4_quality tests/ernie55_quality tests/test_hy4_cuda tests/minimax_state tests/minimax_vision tests/axk2_quality tests/k2h_quality tests/mimo2_vq_quality tests/mimo2_ga8 \
     tests/naive_attention_profile tests/naive_banks tests/naive_bind tests/naive_dense \
     tests/naive_draft_bind tests/naive_draft_graph tests/naive_draft_ops tests/naive_gate \
     tests/naive_graph tests/naive_index_profile tests/naive_index_u2_profile tests/naive_memory \
