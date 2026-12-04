@@ -2149,4 +2149,10 @@ uint64_t ds4_gpu_g4_moe_workspace(uint32_t chunk) {
 
 #include "ds4_gemma4_hvq.cuh"
 
+/* The decode-step graph primitives last: they need ds4_capture_active,
+ * ds4_current_stream, cuda_ok (ds4_cuda.cu) and gvq_stream
+ * (ds4_glmvq_gpu.cuh, included above), and nothing in this file calls them
+ * yet. The host orchestration lives in ds4_gemma4_capture.inc. */
+#include "cuda/gemma4_graph.cuh"
+
 #endif

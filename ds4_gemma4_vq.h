@@ -208,6 +208,20 @@ int ds4_gpu_g4_attn(ds4_gpu_tensor *out, const ds4_gpu_tensor *query, const ds4_
     uint32_t heads, uint32_t kv_heads, uint32_t dim, uint32_t window, uint32_t ring,
     uint32_t keys);
 
+/* Decode-step CUDA graph primitives (cuda/gemma4_graph.cuh), the family's
+ * counterpart of the ds41 set in ds4_gpu.h. begin returns 1 when a capture is
+ * open (0 for the kill switch, a nested capture, or a setup failure); end
+ * restores the stream routing on every path and returns NULL when the capture
+ * was voided or instantiation failed, so the caller runs that step by direct
+ * dispatch. launch replays, sync drains the graph stream before any product is
+ * read, free destroys one regime. The host policy (which regime to capture,
+ * buckets, accounting) is ds4_gemma4_capture.inc's, not this layer's. */
+int ds4_gpu_g4_graph_capture_begin(ds4_gvq_ctx *gvq);
+void *ds4_gpu_g4_graph_capture_end(void);
+int ds4_gpu_g4_graph_launch(void *exec);
+void ds4_gpu_g4_graph_sync(void);
+void ds4_gpu_g4_graph_free(void *exec);
+
 #ifdef __cplusplus
 }
 #endif

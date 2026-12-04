@@ -76,4 +76,20 @@ static inline uint32_t ds4_gemma4_knob_prefill_chunk(void) {
     return (uint32_t)parsed;
 }
 
+/* Eagerly read and scan the full 262,144-float logits vector after every
+ * forward (DS4_GEMMA4_READ_LOGITS=1 or DS4_GEMMA4_DEBUG=1). Off by default:
+ * greedy decode reads only the 4-byte device argmax and materializes host
+ * logits lazily when a sampler, logprob query or snapshot asks for them. */
+static inline int ds4_gemma4_knob_read_logits(void) {
+    return ds4_gemma4_knob_bool("DS4_GEMMA4_READ_LOGITS") ||
+           ds4_gemma4_knob_bool("DS4_GEMMA4_DEBUG");
+}
+
+/* DS4_GEMMA4_NO_GRAPH=1 runs every decode step by direct dispatch. The
+ * capture is the default once it is adopted, so the switch names the escape,
+ * not the feature; the graph gate runs both arms against it. */
+static inline int ds4_gemma4_knob_no_graph(void) {
+    return ds4_gemma4_knob_bool("DS4_GEMMA4_NO_GRAPH");
+}
+
 #endif
