@@ -64,7 +64,9 @@ typedef struct { uint32_t position, ctx; bool failed; } ds4_gemma4_graph;
 typedef struct {
     uint32_t drafts, trial_n, trial_start;
     bool hidden_valid;
+    bool trial_host_valid;
     int trial[G4_MTP_DRAFTS + 1];
+    int trial_argmax[G4_MTP_DRAFTS + 1];
     void *positions, *verify;
     float *host;
 } ds4_gemma4_mtp_runtime;

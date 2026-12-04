@@ -165,7 +165,7 @@ static inline uint64_t gemma4_activation_bytes(unsigned cap) {
         (uint64_t)2u * G4_HEADS * G4_GLOBAL_HEAD_DIM +
         2u * G4_KV_HEADS * G4_HEAD_DIM +
         G4_EXPERTS + 2u * G4_USED) * sizeof(float) +
-        rows * (sizeof(int32_t) + sizeof(uint32_t)) +
+        rows * (sizeof(int32_t) + sizeof(uint32_t)) + sizeof(int32_t) +
         ((uint64_t)G4_VOCAB + G4_HEAD_DIM / 2u + G4_GLOBAL_HEAD_DIM / 2u) * sizeof(float);
 }
 

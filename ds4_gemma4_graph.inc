@@ -59,6 +59,7 @@ typedef struct ds4_gemma4_graph {
     ds4_gpu_tensor *router_logits;                         /* [rows][128] */
     ds4_gpu_tensor *selected, *weights;                    /* [rows*8] */
     ds4_gpu_tensor *logits;                                /* [vocab] */
+    ds4_gpu_tensor *next;                                  /* [1] i32 device argmax */
     ds4_gpu_tensor *tokens;                                /* [rows] i32 */
     ds4_gpu_tensor *positions;                             /* [rows] u32 */
     ds4_gpu_tensor *inv_sliding, *inv_full;                /* rope tables */
@@ -69,6 +70,14 @@ typedef struct ds4_gemma4_graph {
     bool full_fp8;
     float scalar[G4_LAYERS];
     uint64_t kv_bytes;
+    /* Lazy frontier logits: greedy steps read only the 4-byte `next` id and
+     * record where the 1 MiB device logits live (`logits` or `mtp->verify`),
+     * materializing `s->logits` only when sampling, copy_logits or payload
+     * save asks for the full distribution. */
+    const ds4_gpu_tensor *logits_src;
+    uint64_t logits_src_off;
+    int32_t last_argmax;
+    bool host_logits_valid;
     /* The drafter's device state, owned by graph 0 when `--mtp` armed it. */
     struct ds4_gemma4_mtp_runtime *mtp;
     bool ready;
@@ -285,6 +294,7 @@ static void gemma4_graph_clear(ds4_gemma4_graph *g) {
     ds4_gpu_tensor_free(g->selected);
     ds4_gpu_tensor_free(g->weights);
     ds4_gpu_tensor_free(g->logits);
+    ds4_gpu_tensor_free(g->next);
     ds4_gpu_tensor_free(g->tokens);
     ds4_gpu_tensor_free(g->positions);
     ds4_gpu_tensor_free(g->inv_sliding);
@@ -393,6 +403,7 @@ static ds4_gemma4_graph *gemma4_graph_create(ds4_model *m, ds4_weights *w,
     G4_ALLOC(selected, (uint64_t)rows * G4_USED * sizeof(uint32_t));
     G4_ALLOC(weights, (uint64_t)rows * G4_USED * sizeof(float));
     G4_ALLOC(logits, (uint64_t)G4_VOCAB * sizeof(float));
+    G4_ALLOC(next, sizeof(int32_t));
     G4_ALLOC(tokens, (uint64_t)rows * sizeof(int32_t));
     G4_ALLOC(positions, (uint64_t)rows * sizeof(uint32_t));
     G4_ALLOC(inv_sliding, G4_HEAD_DIM / 2u * sizeof(float));
@@ -511,9 +522,40 @@ static bool gemma4_graph_reset(ds4_gemma4_graph *g) {
     g->position = 0;
     g->high = g->restored = 0;
     g->failed = false;
+    g->logits_src = NULL;
+    g->logits_src_off = 0;
+    g->last_argmax = -1;
+    g->host_logits_valid = false;
     /* The published hidden belongs to a forward this reset discards. */
     gemma4_mtp_drop_hidden(g);
     return true;
+}
+
+static bool gemma4_read_logits_into(ds4_gemma4_graph *g, const ds4_gpu_tensor *src,
+        uint64_t offset, float *dst) {
+    if (!g || !src || !dst ||
+        !ds4_gpu_tensor_read(src, offset, dst, (uint64_t)DS4_N_VOCAB * sizeof(float))) {
+        return false;
+    }
+    uint32_t bad = 0;
+    for (uint32_t i = 0; i < DS4_N_VOCAB; i++) {
+        if (!isfinite(dst[i])) { bad++; }
+    }
+    if (bad) {
+        fprintf(stderr, "ds4: Gemma-4 logits hold %u non-finite values of %u\n",
+            bad, (uint32_t)DS4_N_VOCAB);
+        return false;
+    }
+    g->host_logits_valid = true;
+    g->last_argmax = sample_argmax(dst, DS4_N_VOCAB);
+    return true;
+}
+
+static bool gemma4_ensure_logits_buf(ds4_gemma4_graph *g, float *dst) {
+    if (!g || g->failed || !dst) { return false; }
+    if (g->host_logits_valid) { return true; }
+    if (!g->logits_src) { return false; }
+    return gemma4_read_logits_into(g, g->logits_src, g->logits_src_off, dst);
 }
 
 /* Whether `g` can resume at position k: the full layers keep every
@@ -1326,7 +1368,16 @@ static bool gemma4_forward(ds4_gemma4_graph *g, ds4_model *m, ds4_weights *w,
      * consumes it as `last_hidden_state`); when want_logits is false (MTP
      * verify), commit publishes the kept row instead. */
     if (want_logits && g->mtp && !gemma4_mtp_publish(g, rows - 1u)) { return false; }
-    if (!want_logits) { return true; }
+    /* A logits-free forward (MTP verify) leaves `logits` untouched, so the
+     * cached frontier must not keep describing the previous forward's row:
+     * commit republishes `logits_src` when the trial is spent. */
+    if (!want_logits) {
+        g->logits_src = NULL;
+        g->logits_src_off = 0;
+        g->last_argmax = -1;
+        g->host_logits_valid = false;
+        return true;
+    }
     ds4_gpu_tensor *last = ds4_gpu_tensor_view(g->norm,
         (uint64_t)(rows - 1u) * G4_EMBED * sizeof(float), (uint64_t)G4_EMBED * sizeof(float));
     if (!last) {
@@ -1344,7 +1395,18 @@ static bool gemma4_forward(ds4_gemma4_graph *g, ds4_model *m, ds4_weights *w,
             ds4_gpu_g4_softcap(g->logits, G4_VOCAB);
     }
     ds4_gpu_tensor_free(last);
-    if (!ok) { fprintf(stderr, "ds4: Gemma-4 vocabulary head failed\n"); }
+    if (!ok) {
+        fprintf(stderr, "ds4: Gemma-4 vocabulary head failed\n");
+        return false;
+    }
+    if (g->next && !ds4_gpu_argmax_rows_tensor(g->next, g->logits, G4_VOCAB, 1u)) {
+        fprintf(stderr, "ds4: Gemma-4 vocabulary argmax failed\n");
+        return false;
+    }
+    g->logits_src = g->logits;
+    g->logits_src_off = 0;
+    g->host_logits_valid = false;
+    g->last_argmax = -1;
     gemma4_probe_at(g->logits, G4_LAYERS, "logits");
-    return ok;
+    return true;
 }

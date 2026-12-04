@@ -56863,7 +56863,8 @@ int ds4_session_save_payload(ds4_session *s, FILE *fp, char *err, size_t errlen)
                                  s->logits, fp, err, errlen);
     }
     if (ds4_session_is_gemma4(s)) {
-        if (!ds4_session_payload_bytes(s)) {
+        if (!ds4_session_payload_bytes(s) ||
+            !gemma4_ensure_logits_buf(s->gemma4_graph, s->logits)) {
             payload_set_err(err, errlen, "Gemma-4 has no snapshot-ready checkpoint");
             return 1;
         }
@@ -80793,6 +80794,14 @@ static bool session_logits_unready(const ds4_session *s) {
         return !s->checkpoint_valid || !s->k2h_graph_ready || s->k2h_graph.failed ||
             s->k2h_graph.position != (uint32_t)s->checkpoint.len;
     }
+#ifndef __APPLE__
+    if (ds4_session_is_gemma4(s)) {
+        return !s->checkpoint_valid || !s->gemma4_graph_ready || !s->gemma4_graph ||
+            s->gemma4_graph->failed ||
+            s->gemma4_graph->position != (uint32_t)s->checkpoint.len ||
+            (s->gemma4_mtp && s->gemma4_mtp->trial_n);
+    }
+#endif
     if (ds4_session_is_naive(s)) {
         return !s->checkpoint_valid || !s->naive_graph_ready || s->naive_graph.failed ||
             s->naive_graph.position != (unsigned)s->checkpoint.len;
@@ -80812,13 +80821,31 @@ static bool session_logits_unready(const ds4_session *s) {
     return ds4_session_is_step37(s) && !s->checkpoint_valid;
 }
 
+static bool session_ensure_host_logits(ds4_session *s) {
+#if !defined(DS4_NO_GPU) && !defined(__APPLE__)
+    if (ds4_session_is_gemma4(s)) {
+        return s->gemma4_graph && gemma4_ensure_logits_buf(s->gemma4_graph, s->logits);
+    }
+#else
+    (void)s;
+#endif
+    return true;
+}
+
 int ds4_session_argmax(ds4_session *s) {
     if (session_logits_unready(s)) { return -1; }
+#if !defined(DS4_NO_GPU) && !defined(__APPLE__)
+    if (ds4_session_is_gemma4(s) && s->gemma4_graph &&
+        s->gemma4_graph->last_argmax >= 0) {
+        return s->gemma4_graph->last_argmax;
+    }
+#endif
+    if (!session_ensure_host_logits(s)) { return -1; }
     return sample_argmax(s->logits, DS4_N_VOCAB);
 }
 
 int ds4_session_argmax_excluding(ds4_session *s, int excluded_id) {
-    if (session_logits_unready(s)) { return -1; }
+    if (session_logits_unready(s) || !session_ensure_host_logits(s)) { return -1; }
     if (!s || !s->logits) return -1;
     // The first allowed entry ranks first unless a later one is greater
     // (a NaN there keeps it).
@@ -80836,7 +80863,7 @@ int ds4_sample_logits(const float *logits, int n_vocab, float temperature,
 }
 
 int ds4_session_sample(ds4_session *s, float temperature, int top_k, float top_p, float min_p, uint64_t *rng) {
-    if (session_logits_unready(s)) { return -1; }
+    if (session_logits_unready(s) || !session_ensure_host_logits(s)) { return -1; }
     return sample_top_p_min_p(s->logits, DS4_N_VOCAB, temperature, top_k, top_p, min_p, rng);
 }
 
@@ -80848,7 +80875,7 @@ void ds4_session_set_spec_sampler(ds4_session *s, ds4_spec_verify_fn verify, voi
 int ds4_session_sample_excluding(ds4_session *s, float temperature,
                                  int top_k, float top_p, float min_p,
                                  uint64_t *rng, int excluded_id) {
-    if (session_logits_unready(s)) { return -1; }
+    if (session_logits_unready(s) || !session_ensure_host_logits(s)) { return -1; }
     return sample_top_p_min_p_excluding(s->logits, DS4_N_VOCAB,
                                         temperature, top_k, top_p, min_p,
                                         rng, excluded_id,
@@ -80857,7 +80884,7 @@ int ds4_session_sample_excluding(ds4_session *s, float temperature,
 }
 
 int ds4_session_top_logprobs(ds4_session *s, ds4_token_score *out, int k) {
-    if (session_logits_unready(s)) { return 0; }
+    if (session_logits_unready(s) || !session_ensure_host_logits(s)) { return 0; }
     if (!s || !out || k <= 0) return 0;
     if (k > (int)DS4_N_VOCAB) k = (int)DS4_N_VOCAB;
     for (int i = 0; i < k; i++) {
@@ -80895,7 +80922,7 @@ int ds4_session_top_logprobs(ds4_session *s, ds4_token_score *out, int k) {
 }
 
 int ds4_session_token_logprob(ds4_session *s, int token, ds4_token_score *out) {
-    if (session_logits_unready(s)) { return 0; }
+    if (session_logits_unready(s) || !session_ensure_host_logits(s)) { return 0; }
     if (!s || !out || token < 0 || token >= (int)DS4_N_VOCAB) return 0;
 
     float max_logit = DS4_NEG_INF;
@@ -80925,7 +80952,7 @@ static int session_logit_count(const ds4_session *s) {
 }
 
 int ds4_session_copy_logits(ds4_session *s, float *out, int cap) {
-    if (session_logits_unready(s)) { return 0; }
+    if (session_logits_unready(s) || !session_ensure_host_logits(s)) { return 0; }
     const int count = session_logit_count(s);
     if (!s || !out || cap < count) {
         return 0;
@@ -80943,6 +80970,14 @@ int ds4_session_set_logits(ds4_session *s, const float *logits, int n) {
     for (uint32_t i = (uint32_t)count; i < DS4_N_VOCAB; i++) {
         s->logits[i] = -INFINITY;
     }
+#if !defined(DS4_NO_GPU) && !defined(__APPLE__)
+    if (ds4_session_is_gemma4(s) && s->gemma4_graph) {
+        s->gemma4_graph->host_logits_valid = true;
+        s->gemma4_graph->last_argmax = sample_argmax(s->logits, DS4_N_VOCAB);
+        s->gemma4_graph->logits_src = NULL;
+        s->gemma4_graph->logits_src_off = 0;
+    }
+#endif
     return 0;
 }
 

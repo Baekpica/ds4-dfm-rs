@@ -78,7 +78,9 @@ typedef struct ds4_gemma4_mtp_runtime {
      * candidates and g->position is already past them. The commit lands the
      * accepted prefix, exactly as ling31's mtp_n does. */
     uint32_t trial_n, trial_start;
+    bool trial_host_valid;
     int trial[G4_MTP_DRAFTS + 1];
+    int trial_argmax[G4_MTP_DRAFTS + 1];
 } ds4_gemma4_mtp_runtime;
 
 /* One record per weight the drafter multiplies, indexed the way
@@ -148,6 +150,7 @@ static void gemma4_mtp_drop_hidden(ds4_gemma4_graph *g) {
     if (!g || !g->mtp) { return; }
     g->mtp->hidden_valid = false;
     g->mtp->trial_n = 0u;
+    g->mtp->trial_host_valid = false;
     g->mtp->step_idx = 0u;
 }
 
@@ -507,6 +510,14 @@ static int ds4_session_gemma4_trial(ds4_session *s, int first, int max_tokens,
      * rows. Inkling's trial tail is the reference (ds4.c:78386): the rows the
      * verify read back are the plain decode's own, so the draw at row i is the
      * draw plain sampling would make there. */
+    if (n > (uint32_t)(sizeof(r->trial) / sizeof(r->trial[0]))) {
+        gemma4_session_fail(s, err, errlen);
+        return -1;
+    }
+    /* Preserve the device argmax ids before spec_sample_rows overwrites
+     * `target` with sampled draws. */
+    memcpy(r->trial_argmax, target, (size_t)n * sizeof(*target));
+    r->trial_host_valid = false;
     if (spec_sampling(&s->spec)) {
         /* The sampler draws from the verify rows themselves, so only a
          * sampling request brings them to the host. */
@@ -515,15 +526,12 @@ static int ds4_session_gemma4_trial(ds4_session *s, int first, int max_tokens,
             gemma4_session_fail(s, err, errlen);
             return -1;
         }
+        r->trial_host_valid = true;
         spec_sample_rows(&s->spec, r->host, G4_VOCAB, G4_VOCAB, tokens, n, target);
     }
     g->position = start + n;
     r->trial_start = start;
     r->trial_n = n;
-    if (n > (uint32_t)(sizeof(r->trial) / sizeof(r->trial[0]))) {
-        gemma4_session_fail(s, err, errlen);
-        return -1;
-    }
     memcpy(r->trial, tokens, (size_t)n * sizeof(*tokens));
     ds4_metric_add(&ds4_metrics_get()->spec_drafts, n - 1u);
     return (int)n;
@@ -547,16 +555,33 @@ static int ds4_session_gemma4_commit(ds4_session *s, int keep, char *err,
     if (!gemma4_mtp_publish(g, (uint32_t)keep - 1u)) {
         return gemma4_session_fail(s, err, errlen);
     }
-    /* Only the kept frontier row leaves the device; the rows past `keep` are
-     * never read. */
-    if (!ds4_gpu_tensor_read(r->verify,
-            (uint64_t)(keep - 1) * G4_VOCAB * sizeof(float), s->logits,
-            (uint64_t)G4_VOCAB * sizeof(float))) {
-        return gemma4_session_fail(s, err, errlen);
+    const uint64_t verify_off = (uint64_t)(keep - 1) * G4_VOCAB * sizeof(float);
+    if (r->trial_host_valid) {
+        memcpy(s->logits, r->host + (size_t)(keep - 1) * G4_VOCAB,
+               (size_t)G4_VOCAB * sizeof(float));
+        g->logits_src = r->verify;
+        g->logits_src_off = verify_off;
+        g->host_logits_valid = true;
+        g->last_argmax = r->trial_argmax[keep - 1];
+    } else if (ds4_gemma4_knob_read_logits()) {
+        if (!gemma4_read_logits_into(g, r->verify, verify_off, s->logits)) {
+            return gemma4_session_fail(s, err, errlen);
+        }
+        g->logits_src = r->verify;
+        g->logits_src_off = verify_off;
+    } else {
+        /* Keep the 1 MiB frontier row on device; greedy decode already has
+         * `trial_argmax[keep - 1]` from verify, and `gemma4_ensure_logits_buf`
+         * reads `r->verify` lazily if a caller asks for the full vector. */
+        g->logits_src = r->verify;
+        g->logits_src_off = verify_off;
+        g->host_logits_valid = false;
+        g->last_argmax = r->trial_argmax[keep - 1];
     }
     for (int i = 0; i < keep; i++) { token_vec_push(&s->checkpoint, r->trial[i]); }
     if (keep > 1) { ds4_metric_add(&ds4_metrics_get()->spec_hits, (uint64_t)keep - 1u); }
     r->trial_n = 0u;
+    r->trial_host_valid = false;
     s->mtp_draft_valid = false;
     if (getenv("DS4_MTP_SPEC_LOG")) {
         fprintf(stderr, "ds4: Gemma-4 MTP keep=%d pos=%u\n", keep, g->position);
