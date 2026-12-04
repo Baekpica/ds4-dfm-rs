@@ -992,7 +992,7 @@ pub fn serving_check(model: &Model, prompt: &[i32], ctx: i32) -> Result<Checklis
                         "{streams}, {} tokens, max accepted {}; no block of {} in {}",
                         report.ids.len(),
                         report.max_accepted(),
-                        mtp_block_min(model.family()),
+                        mtp_block_min(model),
                         DECODE_TOKENS
                     ),
                 };
