@@ -81,6 +81,28 @@ typedef struct ds4_gemma4_mtp_runtime {
     bool trial_host_valid;
     int trial[G4_MTP_DRAFTS + 1];
     int trial_argmax[G4_MTP_DRAFTS + 1];
+    /* The draft step's captured graph, one per (draft index, position
+     * bucket), and the pinned landing its per-step argmax arrives in. The
+     * step's only host-fed input is the token it reads from r->tokens; the
+     * position is the round's fixed start, which is why the bucket is part of
+     * the key (ds4_gemma4_capture.inc gemma4_capture_draft_step). */
+    void *draft_exec[G4_MTP_DRAFTS];
+    uint32_t draft_lo[G4_MTP_DRAFTS], draft_hi[G4_MTP_DRAFTS];
+    uint64_t draft_gen[G4_MTP_DRAFTS];
+    /* Direct steps walked at each draft index, per position bucket. A capture
+     * records only what a direct step has already built and bound; it is the
+     * drafter's form of ds41's gwarm[rows] (ds4_ds41_draft.inc:507), where the
+     * shape must warm direct before its graph is taken. */
+    uint32_t draft_warm[G4_MTP_DRAFTS][2];
+    int32_t *draft_nextv;
+    uint32_t draft_captures, draft_replays;
+    int draft_off;
+    /* Pinned landing for each step's token (ds4_gemma4_capture.inc): a captured
+     * step reads its input token through a zero-copy upload node, the way
+     * ds41's draft round does (ds4_ds41_draft.inc:252, cap_mode). One slot per
+     * step, not one shared: a graph bakes the slot's ADDRESS, so a shared slot
+     * would make step 1's replay overwrite the token step 0 read. */
+    int32_t *draft_tokv;
 } ds4_gemma4_mtp_runtime;
 
 /* One record per weight the drafter multiplies, indexed the way
@@ -104,6 +126,16 @@ static uint32_t gemma4_mtp_record(ds4_gvq_record **records, uint32_t *count,
 
 static void gemma4_mtp_runtime_free(ds4_gemma4_mtp_runtime *r) {
     if (!r) { return; }
+    if (r->draft_captures || r->draft_replays) {
+        fprintf(stderr, "ds4: [gemma4-graph] drafter: replayed %u steps in %u captures\n",
+            r->draft_replays, r->draft_captures);
+    }
+    for (uint32_t i = 0; i < (uint32_t)G4_MTP_DRAFTS; i++) {
+        ds4_gpu_g4_graph_free(r->draft_exec[i]);
+        r->draft_exec[i] = NULL;
+    }
+    if (r->draft_nextv) { ds4_gpu_host_free(r->draft_nextv); }
+    if (r->draft_tokv) { ds4_gpu_host_free(r->draft_tokv); }
     if (r->gvq) { ds4_gpu_gvq_free(r->gvq); }
     if (r->model) { ds4_gpu_gvq_unbind(r->model); }
     ds4_gpu_tensor_free(r->weights);
@@ -219,9 +251,12 @@ static ds4_gemma4_mtp_runtime *gemma4_mtp_create(ds4_gemma4_graph *g,
     r->positions = ds4_gpu_tensor_alloc(sizeof(uint32_t));
     r->next = ds4_gpu_tensor_alloc((uint64_t)rows * sizeof(int32_t));
     r->host = xmalloc((size_t)rows * G4_VOCAB * sizeof(float));
+    r->draft_nextv = (int32_t *)ds4_gpu_host_alloc(sizeof(int32_t));
+    r->draft_tokv = (int32_t *)ds4_gpu_host_alloc((uint64_t)G4_MTP_DRAFTS * sizeof(int32_t));
     if (!r->hidden || !r->emb || !r->cat || !r->x || !r->xn || !r->o || !r->q ||
         !r->attn || !r->mlp_g || !r->mlp_u || !r->mlp_m || !r->logits ||
-        !r->verify || !r->tokens || !r->positions || !r->next || !r->host) {
+        !r->verify || !r->tokens || !r->positions || !r->next || !r->host ||
+        !r->draft_nextv || !r->draft_tokv) {
         fprintf(stderr, "ds4: Gemma-4 drafter allocation failed\n");
         gemma4_mtp_runtime_free(r);
         return NULL;
@@ -248,23 +283,54 @@ static bool gemma4_mtp_q4_one(ds4_gvq_ctx *gvq, ds4_gpu_tensor *out, uint32_t we
 /* One drafter forward: the token and the trunk hidden row in, the next
  * token (written on device to r->tokens[step + 1]) and the post-projected
  * hidden out. `pos` is the round's fixed position, the index of the token
- * being committed. */
+ * being committed; it is the row the drafter attends at, and its position
+ * reaches the attention kernels as a device read of `g->positions`.
+ *
+ * `counts_at` sizes what a capture cannot re-size: the split-K grid and the
+ * combine's shared memory. A direct round passes `pos`, a captured one passes
+ * the position bucket's ceiling, so one graph replays a whole bucket. The key
+ * range does not come from it: the drafter always stops one row short of its
+ * own (G4_KEYS_BEFORE_SELF), a constant, so a replay derives the same range
+ * from the position the kernel reads (ds4_gemma4_capture.inc,
+ * gemma4_capture_draft_step).
+ *
+ * `recorded` picks the upload form. A direct step uses the blocking copy the
+ * eager path always used; a capture or replay uses the zero-copy node that
+ * reads `r->draft_tokv`, because cudaMemcpy is synchronous and would void the
+ * capture (ds4_ds41_draft.inc:249-253, cap_mode). */
 static bool gemma4_mtp_step(ds4_gemma4_mtp_runtime *r, const ds4_model *m,
         const ds4_weights *w, const ds4_gemma4_mtp *b, int token, uint32_t pos,
-        int *next) {
+        uint32_t counts_at, int recorded, int *next) {
     ds4_gemma4_graph *g = r->g;
     const uint32_t start = pos;
     const uint32_t step = r->step_idx;
     if (!g || !m || !w || !b || !r->hidden_valid || pos < 1u || pos > g->position ||
-        step >= r->drafts) {
+        counts_at < pos || step >= r->drafts) {
         return false;
     }
     /* candidate_generator.py:1336: the target's own embedding table, with the
      * trunk's scaled word embedding, is the input half. Only step 0 needs the
-     * initiating token uploaded from host; subsequent steps read r->tokens[step]. */
+     * initiating token: subsequent steps read r->tokens[step], which their
+     * predecessor's argmax wrote on the device. Under a capture the upload is
+     * a recorded zero-copy node over the pinned slot (ds41's cap_mode); an
+     * eager step writes it synchronously, as before. */
     if (step == 0u) {
         const int32_t id = (int32_t)token;
-        G4M_STEP(ds4_gpu_tensor_write(r->tokens, 0, &id, sizeof(id)), "token upload");
+        if (recorded) {
+            r->draft_tokv[0] = id;
+            __sync_synchronize();
+            /* The slot tensor row 0 of THIS step's record: the pinned source is
+             * this step's slot (draft_tokv[step]), so a replay of step 1 never
+             * rewrites the token step 0 read. */
+            ds4_gpu_tensor *dst = ds4_gpu_tensor_view(r->tokens,
+                (uint64_t)step * sizeof(int32_t), sizeof(int32_t));
+            const bool ok = dst && ds4_gpu_tensor_write_zerocopy(dst, 0,
+                r->draft_tokv + step, sizeof(id));
+            ds4_gpu_tensor_free(dst);
+            G4M_STEP(ok, "token upload");
+        } else {
+            G4M_STEP(ds4_gpu_tensor_write(r->tokens, 0, &id, sizeof(id)), "token upload");
+        }
     }
     ds4_gpu_tensor *tok_in = ds4_gpu_tensor_view(r->tokens,
         (uint64_t)step * sizeof(int32_t), sizeof(int32_t));
@@ -301,28 +367,30 @@ static bool gemma4_mtp_step(ds4_gemma4_mtp_runtime *r, const ds4_model *m,
             G4M_STEP(ds4_gpu_g4_rope(r->q, r->positions, full ? g->inv_full : g->inv_sliding,
                 1u, G4_MTP_HEADS, dim, gemma4_mtp_rot(il)), "query rope");
         }
-        /* `keys = start`: the trunk holds rows 0..start-1 (candidate_generator
-         * .py:1316-1319), the window is relative to the query at `start`. The
-         * row's position is `g->positions`, whose row 0 is `g->position`; it
-         * is not `start`, which is the row index being committed, so the
-         * shared attention passes that tensor with G4_POS_DEVICE. */
+        /* The trunk holds rows 0..start-1 (candidate_generator.py:1316-1319),
+         * so the query at `start` must stop one key short of its own slot;
+         * G4_KEYS_BEFORE_SELF states that as a constant the device resolves,
+         * because a captured step replays with `start` baked. The row's
+         * position is `g->positions`, written once per round, so the window is
+         * relative to the live query; `counts_at` only bounds the grid a
+         * capture cannot re-size. */
         if (full && g->full_fp8) {
             G4M_STEP(gemma4_fp8_decode(r->attn, r->q, gemma4_shared_fp8(g),
-                r->positions, 1u, start, G4_MTP_HEADS, start, start),
+                r->positions, 1u, start, G4_MTP_HEADS, G4_KEYS_BEFORE_SELF, counts_at),
                 "shared attention (E4M3)");
         } else if (g4_attn_split()) {
             G4M_STEP(ds4_gpu_g4_attn_split(r->attn, r->q, gemma4_shared_k(g, full),
-                gemma4_shared_v(g, full), g->positions, 1u, start, G4_MTP_HEADS, kv_heads,
-                dim, full ? 0u : G4_WINDOW, ring, start, G4_POS_DEVICE),
-                "shared attention");
+                gemma4_shared_v(g, full), g->positions, 1u, counts_at, G4_MTP_HEADS,
+                kv_heads, dim, full ? 0u : G4_WINDOW, ring, G4_KEYS_BEFORE_SELF,
+                G4_POS_DEVICE), "shared attention");
         } else if (g4_attn_fast()) {
             G4M_STEP(ds4_gpu_g4_attn_fast(r->attn, r->q, gemma4_shared_k(g, full),
                 gemma4_shared_v(g, full), g->positions, 1u, start, G4_MTP_HEADS, kv_heads,
-                dim, full ? 0u : G4_WINDOW, ring, start), "shared attention");
+                dim, full ? 0u : G4_WINDOW, ring, G4_KEYS_BEFORE_SELF), "shared attention");
         } else {
             G4M_STEP(ds4_gpu_g4_attn(r->attn, r->q, gemma4_shared_k(g, full),
                 gemma4_shared_v(g, full), g->positions, 1u, start, G4_MTP_HEADS, kv_heads,
-                dim, full ? 0u : G4_WINDOW, ring, start), "shared attention");
+                dim, full ? 0u : G4_WINDOW, ring, G4_KEYS_BEFORE_SELF), "shared attention");
         }
         G4M_STEP(gemma4_mtp_q4_one(r->gvq, r->o, ix->o, r->attn), "o projection");
         G4M_STEP(ds4_gpu_g4_rms(r->gvq, r->o, r->o, ix->norm[1], 1u, G4_MTP_EMBED,
@@ -506,17 +574,36 @@ static int ds4_session_gemma4_trial(ds4_session *s, int first, int max_tokens,
     const ds4_gemma4_mtp *b = s->engine->mtp_weights.gemma4_mtp;
     if (!b) { return 0; }
     const uint32_t start = g->position;
-    /* candidate_generator.py:1327: one position for the whole round. */
+    /* candidate_generator.py:1327: one position for the whole round. This is
+     * the drafter's own rope input, so it is refreshed every round whether or
+     * not a step is captured; the write runs before any capture opens, so its
+     * blocking cudaMemcpy cannot void one. */
     if (!ds4_gpu_tensor_write(r->positions, 0, &start, sizeof(start))) {
         gemma4_session_fail(s, err, errlen);
         return -1;
     }
     tokens[0] = first;
     for (uint32_t i = 0; i + 1u < n; i++) {
-        if (!gemma4_mtp_step(r, m, w, b, tokens[i], start, &tokens[i + 1u])) {
+        /* The drafter's per-step host sequence is the longest one a draft round
+         * still walks (ds4_gemma4_capture.inc gemma4_capture_draft_step). A
+         * step the capture declines, or one after a failed capture, runs
+         * direct at the same slot; both leave the next token in tokens[i + 1]
+         * and r->step_idx where the next step expects it. */
+        if (gemma4_capture_draft_step(r, g, m, w, b, i, tokens[i], start,
+                &tokens[i + 1u])) {
+            continue;
+        }
+        if (!gemma4_mtp_step(r, m, w, b, tokens[i], start, start, 0,
+                &tokens[i + 1u])) {
             gemma4_session_fail(s, err, errlen);
             return -1;
         }
+        /* This step warmed direct at this position bucket, so its graph may be
+         * taken from the next round on (ds41's gwarm, ds4_ds41_draft.inc:519).
+         * The bucket width is the capture's own (ds4_gemma4_capture.inc
+         * G4_GRAPH_BUCKET, same 1,024); this file is included before it, so the
+         * literal is repeated rather than the enum. */
+        r->draft_warm[i][(start / 1024u) & 1u]++;
     }
     if (!gemma4_mtp_verify(r, &s->engine->model, w, tokens, n, start, target)) {
         gemma4_session_fail(s, err, errlen);

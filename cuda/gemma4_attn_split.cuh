@@ -4,6 +4,8 @@
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
 
+#include "../ds4_gemma4_plan.h"
+
 /* Split-K decode attention for Gemma-4.
  *
  * The decode fast kernel (cuda/gemma4_attn_fast.cuh) is one CTA per KV head:
@@ -41,6 +43,17 @@ __device__ __forceinline__ float g4_split_warp_sum(float value) {
     return value;
 }
 
+/* The drafter's key cap, resolved against the row: `keys` 0 means the row's
+ * own position, and G4_KEYS_BEFORE_SELF means the row before the query's own
+ * (the trunk has not written it yet). A captured drafter step replays one
+ * baked `keys`, so its cap must be a constant the device can resolve, not the
+ * round's position. */
+__device__ __forceinline__ static uint32_t g4_split_keys_at(uint32_t keys,
+        uint32_t position) {
+    if (keys == G4_KEYS_BEFORE_SELF) { return position ? position - 1u : 0u; }
+    return keys && keys <= position ? keys - 1u : position;
+}
+
 /* One (KV head, key range) CTA. `k0..k1` are absolute keys; `ring` wraps the
  * slot, `keys` caps the producer's written rows. Writes the unnormalized
  * accumulator and the (m, l) stats for this split.
@@ -69,7 +82,7 @@ __global__ static void g4_attn_split_kernel(float *partial, float *stats,
     const uint32_t head = kv_head * group + warp;
     const uint32_t position = dev_positions ? dev_positions[row] : first + row;
     const uint32_t begin = window && position + 1u > window ? position + 1u - window : 0u;
-    const uint32_t last = keys && keys <= position ? keys - 1u : position;
+    const uint32_t last = g4_split_keys_at(keys, position);
     uint32_t row_splits = (host_span && last >= begin) ? (last - begin + host_span) / host_span : max_splits;
     if (row_splits < 1u) { row_splits = 1u; }
     const uint32_t span = (last >= begin) ? (last - begin + row_splits) / row_splits : 0u;

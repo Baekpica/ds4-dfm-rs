@@ -78,6 +78,7 @@ typedef struct {
     bool trial_host_valid;
     int trial[G4_MTP_DRAFTS + 1];
     int trial_argmax[G4_MTP_DRAFTS + 1];
+    uint32_t draft_warm[G4_MTP_DRAFTS][2];
     void *positions, *verify;
     float *host;
 } ds4_gemma4_mtp_runtime;
@@ -109,11 +110,19 @@ static int ds4_gpu_tensor_read(void *src, uint64_t off, void *dst, uint64_t n) {
 }
 static unsigned steps, verified;
 static bool gemma4_mtp_step(ds4_gemma4_mtp_runtime *r, ds4_model *m,
-        ds4_weights *w, const ds4_gemma4_mtp *b, int token, uint32_t pos, int *next) {
+        ds4_weights *w, const ds4_gemma4_mtp *b, int token, uint32_t pos,
+        uint32_t counts_at, int recorded, int *next) {
     assert(pos == *(uint32_t *)r->positions);
+    assert(!recorded);          /* the control walks the direct step only */
+    assert(counts_at == pos);   /* ... and sizes its grid for this row */
     steps++;
     *next = token + 1;
     return true;
+}
+static int gemma4_capture_draft_step(ds4_gemma4_mtp_runtime *r,
+        ds4_gemma4_graph *g, ds4_model *m, ds4_weights *w,
+        const ds4_gemma4_mtp *b, uint32_t step, int token, uint32_t pos, int *next) {
+    return 0;                   /* no capture in the control: every step walks direct */
 }
 static bool gemma4_mtp_verify(ds4_gemma4_mtp_runtime *r, ds4_model *m,
         ds4_weights *w, const int *tokens, uint32_t n, uint32_t start, int *target) {

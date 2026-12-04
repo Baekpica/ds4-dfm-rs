@@ -32,6 +32,13 @@ static int gemma4_capture_verify_step(struct ds4_gemma4_graph *g, ds4_model *m,
         ds4_gpu_tensor *next, uint32_t n, uint32_t pos, int32_t *target);
 static int gemma4_capture_argmax(const struct ds4_gemma4_graph *g, int32_t *next);
 static void gemma4_capture_note_direct(struct ds4_gemma4_graph *g);
+/* One captured drafter step (ds4_gemma4_capture.inc). Called from the draft
+ * loop in ds4_gemma4_mtp.inc, which this file precedes in ds4.c, so the
+ * declaration lives here. 0 leaves the caller on the direct step. */
+static int gemma4_capture_draft_step(struct ds4_gemma4_mtp_runtime *r,
+        struct ds4_gemma4_graph *g, const ds4_model *m, const ds4_weights *w,
+        const ds4_gemma4_mtp *b, uint32_t step, int token, uint32_t pos,
+        int *next);
 
 /* The attention selectors, defined with the dispatch below; the graph-open
  * log names the kernels the full-layer lane will run. */

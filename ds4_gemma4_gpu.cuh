@@ -28,6 +28,23 @@
 #include "cuda/gemma4_q8_down.cuh"
 #include "cuda/gemma4_cpu_moe.cuh"
 
+/* The host half of g4_split_keys_at (cuda/gemma4_attn_split.cuh): the last
+ * key a row at `position` may read. The split launches size their grid from
+ * it, and the kernel derives the same value, so the two can never disagree on
+ * the range they cover. */
+static uint32_t g4_split_keys_host(uint32_t keys, uint32_t position) {
+    if (keys == G4_KEYS_BEFORE_SELF) { return position ? position - 1u : 0u; }
+    return keys && keys <= position ? keys - 1u : position;
+}
+
+/* The same cap for the kernels that take the position by value and count keys
+ * as `keys - 1`: the drafter's sentinel resolves to the row-0 position, so a
+ * single-row launch stops at first - 1. `first` is 0 only before the first
+ * written row, which the drafter never asks for. */
+static uint32_t g4_keys_arg_host(uint32_t keys, uint32_t first) {
+    return keys == G4_KEYS_BEFORE_SELF ? first : keys;
+}
+
 /* One routed-expert scratch set, sized for `chunk` tokens and reused across
  * layers: gather rows, the three projections of the route set, and the
  * device order table the host grouping writes each layer. The direct VQ
@@ -520,6 +537,7 @@ extern "C" int ds4_gpu_g4_attn(ds4_gpu_tensor *out, const ds4_gpu_tensor *query,
     const uint64_t capacity = ring ? ring : (uint64_t)first + rows;
     /* `keys` 0 is first + rows; anything else must fit the cache and cover at
      * least one key, or the softmax would divide by a zero total. */
+    keys = g4_keys_arg_host(keys, first);
     if (keys && (!keys || keys > first + rows)) { return 0; }
     if (out->bytes < (uint64_t)rows * heads * dim * sizeof(float) ||
         query->bytes < (uint64_t)rows * heads * dim * sizeof(float) ||
@@ -545,6 +563,7 @@ extern "C" int ds4_gpu_g4_attn_fp8(ds4_gpu_tensor *out, const ds4_gpu_tensor *qu
     const uint64_t kv_dim = (uint64_t)kv_heads * dim;
     const uint64_t capacity = ring ? ring : (uint64_t)first + rows;
     if (row_bytes < 2u * kv_dim + 2u * kv_heads * sizeof(uint16_t)) { return 0; }
+    keys = g4_keys_arg_host(keys, first);
     if (keys && (!keys || keys > first + rows)) { return 0; }
     if (out->bytes < (uint64_t)rows * heads * dim * sizeof(float) ||
         query->bytes < (uint64_t)rows * heads * dim * sizeof(float) ||
@@ -569,6 +588,7 @@ extern "C" int ds4_gpu_g4_attn_fast(ds4_gpu_tensor *out, const ds4_gpu_tensor *q
      * 0..start-1, so the kernel must stop at keys-1. The kernel's own
      * `last = keys && keys <= position ? keys - 1 : position` already does
      * that; the old guard refused the drafter and forced it onto the oracle. */
+    keys = g4_keys_arg_host(keys, first);
     if (!out || !query || !key || !value || !positions || rows != 1u ||
         (keys && keys > first + rows) ||
         !heads || !kv_heads || !dim || dim > 512u || (heads % kv_heads)) { return 0; }
@@ -604,6 +624,7 @@ extern "C" int ds4_gpu_g4_attn_tile(ds4_gpu_tensor *out, const ds4_gpu_tensor *q
     if (group == 0u || group > 16u) { return 0; }
     const uint64_t kv_stride = (uint64_t)kv_heads * dim;
     const uint64_t capacity = ring ? ring : (uint64_t)first + rows;
+    keys = g4_keys_arg_host(keys, first);
     if (keys && (!keys || keys > first + rows)) { return 0; }
     if (out->bytes < (uint64_t)rows * heads * dim * sizeof(float) ||
         query->bytes < (uint64_t)rows * heads * dim * sizeof(float) ||
@@ -871,7 +892,8 @@ extern "C" uint32_t ds4_gpu_g4_moe_persist_bound(const ds4_g4_moe *m) {
 
 /* Split-K decode / verify attention (cuda/gemma4_attn_split.cuh): the fast
  * kernel's per-key arithmetic over `splits` key ranges, joined by a combine
- * kernel. Supports rows 1..G4_HEAD_ROWS; the drafter's keys=start case is included. */
+ * kernel. Supports rows 1..G4_HEAD_ROWS; the drafter's shorter key range is
+ * included (G4_KEYS_BEFORE_SELF, resolved per row on the device). */
 extern "C" int ds4_gpu_g4_attn_split(ds4_gpu_tensor *out, const ds4_gpu_tensor *query,
         const ds4_gpu_tensor *key, const ds4_gpu_tensor *value,
         const ds4_gpu_tensor *positions, uint32_t rows, uint32_t first,
@@ -897,8 +919,14 @@ extern "C" int ds4_gpu_g4_attn_split(ds4_gpu_tensor *out, const ds4_gpu_tensor *
     for (uint32_t r = 0; r < rows; r++) {
         const uint32_t pos_r = first + r;
         const uint32_t begin_r = window && pos_r + 1u > window ? pos_r + 1u - window : 0u;
-        const uint32_t last_r = keys && keys <= pos_r ? keys - 1u : pos_r;
-        if (begin_r > last_r) { return 0; }
+        const uint32_t last_r = g4_split_keys_host(keys, pos_r);
+        /* No visible key at all (the drafter's sentinel at position 0): one
+         * split covers nothing and writes the neutral stats. For an ordinary
+         * call an empty range is the caller's error, as before. */
+        if (begin_r > last_r) {
+            if (keys == G4_KEYS_BEFORE_SELF) { continue; }
+            return 0;
+        }
         const uint32_t s_r = (last_r - begin_r + span) / span;
         if (s_r > max_splits) { max_splits = s_r; }
     }
@@ -964,8 +992,13 @@ extern "C" int ds4_gpu_g4_attn_split_fp8(ds4_gpu_tensor *out, const ds4_gpu_tens
     for (uint32_t r = 0; r < rows; r++) {
         const uint32_t pos_r = first + r;
         const uint32_t begin_r = window && pos_r + 1u > window ? pos_r + 1u - window : 0u;
-        const uint32_t last_r = keys && keys <= pos_r ? keys - 1u : pos_r;
-        if (begin_r > last_r) { return 0; }
+        const uint32_t last_r = g4_split_keys_host(keys, pos_r);
+        /* See ds4_gpu_g4_attn_split: the drafter's sentinel can cover no key
+         * at position 0, and the neutral split is then correct. */
+        if (begin_r > last_r) {
+            if (keys == G4_KEYS_BEFORE_SELF) { continue; }
+            return 0;
+        }
         const uint32_t s_r = (last_r - begin_r + span) / span;
         if (s_r > max_splits) { max_splits = s_r; }
     }

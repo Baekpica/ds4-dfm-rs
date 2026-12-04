@@ -377,4 +377,179 @@ static int gemma4_capture_verify_step(ds4_gemma4_graph *g, ds4_model *m,
     return 1;
 }
 
+/* One captured drafter step. `gemma4_mtp_step` is the longest uncaptured host
+ * sequence in a draft round: four layers of ~35 launches over fixed tensors,
+ * with nothing read back until the step's own argmax. Its inputs are the
+ * round's fixed position (r->positions, written once per round) and the token
+ * it consumes: r->draft_tokv for step 0, r->tokens[step] for the rest. Both
+ * are graph contents, so an instance is keyed on the draft index and the
+ * position bucket only, exactly like the trunk's.
+ *
+ * Two values the direct step computed from `pos` cannot be baked, because a
+ * graph replays a whole bucket past the position it was recorded at:
+ *   - the key range. The drafter stops one row short of its own query, which
+ *     G4_KEYS_BEFORE_SELF states as a constant resolved against the device
+ *     position (ds4_gemma4_plan.h), so a replay sees the same range the
+ *     direct step would;
+ *   - the split grid and the combine's shared memory. Those are sized once,
+ *     from the bucket ceiling (`counts_at`), and a replayed row derives its
+ *     own split bounds from the position it reads, which is the same rule the
+ *     trunk's captured step uses (ds4_gemma4_capture.inc gemma4_capture_begin).
+ *
+ * Returns 1 when the step replayed and its token is in r->draft_nextv; 0 when
+ * this step must walk direct. The sync is per step because each step's input
+ * is the previous step's output; ds41 defers it only because its whole block
+ * runs in one launch (ds4_ds41_draft.inc:465-475). A failed capture latches
+ * the drafter to direct for the rest of the request; it never runs a partial
+ * graph. */
+static int gemma4_capture_draft_begin(ds4_gemma4_mtp_runtime *r,
+        ds4_gemma4_graph *g, const ds4_model *m, const ds4_weights *w,
+        const ds4_gemma4_mtp *b, uint32_t step);
+static int gemma4_capture_draft_step(ds4_gemma4_mtp_runtime *r,
+        ds4_gemma4_graph *g, const ds4_model *m, const ds4_weights *w,
+        const ds4_gemma4_mtp *b, uint32_t step, int token, uint32_t pos, int *next) {
+    if (ds4_gemma4_knob_no_graph()) { return 0; }
+    if (!r || !g || !m || !w || !b || !next || !r->draft_nextv || !r->draft_tokv) { return 0; }
+    if (r->draft_off || !g->ready || g->failed) { return 0; }
+    if (step >= (uint32_t)G4_MTP_DRAFTS || pos < 1u) { return 0; }
+    /* Warm-up ladder (ds41's gwarm, ds4_ds41_draft.inc:507-519): the shape must
+     * have walked direct at this step and position bucket before its graph is
+     * taken. That direct step is what builds the lazy allocations and binds the
+     * routed tables the recorded body reads; recording first would bake
+     * whatever the very first call happened to leave unbuilt. */
+    const uint32_t bucket = pos / G4_GRAPH_BUCKET;
+    if (r->draft_warm[step][bucket & 1u] == 0u) { return 0; }
+    if (getenv("DS4_GEMMA4_ATTN_CMP") || getenv("DS4_GEMMA4_DEBUG") ||
+        getenv("DS4_GEMMA4_HASH_LAYER") || getenv("DS4_GEMMA4_HASH_LAYERS") ||
+        getenv("DS4_GEMMA4_VQ_VERIFY") || getenv("DS4_GEMMA4_MOE_PERSIST_VERIFY") ||
+        getenv("DS4_GEMMA4_Q4_DECODE_VERIFY")) {
+        return 0;
+    }
+    if (r->draft_exec[step] &&
+        (pos < r->draft_lo[step] || pos > r->draft_hi[step] ||
+         r->draft_gen[step] != ds4_gpu_g4_split_scratch_generation())) {
+        /* The stream may still hold a launch of this instance; the sync is
+         * cheap and this path is one per bucket. */
+        ds4_gpu_g4_graph_sync();
+        ds4_gpu_g4_graph_free(r->draft_exec[step]);
+        r->draft_exec[step] = NULL;
+    }
+    /* Step 0's token is the round's host-fed input; steps 1..n read what their
+     * predecessor's argmax wrote on the device, so they take no slot. The
+     * pinned slot is filled here and again just before the launch, the way
+     * ds41 fills p_tok[0] on every path (ds4_ds41_draft.inc:253-261, 410-415):
+     * a graph bakes only the slot's ADDRESS, so the value must be this round's
+     * token at replay time. */
+    if (step == 0u) {
+        r->draft_tokv[step] = (int32_t)token;
+        __sync_synchronize();
+    }
+    /* A capture records and does not run, so the first use of an instance is a
+     * capture followed by this replay: the landing is empty until the graph
+     * executes, and the replay is what produces this step's token. */
+    if (!r->draft_exec[step] && !gemma4_capture_draft_begin(r, g, m, w, b, step)) {
+        r->draft_off = 1;
+        fprintf(stderr, "ds4: [gemma4-graph] drafter capture failed: "
+            "this request drafts direct\n");
+        return 0;
+    }
+    /* The token node reads this step's pinned slot, so every replay stages the
+     * round's token into it — before the launch, which is what the recorded
+     * kernel needs (ds41: v41_draft_slots then v41_draft_put,
+     * ds4_ds41_draft.inc:455). This runs on the capture path too, and must:
+     * gemma4_capture_draft_begin records the body with a placeholder token, so
+     * without this the first replay of every bucket consumed 0 and re-emitted
+     * the input token (measured, 2K draft 2: target row 1 came back as 108 for
+     * every round). */
+    if (step == 0u) {
+        r->draft_tokv[step] = (int32_t)token;
+        __sync_synchronize();
+        ds4_gpu_tensor *dst = ds4_gpu_tensor_view(r->tokens, 0, sizeof(int32_t));
+        const bool ok = dst && ds4_gpu_tensor_write_zerocopy(dst, 0,
+            r->draft_tokv + step, sizeof(int32_t));
+        ds4_gpu_tensor_free(dst);
+        if (!ok) { return 0; }
+    }
+    if (!ds4_gpu_g4_graph_launch(r->draft_exec[step])) { return 0; }
+    /* Each draft step's input is the previous step's output, so a step's
+     * result is ready when this returns: wait here, as the pre-capture loop
+     * did. Deferring the sync is safe only for a body whose steps are
+     * independent, which these are not (ds41 can defer because its whole
+     * block runs in one launch, ds4_ds41_draft.inc:465-475). */
+    ds4_gpu_g4_graph_sync();
+    /* The instances are indexed by slot (r->tokens[step]), and the direct
+     * path's gemma4_mtp_step advances the same counter; a captured step must
+     * leave it where the next step expects it. */
+    r->step_idx = step + 1u;
+    /* The argmax is a device token; the step's caller and the verify both read
+     * r->tokens, so the host stays out of the chain. */
+    r->draft_replays++;
+    const int32_t id = r->draft_nextv[0];
+    if (id < 0 || (uint32_t)id >= DS4_N_VOCAB) { return 0; }
+    *next = id;
+    return 1;
+}
+
+/* Record one drafter step as a graph over its position bucket. Returns 0
+ * without leaving a partial graph. The argmax lands in pinned memory so a
+ * replay reads it with no cudaMemcpy, the same shape the trunk's verify uses.
+ *
+ * The recording runs the same body the replay does, over the slots the caller
+ * has already filled (ds41 records its round the same way: v41_draft_slots
+ * then v41_draft_gpu_round inside the capture, ds4_ds41_draft.inc:410-415,
+ * 426-438). A capture's kernels never execute, so the values in the slots at
+ * this moment only have to be legal; the caller re-fills them before the
+ * replay that produces the step's token. */
+static int gemma4_capture_draft_begin(ds4_gemma4_mtp_runtime *r,
+        ds4_gemma4_graph *g, const ds4_model *m, const ds4_weights *w,
+        const ds4_gemma4_mtp *b, uint32_t step) {
+    uint32_t lo = 0, hi = 0;
+    const uint32_t pos = r->g->position;
+    gemma4_capture_span(g, pos, 1u, &lo, &hi);
+    const double t0 = (double)clock() / (double)CLOCKS_PER_SEC;
+    /* Size and pin the split scratch for the bucket's ceiling before the
+     * capture opens: a grow inside the step would move a pointer the recorded
+     * kernels baked. The buffer is shared with the trunk, so it is reserved for
+     * the widest geometry the trunk can ask at this bucket (G4_HEAD_ROWS rows,
+     * the verify block's ceiling), not for this one-row step: pinning exactly
+     * one row made the next verify capture refuse with "too small inside a
+     * capture" (measured at 2K, 7 verify rows needing 1,208,928 floats against
+     * the 394,752 a one-row pin held).
+     *
+     * Unpin first, as the trunk's own gemma4_capture_begin does: a re-capture
+     * into a wider bucket needs a larger buffer, and a pin held from the
+     * previous bucket refuses the grow. The pin is process-wide, so any graph
+     * already recorded against a freed buffer is caught by the generation
+     * counter below and re-captured. */
+    ds4_gpu_g4_split_scratch_unpin();
+    if (!ds4_gpu_g4_split_scratch_pin((uint32_t)G4_HEAD_ROWS, hi)) {
+        fprintf(stderr, "ds4: [gemma4-graph] drafter split scratch pin failed for [%u, %u]\n",
+            lo, hi);
+        return 0;
+    }
+    if (!ds4_gpu_g4_graph_capture_begin(r->gvq)) { return 0; }
+    const uint32_t step_before = r->step_idx;
+    int next = 0;
+    r->step_idx = step;
+    /* The step's argmax lands in r->tokens[step + 1] on the device; the
+     * zerocopy read is a recorded kernel, not a memcpy. */
+    const bool ok = gemma4_mtp_step(r, m, w, b, 0, pos, hi, 1, &next) &&
+        ds4_gpu_tensor_read_zerocopy(r->draft_nextv, r->tokens,
+            (uint64_t)(step + 1u) * sizeof(int32_t), sizeof(int32_t)) != 0;
+    r->step_idx = step_before;
+    void *exec = ds4_gpu_g4_graph_capture_end();
+    if (!ok || !exec) {
+        ds4_gpu_g4_graph_free(exec);
+        return 0;
+    }
+    r->draft_exec[step] = exec;
+    r->draft_lo[step] = lo;
+    r->draft_hi[step] = hi;
+    r->draft_gen[step] = ds4_gpu_g4_split_scratch_generation();
+    r->draft_captures++;
+    fprintf(stderr, "ds4: [gemma4-graph] drafter step %u captured: bucket [%u, %u] (%.1f ms)\n",
+        step, lo, hi, ((double)clock() / (double)CLOCKS_PER_SEC - t0) * 1e3);
+    return 1;
+}
+
 #endif

@@ -89,7 +89,7 @@ __global__ __launch_bounds__(G4_SMMA_THREADS, 1) void g4_attn_split_mma_kernel(
      * kernel. */
     const uint32_t position = dev_positions ? dev_positions[row] : first + row;
     const uint32_t begin = window && position + 1u > window ? position + 1u - window : 0u;
-    const uint32_t last = keys && keys <= position ? keys - 1u : position;
+    const uint32_t last = g4_split_keys_at(keys, position);
     uint32_t row_splits = (host_span && last >= begin) ? (last - begin + host_span) / host_span : max_splits;
     if (row_splits < 1u) { row_splits = 1u; }
     const uint32_t span = (last >= begin) ? (last - begin + row_splits) / row_splits : 0u;

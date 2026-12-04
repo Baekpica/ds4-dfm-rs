@@ -927,6 +927,86 @@ static void attn_split_pos_mode_case(const char *name,unsigned first,unsigned he
     CUDA_OK(cudaFree(dq)); CUDA_OK(cudaFree(dk)); CUDA_OK(cudaFree(dv)); CUDA_OK(cudaFree(dpos));
 }
 
+/* The drafter's key cap (G4_KEYS_BEFORE_SELF): a captured draft step replays
+ * one baked `keys`, so the cap has to mean "everything before my own row" and
+ * resolve against the position the row reads. Compare it, element for element,
+ * against the direct step's `keys = position` at the same position.
+ *
+ * `grid_at` is the position the launch is sized for. Above `first` it is the
+ * captured form: the grid covers a whole bucket while the row attends at its
+ * own position, so the extra CTAs must land in the same neutral split an
+ * unused one takes. */
+static void attn_split_before_self_case(const char *name,unsigned first,unsigned grid_at,
+        unsigned heads,unsigned kv_heads,unsigned dim,unsigned window,unsigned ring,
+        unsigned span,bool mma) {
+    const unsigned rows=1;
+    const unsigned capacity=ring?ring:grid_at+rows;
+    const unsigned filled=first;   /* the trunk has written rows 0..first-1 */
+    const uint64_t stride=(uint64_t)kv_heads*dim;
+    std::vector<float> keys_(capacity*stride),values(capacity*stride);
+    std::vector<float> query((uint64_t)rows*heads*dim);
+    std::vector<__nv_bfloat16> key16(keys_.size()),value16(values.size());
+    const unsigned oldest=(ring&&filled>ring)?filled-ring:0u;
+    for(unsigned p=oldest;p<filled;p++) {
+        const uint64_t slot=ring?p%capacity:p;
+        for(uint64_t j=0;j<stride;j++) {
+            const uint64_t k=(uint64_t)p*stride+j;
+            keys_[slot*stride+j]=g4_ref_bf16(value((unsigned)(k%65536))*1.1f);
+            values[slot*stride+j]=g4_ref_bf16(value((unsigned)((k+7)%65536))*0.9f);
+            key16[slot*stride+j]=__float2bfloat16_rn(keys_[slot*stride+j]);
+            value16[slot*stride+j]=__float2bfloat16_rn(values[slot*stride+j]);
+        }
+    }
+    for(uint64_t i=0;i<query.size();i++) { query[i]=g4_ref_bf16(value((unsigned)((i+3)%65536))*1.4f); }
+    float *dq=device(query);
+    __nv_bfloat16 *dk=device(key16),*dv=device(value16);
+    uint32_t *dpos=nullptr;
+    const uint32_t pos0=first;
+    CUDA_OK(cudaMalloc(&dpos,sizeof(uint32_t)));
+    CUDA_OK(cudaMemcpy(dpos,&pos0,sizeof(uint32_t),cudaMemcpyHostToDevice));
+
+    /* Grid from the launch's own ceiling, exactly as the launcher sizes it. */
+    const unsigned begin=window&&grid_at+1u>window?grid_at+1u-window:0u;
+    const unsigned last=grid_at?grid_at-1u:0u;   /* the sentinel's cap */
+    unsigned splits=begin<=last?(last-begin+span)/span:1u;
+    if(splits<1u) { splits=1u; }
+    const unsigned splits_arg=splits|(span<<16);
+    const unsigned group=heads/kv_heads;
+
+    std::vector<float> direct((uint64_t)rows*heads*dim),sentinel((uint64_t)rows*heads*dim);
+    for(int mode=0;mode<2;mode++) {
+        /* mode 0: the direct form, keys = position. mode 1: the sentinel. */
+        const unsigned keys=mode?G4_KEYS_BEFORE_SELF:first;
+        float *out=nullptr,*dpartial=nullptr,*dstats=nullptr;
+        CUDA_OK(cudaMalloc(&out,(size_t)rows*heads*dim*sizeof(float)));
+        CUDA_OK(cudaMalloc(&dpartial,(size_t)rows*splits*heads*dim*sizeof(float)));
+        CUDA_OK(cudaMalloc(&dstats,(size_t)rows*splits*heads*2*sizeof(float)));
+        if(mma) {
+            const unsigned shared=(16u*dim+G4_SMMA_TK*dim+G4_SMMA_GROUP*G4_SMMA_TK)
+                *sizeof(__nv_bfloat16)+2u*8u*8u*sizeof(float);
+            CUDA_OK(cudaFuncSetAttribute(g4_attn_split_mma_kernel<false>,
+                cudaFuncAttributeMaxDynamicSharedMemorySize,shared));
+            g4_attn_split_mma_kernel<false><<<dim3(kv_heads,splits,rows),G4_SMMA_THREADS,shared>>>(
+                dpartial,dstats,dq,dk,dv,nullptr,0u,first,heads,kv_heads,dim,window,ring,keys,
+                stride,splits_arg,dpos);
+        } else {
+            const unsigned shared=2u*G4_SPLIT_TILE*dim*sizeof(__nv_bfloat16);
+            g4_attn_split_kernel<G4_SPLIT_TILE><<<dim3(kv_heads,splits,rows),group*32u,shared>>>(
+                dpartial,dstats,dq,dk,dv,first,heads,kv_heads,dim,window,ring,keys,stride,
+                splits_arg,dpos);
+        }
+        CUDA_OK(cudaGetLastError());
+        g4_attn_split_combine_kernel<<<dim3(heads,rows),256,splits*sizeof(float)>>>(
+            out,dpartial,dstats,heads,dim,splits_arg);
+        CUDA_OK(cudaGetLastError());
+        CUDA_OK(cudaMemcpy(mode?sentinel.data():direct.data(),out,
+            (size_t)rows*heads*dim*sizeof(float),cudaMemcpyDeviceToHost));
+        CUDA_OK(cudaFree(out)); CUDA_OK(cudaFree(dpartial)); CUDA_OK(cudaFree(dstats));
+    }
+    check_same(name,direct,sentinel);
+    CUDA_OK(cudaFree(dq)); CUDA_OK(cudaFree(dk)); CUDA_OK(cudaFree(dv)); CUDA_OK(cudaFree(dpos));
+}
+
 static void attn_test() {
     attn_case("attn_sliding_decode",1,4096,G4_REF_HEADS,G4_REF_KV_HEADS,G4_REF_HEAD_DIM,G4_REF_WINDOW,0);    attn_case("attn_sliding_prefill_window_edge",5,1020,G4_REF_HEADS,G4_REF_KV_HEADS,G4_REF_HEAD_DIM,G4_REF_WINDOW,0);
     attn_case("attn_full_decode",1,8192,G4_REF_HEADS,G4_REF_GLOBAL_KV_HEADS,G4_REF_GLOBAL_HEAD_DIM,0,0);
@@ -1104,6 +1184,23 @@ static void attn_test() {
         G4_REF_KV_HEADS,G4_REF_HEAD_DIM,G4_REF_WINDOW,1025,0u,32u,false,true);
     attn_split_device_case("attn_split_mma_device_regime_rows8",8,8190,G4_REF_HEADS,
         G4_REF_GLOBAL_KV_HEADS,G4_REF_GLOBAL_HEAD_DIM,0,0u,0u,32u,true,true);
+
+    /* The drafter's cap: sentinel == keys = position, and a grid sized for a
+     * bucket ceiling above the row is the same answer as one sized for it.
+     * Mid-bucket positions cover the case the capture replays most. */
+    attn_split_before_self_case("attn_split_before_self_sliding",4096,4096,G4_REF_HEADS,
+        G4_REF_KV_HEADS,G4_REF_HEAD_DIM,G4_REF_WINDOW,0,64u,false);
+    attn_split_before_self_case("attn_split_before_self_sliding_bucket",4096,5119,G4_REF_HEADS,
+        G4_REF_KV_HEADS,G4_REF_HEAD_DIM,G4_REF_WINDOW,0,64u,false);
+    attn_split_before_self_case("attn_split_before_self_full",8192,8192,G4_REF_HEADS,
+        G4_REF_GLOBAL_KV_HEADS,G4_REF_GLOBAL_HEAD_DIM,0,0,64u,false);
+    attn_split_before_self_case("attn_split_before_self_mma_full_bucket",8192,9215,G4_REF_HEADS,
+        G4_REF_GLOBAL_KV_HEADS,G4_REF_GLOBAL_HEAD_DIM,0,0,64u,true);
+    attn_split_before_self_case("attn_split_before_self_sliding_ring",4096,5119,G4_REF_HEADS,
+        G4_REF_KV_HEADS,G4_REF_HEAD_DIM,G4_REF_WINDOW,1025,64u,false);
+    /* The first draftable row: one visible key, no room for a split. */
+    attn_split_before_self_case("attn_split_before_self_single_key",1,1,G4_REF_HEADS,
+        G4_REF_KV_HEADS,G4_REF_HEAD_DIM,G4_REF_WINDOW,0,64u,false);
 }
 
 int main(int argc,char **argv) {
