@@ -493,6 +493,8 @@ Values and opt-ins:
 | `DS4_GEMMA4_VQ_FP8=1` | opt-in E4M3 tensor-core gate/up for the routed experts (`cuda/gemma4_mma8w.cuh`); unset keeps the BF16 WMMA GLU |
 | `DS4_GEMMA4_VQ_FP8_VERIFY=1` | print the layer-0 FP8 GLU's relL2 and max error against the WMMA GLU |
 | `DS4_GEMMA4_NO_GRAPH=1` | run every decode and verify step by direct dispatch instead of replaying its captured graph |
+| `DS4_GEMMA4_GRAPH_NODE_DUMP=<prefix>` | write each captured graph's node list to `<prefix>.<n>.txt` (diagnostic; off by default) |
+| `DS4_GEMMA4_READ_LOGITS=1` | copy the full logits vector to the host after every forward instead of reading the device argmax; also implied by `DS4_GEMMA4_DEBUG=1` |
 | `DS4_GEMMA4_PREFILL_CHUNK` | prefill rows per forward, 1–8,192 (default 512; `--native-chunk` sets it) |
 | `DS4_GEMMA4_Q8_DOWN_TOK` | dense-down token tile: 4 (default, bit-identical), 8, 16 or 32 (opt-in; reassociates the fp32 sum) |
 | `DS4_GEMMA4_EXACT_PREFILL=1` | one-row calls per route, the chunk-exactness gate |
