@@ -56,8 +56,25 @@ __device__ __forceinline__ uint32_t e4m3x4(float a, float b, float c, float d) {
 // the rows of the two 16-key matrices.
 __device__ __forceinline__ void ldsm8t(uint32_t *v, const void *p) {
     const uint32_t a = (uint32_t)__cvta_generic_to_shared(p);
+#if defined(__CUDA_ARCH_FAMILY_SPECIFIC__) && __CUDA_ARCH_FAMILY_SPECIFIC__ >= 1000
     asm volatile("ldmatrix.sync.aligned.m16n16.x2.trans.shared.b8 {%0,%1,%2,%3}, [%4];"
         : "=r"(v[0]), "=r"(v[1]), "=r"(v[2]), "=r"(v[3]) : "r"(a));
+#else
+    // Each half warp supplies the row addresses of one 16x16 byte matrix.
+    const unsigned lane = threadIdx.x & 31;
+    #pragma unroll
+    for (unsigned reg = 0; reg < 4; reg++) {
+        uint32_t word = 0;
+        #pragma unroll
+        for (unsigned byte = 0; byte < 4; byte++) {
+            const unsigned row = 16 * (reg / 2) + 4 * (lane % 4) + byte;
+            const uint32_t addr = __shfl_sync(0xffffffffu, a, row);
+            const auto *src = (const uint8_t *)__cvta_shared_to_generic(addr);
+            word |= (uint32_t)src[8 * (reg % 2) + lane / 4] << (8 * byte);
+        }
+        v[reg] = word;
+    }
+#endif
 }
 
 // Rows: 32 chunks of 16 bytes, chunk ^ (key & 7) spreads one ldmatrix.
