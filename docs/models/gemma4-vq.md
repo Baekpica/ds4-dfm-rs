@@ -13,9 +13,9 @@ and its assistant drafter (`google/gemma-4-26B-A4B-it-assistant`, revision
 This page describes how the CUDA backend runs it on one DGX Spark (GB10) and
 on a 12 GiB card, how serving fits it, and what was measured; the rounds
 behind the kernels are in the
-[optimization log](../evidence/campaigns/2026-11/gemma4-vq-optimization-2026-11-05.md). The expert kernels
-are GLM VQ's GVQ1 runtime ([GLM-5.3 Flash VQ](glm53-vq.md)) with the R13+8
-residual stage; the E4M3 full-layer rows follow Beam and MiMo.
+[optimization log](../evidence/campaigns/2026-11/gemma4-vq-optimization-2026-11-05.md).
+The expert kernels reuse [GLM's GVQ1 runtime](glm53-vq.md).
+Only R13+8 adds a residual codebook. The E4M3 full-layer rows follow Beam and MiMo.
 
 ## Model and format
 
@@ -30,7 +30,7 @@ embed × √2816 ─▶ [ rms ─▶ GQA (sliding 1,024 or full) ─▶ +h
 |---|---|---|
 | Attention | 25 sliding layers: 16 query and 8 KV heads × 256, window 1,024, RoPE θ 1e4 on all 128 pairs. 5 full layers (5, 11, 17, 23, 29): 16 query and 2 KV heads × 512, proportional RoPE θ 1e6 on 64 of 256 pairs, `attention_k_eq_v` (V is the key projection). Per-head q/k RMSNorm; no attention sink | Q4_K q/k/v/o, BF16 norms |
 | Dense FFN | 2,112 wide, tanh-GELU, in every layer beside the experts | Q4_K gate/up, Q8_0 down |
-| Routed experts | 128 × top-8, FF 704, tanh-GELU; F32 router weights | GVQ1 R13+8: a 13-bit index per 8 weights into an 8,192-word E4M3 book (gate/up share one per layer, down one), plus an 8-bit GVR8 index into a 256-word residual book; 2.65 bits per weight |
+| Routed experts | 128 × top-8, FF 704, tanh-GELU, F32 routing weights | A 13-bit index per 8 weights into an 8,192-word E4M3 book. Gate/up share a book per layer and down has its own. R13+8 adds an 8-bit index into a 256-word residual book. |
 | Router | 128 × 2,816 with a per-dimension and a per-expert scale | BF16 |
 | Norms and scalars | seven RMSNorms per layer (eps 1e-6) and one layer scalar | BF16 |
 | Embedding and head | 262,144 × 2,816, tied | BF16 `embedding` part, device-mapped: the gather and the head read one table |
@@ -99,12 +99,12 @@ the one-row path, byte-identical across chunks 1–22. The tensor-core
 attention measures 1.4e-3 max error against the reference on synthetic
 cases and relL2 4e-4 against the tile kernel on the model.
 
-**12 GiB cards.** A discrete card has no pageable memory access, so the
-engine copies the 9.37 GiB trunk and embedding to the device. Three opt-in
+**12 GiB cards.** Without pageable memory access, the engine copies the
+trunk and embedding to the device (6.71 GiB for hVQ, 9.37 GiB for R13+8). Three opt-in
 placements trade VRAM for speed: `DS4_GEMMA4_MOE_CACHE_MIB=N` keeps the
 experts host-cold and fills an N MiB slot pool from the page cache as the
-router asks (`DS4_GEMMA4_MOE_MISS=cpu` computes a decode miss on the host
-instead of evicting); `DS4_GEMMA4_MOE_CPU_LAYERS=N` and `DS4_GEMMA4_CPU_MOE=1`
+router asks. On x86-64 AVX2, `DS4_GEMMA4_MOE_MISS=cpu` computes a decode miss
+on the host. GB10 uses the default eviction policy. `DS4_GEMMA4_MOE_CPU_LAYERS=N` and `DS4_GEMMA4_CPU_MOE=1`
 run the first N or all layers' experts on an x86-64 AVX2 host
 (`cuda/gemma4_cpu_moe.cuh`). `--ssd-streaming` streams expert records from
 the artifact through the same slot pool.
@@ -154,30 +154,34 @@ equal, max accepted 3, max_abs 1.188). On a 12 GiB card the same check
 passes six and fails the five bank items on free memory at `max_seq=2`, which
 is the card's placement limit, not a capability gap.
 
-The sampled row of the MTP gate is a short-prefix check. At a 7,168-token
+The original sampler check compared different verify widths. At a 7,168-token
 prompt the greedy stream still matches exactly, but the temperature-0.8 draws
 flip between arithmetic variants: the bf16 and E4M3 plain streams already
 differ at token 4, E4M3 and bf16 with the Q8_0 dense-down tile 32 pass
 (max_abs 8.75e-1 and 6.875e-1), E4M3 with Q4 decode passes (max_abs 0), and
 the default E4M3 and bf16 lanes and a 6,000-byte prompt each report one
-flipped id. The outcome does not follow the block's max_abs, so long-prefix
-losslessness is the greedy stream and the accepted-prefix state, not id
-equality at temperature.
+flipped id. The current gate checks the greedy and seeded target draws and
+the spent RNG at the actual offered width. It also checks the next frontier
+against a live fork after a cut inside an accepted block.
+[GB10 integration results](../evidence/campaigns/2026-12/gemma4-hvq-review.md)
 
 GB10, native context, the chunk the sweep below measured:
 
 ```bash
-./ds4-server --cuda -m gemma-4-26b-a4b-vq-gguf --native-chunk 2048
+./ds4-server --cuda -m gemma-4-26b-a4b-hvq-gguf --native-chunk 2048
 ```
 
-The same with disk KV and the drafter (draft 2 is the record arm; deeper
-drafts stay the operator's choice):
+The same with disk KV and the serial drafter. Leave `--max-seqs` on auto. An
+explicit `--max-seqs 1` selects a continuous bank and is refused with
+`--mtp-mode on`.
 
 ```bash
-./ds4-server --cuda -m gemma-4-26b-a4b-vq-gguf --native-chunk 2048 --kv-disk-dir /var/lib/ds4/kv --mtp gemma-4-26b-a4b-vq-gguf/gemma4-vq8-mtp-Q4_K.gguf --mtp-mode on --mtp-draft 2
+./ds4-server --cuda -m gemma-4-26b-a4b-hvq-gguf --native-chunk 2048 \
+  --kv-disk-dir /var/lib/ds4/kv --mtp gemma-4-26b-a4b-hvq-gguf/gemma4-hvq8-mtp.gguf \
+  --mtp-mode on --mtp-draft 2
 ```
 
-A 12 GiB card at 128K: E4M3 full-layer rows, a 5,856 MiB expert pool
+A 12 GiB card running R13+8 at 128K uses E4M3 full-layer rows, a 5,856 MiB expert pool
 (3,130 of the 3,840 expert records) and the shared session headroom off;
 the family keeps its own 384 MiB floor:
 
@@ -218,12 +222,9 @@ prompt "Hello" (sm_89, 2026-11-03):
 | banks | warm / fork / partial / disk | qualified | works | kept 21, tokens 16/16 |
 | banks | width | qualified | works | tokens 16/16 + 16/16 |
 
-With a drafter bound the checklist also runs the MTP gate
-(`serving_check/gemma4_mtp.rs`): greedy streams equal with drafting on and
-off, the state after an accepted block against a one-row replay, prefix
-reuse, snapshot restore, a stop inside a block and sample-and-match at
-temperature 0.8; `tests/gemma4_mtp_gate` (`make tests/gemma4_mtp_gate`)
-runs it alone.
+With a drafter bound, the checklist runs the MTP gate on greedy and
+temperature-0.8 sampling, prefix reuse, snapshot restore and a stop inside
+an accepted block. Build `make tests/gemma4_mtp_gate` to run it separately.
 
 ## Performance
 
@@ -267,7 +268,7 @@ inside `G4_CONTEXT`, so decode at 262,144 stays unmeasured. It is not
 qualified on 12 GiB with the drafter.
 
 ```bash
-DS4_GEMMA4_FULL_KV=fp8 DS4_GEMMA4_MOE_CACHE_MIB=4096 DS4_GEMMA4_PREFILL_CHUNK=1024 \
+DS4_GEMMA4_VQ_WMMA=1 DS4_GEMMA4_FULL_KV=fp8 DS4_GEMMA4_MOE_CACHE_MIB=4096 DS4_GEMMA4_PREFILL_CHUNK=1024 \
   DS4_GEMMA4_Q8_DOWN_TOK=32 ./ds4-server --cuda -m gemma-4-26b-a4b-hvq-gguf -c 131072 \
   --mtp gemma-4-26b-a4b-hvq-gguf/gemma4-hvq8-mtp.gguf --mtp-mode on --mtp-draft 2
 ```
@@ -283,9 +284,10 @@ SM clocks were unpinned (2,775 MHz median).
 
 ![Gemma-4 26B A4B hVQ 2K-128K with E4M3 full-layer KV](../../speed-bench/rtx4070_super_gemma4_hvq_fp8_e583f87f_ts.png)
 
-The E4M3 rows have no quality verdict yet: the format moves logits and the
-family's paired long-context NLL and top-1 gate for the FP8 drafter read is not
-recorded. The 1,024-row chunk also costs prefilling against the 2,048-row bf16
+The 4070 SUPER run measured throughput. The [paired GB10 quality
+checks](../evidence/campaigns/2026-12/gemma4-hvq-review.md) compare the FP8
+target and assistant at fixed teacher positions. The 1,024-row chunk
+also costs prefilling against the 2,048-row bf16
 lane (8K 2,433.5 against 2,629.2) and is what lets 128K fit beside the same
 expert pool. Decode tracks draft acceptance, so 32K (68.4) reads below 64K
 (73.9) on its continuation.
@@ -295,7 +297,7 @@ expert pool. Decode tracks draft acceptance, so 32K (68.4) reads below 64K
 The resident full-prompt record is the
 [2K–128K campaign](../benchmarks/gemma4-hvq-spark-128k-2026-11-29/README.md):
 the whole release in unified memory, no `--ssd-streaming` flag,
-2,048-row prefill, `DS4_GEMMA4_Q8_DOWN_TOK=32`,
+2,048-row prefill, WMMA expert tiles, `DS4_GEMMA4_Q8_DOWN_TOK=32`,
 `DS4_GEMMA4_DRAFTER_DEVICE=1`, MTP draft 2, 128 greedy tokens and three
 fresh processes per frontier. Decode
 peaks at **62.4 tok/s at 8K**; the median of the three run means is **1,540.02
@@ -382,9 +384,10 @@ Q8_0 blocks. The tile-4 path is checked bit-for-bit by
 (two fresh passes, 2K–64K, one process per request) measures 2,635.61 tok/s
 prefill and 42.61 tok/s decode at tile 32, the opt-in fast setting: 8K
 2,676.7 and 64K 2,480.2. Tile 4, the branch default, measured 2,515.6 at 8K
-against 1,942.9 for the shared kernel in the same session. Tile 32 moves the
-8K frontier by rel-RMS 0.10 and flips its argmax, so it stays opt-in until
-the family's paired NLL and top-1 gate runs. The GB10 default sweep on the
+against 1,942.9 for the shared kernel in the same session. Tile 32 moved the
+8K frontier by rel-RMS 0.10 and flipped its argmax. It stays opt-in.
+The [integration comparison](../evidence/campaigns/2026-12/gemma4-hvq-review.md)
+records its teacher-forced NLL and top-1 agreement. The GB10 sweep on the
 same code is
 [speed-bench/gb10_spark_gemma4_hvq_16ecf327.meta.txt](../../speed-bench/gb10_spark_gemma4_hvq_16ecf327.meta.txt):
 median prefill 1,223.36 tok/s against 1,056.59 before the twin (+15.8%),
@@ -413,7 +416,8 @@ WMMA: 1,199.8 against 1,178.5 tok/s at 8K chunk 512 on GB10 (+1.8%), parity
 at chunk 2,048, and two matched 4070 SUPER passes between -0.5 and +2.2
 percent. The faster epilogue-gain form moved the 8K logits by rel-RMS 0.146
 against the 0.044 chunk-size floor and changed the greedy stream, so it needs
-a family quality gate. The tree keeps only the measured default WMMA path.
+a family quality gate. Direct WMMA remains opt-in after the
+[GB10 numerical comparison](../evidence/campaigns/2026-12/gemma4-hvq-review.md).
 
 ## Quality
 
@@ -430,10 +434,10 @@ reference, same ids, thinking off):
 | C window edge, 13-bit | 1,024 | 1509 | 1509 | 0.9801 | 0.00038 | 8/10 |
 | D first eviction, 13-bit | 1,025 | 1509 | 1509 | 0.9800 | 0.00038 | 8/10 |
 
-B's R13+8 KL is one token's 0.6-nat deficit at the sampled position, not a
-tail widening; the residual is the encoding's error. No perplexity,
-teacher-forced NLL or long-context frontier was compared: the family has no
-NLL gate yet. The tensor-core attention keeps the eight design greedy
+B's R13+8 KL comes from one token's 0.6-nat deficit at the sampled position.
+The hVQ integration also compares [paired teacher-forced loss and
+full-vocabulary frontiers](../evidence/campaigns/2026-12/gemma4-hvq-review.md).
+The tensor-core attention keeps the eight design greedy
 tokens of the 256-token gate prompt (KL against the tile kernel 8.6e-5 on
 BF16 rows, 1.7e-3 on E4M3 rows) and diverges on a longer prompt at a near
 tie (frontier KL 0.026 at 256 tokens, 0.10 at 2,048), routing propagation
@@ -465,7 +469,7 @@ Values and opt-ins:
 | `DS4_GEMMA4_EXACT_PREFILL=1` | one-row calls per route, the chunk-exactness gate |
 | `DS4_GEMMA4_FULL_KV=fp8` | E4M3 full-layer rows; the drafter reads them through the same split FP8 attention |
 | `DS4_GEMMA4_ATTN_SPLIT_SPAN` | keys per split-K CTA, 16–4,096 (default 64) |
-| `DS4_GEMMA4_MOE_CACHE_MIB`, `DS4_GEMMA4_MOE_MISS=cpu` | the expert slot pool and its miss policy |
+| `DS4_GEMMA4_MOE_CACHE_MIB`, `DS4_GEMMA4_MOE_MISS=cpu` | the expert slot pool and its x86-64 AVX2 host-miss policy |
 | `DS4_GEMMA4_MOE_CPU_LAYERS`, `DS4_GEMMA4_CPU_MOE=1`, `DS4_GEMMA4_CPU_MOE_THREADS` | host experts for the first N or all layers (AVX2), pool width (default 20) |
 | `DS4_GEMMA4_MOE_STAGING_MIB`, `DS4_GEMMA4_MOE_STAGING_PREAD=1`, `DS4_GEMMA4_MOE_STAGING_QUEUED=0`, `DS4_GEMMA4_MOE_WARM=0` | the slot pool's pinned ring (default 256 MiB), its pread source, the blocking fill, no expert warm at open |
 | `DS4_GEMMA4_MOE_FUSED=1` | the unadopted fused gate/up kernel |
@@ -505,5 +509,6 @@ Set diagnostic switches before starting a fresh process.
 - The tokenizer splits every GGUF control and user-defined token, where
   tokenizers splits only the release's 23 added tokens: raw text that spells
   another control token can encode differently.
-- No teacher-forced NLL corpus or long-context quality gate exists for the
-  family; the reference gate above covers single positions.
+- The paired hVQ quality fixture covers 32 assistant tokens and 80
+  fixed-text positions. Interpreting it as a general capability or
+  perplexity benchmark would require a broader evaluation.

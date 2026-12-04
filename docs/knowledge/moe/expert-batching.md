@@ -18,6 +18,8 @@ For Xing’s 256 experts, eight assignments, hidden size 4,096 and expert width 
 
 The 1.739 GB of ERNIE selected codes and gains per one-row decode step have a 7.4 ms streaming floor at 235 GB/s. The persistent layout reached 195 GB/s with unchanged frontier logits and greedy IDs. The prefill MMA path changes arithmetic. Use real route traces, branch-specific gates and held-out NLL to distinguish those two changes. [Initial held-out comparison](../../evidence/campaigns/2026-11/ernie55-optimization-2026-11-30.md)
 
+A mixed CPU/GPU expert pool must remove missed routes from the GPU worklist. Duplicate zero-weight placeholders still allocate persistent accumulator slots. Gemma’s partial-pool test covers one free slot, partial hits, all CPU and all GPU. Its diagnostic compares to the per-expert path at the same width. [Gemma hVQ integration](../../evidence/campaigns/2026-12/gemma4-hvq-review.md)
+
 ## Implementation and evidence
 
 [Worklist and inverse map](../../../cuda/minimax_mma8w.cuh) · [ERNIE gather](../../../cuda/ernie55_moe.cuh) · [Family CUDA dispatch](../../../ds4_ernie55_gpu.cuh) · [Routing fixture](../../../tests/test_ernie55_routes.cu) · [Grouped GEMM](grouped-gemm.md)

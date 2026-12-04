@@ -16,6 +16,8 @@ On Ling-3.1, actual FP8 storage matched the simulation at 32K, 64K, 96K and 128K
 
 E4M3 times a power of two can be represented exactly at Ling's BF16 boundary. Quantizing the original latent remains lossy. At 96K its frontier KL of 0.0106 exceeded the chunk-size reference of 0.0076. Recheck long frontiers and teacher-forced targets for each recipe. For streamed decode, divide visible row bytes by usable DRAM bandwidth.
 
+Gemma’s assistant reads trunk KV. Its FP8 attention must take the same split and scalar fallback policy as the trunk. Include the shared split workspace once and any private assistant weights once per active graph in admission. [Gemma hVQ integration](../../evidence/campaigns/2026-12/gemma4-hvq-review.md)
+
 ## Implementation and evidence
 
 [Ling latent format](../../../cuda/l31_latent.cuh) · [Flash fixture](../../../tests/test_ling31_flash.cu) · [Ling long-context comparisons](../../models/ling31-flash-vq.md) · [Beam R8](../../evidence/campaigns/2026-10/beam-vq-optimization-2026-10-21.md) · [Gemma-4 FP8 reader](../../evidence/campaigns/2026-11/gemma4-vq-optimization-2026-11-05.md)
