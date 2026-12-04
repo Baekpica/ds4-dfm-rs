@@ -191,12 +191,15 @@ static int gemma4_capture_begin(ds4_gemma4_capture *cap, ds4_gemma4_graph *g,
     const double t0 = (double)clock() / (double)CLOCKS_PER_SEC;
     /* Size and pin the split scratch for the bucket's ceiling before the
      * capture opens: a grow inside the step would move a pointer the recorded
-     * kernels baked. Unpin first: a re-capture into a wider bucket needs a
-     * larger buffer, and a pin held from the previous bucket refuses the grow
-     * (ds4_gemma4_gpu.cuh g4_split_scratch). The instance this replaces is
-     * already freed, so nothing recorded still points into it. */
+     * kernels baked. The geometry is the widest the split path takes, not this
+     * instance's `rows`: the buffer is process-wide and the drafter's own step
+     * pins the same one, so a per-width pin made the two evict each other every
+     * round and the smaller pin left a wide graph pointing into too little
+     * buffer (measured: 3,421,184 against 1,118,464 floats). One geometry means
+     * a pin taken by either side serves both, and the generation counter still
+     * re-captures if a grow moves it. */
     ds4_gpu_g4_split_scratch_unpin();
-    if (!ds4_gpu_g4_split_scratch_pin(rows, hi)) {
+    if (!ds4_gpu_g4_split_scratch_pin((uint32_t)G4_HEAD_ROWS, hi)) {
         fprintf(stderr, "ds4: [gemma4-graph] split scratch pin failed for [%u, %u]\n", lo, hi);
         return 0;
     }
@@ -507,20 +510,13 @@ static int gemma4_capture_draft_begin(ds4_gemma4_mtp_runtime *r,
     const uint32_t pos = r->g->position;
     gemma4_capture_span(g, pos, 1u, &lo, &hi);
     const double t0 = (double)clock() / (double)CLOCKS_PER_SEC;
-    /* Size and pin the split scratch for the bucket's ceiling before the
-     * capture opens: a grow inside the step would move a pointer the recorded
-     * kernels baked. The buffer is shared with the trunk, so it is reserved for
-     * the widest geometry the trunk can ask at this bucket (G4_HEAD_ROWS rows,
-     * the verify block's ceiling), not for this one-row step: pinning exactly
-     * one row made the next verify capture refuse with "too small inside a
-     * capture" (measured at 2K, 7 verify rows needing 1,208,928 floats against
-     * the 394,752 a one-row pin held).
-     *
-     * Unpin first, as the trunk's own gemma4_capture_begin does: a re-capture
-     * into a wider bucket needs a larger buffer, and a pin held from the
-     * previous bucket refuses the grow. The pin is process-wide, so any graph
-     * already recorded against a freed buffer is caught by the generation
-     * counter below and re-captured. */
+    /* Pin the split scratch for the bucket's ceiling before the capture opens:
+     * a grow inside the step would move a pointer the recorded kernels baked.
+     * The geometry is the same one the trunk's capture asks for
+     * (gemma4_capture_begin, G4_HEAD_ROWS at the ceiling), so a pin either side
+     * takes serves both and neither evicts the other round to round. Unpin
+     * first only so a wider bucket can grow; the generation counter re-captures
+     * anything recorded against the old buffer. */
     ds4_gpu_g4_split_scratch_unpin();
     if (!ds4_gpu_g4_split_scratch_pin((uint32_t)G4_HEAD_ROWS, hi)) {
         fprintf(stderr, "ds4: [gemma4-graph] drafter split scratch pin failed for [%u, %u]\n",
