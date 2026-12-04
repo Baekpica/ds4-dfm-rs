@@ -1287,13 +1287,6 @@ static int g4_moe_run_cpu(ds4_g4_moe *m, ds4_gpu_tensor *out,
     return 1;
 }
 
-/* Defined in ds4_gemma4_hvq_stats.cuh, which is included after this file.
- * Off unless DS4_GEMMA4_HVQ_STATS names a directory. */
-static int ds4_hvq_enabled(void);
-static int ds4_hvq_capture(uint32_t layer, uint32_t rows, uint32_t pairs,
-        const ds4_gpu_tensor *input, const ds4_gpu_tensor *mid,
-        const uint32_t *grouped, const int32_t *routes);
-
 /* Routing histogram only (DS4_GEMMA4_MOE_TRACE=1): the mix lane reads the
  * routes on the host before it decides which of them run here, so the same
  * counting call serves it without another device read. */
@@ -1337,7 +1330,7 @@ static int g4_moe_run_routes(ds4_g4_moe *m, ds4_gpu_tensor *out, const ds4_gpu_t
         counts[expert]++;
     }
     if (rows <= (uint32_t)G4_HEAD_ROWS && (!g4_exact_prefill() || rows == 1u) &&
-        g4_moe_persist_on() && !ds4_hvq_enabled() &&
+        g4_moe_persist_on() &&
         g4_moe_persist_stream_routes(m, out, input, selected_opt, weights, matrices,
             m->routes, counts, rows, layer)) {
         return 1;
@@ -1371,16 +1364,6 @@ static int g4_moe_run_routes(ds4_g4_moe *m, ds4_gpu_tensor *out, const ds4_gpu_t
          * the prefill's GPU time on the 4070 SUPER), while the grouped loop
          * below restores it once per expert per chunk, the Ling-3.1 /
          * A.X-K2 prefill shape. */
-        if (ds4_hvq_enabled()) {
-            /* One row per launch: correct but a file write per route, and the
-             * gate is a diagnostic. Name the switch instead of capturing
-             * slowly and silently. */
-            static int said = 0;
-            if (!said++) {
-                fprintf(stderr, "ds4: hVQ capture needs the grouped prefill; "
-                    "unset DS4_GEMMA4_EXACT_PREFILL\n");
-            }
-        }
         const uint32_t blocks = (uint32_t)((G4_EMBED + GLMVQ_THREADS - 1) / GLMVQ_THREADS);
         for (uint64_t i = 0; i < pairs; i++) {
             const uint32_t expert = (uint32_t)m->routes[m->grouped[i]];
@@ -1407,28 +1390,12 @@ static int g4_moe_run_routes(ds4_g4_moe *m, ds4_gpu_tensor *out, const ds4_gpu_t
         /* The whole layer in one pass: one gather, one gate/up launch over
          * every expert's work items, one down launch, one scatter. */
         if (g4_moe_run_prefill(m, out, input, weights, matrices, rows, counts, offsets)) {
-            /* One row of x per token and one row of a per routed slot, in the
-             * order the two launches consumed them. */
-            if (!ds4_hvq_capture(layer, rows, (uint32_t)pairs, input, m->mid,
-                                 m->grouped, m->routes)) {
-                return 0;
-            }
             return 1;
         }
     }
     for (uint32_t e = 0; e < G4_EXPERTS; e++) {
         const uint32_t n = counts[e];
         if (!n) { continue; }
-        if (ds4_hvq_enabled()) {
-            /* This loop keeps only one expert's rows on the device, so the
-             * token-level x stream is not available without another gather.
-             * Name the switch; the layer still computes correctly. */
-            static int said = 0;
-            if (!said++) {
-                fprintf(stderr, "ds4: hVQ capture needs the grouped prefill; "
-                    "unset DS4_GEMMA4_VQ_PREFILL=0 and DS4_GEMMA4_EXACT_PREFILL\n");
-            }
-        }
         const uint64_t elements = (uint64_t)n * G4_EMBED;
         const uint32_t blocks = (uint32_t)((elements + GLMVQ_THREADS - 1) / GLMVQ_THREADS);
         g4_moe_gather_kernel<<<blocks, GLMVQ_THREADS, 0, ds4_current_stream()>>>(
@@ -2031,7 +1998,7 @@ extern "C" int ds4_gpu_g4_moe_run_persist_rows(ds4_g4_moe *m, ds4_gpu_tensor *ou
         const ds4_gpu_tensor *weights, const uint32_t *matrices, uint32_t rows,
         uint32_t layer) {
     if (!m || !out || !input || !selected || !weights || !matrices || !rows ||
-        rows > (uint32_t)G4_HEAD_ROWS || layer >= G4_LAYERS || ds4_hvq_enabled()) {
+        rows > (uint32_t)G4_HEAD_ROWS || layer >= G4_LAYERS) {
         return 0;
     }
     if (rows == 1u) {
@@ -2163,12 +2130,6 @@ uint64_t ds4_gpu_g4_moe_workspace(uint32_t chunk) {
     return ds4_gpu_g4_moe_bytes(chunk);
 }
 
-/* hVQ calibration capture (DS4_GEMMA4_HVQ_STATS), the Gemma-owned file beside
- * the MoE it reads. Included here, at the end, so `struct ds4_g4_moe` and the
- * G4 constants above are already in scope; the forward declarations next to
- * the grouped prefill name its two entry points. The shared ds4_cuda.cu is
- * untouched. */
-#include "ds4_gemma4_hvq_stats.cuh"
 #include "ds4_gemma4_hvq.cuh"
 
 #endif
