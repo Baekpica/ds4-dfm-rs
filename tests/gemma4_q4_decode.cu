@@ -244,6 +244,111 @@ int main(void) {
         CUDA_OK(cudaEventDestroy(b));
     }
 
+    /* D: multi-row verify pass (rows = 3, matching draft-2) for q/k/v, o, and
+     * fused gate/up GLU against 3x 1-row shared decodes. */
+    {
+        constexpr uint32_t NT = 3u;
+        std::vector<float> in3(NT * cols);
+        for (uint32_t i = 0; i < NT * cols; i++) {
+            in3[i] = std::sin((i + 1) * 0.083f) + 0.25f * std::cos((i + 7) * 0.029f);
+        }
+        std::vector<float> in3_o(NT * shapes[3][1]);
+        for (uint32_t i = 0; i < NT * shapes[3][1]; i++) {
+            in3_o[i] = std::sin((i + 3) * 0.071f) - 0.2f * std::cos((i + 2) * 0.037f);
+        }
+        float *d_in3 = nullptr, *d_in3_o = nullptr;
+        CUDA_OK(cudaMalloc(&d_in3, in3.size() * sizeof(float)));
+        CUDA_OK(cudaMalloc(&d_in3_o, in3_o.size() * sizeof(float)));
+        CUDA_OK(cudaMemcpy(d_in3, in3.data(), in3.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CUDA_OK(cudaMemcpy(d_in3_o, in3_o.data(), in3_o.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+        std::vector<float *> d_got3(4);
+        for (uint32_t c = 0; c < 4; c++) {
+            CUDA_OK(cudaMalloc(&d_got3[c], (size_t)NT * shapes[c][0] * sizeof(float)));
+        }
+        float *d_glu3 = nullptr, *d_up_tmp = nullptr;
+        CUDA_OK(cudaMalloc(&d_glu3, (size_t)NT * shapes[4][0] * sizeof(float)));
+        CUDA_OK(cudaMalloc(&d_up_tmp, (size_t)shapes[4][0] * sizeof(float)));
+
+        g4_q4_many many = {};
+        uint32_t groups = 0;
+        for (uint32_t c = 0; c < 3; c++) {
+            many.weight[c] = weights[c];
+            many.out[c] = d_got3[c];
+            many.rows[c] = shapes[c][0];
+            many.first[c] = groups;
+            groups += 1u + (shapes[c][0] - 1u) / G4_Q4_WARPS;
+        }
+        many.first[3] = groups;
+        many.first[4] = groups;
+        many.first[G4_Q4_MANY] = groups;
+        const uint64_t shared = (uint64_t)G4_Q4_WARPS * (cols / G4_Q4_BLOCK) * G4_Q4_BYTES;
+        g4_q4_many_rows_kernel<NT><<<groups, G4_Q4_WARPS * 32u, (size_t)shared>>>(many, d_in3, cols);
+
+        g4_q4_many one3 = {};
+        one3.weight[0] = weights[3];
+        one3.out[0] = d_got3[3];
+        one3.rows[0] = shapes[3][0];
+        for (uint32_t k = 1; k <= G4_Q4_MANY; k++) {
+            one3.first[k] = 1u + (shapes[3][0] - 1u) / G4_Q4_WARPS;
+        }
+        const uint64_t shared_o = (uint64_t)G4_Q4_WARPS * (shapes[3][1] / G4_Q4_BLOCK) * G4_Q4_BYTES;
+        g4_q4_many_rows_kernel<NT><<<one3.first[G4_Q4_MANY], G4_Q4_WARPS * 32u, (size_t)shared_o>>>(
+            one3, d_in3_o, shapes[3][1]);
+
+        const uint64_t shared_glu = 2ull * G4_Q4_WARPS * (cols / G4_Q4_BLOCK) * G4_Q4_BYTES;
+        g4_q4_glu_rows_kernel<NT><<<1u + (shapes[4][0] - 1u) / G4_Q4_WARPS, G4_Q4_WARPS * 32u,
+            (size_t)shared_glu>>>(weights[4], weights[5], d_glu3, d_in3, cols, shapes[4][0]);
+        CUDA_OK(cudaGetLastError());
+        CUDA_OK(cudaDeviceSynchronize());
+
+        for (uint32_t c = 0; c < 4; c++) {
+            const uint32_t rows = shapes[c][0], ccols = shapes[c][1];
+            const float *din = (c == 3) ? d_in3_o : d_in3;
+            std::vector<float> got(NT * rows), want(NT * rows);
+            CUDA_OK(cudaMemcpy(got.data(), d_got3[c], got.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            const uint64_t shared_c = (uint64_t)G4_Q4_WARPS * (ccols / G4_Q4_BLOCK) * G4_Q4_BYTES;
+            for (uint32_t t = 0; t < NT; t++) {
+                g4_q4_many one1 = {};
+                one1.weight[0] = weights[c];
+                one1.out[0] = d_ref[c];
+                one1.rows[0] = rows;
+                for (uint32_t k = 1; k <= G4_Q4_MANY; k++) {
+                    one1.first[k] = 1u + (rows - 1u) / G4_Q4_WARPS;
+                }
+                g4_q4_many_kernel<<<one1.first[G4_Q4_MANY], G4_Q4_WARPS * 32u, (size_t)shared_c>>>(
+                    one1, din + (size_t)t * ccols, ccols);
+                CUDA_OK(cudaGetLastError());
+                CUDA_OK(cudaDeviceSynchronize());
+                CUDA_OK(cudaMemcpy(want.data() + (size_t)t * rows, d_ref[c],
+                    (size_t)rows * sizeof(float), cudaMemcpyDeviceToHost));
+            }
+            char name[32];
+            std::snprintf(name, sizeof(name), "%s_rows3", names[c]);
+            report(name, got.data(), want.data(), NT * rows, 0.0);
+        }
+        {
+            const uint32_t rows = shapes[4][0];
+            std::vector<float> got(NT * rows), want(NT * rows);
+            CUDA_OK(cudaMemcpy(got.data(), d_glu3, got.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            for (uint32_t t = 0; t < NT; t++) {
+                g4_q4_glu_kernel<<<1u + (rows - 1u) / G4_Q4_WARPS, G4_Q4_WARPS * 32u,
+                    (size_t)shared_glu>>>(weights[4], weights[5], d_ref[4],
+                    d_in3 + (size_t)t * cols, cols, rows);
+                CUDA_OK(cudaGetLastError());
+                CUDA_OK(cudaDeviceSynchronize());
+                CUDA_OK(cudaMemcpy(want.data() + (size_t)t * rows, d_ref[4],
+                    (size_t)rows * sizeof(float), cudaMemcpyDeviceToHost));
+            }
+            report("glu_rows3", got.data(), want.data(), NT * rows, 0.0);
+        }
+        for (uint32_t c = 0; c < 4; c++) { CUDA_OK(cudaFree(d_got3[c])); }
+        CUDA_OK(cudaFree(d_glu3));
+        CUDA_OK(cudaFree(d_up_tmp));
+        CUDA_OK(cudaFree(d_in3));
+        CUDA_OK(cudaFree(d_in3_o));
+    }
+
     std::printf("{\"failures\":%u}\n", failures);
     return failures ? 1 : 0;
 }

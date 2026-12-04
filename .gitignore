@@ -306,6 +306,7 @@ tests/naive_banks
 # tools/minimax_h3 host driver outputs
 /tools/minimax_h3/ppm_diff
 
+
 # Reference-suite binaries (`make tests/h3-<name>`). The sources live in
 # /tests/h3/, which this rule does not cover.
 /tests/h3-*
@@ -328,5 +329,13 @@ tests/naive_banks
 /tests/gemma4_q4_decode
 /tests/gemma4_mtp_gate
 /tests/gemma4_ring
+/tests/gemma4_hvq_stats
+/tests/gemma4_drafter_knob
 /tests/test_inkling2_res
 /tests/test_inkling2_attn
+
+# Regenerable indexes (project rule 12.4)
+/.callgraph-index.bin
+/graphify-rs-out/
+/.rag-index/
+/tests/gemma4_q8_down_gate

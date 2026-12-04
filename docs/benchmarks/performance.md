@@ -125,6 +125,77 @@ span 2,184–2,190 MHz under the 300–2,200 MHz policy and PSI stayed 0. The
 
 ![K2-Horizon hVQ prefill and decode on one DGX Spark](../../speed-bench/gb10_spark_k2h_hvq_aee84ba4_ts.svg)
 
+## Gemma-4 26B A4B hVQ
+
+On one DGX Spark / GB10, the current full-prompt record is the
+[2K–128K campaign](gemma4-hvq-spark-128k-2026-11-29/README.md):
+the whole release resident in unified memory, no
+`--ssd-streaming` flag, MTP draft 2 and 128 greedy tokens, three fresh
+processes per frontier. Decode peaks at **62.4 tok/s at 8K**; the median of
+the three run means is **1,540.02 prefill / 44.30 decode** tok/s, with 1,236.9
+prefill and 22.9 decode at 128K. Busy SM clocks held 2,190 MHz under the
+300–2,200 MHz policy.
+
+![Gemma-4 26B A4B hVQ prefill and decode on one DGX Spark](../../speed-bench/gb10_spark_gemma4_hvq_bf16_28ff2df3_ts.png)
+
+With E4M3 full-layer rows the same Spark sweep reads **1,354.26 prefill /
+44.06 decode** tok/s median of run means, peaks of 1,636.0 and 59.9, and
+**799.2 / 21.5 at 128K**
+([record](gemma4-hvq-spark-fp8-128k-2026-11-29/README.md)). The
+rows save 1.34 GB at 128K over bf16 (1.98 against 3.32 GB) and cost prefill
+against it (128K 1,236.9), so the Spark serves bf16 rows; E4M3 is the 12 GiB
+enabler. A dedicated 2K–16K E4M3 campaign reads **1,554.92 / 52.80** with
+peaks of 1,647.5 at 8K and 60.6 at 4K
+([record](gemma4-hvq-spark-fp8-16k-2026-11-30/README.md)); it is
+the short-range view of the same lane.
+
+![Gemma-4 26B A4B hVQ 2K-128K with E4M3 full-layer KV on one DGX Spark](../../speed-bench/gb10_spark_gemma4_hvq_fp8_e583f87f_ts.png)
+
+The earlier twin pass recorded **1,223.36 prefill / 25.69
+decode** tok/s over 2K–64K (incremental, 2,048 new prompt tokens per frontier,
+chunk 512, no drafter); the dense-down Q8_0 twin was **+15.8% prefill** over
+the earlier default measured in the same campaign
+([raw record](../../speed-bench/gb10_spark_gemma4_hvq_16ecf327.meta.txt)).
+
+On an RTX 4070 SUPER, the current full-prompt record is the
+[2K–16K campaign](gemma4-hvq-4070-16k-2026-11-29/README.md):
+three fresh processes per frontier, no `--ssd-streaming` flag, a
+4 GiB expert cache, MTP draft 2 and 128 greedy tokens. Decode peaks at
+**109.6 tok/s at 8K**; the median of the three run means is **2,440.34
+prefill / 87.88 decode** tok/s, with 2,787.8 prefill tok/s at 16K. The whole
+routed expert set fits the card (2.35 GiB resident spans plus the 4 GiB pool)
+and the 8K run logs 1,996,343 cache hits against 3,337 misses, so expert
+reads are served from the card. Clocks were unpinned (2,505 MHz median).
+The server fits 128K with `DS4_GEMMA4_FULL_KV=fp8` (1.65 GiB of full-layer
+rows against 2.89 GiB bf16), a 4,096 MiB pool and a 1,024-row chunk; the
+[128K record](gemma4-hvq-4070-fp8-128k-2026-11-29/README.md) carries
+the rates. The native 262,144 context is not
+qualified on 12 GiB with the drafter; on GB10 it is measured, prefilling the
+whole frontier at 929.37 tok/s
+([record](gemma4-hvq-spark-native-262k-2026-11-30/README.md)).
+
+![Gemma-4 26B A4B hVQ prefill and decode on one RTX 4070 SUPER](../../speed-bench/rtx4070_super_gemma4_hvq_bf16_834d4136_ts.png)
+
+The 128K FP8 lane carries its own
+[2K–128K record](gemma4-hvq-4070-fp8-128k-2026-11-29/README.md):
+E4M3 full-layer rows beside MTP draft 2, a 4,096 MiB pool and a 1,024-row
+chunk, three fresh processes per frontier. The median of the three run means
+is **2,153.06 prefill / 82.88 decode** tok/s; decode peaks at **107.9 tok/s at
+8K** and reads **58.1 at 128K**, where prefill is 1,668.3. The E4M3 rows have
+no quality verdict yet: the family's paired long-context NLL and top-1 gate is
+not recorded.
+
+![Gemma-4 26B A4B hVQ 2K-128K with E4M3 full-layer KV](../../speed-bench/rtx4070_super_gemma4_hvq_fp8_e583f87f_ts.png)
+
+The earlier two-pass 2K–64K record, before the verify-width pass, measured
+**2,635.61 prefill / 42.61 decode** tok/s, 8K 2,676.7 and 64K 2,480.2, with
+the opt-in dense-down tile 32
+([record](../../speed-bench/rtx4070_super_gemma4_hvq_72e0a0fc.meta.txt)). The branch
+default is tile 4, bit-identical to the shared kernel and 2,515.6 at 8K; tile
+32 moves the 8K frontier by rel-RMS 0.10 and needs the family's paired NLL and
+top-1 gate. `DS4_GEMMA4_Q8_DOWN_TOK` selects the dense-down tile; the twin is
+on by default and `DS4_GEMMA4_Q8_DOWN=0` restores the shared entry.
+
 ## Inkling
 
 Inkling Small MQ85GB's [September 22 capped-clock result](../evidence/campaigns/2026-09/inkling-optimization-2026-09-22.md)

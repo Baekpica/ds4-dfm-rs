@@ -1,0 +1,52 @@
+Gemma-4 26B A4B hVQ full-prompt record, RTX 4070 SUPER, 2026-11-29
+Source: the submission's binary; ds4-bench SHA256
+72e0a0fcd54baba28196450eabe0b9e9283018f9a1bc922c99ca8efea93c969a,
+built with CUDA 13.3.73 for sm_89 plus the local guard for a pre-existing
+HY4 compile issue outside this family; that guard is a disclosed deviation
+from a clean upstream build and is not part of the branch.
+Artifact $MODEL_DIR (the hVQ release directory), recipe gemma-4-26b-a4b-hvq,
+format 1:
+  trunk 5,730,270,592 bytes sha256 5249442a70491fab66ae8d092777ccb40916a612c5d99858f44766fc4c2d77ee
+  embedding 1,476,395,648 bytes sha256 57154d1991fca3d97a04a05bd169bade340387f10d98e6410e87d9e44ef7ada0
+  mtp 621,995,136 bytes sha256 2a06ea6d9324a0744953f10691c5cfb552a0b7f92890ca436a085b2c8ddd42a6 (not loaded)
+Corpus speed-bench/promessi_sposi.txt SHA256 f53e0d80cb2d4492d24ebd63c7000c397b16ae70f9bf09b3763e5d8323ec209f.
+Host: one GeForce RTX 4070 SUPER, 12,282 MiB, driver 610.43.03, sm_89; the
+GPU unlock module is loaded, so BF16 tensor cores run at the full rate.
+Clocks are not pinned. A separate 13-sample 8K run observed SM 2,505-2,790
+MHz, 54 C peak and 211 W peak; the two passes ran back to back.
+Protocol: full prompt per request, one fresh ds4-bench process per row, so
+every request prefills its whole prompt and no prompt token is reused.
+2K-64K step 2K, exact prompt lengths (prefill_tokens equals ctx_tokens), 128
+forced greedy tokens, prefill chunk 2,048, 4.3 GB expert pool, plain decode
+without the drafter. Each row:
+  DS4_GEMMA4_PREFILL_CHUNK=2048 DS4_GEMMA4_Q8_DOWN_TOK=32 ./ds4-bench
+    --cuda -m $MODEL_DIR --prompt-file speed-bench/promessi_sposi.txt
+    --ctx-start N --ctx-max N --gen-tokens 128 --ssd-streaming
+    --ssd-streaming-cache-experts 4.3GB --csv <row>.csv
+Two complete passes of a three-pass plan; the third was stopped at the
+operator's request after 27 minutes. All 64 requests returned 128 tokens and
+zero cached prompt tokens.
+Run means: pass 1 prefill 2628.64, decode 42.52; pass 2 prefill 2642.58,
+decode 42.6978125. Median of the two run means: 2,635.61 prefill, 42.61
+decode.
+Frontier medians, prefill/decode:
+2048: 1799.76/44.25 (first prefill after load, the slowest point in both passes)
+4096: 2319.90/45.81
+6144: 2501.80/44.83
+8192: 2676.65/45.89
+16384: 2815.22/44.42
+32768: 2746.48/42.95
+49152: 2621.15/41.13
+65536: 2480.25/39.55
+The dense-down tile 32 is the opt-in fast setting, not the branch default:
+at the 8K frontier it moves the logits by rel-RMS 0.10 and flips the argmax,
+so the family's paired NLL and top-1 gate still decides adoption. The default
+tile 4 is bit-identical to the shared kernel (tests/gemma4_q8_down_gate.cu)
+and measured 2,515.6 tok/s at 8K against 1,942.9 for the shared kernel in the
+same session.
+Decode is greedy without the drafter: with the promoted drafter at 8K, draft
+1 measured 44.94 and draft 2 30.65 tok/s against 45.0 plain.
+This is not GB10 adoption evidence; clocks are unpinned and the record is one
+12 GiB card.
+Files: speed-bench/rtx4070_super_gemma4_hvq_72e0a0fc_{1,2}.csv (32 rows each)
+and speed-bench/rtx4070_super_gemma4_hvq_72e0a0fc_ts.svg (pass 1).

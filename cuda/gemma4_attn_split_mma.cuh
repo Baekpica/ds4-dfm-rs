@@ -79,30 +79,35 @@ __global__ __launch_bounds__(G4_SMMA_THREADS, 1) void g4_attn_split_mma_kernel(
 
     const uint32_t tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5;
     const uint32_t g = lane >> 2, q = lane & 3u;
-    const uint32_t kv_head = blockIdx.x, split = blockIdx.y;
-    const uint32_t position = first;
+    const uint32_t kv_head = blockIdx.x, split = blockIdx.y, row = blockIdx.z;
+    const uint32_t max_splits = splits & 0xffffu;
+    const uint32_t host_span = splits >> 16;
+    const uint32_t group = heads / kv_heads;
+    const uint32_t position = first + row;
     const uint32_t begin = window && position + 1u > window ? position + 1u - window : 0u;
     const uint32_t last = keys && keys <= position ? keys - 1u : position;
-    const uint32_t span = (last >= begin) ? (last - begin + splits) / splits : 0u;
+    uint32_t row_splits = (host_span && last >= begin) ? (last - begin + host_span) / host_span : max_splits;
+    if (row_splits < 1u) { row_splits = 1u; }
+    const uint32_t span = (last >= begin) ? (last - begin + row_splits) / row_splits : 0u;
     const uint32_t k0 = begin + split * span;
     const uint32_t k1 = k0 + span - 1u < last ? k0 + span - 1u : last;
-    if (span == 0u || k0 > last || begin > last) {
-        if (lane == 0u) {
-            const uint32_t head = kv_head * GROUP + warp;
-            const uint64_t at = ((uint64_t)split * heads + head) * 2u;
+    if (split >= row_splits || span == 0u || k0 > last || begin > last) {
+        if (lane == 0u && warp < group) {
+            const uint32_t head = kv_head * group + warp;
+            const uint64_t at = (((uint64_t)row * max_splits + split) * heads + head) * 2u;
             stats[at + 0u] = -INFINITY;
             stats[at + 1u] = 0.0f;
         }
         return;
     }
 
-    /* Q: rows 0-7 are this KV head's query heads, rows 8-15 zero (the M
-     * rows the 8-head packing leaves unused). */
+    /* Q: rows 0..group-1 are this KV head's query heads, rest zero (the M
+     * rows any smaller group leaves unused). */
     for (uint32_t i = tid; i < 16u * (D / 8u); i += G4_SMMA_THREADS) {
-        const uint32_t row = i / (D / 8u), chunk = i % (D / 8u);
+        const uint32_t q_row = i / (D / 8u), chunk = i % (D / 8u);
         uint4 v = make_uint4(0u, 0u, 0u, 0u);
-        if (row < GROUP) {
-            const float *src = query + (uint64_t)(kv_head * GROUP + row) * D;
+        if (q_row < group) {
+            const float *src = query + ((uint64_t)row * heads + kv_head * group + q_row) * D;
             uint32_t *w = reinterpret_cast<uint32_t *>(&v);
             #pragma unroll
             for (uint32_t e = 0; e < 4u; e++) {
@@ -110,7 +115,7 @@ __global__ __launch_bounds__(G4_SMMA_THREADS, 1) void g4_attn_split_mma_kernel(
                                           src[chunk * 8u + 2u * e + 1u]);
             }
         }
-        *(uint4 *)(qs + g4_mma_swz(row, chunk, D)) = v;
+        *(uint4 *)(qs + g4_mma_swz(q_row, chunk, D)) = v;
     }
     __syncthreads();
 
@@ -256,17 +261,20 @@ __global__ __launch_bounds__(G4_SMMA_THREADS, 1) void g4_attn_split_mma_kernel(
         __syncthreads();
     }
 
-    const uint32_t head = kv_head * GROUP + g;
-    float *dst = partial + ((uint64_t)split * heads + head) * D;
-    #pragma unroll
-    for (uint32_t t = 0; t < 8u; t++) {
-        const uint32_t d = warp * 64u + t * 8u + 2u * q;
-        dst[d] = o[t][0];
-        dst[d + 1u] = o[t][1];
-    }
-    if (q == 0u) {
-        stats[((uint64_t)split * heads + head) * 2u + 0u] = m;
-        stats[((uint64_t)split * heads + head) * 2u + 1u] = l;
+    if (g < group) {
+        const uint32_t head = kv_head * group + g;
+        const uint64_t head_at = ((uint64_t)row * max_splits + split) * heads + head;
+        float *dst = partial + head_at * D;
+        #pragma unroll
+        for (uint32_t t = 0; t < 8u; t++) {
+            const uint32_t d = warp * 64u + t * 8u + 2u * q;
+            dst[d] = o[t][0];
+            dst[d + 1u] = o[t][1];
+        }
+        if (q == 0u && warp == 0u) {
+            stats[head_at * 2u + 0u] = m;
+            stats[head_at * 2u + 1u] = l;
+        }
     }
 }
 

@@ -7,9 +7,8 @@
 
 use crate::json::json_escape_bytes;
 use crate::parse::ToolCall;
-use crate::stream::ChatFormat;
 
-use super::{find_substr, split_reasoning_response, ParsedGenerated};
+use super::{find_substr, ParsedGenerated};
 
 pub const THOUGHT_OPEN: &str = "<|channel>thought\n";
 pub const THOUGHT_CLOSE: &str = "<channel|>";
@@ -33,8 +32,7 @@ const STRAY: [&str; 5] = ["<|tool_call|>", CALL_CLOSE, CALL_OPEN, "<turn|>", "<|
 /// then taken from the rest. A call that does not parse reports `ok: false`
 /// with its text, so the caller's malformed-call handling sees it.
 pub(crate) fn parse(text: &[u8], require_thinking_closed: bool) -> ParsedGenerated {
-    let (body, reasoning) =
-        split_reasoning_response(text, ChatFormat::Gemma4, require_thinking_closed);
+    let (body, reasoning) = split_channels(text, require_thinking_closed);
     let mut content = Vec::new();
     let mut calls = Vec::new();
     let mut pos = 0usize;
@@ -71,6 +69,93 @@ pub(crate) fn parse(text: &[u8], require_thinking_closed: bool) -> ParsedGenerat
         ok: true,
         ..Default::default()
     }
+}
+
+/// The template's channels, read wherever the model opens one. A turn may
+/// write content and then a thought channel (a tool turn does), so the
+/// opener is not assumed to sit at position 0; a header naming any other
+/// channel is a control marker and is dropped. The channel ends at its close
+/// or where a call or turn close begins, so a call that follows an unclosed
+/// channel still parses.
+fn split_channels(text: &[u8], require_thinking_closed: bool) -> (Vec<u8>, Vec<u8>) {
+    let close = THOUGHT_CLOSE.as_bytes();
+    if require_thinking_closed && find_substr(text, close).is_none() {
+        let body = text.strip_prefix(THOUGHT_OPEN.as_bytes()).unwrap_or(text);
+        return (Vec::new(), body.to_vec());
+    }
+
+    let mut content = Vec::new();
+    let mut reasoning = Vec::new();
+    let mut pos = 0usize;
+    let mut in_thought = false;
+
+    while pos < text.len() {
+        if in_thought {
+            let stop = [
+                find_substr(&text[pos..], close),
+                find_substr(&text[pos..], CALL_OPEN.as_bytes()),
+                find_substr(&text[pos..], b"<turn|>"),
+                find_substr(&text[pos..], b"<|tool_response>"),
+            ]
+            .into_iter()
+            .flatten()
+            .min();
+            let Some(rel) = stop else {
+                reasoning.extend_from_slice(&text[pos..]);
+                break;
+            };
+            reasoning.extend_from_slice(&text[pos..pos + rel]);
+            pos += rel;
+            if text[pos..].starts_with(close) {
+                pos += close.len();
+            }
+            in_thought = false;
+            continue;
+        }
+
+        let header = find_substr(&text[pos..], b"<|channel>").map(|r| (pos + r, true));
+        let stray = find_substr(&text[pos..], close).map(|r| (pos + r, false));
+        let call = find_substr(&text[pos..], CALL_OPEN.as_bytes()).map(|r| pos + r);
+        // A call body is copied whole: a channel literal inside an argument
+        // string is data, not a header.
+        if let Some(c) = call {
+            let header_at = header.map(|h| h.0).unwrap_or(usize::MAX);
+            let stray_at = stray.map(|s| s.0).unwrap_or(usize::MAX);
+            if c < header_at && c < stray_at {
+                let end = find_substr(&text[c..], CALL_CLOSE.as_bytes())
+                    .map(|r| c + r + CALL_CLOSE.len())
+                    .unwrap_or(text.len());
+                content.extend_from_slice(&text[pos..end]);
+                pos = end;
+                continue;
+            }
+        }
+        let next = match (header, stray) {
+            (Some(h), Some(s)) if s.0 < h.0 => Some(s),
+            (Some(h), _) => Some(h),
+            (None, s) => s,
+        };
+        let Some((at, is_header)) = next else {
+            content.extend_from_slice(&text[pos..]);
+            break;
+        };
+        content.extend_from_slice(&text[pos..at]);
+        if !is_header {
+            pos = at + close.len();
+            continue;
+        }
+        if text[at..].starts_with(THOUGHT_OPEN.as_bytes()) {
+            pos = at + THOUGHT_OPEN.len();
+            in_thought = true;
+            continue;
+        }
+        // A header naming another channel: drop its whole line.
+        pos = match find_substr(&text[at..], b"\n") {
+            Some(nl) => at + nl + 1,
+            None => text.len(),
+        };
+    }
+    (content, reasoning)
 }
 
 fn drop_markers(content: &[u8]) -> Vec<u8> {
@@ -312,5 +397,54 @@ mod tests {
         assert_eq!(parsed.content, b"Sure.");
         assert_eq!(parsed.reasoning, b"plan\n");
         assert_eq!(parsed.raw_tool_text, "<|tool_call>call:f{a}<tool_call|>");
+    }
+
+    /// The agent tool turns wrote content, then the channel, then a call. The
+    /// marker never belongs to content, and the call after an unclosed
+    /// channel still parses.
+    #[test]
+    fn a_channel_opened_after_content_stays_out_of_content() {
+        let parsed = parse(
+            b"plan.\n\n<|channel>thought\nthink\n<channel|>Done.<|tool_call>call:f{a:1}<tool_call|>",
+            false,
+        );
+        assert!(parsed.ok);
+        assert_eq!(parsed.content, b"plan.\n\nDone.");
+        assert_eq!(parsed.reasoning, b"think\n");
+        assert_eq!(parsed.calls.len(), 1);
+    }
+
+    #[test]
+    fn an_unclosed_channel_does_not_swallow_the_call() {
+        let parsed = parse(
+            b"plan.\n\n<|channel>thought\n<|tool_call>call:f{a:1}<tool_call|>",
+            false,
+        );
+        assert!(parsed.ok);
+        assert_eq!(parsed.content, b"plan.\n\n");
+        assert!(parsed.reasoning.is_empty());
+        assert_eq!(parsed.calls.len(), 1);
+    }
+
+    #[test]
+    fn a_header_naming_another_channel_is_dropped() {
+        let parsed = parse(
+            b"<|channel>90%\n<|channel>thought\n<|tool_call>call:f{a:1}<tool_call|>",
+            false,
+        );
+        assert!(parsed.ok);
+        assert!(parsed.content.is_empty());
+        assert_eq!(parsed.calls.len(), 1);
+    }
+
+    #[test]
+    fn a_channel_literal_inside_a_call_is_data() {
+        let parsed = parse(
+            b"<|tool_call>call:f{a:<|\"|><|channel>thought\nx<|\"|>}<tool_call|>",
+            false,
+        );
+        assert!(parsed.ok);
+        assert_eq!(parsed.calls.len(), 1);
+        assert!(parsed.calls[0].arguments.contains("<|channel>thought"));
     }
 }

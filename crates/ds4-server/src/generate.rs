@@ -4385,6 +4385,9 @@ fn serial_mtp_ready(family: ds4_core::ModelFamily, sidecar: bool, dots3: bool, d
         ds4_core::ModelFamily::Glm53
         | ds4_core::ModelFamily::Glm53Vq
         | ds4_core::ModelFamily::Ling31Vq => ds4_core::check_mtp_draft(family, draft).is_ok(),
+        ds4_core::ModelFamily::Gemma4Vq => {
+            sidecar && ds4_core::check_mtp_draft(family, draft).is_ok()
+        }
         ds4_core::ModelFamily::IQuestQ1 => {
             (2..=ds4_core::IQuestPlan::MAX_MTP_DRAFT as i32).contains(&draft)
         }
@@ -4423,6 +4426,16 @@ fn glm_serial_mtp_gate() {
         assert!(!serial_mtp_ready(family, false, false, 0));
         assert!(!serial_mtp_ready(family, false, false, 4));
     }
+}
+
+#[test]
+fn gemma4_serial_mtp_needs_the_drafter_part() {
+    use ds4_core::ModelFamily::Gemma4Vq;
+    assert!(serial_mtp_ready(Gemma4Vq, true, false, 2));
+    assert!(serial_mtp_ready(Gemma4Vq, true, false, 6));
+    assert!(!serial_mtp_ready(Gemma4Vq, false, false, 2));
+    assert!(!serial_mtp_ready(Gemma4Vq, true, false, 0));
+    assert!(!serial_mtp_ready(Gemma4Vq, true, false, 7));
 }
 
 #[test]

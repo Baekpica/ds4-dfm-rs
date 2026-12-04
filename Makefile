@@ -1,6 +1,6 @@
 CC ?= cc
 UNAME_S := $(shell uname -s)
-GEMMA4_NATIVE_INCS := ds4_gemma4.h ds4_gemma4_knobs.h ds4_gemma4_vq.h ds4_gemma4_plan.h ds4_gemma4_bind.inc ds4_gemma4_stream.inc ds4_gemma4_graph.inc ds4_gemma4_session.inc ds4_gemma4_mtp.inc ds4_gemma4_payload.inc ds4_gemma4_batch.inc ds4_gemma4_bank_payload.inc
+GEMMA4_NATIVE_INCS := ds4_gemma4.h ds4_gemma4_hvq.h ds4_gemma4_knobs.h ds4_gemma4_vq.h ds4_gemma4_plan.h ds4_gemma4_bind.inc ds4_gemma4_stream.inc ds4_gemma4_graph.inc ds4_gemma4_session.inc ds4_gemma4_mtp.inc ds4_gemma4_payload.inc ds4_gemma4_batch.inc ds4_gemma4_bank_payload.inc
 IQUEST_NATIVE_INCS := ds4_iquest_ref.h ds4_iquest_bind.inc ds4_iquest_graph.inc ds4_iquest_session.inc ds4_iquest_payload.inc ds4_iquest_batch.inc ds4_iquest_bank_payload.inc
 NAIVE_NATIVE_INCS := ds4_naive_plan.h ds4_naive_bind.inc ds4_naive_draft.inc ds4_naive_graph.inc ds4_naive_session.inc ds4_naive_mtp.inc ds4_naive_payload.inc ds4_naive_batch.inc ds4_naive_bank_payload.inc
 
@@ -915,7 +915,7 @@ ds4_metal.o: ds4_metal.m ds4_gpu.h ds4_naive_stub.inc ds4_iquest_stub.inc $(META
 # MB, 20 MB without; identical SASS); loading it costs 143 MiB of host
 # memory against 62. CUDA_LINEINFO=-lineinfo restores it for profiling.
 CUDA_LINEINFO ?=
-ds4_cuda.o ds4_cuda_range_test.o: ds4_cuda.cu ds4_gemma4_gpu.cuh ds4_gemma4_map.inc ds4_gemma4.h ds4_gemma4_knobs.h ds4_gemma4_vq.h ds4_gemma4_plan.h cuda/gemma4_primitives.cuh cuda/gemma4_head.cuh cuda/gemma4_router.cuh cuda/gemma4_attn.cuh cuda/gemma4_attn_fp8.cuh cuda/gemma4_attn_fast.cuh cuda/gemma4_attn_tile.cuh cuda/gemma4_attn_mma.cuh cuda/gemma4_attn_split.cuh cuda/gemma4_attn_split_mma.cuh cuda/gemma_vq_decode.cuh cuda/gemma_vq_prefill.cuh cuda/gemma4_moe_fused.cuh cuda/gemma4_moe_persist.cuh cuda/gemma4_q4_decode.cuh cuda/gemma4_cpu_moe.cuh ds4_gemma4_ref.h ds4_iquest_gpu.cuh ds4_iquest_ref.h cuda/iquest_primitives.cuh cuda/iquest_prefill.cuh cuda/iquest_decode.cuh cuda/iquest_router.cuh ds4_gpu.h ds4_qwen35_gpu.cuh cuda/qwen35_primitives.cuh cuda/qwen35_attn_gdn.cuh ds4_mimo2_gpu.cuh cuda/mimo2_primitives.cuh cuda/mimo2_prefill.cuh cuda/mimo2_media.cuh cuda/mimo2_dflash_attn.cuh cuda/mimo2_dflash_host.h ds4_glm53_vision_gpu.cuh ds4_inkling_gpu.cuh ds4_step37_gpu.cuh cuda/step37_primitives.cuh ds4_step37_vision_gpu.cuh cuda/step37_vision.cuh ds4_ling3vl_gpu.cuh cuda/ling3vl_primitives.cuh ds4_mem_census.h ds4_model_catalog.h ds4_mem_gov.h ds4_iq2_tables_cuda.inc cuda/mmq/ds4_repack.h cuda/mmq/ds4_mmq.h ds4_naive_gpu.cuh cuda/naive_primitives.cuh cuda/naive_sparse_tile.cuh cuda/naive_draft.cuh ds4_naive_plan.h ds4_ds41_gpu.cuh ds41_vq_fmt.h cuda/ds41_primitives.cuh cuda/ds41_vq_row.cuh cuda/ds41_vq_probe.cuh cuda/ds41_vq_decode.cuh cuda/ds41_vq_group.cuh cuda/ds41_vq_persist.cuh cuda/ds41_vq_launch.cuh cuda/ds41_vq_prefill.cuh cuda/ds41_vq_prefill_fused.cuh cuda/ds41_vq_prefill_mma.cuh cuda/ds41_vq_prefill_fp8.cuh cuda/ds41_fp8blk.cuh cuda/ds41_engram.cuh cuda/ds41_q4k.cuh cuda/ds41_dense.cuh cuda/ds41_hc.cuh cuda/ds41_attn.cuh cuda/ds41_attn_mma.cuh cuda/ds41_indexer.cuh cuda/ds41_indexer_mma.cuh cuda/ds41_router.cuh cuda/ds41_draft.cuh cuda/ds41_graph.cuh cuda/ds41_sample.cuh cuda/ds41_vision.cuh ds41_kvfmt.h
+ds4_cuda.o ds4_cuda_range_test.o: ds4_cuda.cu ds4_gemma4_gpu.cuh ds4_gemma4_hvq_stats.cuh ds4_gemma4_hvq.cuh ds4_gemma4_map.inc ds4_gemma4.h ds4_gemma4_knobs.h ds4_gemma4_vq.h ds4_gemma4_plan.h cuda/gemma4_primitives.cuh cuda/gemma4_head.cuh cuda/gemma4_router.cuh cuda/gemma4_attn.cuh cuda/gemma4_attn_fp8.cuh cuda/gemma4_attn_fast.cuh cuda/gemma4_attn_tile.cuh cuda/gemma4_attn_mma.cuh cuda/gemma4_attn_split.cuh cuda/gemma4_attn_split_mma.cuh cuda/gemma_vq_decode.cuh cuda/gemma_vq_prefill.cuh cuda/gemma4_moe_fused.cuh cuda/gemma4_moe_persist.cuh cuda/gemma4_q4_decode.cuh cuda/gemma4_q8_down.cuh cuda/gemma4_q8_down_kernel.cuh cuda/gemma4_cpu_moe.cuh ds4_gemma4_ref.h ds4_iquest_gpu.cuh ds4_iquest_ref.h cuda/iquest_primitives.cuh cuda/iquest_prefill.cuh cuda/iquest_decode.cuh cuda/iquest_router.cuh ds4_gpu.h ds4_qwen35_gpu.cuh cuda/qwen35_primitives.cuh cuda/qwen35_attn_gdn.cuh ds4_mimo2_gpu.cuh cuda/mimo2_primitives.cuh cuda/mimo2_prefill.cuh cuda/mimo2_media.cuh cuda/mimo2_dflash_attn.cuh cuda/mimo2_dflash_host.h ds4_glm53_vision_gpu.cuh ds4_inkling_gpu.cuh ds4_step37_gpu.cuh cuda/step37_primitives.cuh ds4_step37_vision_gpu.cuh cuda/step37_vision.cuh ds4_ling3vl_gpu.cuh cuda/ling3vl_primitives.cuh ds4_mem_census.h ds4_model_catalog.h ds4_mem_gov.h ds4_iq2_tables_cuda.inc cuda/mmq/ds4_repack.h cuda/mmq/ds4_mmq.h ds4_naive_gpu.cuh cuda/naive_primitives.cuh cuda/naive_sparse_tile.cuh cuda/naive_draft.cuh ds4_naive_plan.h ds4_ds41_gpu.cuh ds41_vq_fmt.h cuda/ds41_primitives.cuh cuda/ds41_vq_row.cuh cuda/ds41_vq_probe.cuh cuda/ds41_vq_decode.cuh cuda/ds41_vq_group.cuh cuda/ds41_vq_persist.cuh cuda/ds41_vq_launch.cuh cuda/ds41_vq_prefill.cuh cuda/ds41_vq_prefill_fused.cuh cuda/ds41_vq_prefill_mma.cuh cuda/ds41_vq_prefill_fp8.cuh cuda/ds41_fp8blk.cuh cuda/ds41_engram.cuh cuda/ds41_q4k.cuh cuda/ds41_dense.cuh cuda/ds41_hc.cuh cuda/ds41_attn.cuh cuda/ds41_attn_mma.cuh cuda/ds41_indexer.cuh cuda/ds41_indexer_mma.cuh cuda/ds41_router.cuh cuda/ds41_draft.cuh cuda/ds41_graph.cuh cuda/ds41_sample.cuh cuda/ds41_vision.cuh ds41_kvfmt.h
 	$(NVCC) $(filter-out -lineinfo,$(NVCCFLAGS)) $(CUDA_LINEINFO) $(if $(filter ds4_cuda_range_test.o,$@),-DDS4_TEST_HOOKS) $(DEPFLAGS) -c -o $@ ds4_cuda.cu
 
 # Vendored mmq pieces. ds4_mmq.cu transitively pulls in mmq.cuh which has
@@ -1083,7 +1083,7 @@ gate-qwen: test-ple-formats pq2-0-test test-qwen35-ref test-vit-image
 gate-glm53: test-glm53-fit test-vit-image
 gate-mimo2: test-mimo2-sync-keep
 gate-inkling2: test-inkling2-sync-keep test-inkling2-banks test-inkling2-res test-inkling2-attn test-inkling2-projections
-gate-gemma4: test-gemma4-ring test-gemma4-memory test-gemma4-mtp-control
+gate-gemma4: test-gemma4-ring test-gemma4-memory test-gemma4-mtp-control test-gemma4-recipe test-gemma4-hvq-stats test-gemma4-drafter-knob test-gemma4-q8-down test-gemma4-head-rows test-gemma4-moe-persist test-gemma4-q4-decode test-gemma4-primitives
 
 .PHONY: gate-xing41
 gate-xing41: tests/test_xing41_cuda tests/test_xing41_payload
@@ -1114,6 +1114,31 @@ gate-hy4: tests/test_hy4_cuda
 gate-k2h: test-k2h-attn test-minimax-mma8w
 	cargo test -p ds4-core --lib k2h
 	cargo test -p ds4-core --test k2h_vq
+
+.PHONY: test-gemma4-recipe
+test-gemma4-recipe:
+	cargo test -p ds4-core --lib gemma4_vq
+
+tests/gemma4_hvq_stats: tests/gemma4_hvq_stats.c ds4_gemma4_hvq_stats.cuh
+	$(CC) $(CFLAGS) -Wno-unused-function -I. -o $@ $<
+
+.PHONY: test-gemma4-hvq-stats
+test-gemma4-hvq-stats: tests/gemma4_hvq_stats
+	./tests/gemma4_hvq_stats
+
+tests/gemma4_drafter_knob: tests/gemma4_drafter_knob.c ds4_gemma4_knobs.h
+	$(CC) $(CFLAGS) -I. -o $@ $<
+
+.PHONY: test-gemma4-drafter-knob
+test-gemma4-drafter-knob: tests/gemma4_drafter_knob
+	./tests/gemma4_drafter_knob
+
+tests/gemma4_q8_down_gate: tests/gemma4_q8_down_gate.cu cuda/gemma4_q8_down_kernel.cuh
+	$(NVCC) $(NVCCFLAGS) -o $@ $<
+
+.PHONY: test-gemma4-q8-down
+test-gemma4-q8-down: tests/gemma4_q8_down_gate
+	./tests/gemma4_q8_down_gate
 
 .PHONY: test-gemma4-memory
 test-gemma4-memory:
@@ -2871,7 +2896,7 @@ BUILD_PROGRAMS := \
     tests/libglm_vq_decode.so tests/libglm_vq_fp8.so tests/libglm_vq_index.so \
     tests/libglm_vq_linear.so tests/libglm_vq_mma.so tests/libglm_vq_test.so tests/ling31_mtp_gate \
     tests/gemma4_head_rows tests/gemma4_moe_persist tests/gemma4_mtp_gate tests/gemma4_q4_decode \
-    tests/gemma4_ring tests/ling31_quality tests/minimax_quality tests/hy4_quality tests/ernie55_quality tests/test_hy4_cuda tests/minimax_state tests/minimax_vision tests/axk2_quality tests/k2h_quality tests/mimo2_vq_quality tests/mimo2_ga8 \
+    tests/gemma4_ring tests/gemma4_hvq_stats tests/gemma4_drafter_knob tests/gemma4_q8_down_gate tests/ling31_quality tests/minimax_quality tests/hy4_quality tests/ernie55_quality tests/test_hy4_cuda tests/minimax_state tests/minimax_vision tests/axk2_quality tests/k2h_quality tests/mimo2_vq_quality tests/mimo2_ga8 \
     tests/naive_attention_profile tests/naive_banks tests/naive_bind tests/naive_dense \
     tests/naive_draft_bind tests/naive_draft_graph tests/naive_draft_ops tests/naive_gate \
     tests/naive_graph tests/naive_index_profile tests/naive_index_u2_profile tests/naive_memory \

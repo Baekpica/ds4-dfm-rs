@@ -25,8 +25,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use super::{
-    fail, q8_scale_finite, Result, ALIGN, Q4_BYTES, Q4_K, Q8_0, Q8_BYTES, RECIPE, RECIPE_R8,
-    VARIANT,
+    fail, q8_scale_finite, recipe_accepted, Result, ALIGN, Q4_BYTES, Q4_K, Q8_0, Q8_BYTES, VARIANT,
 };
 use crate::gguf::{GgufError, GgufFile};
 use crate::mapped::page_size;
@@ -35,10 +34,6 @@ use crate::tensors::{ShardPlan, TensorError, TensorInfo, TensorInventory};
 const MAX_METADATA: u64 = 64 * 1024 * 1024;
 const RELEASE: &str = "release.json";
 const FILES: &str = "files.json";
-/// Format version 1 is the plain 13-bit artifact; version 2 is R13+8 and
-/// carries its own recipe id, so the two cannot be mistaken for each other.
-const FORMAT_VERSION: u64 = 1;
-const RESIDUAL_FORMAT_VERSION: u64 = 2;
 const CONTEXT: u64 = 262_144;
 /// A Q4_K header has two f16 scales; retain an incomplete four-byte header.
 const SCALE_TAIL: usize = 3;
@@ -204,14 +199,14 @@ struct Part {
     entry: Value,
 }
 
-/// The release version decides which recipe id must accompany it.
+/// The release version decides which recipe id must accompany it. The shared
+/// predicate keeps this path and the part metadata in step.
 fn version_recipe(release: &serde_json::Value) -> Result<bool> {
     let recipe = text(release, "recipe_id")?;
-    Ok(match number(release, "format_version")? {
-        FORMAT_VERSION => recipe.as_bytes() == RECIPE,
-        RESIDUAL_FORMAT_VERSION => recipe.as_bytes() == RECIPE_R8,
-        _ => false,
-    })
+    let version = number(release, "format_version")?;
+    Ok(u32::try_from(version)
+        .ok()
+        .is_some_and(|version| recipe_accepted(version, recipe.as_bytes())))
 }
 
 /// The verified release entrypoint: the device-copied parts in release order
@@ -672,6 +667,42 @@ mod tests {
                 assert!(scan(&bad, &q4, chunk).is_err(), "byte {byte} chunk {chunk}");
             }
         }
+    }
+
+    // hVQ is a version 1 payload with the routed experts' indices and gains
+    // refitted, so it is accepted beside the iVQ id under version 1 and never
+    // under version 2, whose contract carries the residual tensors it lacks.
+    #[test]
+    fn version_recipe_accepts_hvq_under_version_one_only() {
+        let v1 = json!({"format_version": 1, "recipe_id": "gemma-4-26b-a4b-family"});
+        let v1_hvq = json!({"format_version": 1, "recipe_id": "gemma-4-26b-a4b-hvq"});
+        let v2_r8 = json!({"format_version": 2, "recipe_id": "gemma-4-26b-a4b-family-r8"});
+        assert!(version_recipe(&v1).unwrap(), "the iVQ version 1 id");
+        assert!(
+            version_recipe(&v1_hvq).unwrap(),
+            "the hVQ id under version 1"
+        );
+        assert!(
+            version_recipe(&v2_r8).unwrap(),
+            "the R13+8 id under version 2"
+        );
+
+        // Crossed: the hVQ id under version 2 would claim residual tensors it
+        // does not carry, and the R13+8 id under version 1 would claim a plain
+        // payload that is not what the build wrote.
+        assert!(
+            !version_recipe(&json!({"format_version": 2, "recipe_id": "gemma-4-26b-a4b-hvq"}))
+                .unwrap()
+        );
+        assert!(!version_recipe(
+            &json!({"format_version": 1, "recipe_id": "gemma-4-26b-a4b-family-r8"})
+        )
+        .unwrap());
+        // An unknown id is refused rather than treated as one of the three.
+        assert!(!version_recipe(
+            &json!({"format_version": 1, "recipe_id": "gemma-4-26b-a4b-other"})
+        )
+        .unwrap());
     }
 
     #[test]

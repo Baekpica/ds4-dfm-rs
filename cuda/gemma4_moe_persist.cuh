@@ -50,6 +50,27 @@ enum : uint32_t {
         G4_EMBED * sizeof(__nv_bfloat16) + G4_MOE_ORDER_BYTES,
     G4_MOE_DOWN_STAGE = G4_MOE_BOOK_BYTES + G4_MOE_RES_BYTES +
         G4_USED * G4_FF * sizeof(__nv_bfloat16) + G4_MOE_ORDER_BYTES,
+    G4_MOE_GU_ROWS_STAGE_TOK = 5u,
+    G4_MOE_DOWN_ROWS_STAGE_SLOTS = 20u,
+};
+
+struct __align__(16) g4_moe_rows_meta {
+    uint32_t order[64];
+    uint32_t warp_pop[4];
+    uint32_t u_total;
+    uint8_t u_expert[64];
+    uint8_t u_cnt[64];
+    uint8_t u_mid_slot[64][8];
+    uint8_t u_orig_pair[64][8];
+};
+
+enum : uint32_t {
+    G4_MOE_GU_ROWS_STAGE = G4_MOE_BOOK_BYTES + G4_MOE_RES_BYTES +
+        (uint32_t)sizeof(g4_moe_rows_meta) +
+        G4_MOE_GU_ROWS_STAGE_TOK * G4_EMBED * sizeof(__nv_bfloat16),
+    G4_MOE_DOWN_ROWS_STAGE = G4_MOE_BOOK_BYTES + G4_MOE_RES_BYTES +
+        (uint32_t)sizeof(g4_moe_rows_meta) +
+        G4_MOE_DOWN_ROWS_STAGE_SLOTS * G4_FF * sizeof(__nv_bfloat16),
 };
 
 /* The layer's route order, sorted by (expert, slot) and packed as
@@ -167,8 +188,10 @@ __global__ void __launch_bounds__(WARPS * 32, 1) g4_moe_gu_kernel(
         G4_EMBED * sizeof(__nv_bfloat16));
     g4_moe_stage_book((uint4 *)book, (const uint4 *)gate[0].book,
         G4_MOE_BOOK_BYTES / sizeof(uint4));
-    g4_moe_stage_book((uint4 *)res_book, (const uint4 *)gate[0].res_book,
-        G4_MOE_RES_BYTES / sizeof(uint4));
+    if (gate[0].res_book) {
+        g4_moe_stage_book((uint4 *)res_book, (const uint4 *)gate[0].res_book,
+            G4_MOE_RES_BYTES / sizeof(uint4));
+    }
     for (uint32_t i = threadIdx.x; i < G4_EMBED; i += blockDim.x) {
         x[i] = __float2bfloat16_rn(input[i]);
     }
@@ -220,8 +243,10 @@ __global__ void __launch_bounds__(WARPS * 32, 1) g4_moe_down_kernel(
         G4_USED * G4_FF * sizeof(__nv_bfloat16));
     g4_moe_stage_book((uint4 *)book, (const uint4 *)down[0].book,
         G4_MOE_BOOK_BYTES / sizeof(uint4));
-    g4_moe_stage_book((uint4 *)res_book, (const uint4 *)down[0].res_book,
-        G4_MOE_RES_BYTES / sizeof(uint4));
+    if (down[0].res_book) {
+        g4_moe_stage_book((uint4 *)res_book, (const uint4 *)down[0].res_book,
+            G4_MOE_RES_BYTES / sizeof(uint4));
+    }
     for (uint32_t i = threadIdx.x; i < G4_USED * G4_FF / 8u; i += blockDim.x) {
         ((uint4 *)x)[i] = ((const uint4 *)mid)[i];
     }
@@ -251,6 +276,271 @@ __global__ void __launch_bounds__(WARPS * 32, 1) g4_moe_down_kernel(
             acc = g4_round(acc + val * weights[packed & 255u]);
         }
         if (lane == 0) { out[row] = acc; }
+    }
+}
+
+/* Multi-row persistent layer-book MoE (NT = 1..8 verify/decode rows):
+ * stages the layer's 64 KiB book once, groups active experts across all
+ * NT tokens in shared memory, unpacks each active expert's weights once for
+ * all tokens routed to it, and accumulates the down pass in strictly
+ * ascending expert order per token (bit-identical to single-row decode). */
+template <bool HAS_RES>
+__device__ __forceinline__ void g4_moe_unpack_w8(
+        const glmvq_matrix &m, uint64_t vector, float gain,
+        const uint2 *book, const uint2 *res_book, float out_w[8]) {
+    const uint32_t idx = g4_vq_index(m, vector);
+    const uint2 w1 = book[idx];
+    const uint32_t a[4] = {w1.x, w1.x >> 16, w1.y, w1.y >> 16};
+    if constexpr (HAS_RES) {
+        const uint2 w2 = res_book[m.res[vector]];
+        const uint32_t b[4] = {w2.x, w2.x >> 16, w2.y, w2.y >> 16};
+        #pragma unroll
+        for (uint32_t i = 0; i < 4; i++) {
+            const float2 p = g4_moe_e4m3x2(a[i]), q = g4_moe_e4m3x2(b[i]);
+            out_w[2u * i + 0u] = g4_vq_bf16(g4_moe_mul(gain, g4_moe_add(p.x, q.x)));
+            out_w[2u * i + 1u] = g4_vq_bf16(g4_moe_mul(gain, g4_moe_add(p.y, q.y)));
+        }
+    } else {
+        #pragma unroll
+        for (uint32_t i = 0; i < 4; i++) {
+            const float2 w = g4_moe_e4m3x2(a[i]);
+            out_w[2u * i + 0u] = g4_vq_bf16(g4_moe_mul(gain, w.x));
+            out_w[2u * i + 1u] = g4_vq_bf16(g4_moe_mul(gain, w.y));
+        }
+    }
+}
+
+__device__ __forceinline__ float g4_moe_dot_w8(
+        const float w[8], const uint4 &values, float sum) {
+    const uint32_t xs[4] = {values.x, values.y, values.z, values.w};
+    #pragma unroll
+    for (uint32_t i = 0; i < 4; i++) {
+        sum = fmaf(w[2u * i + 0u], __uint_as_float(xs[i] << 16), sum);
+        sum = fmaf(w[2u * i + 1u], __uint_as_float(xs[i] & 0xffff0000u), sum);
+    }
+    return sum;
+}
+
+__device__ __forceinline__ uint4 g4_moe_pack_bf16x8(const float *p) {
+    const float4 a = __ldg((const float4 *)p);
+    const float4 b = __ldg((const float4 *)(p + 4u));
+    const __nv_bfloat162 h0 = __floats2bfloat162_rn(a.x, a.y);
+    const __nv_bfloat162 h1 = __floats2bfloat162_rn(a.z, a.w);
+    const __nv_bfloat162 h2 = __floats2bfloat162_rn(b.x, b.y);
+    const __nv_bfloat162 h3 = __floats2bfloat162_rn(b.z, b.w);
+    return make_uint4(*(const uint32_t *)&h0, *(const uint32_t *)&h1,
+                      *(const uint32_t *)&h2, *(const uint32_t *)&h3);
+}
+
+template <uint32_t NT>
+__device__ __forceinline__ void g4_moe_build_rows_meta(
+        g4_moe_rows_meta *meta, const uint32_t *selected) {
+    const uint32_t tid = threadIdx.x;
+    if (tid < NT * G4_USED) {
+        const uint32_t t = tid / G4_USED;
+        const uint32_t p = tid % G4_USED;
+        const uint32_t *sel = selected + t * G4_USED;
+        const uint32_t e = sel[p] < G4_EXPERTS ? sel[p] : 0u;
+        uint32_t rank = 0;
+        #pragma unroll
+        for (uint32_t q = 0; q < G4_USED; q++) {
+            const uint32_t eq = sel[q] < G4_EXPERTS ? sel[q] : 0u;
+            if (eq < e || (eq == e && q < p)) { rank++; }
+        }
+        meta->order[t * G4_USED + rank] = (e << 8) | p;
+    }
+    __syncthreads();
+    uint8_t cnt = 0;
+    uint8_t my_mid[8], my_orig[8];
+    uint32_t mask = 0u;
+    if (tid < G4_EXPERTS) {
+        const uint32_t e = tid;
+        for (uint32_t idx = 0; idx < NT * G4_USED; idx++) {
+            const uint32_t packed = meta->order[idx];
+            if ((packed >> 8) == e) {
+                if (cnt < 8u) {
+                    my_mid[cnt] = (uint8_t)idx;
+                    my_orig[cnt] = (uint8_t)((idx & ~7u) | (packed & 255u));
+                }
+                cnt++;
+            }
+        }
+        if (cnt > 8u) { cnt = 8u; }
+        mask = __ballot_sync(0xffffffffu, cnt > 0u);
+        if ((e & 31u) == 0u) { meta->warp_pop[e >> 5] = __popc(mask); }
+    }
+    __syncthreads();
+    if (tid < G4_EXPERTS && cnt > 0u) {
+        const uint32_t wid = tid >> 5;
+        const uint32_t lane = tid & 31u;
+        uint32_t base = 0u;
+        for (uint32_t w = 0u; w < wid; w++) { base += meta->warp_pop[w]; }
+        const uint32_t low_mask = lane ? ((1u << lane) - 1u) : 0u;
+        const uint32_t u = base + (uint32_t)__popc(mask & low_mask);
+        meta->u_expert[u] = (uint8_t)tid;
+        meta->u_cnt[u] = cnt;
+        for (uint32_t k = 0; k < 8u; k++) {
+            if (k < cnt) {
+                meta->u_mid_slot[u][k] = my_mid[k];
+                meta->u_orig_pair[u][k] = my_orig[k];
+            }
+        }
+    }
+    if (tid == 0u) {
+        meta->u_total = meta->warp_pop[0] + meta->warp_pop[1] +
+            meta->warp_pop[2] + meta->warp_pop[3];
+    }
+}
+
+template <uint32_t WARPS, uint32_t NT>
+__global__ void __launch_bounds__(WARPS * 32, 1) g4_moe_gu_rows_kernel(
+        const glmvq_matrix *tab, uint32_t layer, const uint32_t *selected,
+        const float *input, __nv_bfloat16 *mid) {
+    extern __shared__ __align__(16) uint8_t stage[];
+    const glmvq_matrix *gate = tab + (uint64_t)layer * 3u * G4_EXPERTS;
+    const glmvq_matrix *up = gate + G4_EXPERTS;
+    auto *book = (uint2 *)stage;
+    auto *res_book = (uint2 *)(stage + G4_MOE_BOOK_BYTES);
+    auto *meta = (g4_moe_rows_meta *)(stage + G4_MOE_BOOK_BYTES + G4_MOE_RES_BYTES);
+    auto *sx = (__nv_bfloat16 *)(stage + G4_MOE_BOOK_BYTES + G4_MOE_RES_BYTES +
+        sizeof(g4_moe_rows_meta));
+    g4_moe_stage_book((uint4 *)book, (const uint4 *)gate[0].book,
+        G4_MOE_BOOK_BYTES / sizeof(uint4));
+    if (gate[0].res_book) {
+        g4_moe_stage_book((uint4 *)res_book, (const uint4 *)gate[0].res_book,
+            G4_MOE_RES_BYTES / sizeof(uint4));
+    }
+    constexpr uint32_t stage_toks = NT < G4_MOE_GU_ROWS_STAGE_TOK ? NT : G4_MOE_GU_ROWS_STAGE_TOK;
+    const uint32_t sx_elems = stage_toks * G4_EMBED;
+    for (uint32_t i = threadIdx.x; i < sx_elems; i += blockDim.x) {
+        sx[i] = __float2bfloat16_rn(input[i]);
+    }
+    g4_moe_build_rows_meta<NT>(meta, selected);
+    __syncthreads();
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t warp = blockIdx.x * WARPS + threadIdx.x / 32u;
+    const uint32_t nvec = G4_EMBED / G4_VQ_VECTOR;
+    const uint32_t u_total = meta->u_total;
+    for (uint32_t task = warp; task < u_total * G4_FF; task += gridDim.x * WARPS) {
+        const uint32_t u = task / G4_FF, row = task % G4_FF;
+        const uint32_t expert = meta->u_expert[u];
+        const uint32_t cnt = meta->u_cnt[u];
+        const glmvq_matrix gm = gate[expert], um = up[expert];
+        const float g_gain = __half2float(gm.gain[row]);
+        const float u_gain = __half2float(um.gain[row]);
+        const uint64_t base = (uint64_t)row * nvec;
+        const bool has_res = (gm.res != nullptr);
+        float g_acc[NT] = {};
+        float u_acc[NT] = {};
+        for (uint32_t j = lane; j < nvec; j += 32u) {
+            const uint64_t vector = base + j;
+            float gw[8], uw[8];
+            if (has_res) {
+                g4_moe_unpack_w8<true>(gm, vector, g_gain, book, res_book, gw);
+                g4_moe_unpack_w8<true>(um, vector, u_gain, book, res_book, uw);
+            } else {
+                g4_moe_unpack_w8<false>(gm, vector, g_gain, book, res_book, gw);
+                g4_moe_unpack_w8<false>(um, vector, u_gain, book, res_book, uw);
+            }
+            for (uint32_t k = 0; k < cnt; k++) {
+                const uint32_t t = meta->u_mid_slot[u][k] >> 3;
+                const uint4 xv = (t < G4_MOE_GU_ROWS_STAGE_TOK)
+                    ? ((const uint4 *)(sx + (uint64_t)t * G4_EMBED))[j]
+                    : g4_moe_pack_bf16x8(input + (uint64_t)t * G4_EMBED + j * G4_VQ_VECTOR);
+                g_acc[k] += g4_moe_dot_w8(gw, xv, 0.0f);
+                u_acc[k] += g4_moe_dot_w8(uw, xv, 0.0f);
+            }
+        }
+        for (uint32_t k = 0; k < cnt; k++) {
+            float gv = g_acc[k], uv = u_acc[k];
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                gv += __shfl_down_sync(0xffffffffu, gv, off);
+                uv += __shfl_down_sync(0xffffffffu, uv, off);
+            }
+            if (lane == 0) {
+                const uint32_t ms = meta->u_mid_slot[u][k];
+                mid[(uint64_t)ms * G4_FF + row] =
+                    __float2bfloat16_rn(g4_round(g4_gelu(gv) * g4_round(uv)));
+            }
+        }
+    }
+}
+
+template <uint32_t WARPS, uint32_t NT>
+__global__ void __launch_bounds__(WARPS * 32, 1) g4_moe_down_rows_kernel(
+        const glmvq_matrix *tab, uint32_t layer, const uint32_t *selected,
+        const __nv_bfloat16 *mid, const float *weights, float *out) {
+    extern __shared__ __align__(16) uint8_t stage[];
+    const glmvq_matrix *down = tab + (uint64_t)layer * 3u * G4_EXPERTS + 2u * G4_EXPERTS;
+    auto *book = (uint2 *)stage;
+    auto *res_book = (uint2 *)(stage + G4_MOE_BOOK_BYTES);
+    auto *meta = (g4_moe_rows_meta *)(stage + G4_MOE_BOOK_BYTES + G4_MOE_RES_BYTES);
+    auto *smid = (__nv_bfloat16 *)(stage + G4_MOE_BOOK_BYTES + G4_MOE_RES_BYTES +
+        sizeof(g4_moe_rows_meta));
+    g4_moe_stage_book((uint4 *)book, (const uint4 *)down[0].book,
+        G4_MOE_BOOK_BYTES / sizeof(uint4));
+    if (down[0].res_book) {
+        g4_moe_stage_book((uint4 *)res_book, (const uint4 *)down[0].res_book,
+            G4_MOE_RES_BYTES / sizeof(uint4));
+    }
+    constexpr uint32_t mid_slots = NT * G4_USED < G4_MOE_DOWN_ROWS_STAGE_SLOTS
+        ? NT * G4_USED : G4_MOE_DOWN_ROWS_STAGE_SLOTS;
+    const uint32_t mid_vecs = mid_slots * G4_FF / 8u;
+    for (uint32_t i = threadIdx.x; i < mid_vecs; i += blockDim.x) {
+        ((uint4 *)smid)[i] = ((const uint4 *)mid)[i];
+    }
+    g4_moe_build_rows_meta<NT>(meta, selected);
+    __syncthreads();
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t warp = blockIdx.x * WARPS + threadIdx.x / 32u;
+    const uint32_t nvec = G4_FF / G4_VQ_VECTOR;
+    const uint32_t u_total = meta->u_total;
+    for (uint32_t row = warp; row < G4_EMBED; row += gridDim.x * WARPS) {
+        const uint64_t base = (uint64_t)row * nvec;
+        float acc[NT] = {};
+        for (uint32_t u = 0; u < u_total; u++) {
+            const uint32_t expert = meta->u_expert[u];
+            const uint32_t cnt = meta->u_cnt[u];
+            const glmvq_matrix dm = down[expert];
+            const float d_gain = __half2float(dm.gain[row]);
+            const bool has_res = (dm.res != nullptr);
+            float val[NT] = {};
+            for (uint32_t j = lane; j < nvec; j += 32u) {
+                const uint64_t vector = base + j;
+                float dw[8];
+                if (has_res) {
+                    g4_moe_unpack_w8<true>(dm, vector, d_gain, book, res_book, dw);
+                } else {
+                    g4_moe_unpack_w8<false>(dm, vector, d_gain, book, res_book, dw);
+                }
+                for (uint32_t k = 0; k < cnt; k++) {
+                    const uint32_t ms = meta->u_mid_slot[u][k];
+                    const uint4 xv = (ms < G4_MOE_DOWN_ROWS_STAGE_SLOTS)
+                        ? ((const uint4 *)(smid + (uint64_t)ms * G4_FF))[j]
+                        : __ldg(((const uint4 *)(mid + (uint64_t)ms * G4_FF)) + j);
+                    val[k] += g4_moe_dot_w8(dw, xv, 0.0f);
+                }
+            }
+            for (uint32_t k = 0; k < cnt; k++) {
+                float v = val[k];
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    v += __shfl_down_sync(0xffffffffu, v, off);
+                }
+                v = __shfl_sync(0xffffffffu, v, 0);
+                const uint32_t ms = meta->u_mid_slot[u][k];
+                const uint32_t t = ms >> 3;
+                const uint32_t orig = meta->u_orig_pair[u][k];
+                acc[t] = g4_round(acc[t] + v * weights[orig]);
+            }
+        }
+        if (lane == 0) {
+            #pragma unroll
+            for (uint32_t t = 0; t < NT; t++) {
+                out[(uint64_t)t * G4_EMBED + row] = acc[t];
+            }
+        }
     }
 }
 
