@@ -22,6 +22,14 @@ compute_89 PTX path. See [issue #164](https://github.com/Baekpica/ds4-dfm-rs/iss
 
 ## Numerical constraints and performance bound
 
+Gemma's grouped 13-bit hVQ prefill can feed decoded BF16 tiles to WMMA
+with F32 accumulation. Its 128×64×64 tile changed the reduction order.
+At 7,168 and 131,072 input tokens, full-vocabulary KL was 0.406 and 0.714
+against the recipe-only build. Changing the baseline chunk gave 0.191 and
+0.627. The scalar expert tile reproduced both baseline frontiers. The
+80-position teacher comparison also exceeded the measured loss variation,
+so WMMA is opt-in. [Gemma integration and timings](../../evidence/campaigns/2026-12/gemma4-hvq-review.md)
+
 Record operand precision, accumulator promotion interval and gain placement. E4M3 storage also admits BF16 or FP32 arithmetic. The 2.19 GHz GB10 ceilings are 215.6 TFLOPS E4M3 and 107.8 TFLOPS F16/BF16. Use the larger time of FLOPs/peak and touched bytes/streaming bandwidth. Beam's 627 MB expert projection had a 2.57 ms traffic floor.
 
 ## Implementation and evidence

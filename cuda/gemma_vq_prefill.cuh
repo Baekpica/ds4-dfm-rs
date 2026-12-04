@@ -9,20 +9,18 @@
  * experts x 3 matrices x 1.98M weights restored to 45.7 GB of bf16, written
  * and read back by the GEMM — while the VQ stream itself is 7.5 GB. This
  * kernel reads the GVQ1 bytes once into a shared tile and multiplies there,
- * so the bf16 expansion never reaches global memory. The container format is
- * unchanged; the records are the existing R13+8 ones.
+ * so the bf16 expansion never reaches global memory. R13+8 supplies a
+ * residual codebook and 13-bit hVQ uses the main book alone.
  *
  * The technique (decode a weight tile into shared memory once and reuse it
  * across the token batch) is llama.cpp's MMQ tile loader applied to the GLU
  * pair (commit c49edf096, "CUDA: fuse FFN gate/up matmuls and GLU in MMQ
  * with interleaved gate/up rows") and the sibling family's direct VQ prefill
- * (cuda/ds41_vq_prefill_mma.cuh, which carries the same idea on tensor
- * cores). This header carries the scalar-FMA micro-tile and, by default, its
- * Tensor Core form: 128x32x64 WMMA (16x16x16 bf16 -> f32) over the same
- * decoded tile, following the WMMA proposal in Baekpica/ds4-dfm-rs#143 and
- * gated by DS4_GEMMA4_VQ_WMMA=0. It changes only the K accumulation order; the
- * products, the gain, the GLU epilogue and the bf16 exit are the scalar
- * form's, and the gate is logits within the chunk-size noise.
+ * (cuda/ds41_vq_prefill_mma.cuh). The scalar-FMA tile covers 128x32x64.
+ * DS4_GEMMA4_VQ_WMMA=1 selects a 128x64x64 tile using 16x16x16 BF16
+ * WMMA with F32 accumulators, following Baekpica/ds4-dfm-rs#143.
+ * It keeps the scalar path's products, gain, GLU epilogue and BF16 exit
+ * while changing the K accumulation order.
  *
  * One launch per layer, not one per expert: the per-expert gate GEMM is
  * 704 rows, which is six 128-row tiles — six blocks, a tenth of the SMs. The
@@ -488,10 +486,9 @@ __global__ __launch_bounds__(THREADS, 2) void g4_vq_gemm_kernel(glmvq_matrix m,
     }
 }
 
-/* Tensor Core WMMA is the default. DS4_GEMMA4_VQ_WMMA=0 keeps the scalar FMA
- * micro-tile as the kill switch (docs/models/gemma4-vq.md, Diagnostic switches). */
+/* WMMA moved held-out logits beyond both baseline controls on GB10. */
 static inline int g4_vq_prefill_wmma(void) {
-    return !ds4_gemma4_knob_off("DS4_GEMMA4_VQ_WMMA");
+    return ds4_gemma4_knob_bool("DS4_GEMMA4_VQ_WMMA");
 }
 
 /* Dynamic activation tile: BN tokens x padded row, in bytes. */

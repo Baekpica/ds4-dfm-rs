@@ -127,6 +127,11 @@ span 2,184–2,190 MHz under the 300–2,200 MHz policy and PSI stayed 0. The
 
 ## Gemma-4 26B A4B hVQ
 
+The contributor's hVQ measurements below used WMMA expert prefill.
+To reproduce that kernel selection, set `DS4_GEMMA4_VQ_WMMA=1`.
+The [integration comparison](../evidence/campaigns/2026-12/gemma4-hvq-review.md)
+also measures the scalar default against the recipe-only baseline.
+
 On one DGX Spark / GB10, the current full-prompt record is the
 [2K–128K campaign](gemma4-hvq-spark-128k-2026-11-29/README.md):
 the release resident in unified memory with 2,048-row prefill,
