@@ -90,12 +90,15 @@ verify blocks of the drafter keep the tile kernel.
 codewords to `mma.m16n8k32.e4m3` through the family's own copy of MiniMax's
 warp-specialized kernel (`cuda/gemma4_mma8w.cuh`), with the 64-row partial
 tile handled in the copy so the shared kernel stays untouched. Activations
-quantize to E4M3 with one amax scale per 128. On an RTX 4070 SUPER, 2K
-prefill moves 2,197 to 3,056 tok/s (+39%) and 8K 2,413 to 3,340 (+38%); the
-layer-0 GLU is 2.1% relL2 against the WMMA arm. Draft acceptance pays for it:
-at 8K the drafter keeps 47 verify rounds per 128 tokens on the WMMA arm and
-56 on the FP8 arm, so decode reads 110.9 against 92.8 tok/s. It stays opt-in
-until the family has a teacher-forced NLL/KL gate.
+quantize to E4M3 with one amax scale per 128. On an RTX 4070 SUPER at prefill
+chunk 1024, a matched BF16 arm against FP8 reads 1,344 to 1,809 tok/s at 2K
+(+34.6%), 1,729 to 2,600 at 8K (+50.4%) and 1,786 to 2,737 at 16K (+53.2%);
+the 128K lane reads 1,742. The arm also carries FP8 full-layer rows, and its
+layer-0 GLU measures 2.1% relL2 against the WMMA GLU on GB10. Draft
+acceptance pays for it: at 8K the verifier keeps 2.13 tokens per round on the
+FP8 arm against 2.67 on BF16, so decode reads 86.4 against 107.2 tok/s. It
+stays opt-in until the family has a teacher-forced NLL/KL gate. The record is
+`speed-bench/rtx4070_super_gemma4_hvq_fp8_172e5384.csv`.
 
 **KV.** A sliding layer keeps `window + max(chunk, 7)` rows (at most the
 context) written at `position % rows`, so a chunk never overwrites a slot one of its earlier
