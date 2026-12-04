@@ -683,20 +683,26 @@ fn cold_sync(io: &mut impl SerialKvIo, tokens: &[i32]) -> Result<i32, GenerateEr
     Ok(0)
 }
 
-/// A prompt that leaves the live tokens (an agent client re-rendering the
-/// last answer): engines that rewind (MiMo, EXAONE) keep the common prefix.
+/// Native state may rewind within the common tokens when the last turn changes.
+#[cfg(any(feature = "native", test))]
+fn rewind_reuse(io: &mut impl SerialKvIo, live: &[i32], tokens: &[i32]) -> Option<i32> {
+    let common = live.iter().zip(tokens).take_while(|(a, b)| a == b).count();
+    if common == 0 {
+        return None;
+    }
+    let start = io.sync_start(tokens);
+    (start > 0 && start as usize <= common).then(|| record_prefix_reuse(io, tokens, common))
+}
+
 #[cfg(any(feature = "native", test))]
 fn rewound_sync(
     io: &mut impl SerialKvIo,
     live: &[i32],
     tokens: &[i32],
 ) -> Result<i32, GenerateError> {
-    let common = live.iter().zip(tokens).take_while(|(a, b)| a == b).count();
-    let start = io.sync_start(tokens);
-    if start <= 0 || start as usize > common {
+    let Some(cached) = rewind_reuse(io, live, tokens) else {
         return cold_sync(io, tokens);
-    }
-    let cached = record_prefix_reuse(io, tokens, common);
+    };
     io.sync(tokens)?;
     Ok(cached)
 }
@@ -1127,6 +1133,18 @@ fn disk_sync_prompt_impl(
         }
     };
     let Some((path, envelope)) = candidate else {
+        // A disk miss leaves the live state available for a token-prefix rewind.
+        if let Some(cached) = rewind_reuse(io, &live, canonical_tokens) {
+            sync_maybe_checkpoint(
+                io,
+                canonical_tokens,
+                Some(store),
+                identity,
+                cached,
+                prefill_checkpoints,
+            )?;
+            return Ok(cached);
+        }
         // Order matters: a record that exists but cannot be used, then a
         // conversation too short to have been stored, then plain absence.
         let short =
@@ -6220,6 +6238,32 @@ mod disk_sync_tests {
             assert_eq!(io.reuse, taken);
             assert_eq!(io.syncs, [tokens]);
         }
+    }
+
+    #[test]
+    fn disk_miss_keeps_live_prefix() {
+        let (dir, mut store) = store("rewind");
+        store.opt.min_tokens = 8;
+        let mut io = FakeSerial::new(&[1, 2, 3, 4], b"old");
+        io.planned_start = Some(2);
+        let tokens = [1, 2, 3, 5];
+        let cached = super::disk_sync_template(
+            &mut io,
+            Some(&mut store),
+            0,
+            2,
+            b"new",
+            &tokens,
+            DiskSyncPolicy {
+                save_current: false,
+                load: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(cached, 2);
+        assert_eq!(io.reuse, ReuseTaken::Partial);
+        assert_eq!(io.syncs, [tokens]);
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
