@@ -3029,6 +3029,101 @@ mod gemma4_split_tests {
             "most_recent_thought"
         );
     }
+
+    /// The traced 128K agent turn: the opener was followed by a space, so the
+    /// exact-newline test failed and 30,955 bytes of reasoning were returned
+    /// as the answer. Any whitespace after the channel token opens it.
+    #[test]
+    fn a_space_after_the_opener_still_opens_the_channel() {
+        let (content, reasoning) = split_reasoning_response(
+            b"<|channel>thought The user wants a Tetris game.\nPlan:\n1. Create.<channel|>Here it is.",
+            ChatFormat::Gemma4,
+            true,
+        );
+        assert_eq!(String::from_utf8(content).unwrap(), "Here it is.");
+        assert_eq!(
+            String::from_utf8(reasoning).unwrap(),
+            "The user wants a Tetris game.\nPlan:\n1. Create."
+        );
+    }
+
+    #[test]
+    fn an_empty_channel_with_a_space_opens_and_closes_immediately() {
+        let (content, reasoning) = split_reasoning_response(
+            b"<|channel>thought <channel|>I cannot search the internet.",
+            ChatFormat::Gemma4,
+            true,
+        );
+        assert_eq!(
+            String::from_utf8(content).unwrap(),
+            "I cannot search the internet."
+        );
+        assert!(reasoning.is_empty());
+    }
+
+    /// With thinking enabled the template does not pre-fill the opener, so the
+    /// model writes it, and every traced generation began behind a newline.
+    #[test]
+    fn an_opener_behind_a_leading_newline_opens_the_channel() {
+        let (content, reasoning) = split_reasoning_response(
+            b"\n<|channel>thought plan\n<channel|>Stockholm, Gothenburg, Malmo",
+            ChatFormat::Gemma4,
+            true,
+        );
+        assert_eq!(
+            String::from_utf8(content).unwrap(),
+            "Stockholm, Gothenburg, Malmo"
+        );
+        assert_eq!(String::from_utf8(reasoning).unwrap(), "plan\n");
+    }
+
+    /// Text still inside a channel is unfinished thinking, never an answer.
+    #[test]
+    fn an_unclosed_channel_behind_a_newline_is_reasoning() {
+        let (content, reasoning) = split_reasoning_response(
+            b"\n<|channel>thought plan that never closes",
+            ChatFormat::Gemma4,
+            true,
+        );
+        assert!(content.is_empty());
+        assert_eq!(
+            String::from_utf8(reasoning).unwrap(),
+            "plan that never closes"
+        );
+    }
+
+    /// A second close directly in front of the answer belongs to neither field.
+    #[test]
+    fn a_leading_close_marker_is_not_content() {
+        let (content, reasoning) = split_reasoning_response(
+            b"<|channel>thought\nplan\n<channel|><channel|>Paris.",
+            ChatFormat::Gemma4,
+            true,
+        );
+        assert_eq!(String::from_utf8(content).unwrap(), "Paris.");
+        assert_eq!(String::from_utf8(reasoning).unwrap(), "plan\n");
+    }
+
+    /// The same trace carried `call:<tool_call|>_call:session_title{...}`: a
+    /// format marker landed inside the call name, so the body never parsed and
+    /// the turn ended with a raw call in the answer.
+    #[test]
+    fn a_marker_inside_the_call_name_still_parses() {
+        let (parsed, _) = parse_generated_for_response(
+            ModelSyntax::Gemma4,
+            b"<|channel>thought\n<channel|><|tool_call>call:<tool_call|>_call:session_title{t:<|\"|>Dev<|\"|>}<tool_call|>",
+            true,
+            true,
+            false,
+            ChatFormat::Gemma4,
+            &[],
+            "stop",
+        );
+        assert!(parsed.ok);
+        assert_eq!(parsed.calls.len(), 1);
+        assert_eq!(parsed.calls[0].name, "session_title");
+        assert!(parsed.content.is_empty());
+    }
 }
 
 #[cfg(test)]
