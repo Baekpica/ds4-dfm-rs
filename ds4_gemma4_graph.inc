@@ -31,7 +31,7 @@ static int gemma4_capture_verify_step(struct ds4_gemma4_graph *g, ds4_model *m,
         ds4_weights *w, const ds4_gpu_tensor *tok_dev, ds4_gpu_tensor *verify,
         ds4_gpu_tensor *next, uint32_t n, uint32_t pos, int32_t *target);
 static int gemma4_capture_argmax(const struct ds4_gemma4_graph *g, int32_t *next);
-static void gemma4_capture_note_direct(struct ds4_gemma4_graph *g);
+static void gemma4_capture_note_direct(struct ds4_gemma4_graph *g, uint32_t rows);
 /* One captured drafter step (ds4_gemma4_capture.inc). Called from the draft
  * loop in ds4_gemma4_mtp.inc, which this file precedes in ds4.c, so the
  * declaration lives here. 0 leaves the caller on the direct step. */
@@ -116,10 +116,12 @@ typedef struct ds4_gemma4_graph {
      * eligible; the state itself carries the per-width instances, the pinned
      * readback slots and the request-local failure latches. */
     struct ds4_gemma4_capture *capture;
-    /* Counted by the caller: how many direct one-row steps this graph has
-     * walked. A capture needs one, so every lazy allocation and the
-     * persistent MoE bind are warm before a step is recorded. */
-    uint32_t direct_steps;
+    /* Counted by the caller, per row width: how many direct steps this graph
+     * has walked at that width. A width's capture needs one, so every lazy
+     * allocation and the persistent MoE bind are warm before a step is
+     * recorded (ds41's n_direct1 / n_direct_n, ds4_ds41_graph.inc:146-159).
+     * [0] unused. */
+    uint32_t direct_rows[G4_HEAD_ROWS + 1];
     /* A bank graph owns its KV caches only; every other pointer, the GVQ
      * context and the expert scratch belong to graph 0. Bank forwards are
      * serialized under the engine generation lock, so sharing them is

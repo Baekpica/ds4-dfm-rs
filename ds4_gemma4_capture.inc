@@ -14,17 +14,19 @@
  *
  * Eligibility, all request-local:
  *   - the kill switch is off (DS4_GEMMA4_NO_GRAPH=1 runs every step direct);
- *   - the graph has walked one direct one-row step, so the persistent MoE
- *     tables, the q8-down scratch and the split scratch are warm;
+ *   - the graph has walked one direct step at this row width, so every lazy
+ *     allocation the recording bakes is warm for the shape it records;
  *   - the split scratch is pinned for this bucket, so no step allocates;
  *   - no full-layer output probe is active: the probe reads back inside the
  *     forward and would void the capture.
  *
  * Failure policy (ds41's, kept): a capture that is voided or fails to
  * instantiate never runs a partial graph. The step that attempted it is
- * re-run by direct dispatch at the same position, and a failed one-row
- * capture latches this graph to direct for the rest of the request. The latch
- * is per ds4_gemma4_graph, never process-global.
+ * re-run by direct dispatch at the same position. The latches are per lane,
+ * the way ds41 keeps n1_off and batch_off apart: a failed one-row capture
+ * retires the decode graph, a failed verify capture retires the verify
+ * graphs, and neither takes the other down. Each is per ds4_gemma4_graph,
+ * never process-global.
  *
  * Included from ds4.c after ds4_gemma4_graph.inc, in the same translation
  * unit: it calls that file's statics (gemma4_forward, the upload flag) and the
@@ -53,7 +55,8 @@ typedef struct ds4_gemma4_capture {
     uint32_t vsteps;                /* of those, verify-width steps */
     uint32_t captures;              /* instances captured (incl. re-captures) */
     double t_capture;               /* cumulative host time spent capturing */
-    int off;                        /* a capture failed: this graph walks direct */
+    int off1;                       /* a one-row capture failed: decode walks direct */
+    int offn;                       /* a verify-width capture failed: verifies walk direct */
 } ds4_gemma4_capture;
 
 /* The last captured step's argmax, read from the pinned landing with no
@@ -123,13 +126,13 @@ static void gemma4_capture_span(const ds4_gemma4_graph *g, uint32_t first,
     *hi = last;
 }
 
-/* One direct one-row decode step that a capture may follow. Counted here
- * rather than in the session so the ladder stays in one place: the capture
- * records only what the direct forward has already run, so the persistent MoE
- * bind, the q8-down scratch and the split scratch are all warm. */
-static void gemma4_capture_note_direct(ds4_gemma4_graph *g) {
-    if (!g || g->direct_steps == UINT32_MAX) { return; }
-    g->direct_steps++;
+/* One direct step at this row width that a capture may follow. Counted per
+ * width rather than per graph so a verify width is recorded only after its
+ * own direct call built the lazy state it bakes; a one-row decode warm does
+ * not stand in for a four-row verify (ds41's n_direct1 / n_direct_n). */
+static void gemma4_capture_note_direct(ds4_gemma4_graph *g, uint32_t rows) {
+    if (!g || rows > (uint32_t)G4_HEAD_ROWS) { return; }
+    if (g->direct_rows[rows] != UINT32_MAX) { g->direct_rows[rows]++; }
 }
 
 /* Is this step recordable? Everything here is a fact about the request's
@@ -137,10 +140,17 @@ static void gemma4_capture_note_direct(ds4_gemma4_graph *g) {
 static int gemma4_capture_ready(const ds4_gemma4_graph *g, uint32_t first, uint32_t rows) {
     if (ds4_gemma4_knob_no_graph()) { return 0; }
     if (!g || !g->ready || g->failed) { return 0; }
+    /* The width bounds come first because the warm counter is indexed by it. */
+    if (!rows || rows > (uint32_t)G4_HEAD_ROWS) { return 0; }
     /* The state is allocated on the first eligible step, so its absence is
-     * not a reason to refuse one. */
-    if (g->capture && g->capture->off) { return 0; }
-    if (g->direct_steps == 0u) { return 0; }
+     * not a reason to refuse one. A failed capture latches only its own lane:
+     * a verify width walking direct must not cost the decode graph (ds41 keeps
+     * n1_off and batch_off apart, ds4_ds41_graph.inc:73-76). */
+    if (g->capture && (rows == 1u ? g->capture->off1 : g->capture->offn)) { return 0; }
+    /* This width must have walked direct once: the recording bakes whatever
+     * the lazy allocations and the routed MoE bind left behind, and a width's
+     * first direct call is what builds them (ds41 requires n_direct_n[n]). */
+    if (g->direct_rows[rows] == 0u) { return 0; }
     /* A readback probe inside the forward is a synchronous call: it would void
      * every capture on this thread, so the probe keeps the run direct. */
     if (getenv("DS4_GEMMA4_ATTN_CMP") || getenv("DS4_GEMMA4_DEBUG") ||
@@ -157,7 +167,6 @@ static int gemma4_capture_ready(const ds4_gemma4_graph *g, uint32_t first, uint3
     if (ds4_gpu_g4_moe_persist_bound(g->moe) != (uint32_t)G4_LAYERS) { return 0; }
     /* The same bounds gemma4_forward enforces: the row count is capped by the
      * activation width, the position by the context. */
-    if (!rows || rows > (uint32_t)G4_HEAD_ROWS) { return 0; }
     if (first + rows > g->ctx) { return 0; }
     if (rows > g->rows) { return 0; }
     return 1;
@@ -283,10 +292,11 @@ static int gemma4_capture_step(ds4_gemma4_graph *g, ds4_model *m, ds4_weights *w
         const uint32_t ids[1] = {(uint32_t)token};
         if (!gemma4_capture_begin(cap, g, m, w, ids, NULL, NULL, NULL,
                 1u, first, 1)) {
-            /* Latch this request to direct. The step never ran, so the caller
-             * re-runs it at the same position. */
-            cap->off = 1;
-            fprintf(stderr, "ds4: [gemma4-graph] capture failed: this request walks direct\n");
+            /* Latch only the one-row lane: the verify graphs stay live. The
+             * step never ran, so the caller re-runs it at the same position. */
+            cap->off1 = 1;
+            fprintf(stderr, "ds4: [gemma4-graph] capture failed: decode walks direct "
+                "(verify keeps its graphs)\n");
             return 0;
         }
         /* The capture recorded this step but did not execute it, and the
@@ -345,8 +355,11 @@ static int gemma4_capture_verify_step(ds4_gemma4_graph *g, ds4_model *m,
     if (!cap->exec[n]) {
         if (!gemma4_capture_begin(cap, g, m, w, NULL, tok_dev, verify, next,
                 n, first, 0)) {
-            cap->off = 1;
-            fprintf(stderr, "ds4: [gemma4-graph] verify capture failed: this request walks direct\n");
+            /* Latch only the verify lane: the decode graph keeps replaying
+             * (ds41's batch_off, ds4_ds41_graph.inc:373-375). */
+            cap->offn = 1;
+            fprintf(stderr, "ds4: [gemma4-graph] verify capture failed: verifies walk direct "
+                "(the decode graph keeps running)\n");
             return 0;
         }
     } else {

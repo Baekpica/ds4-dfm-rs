@@ -8,6 +8,13 @@ for exact provenance. Historical entries retain their original scope.
 
 ## Unreleased
 
+- Gemma-4 decode and MTP verify steps replay as CUDA graphs, one instance per
+  row width and 1,024-position bucket after that width has walked direct. On
+  GB10, plain decode at 2K rose 38.96 to 41.51 tok/s and MTP draft 2 at 2K/8K
+  rose 52.97/52.81 to 55.62/55.28, with byte-identical tokens and frontier
+  logits. A failed capture retires only its lane. `DS4_GEMMA4_NO_GRAPH=1`
+  runs every step direct. [Family guide](docs/gemma4-vq.md). (JLFN)
+
 - Added CUDA serving for Xing4.1-Preview R13+8 hVQ with published Q8_0
   and Q4_K bodies. The Rust hosts support the released chat
   template, streamed tool calls and the one-token embedded predictor.

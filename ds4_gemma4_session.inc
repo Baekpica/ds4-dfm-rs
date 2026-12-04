@@ -132,7 +132,7 @@ static int gemma4_session_eval(ds4_session *s, int token, char *err,
             (const uint32_t *)&token, 1u, g->position, true, g->position)) {
         return gemma4_session_fail(s, err, errlen);
     } else {
-        gemma4_capture_note_direct(g);
+        gemma4_capture_note_direct(g, 1u);
     }
     if (ds4_gemma4_knob_read_logits()) {
         if (!gemma4_read_logits_into(g, g->logits, 0, s->logits)) {

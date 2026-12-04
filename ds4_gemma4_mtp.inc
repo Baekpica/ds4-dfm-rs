@@ -487,7 +487,7 @@ static bool gemma4_mtp_verify(ds4_gemma4_mtp_runtime *r, ds4_model *m, ds4_weigh
     /* A verify round that ran direct is the warm step the next one may be
      * captured after: it built every lazy allocation and bound the routed
      * MoE tables for this graph (ds4_gemma4_capture.inc). */
-    if (!captured) { gemma4_capture_note_direct(g); }
+    if (!captured) { gemma4_capture_note_direct(g, n); }
     /* One fused pass over the tied table for every verify row: the weight is
      * read once, not once per row, and each row keeps the one-row head's
      * exact FMA chain and reduction. The per-row shared linear stays the

@@ -72,6 +72,13 @@ spans, one CTA each, joined by a combine kernel; the full layers run it on
 tensor cores (`cuda/gemma4_attn_split_mma.cuh`). The tied head is the
 family's own BF16 GEMV, with the 30·tanh cap.
 
+**Decode capture.** A decode or verify step is recorded as one CUDA graph per
+row width and 1,024-position bucket, after that width has walked a direct
+step; the body reads each row's own position on the device, so one instance
+replays the whole bucket. A failed capture retires only its lane, the
+one-row decode graph or the verify widths, and that step re-runs direct.
+`DS4_GEMMA4_NO_GRAPH=1` runs every step direct.
+
 **Prefill (512-row chunks; `--native-chunk` up to 8,192).** The Q4_K
 projections and the expert routes are grouped over the chunk, so each expert
 matrix is decoded once per chunk (`cuda/gemma_vq_prefill.cuh`). Attention
@@ -472,6 +479,7 @@ Values and opt-ins:
 | Variable | Effect |
 |---|---|
 | `DS4_GEMMA4_VQ_WMMA=1` | BF16 tensor-core tiles for direct expert prefill. The default uses scalar FMA. See the [paired quality results](../evidence/campaigns/2026-12/gemma4-hvq-review.md). |
+| `DS4_GEMMA4_NO_GRAPH=1` | run every decode and verify step by direct dispatch instead of replaying its captured graph |
 | `DS4_GEMMA4_PREFILL_CHUNK` | prefill rows per forward, 1–8,192 (default 512; `--native-chunk` sets it) |
 | `DS4_GEMMA4_Q8_DOWN_TOK` | dense-down token tile: 4 (default, bit-identical), 8, 16 or 32 (opt-in; reassociates the fp32 sum) |
 | `DS4_GEMMA4_EXACT_PREFILL=1` | one-row calls per route, the chunk-exactness gate |
