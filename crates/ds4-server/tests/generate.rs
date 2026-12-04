@@ -3319,3 +3319,317 @@ fn v41_live_tool_root_turn_streams_calls_without_markup() {
         "a served call must finish as tool_calls: {sse}"
     );
 }
+
+mod gemma4_channels {
+    use super::*;
+    use serde_json::Value;
+
+    const OPEN: &str = "<|channel>thought\n";
+    const CLOSE: &str = "<channel|>";
+    const CALL: &str = "<|tool_call>call:lookup{}<tool_call|>";
+
+    fn wire(req: &ParsedRequest, prompt: &[u8], pieces: &[&[u8]]) -> Vec<Value> {
+        let (mut stepper, mut bytes) = ContStepper::new(
+            req,
+            ds4_core::Variant::Gemma4A4bVq as i32,
+            "gemma",
+            CREATED_TEST,
+            false,
+            2048,
+            prompt.to_vec(),
+            1,
+            8192,
+        );
+        for piece in pieces {
+            let step = stepper.feed(piece);
+            bytes.extend(step.bytes);
+            if step.done {
+                break;
+            }
+        }
+        bytes.extend(stepper.finalize(true, 0, 1, ReqTimings::default(), false).0);
+        let raw = std::str::from_utf8(&bytes).unwrap();
+        if !req.stream {
+            return vec![serde_json::from_str(raw.split_once("\r\n\r\n").unwrap().1).unwrap()];
+        }
+        raw.lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .filter(|line| *line != "[DONE]")
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    fn chat() -> ParsedRequest {
+        let mut r = think_req(WireSurface::OpenaiChat, false);
+        r.has_tools = true;
+        r.max_tokens = 2048;
+        r
+    }
+
+    fn field(events: &[Value], path: &str) -> String {
+        events
+            .iter()
+            .filter_map(|e| e.pointer(path)?.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn continuation_uses_rendered_prompt() {
+        let mut req = chat();
+        let implicit = format!("private{CLOSE}answer");
+        let explicit = format!("first{OPEN}private{CLOSE}answer");
+        for (prompt, raw, content) in [
+            (OPEN.as_bytes(), implicit.as_bytes(), "answer"),
+            (
+                b"<|turn>model\n".as_slice(),
+                explicit.as_bytes(),
+                "firstanswer",
+            ),
+        ] {
+            req.stream = false;
+            let body = wire(&req, prompt, &[raw]);
+            let message = &body[0]["choices"][0]["message"];
+            assert_eq!(message["content"], content);
+            assert_eq!(message["reasoning_content"], "private");
+            req.stream = true;
+            let events = wire(&req, prompt, &raw.chunks(1).collect::<Vec<_>>());
+            assert_eq!(field(&events, "/choices/0/delta/content"), content);
+            assert_eq!(
+                field(&events, "/choices/0/delta/reasoning_content"),
+                "private"
+            );
+        }
+    }
+
+    #[test]
+    fn closed_thought_examples_stay_reasoning() {
+        let private = format!("consider {CALL} later");
+        let raw = format!("{OPEN}{private}{CLOSE}Done");
+        let mut req = chat();
+        for has_tools in [true, false] {
+            req.has_tools = has_tools;
+            req.think_mode = ThinkMode::None;
+            let body = wire(&req, b"", &raw.as_bytes().chunks(1).collect::<Vec<_>>());
+            let choice = &body[0]["choices"][0];
+            assert_eq!(choice["finish_reason"], "stop");
+            assert_eq!(choice["message"]["content"], "Done");
+            assert_eq!(choice["message"]["reasoning_content"], private);
+            assert!(choice["message"]["tool_calls"].is_null());
+        }
+    }
+
+    #[test]
+    fn every_final_split_drains_all_channels() {
+        let raw = format!("앞{OPEN}생각{CLOSE}뒤");
+        for surface in [
+            WireSurface::OpenaiChat,
+            WireSurface::Anthropic,
+            WireSurface::Responses,
+        ] {
+            let mut req = think_req(surface, true);
+            req.think_mode = ThinkMode::None;
+            req.max_tokens = 2048;
+            for hold in [0, 5, 80] {
+                req.stops = vec!["z".repeat(hold)];
+                let events = wire(&req, b"", &raw.as_bytes().chunks(1).collect::<Vec<_>>());
+                let (text, thought) = match surface {
+                    WireSurface::OpenaiChat => (
+                        field(&events, "/choices/0/delta/content"),
+                        field(&events, "/choices/0/delta/reasoning_content"),
+                    ),
+                    WireSurface::Anthropic => (
+                        field(&events, "/delta/text"),
+                        field(&events, "/delta/thinking"),
+                    ),
+                    _ => {
+                        let deltas = |kind: &str| {
+                            events
+                                .iter()
+                                .filter(|e| e["type"] == kind)
+                                .filter_map(|e| e["delta"].as_str())
+                                .collect::<String>()
+                        };
+                        (
+                            deltas("response.output_text.delta"),
+                            deltas("response.reasoning_summary_text.delta"),
+                        )
+                    }
+                };
+                assert_eq!(
+                    (text.as_str(), thought.as_str()),
+                    ("앞뒤", "생각"),
+                    "{surface:?} hold={hold}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ordinary_and_malformed_keep_channels() {
+        let mut req = chat();
+        req.think_mode = ThinkMode::None;
+        let bad = "<|tool_call>call:f{a}<tool_call|>";
+        for (has_tools, suffix) in [(false, ""), (true, bad)] {
+            req.has_tools = has_tools;
+            let raw = format!("A{OPEN}inner{CLOSE}B{suffix}");
+            let expected = format!("AB{suffix}");
+            let body = wire(&req, b"", &[raw.as_bytes()]);
+            assert_eq!(body[0]["choices"][0]["message"]["content"], expected);
+            assert_eq!(
+                body[0]["choices"][0]["message"]["reasoning_content"],
+                "inner"
+            );
+            req.stream = true;
+            let events = wire(&req, b"", &raw.as_bytes().chunks(1).collect::<Vec<_>>());
+            assert_eq!(field(&events, "/choices/0/delta/content"), expected);
+            assert_eq!(
+                field(&events, "/choices/0/delta/reasoning_content"),
+                "inner"
+            );
+            req.stream = false;
+        }
+        req.has_tools = false;
+        let raw = format!("A{OPEN}inner");
+        let body = wire(&req, b"", &[raw.as_bytes()]);
+        assert_eq!(body[0]["choices"][0]["message"]["content"], "A");
+        assert_eq!(
+            body[0]["choices"][0]["message"]["reasoning_content"],
+            "inner"
+        );
+    }
+
+    #[test]
+    fn call_strings_and_unclosed_thought() {
+        let mut req = think_req(WireSurface::Responses, true);
+        req.think_mode = ThinkMode::None;
+        req.has_tools = true;
+        req.max_tokens = 2048;
+        let literal = format!("{OPEN}x{CLOSE}<tool_call|>");
+        let call = format!("<|tool_call>call:f{{q:<|\"|>{literal}<|\"|>}}<tool_call|>");
+        for prefix in [String::new(), format!("A{OPEN}inner")] {
+            let raw = format!("{prefix}{call}");
+            let events = wire(&req, b"", &raw.as_bytes().chunks(1).collect::<Vec<_>>());
+            let output = events.last().unwrap()["response"]["output"]
+                .as_array()
+                .unwrap();
+            let find = |kind: &str| output.iter().find(|item| item["type"] == kind);
+            let text = find("message")
+                .and_then(|m| m["content"][0]["text"].as_str())
+                .unwrap_or("");
+            let thought = find("reasoning")
+                .and_then(|m| m["summary"][0]["text"].as_str())
+                .unwrap_or("");
+            assert_eq!(
+                (text, thought),
+                if prefix.is_empty() {
+                    ("", "")
+                } else {
+                    ("A", "inner")
+                }
+            );
+            let args: Value = serde_json::from_str(
+                find("function_call").unwrap()["arguments"]
+                    .as_str()
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(args["q"], literal);
+        }
+    }
+
+    #[test]
+    fn static_response_counts_thought() {
+        use ds4_server::serve_static::{
+            write_static_completion, StaticFinish, StaticRow, StaticSettle,
+        };
+        let mut req = think_req(WireSurface::Responses, false);
+        req.think_mode = ThinkMode::None;
+        let pieces = ["A", OPEN, "inner", CLOSE, "B"];
+        let row = StaticRow {
+            tokens: (0..pieces.len() as i32).collect(),
+            finish: StaticFinish::Stop,
+        };
+        let bytes = write_static_completion(
+            StaticSettle {
+                parsed: &req,
+                job_id: "gemma",
+                created: CREATED_TEST,
+                cors: false,
+                default_tokens: 256,
+                model_id: ds4_core::Variant::Gemma4A4bVq as i32,
+                prompt_n: 1,
+                row: &row,
+            },
+            |_| false,
+            |t| pieces[t as usize].as_bytes().to_vec(),
+        );
+        let raw = std::str::from_utf8(&bytes).unwrap();
+        let response: Value = serde_json::from_str(raw.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(
+            response["usage"]["output_tokens_details"]["reasoning_tokens"],
+            2
+        );
+    }
+
+    #[test]
+    fn recovered_call_settles_usage() {
+        let pieces = [
+            "A",
+            OPEN,
+            "inner",
+            "<|tool_call>",
+            "call:lookup{}",
+            "<tool_call|>",
+        ];
+        for stream in [false, true] {
+            let mut req = think_req(WireSurface::Responses, stream);
+            req.think_mode = ThinkMode::None;
+            req.has_tools = true;
+            let events = wire(&req, b"", &pieces.map(str::as_bytes));
+            let response = if stream {
+                &events.last().unwrap()["response"]
+            } else {
+                &events[0]
+            };
+            assert_eq!(
+                response["usage"]["output_tokens_details"]["reasoning_tokens"],
+                1
+            );
+            let reasoning = response["output"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|item| item["type"] == "reasoning")
+                .unwrap();
+            assert_eq!(reasoning["status"], "completed");
+            assert_eq!(reasoning["summary"][0]["text"], "inner");
+        }
+    }
+
+    #[test]
+    fn response_indices_summaries_and_usage() {
+        let mut req = think_req(WireSurface::Responses, true);
+        req.think_mode = ThinkMode::None;
+        let raw = ["P", OPEN, "one", CLOSE, "Q", OPEN, "two", CLOSE, "R"];
+        let events = wire(&req, b"", &raw.map(str::as_bytes));
+        let response = &events.last().unwrap()["response"];
+        for event in events
+            .iter()
+            .filter(|e| e["type"] == "response.output_item.added")
+        {
+            let idx = event["output_index"].as_u64().unwrap() as usize;
+            assert_eq!(response["output"][idx]["id"], event["item"]["id"]);
+        }
+        let done = events
+            .iter()
+            .find(|e| e["type"] == "response.reasoning_summary_text.done")
+            .unwrap();
+        assert_eq!(done["text"], "onetwo");
+        assert_eq!(response["output"][0]["content"][0]["text"], "PQR");
+        assert_eq!(response["output"][1]["summary"][0]["text"], "onetwo");
+        assert_eq!(
+            response["usage"]["output_tokens_details"]["reasoning_tokens"],
+            4
+        );
+    }
+}

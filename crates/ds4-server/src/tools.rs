@@ -2016,6 +2016,9 @@ fn split_reasoning_response(
     format: ChatFormat,
     require_thinking_closed: bool,
 ) -> (Vec<u8>, Vec<u8>) {
+    if format == ChatFormat::Gemma4 {
+        return gemma4::visible(text, require_thinking_closed);
+    }
     let end = think_end(format).as_bytes();
     if require_thinking_closed && find_last_substr(text, end).is_none() {
         let start = think_start(format).as_bytes();
@@ -2482,6 +2485,7 @@ pub struct SemAccum {
     pub track_tools: bool,
     cut_tool_syntax: bool,
     think_gates: bool,
+    gemma: Option<gemma4::channels::TokenScan>,
     chat_format: ChatFormat,
     /// The request's declared tools: the start scan recognises the artifact's
     /// quoted root (`<read_file">`) only for a name some tool declares, the
@@ -2525,6 +2529,7 @@ impl SemAccum {
             track_tools: kind_chat && has_tools,
             cut_tool_syntax: kind_chat && !has_tools && format != ChatFormat::IQuestQ1,
             think_gates: think_enabled || matches!(format, ChatFormat::Inkling | ChatFormat::Beam),
+            gemma: (format == ChatFormat::Gemma4).then(|| gemma4::channels::TokenScan::new(prompt)),
             chat_format: format,
             tool_orders: Vec::new(),
             thinking_inside: false,
@@ -2541,14 +2546,11 @@ impl SemAccum {
             dsml: DsmlDecodeTracker::default(),
             required_tool_prefix_pos: 0,
         };
-        if !prompt.is_empty() {
+        if let Some(gemma) = &a.gemma {
+            a.thinking_inside = gemma.scanner.thought;
+        } else if !prompt.is_empty() {
             a.feed_thinking(prompt);
-        } else if think_enabled
-            && !matches!(
-                format,
-                ChatFormat::Inkling | ChatFormat::Minimax | ChatFormat::Gemma4
-            )
-        {
+        } else if think_enabled && !matches!(format, ChatFormat::Inkling | ChatFormat::Minimax) {
             a.thinking_inside = true;
         }
         // Harmony opens every reply with its analysis message.
@@ -2589,11 +2591,8 @@ impl SemAccum {
             }
             return;
         }
-        // Inkling, MiniMax and Gemma-4 open their think span in the generation.
-        if matches!(
-            self.chat_format,
-            ChatFormat::Inkling | ChatFormat::Minimax | ChatFormat::Gemma4
-        ) {
+        // Inkling and MiniMax open their think span in the generation.
+        if matches!(self.chat_format, ChatFormat::Inkling | ChatFormat::Minimax) {
             let start = think_start(self.chat_format).as_bytes();
             let end = think_end(self.chat_format).as_bytes();
             let keep = start.len().max(end.len());
@@ -2657,11 +2656,17 @@ impl SemAccum {
 
     pub fn feed(&mut self, piece: &[u8], stops: &[String]) -> SemFeed {
         let mut f = SemFeed::default();
-        if self.think_gates && self.thinking_inside {
-            self.reasoning_tokens += 1;
-        }
-        self.feed_thinking(piece);
+        let start = self.text.len();
         self.text.extend_from_slice(piece);
+        if let Some(gemma) = &mut self.gemma {
+            self.reasoning_tokens += gemma.feed(&self.text, start);
+            self.thinking_inside = gemma.scanner.thought;
+        } else {
+            if self.think_gates && self.thinking_inside {
+                self.reasoning_tokens += 1;
+            }
+            self.feed_thinking(piece);
+        }
         self.completion += 1;
         if self.track_tools && self.chat_format == ChatFormat::DeepSeek {
             self.dsml.update(&self.text);
@@ -2696,7 +2701,16 @@ impl SemAccum {
 
         let mut cut_pos = None;
         if self.track_tools || self.cut_tool_syntax {
-            if self.think_gates && self.thinking_inside {
+            if let Some(gemma) = &self.gemma {
+                let scanner = &gemma.scanner;
+                f.entered_tool_block = scanner.call_start.is_some() && !self.saw_tool_start;
+                f.tool_block_closed = scanner.call_closed && !self.saw_tool_end;
+                self.saw_tool_start = scanner.call_start.is_some();
+                self.saw_tool_end = scanner.call_closed;
+                if f.entered_tool_block && self.cut_tool_syntax {
+                    cut_pos = scanner.call_start;
+                }
+            } else if self.think_gates && self.thinking_inside {
                 self.tool_scan_waiting = true;
                 self.tool_scan_from = self.text.len();
             } else {
@@ -2788,6 +2802,21 @@ impl SemAccum {
             self.verdict = Some("tool_calls");
         }
         f
+    }
+
+    pub(crate) fn finish_channels(&mut self) {
+        let Some(gemma) = &mut self.gemma else {
+            return;
+        };
+        self.reasoning_tokens += gemma.count(&self.text, true);
+        self.thinking_inside = gemma.scanner.thought;
+        if let Some(start) = gemma.scanner.call_start {
+            self.saw_tool_start = true;
+            self.saw_tool_end = gemma.scanner.call_closed;
+            if self.cut_tool_syntax {
+                self.text.truncate(start);
+            }
+        }
     }
 
     pub fn thinking_inside(&self) -> bool {

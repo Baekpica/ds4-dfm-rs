@@ -66,62 +66,6 @@ fn qwen_tool_head(r: &StreamReq, raw: &[u8], flush: Flush) -> ToolHead {
     ToolHead::Absent
 }
 
-/// Gemma-4 opens its own thought channel, also on a turn that did not ask
-/// for thinking (after a tool result the template renders no empty one), so
-/// a Gemma text stream first checks whether its head is that opener.
-fn gemma4_thought_head(raw: &[u8], flush: Flush) -> ToolHead {
-    let marker = crate::tools::gemma4::THOUGHT_OPEN.as_bytes();
-    if raw.starts_with(marker) {
-        return ToolHead::Present;
-    }
-    if flush == Flush::More && marker.starts_with(raw) {
-        return ToolHead::Wait;
-    }
-    ToolHead::Absent
-}
-
-/// A channel header the model wrote after the turn head. `Open` starts the
-/// thought channel at `body` (just past the header); `Skip` is a header
-/// naming another channel, dropped with its line; `Hold` is a header the
-/// buffer may still complete, so content before it waits.
-enum Gemma4Channel {
-    None,
-    Hold(usize),
-    Skip { at: usize, next: usize },
-    Open { at: usize, body: usize },
-}
-
-fn gemma4_channel_step(raw: &[u8], pos: usize, final_: bool) -> Gemma4Channel {
-    const HEAD: &[u8] = b"<|channel>";
-    let Some(at) = find_substr(raw, pos, HEAD) else {
-        if final_ {
-            return Gemma4Channel::None;
-        }
-        for k in (1..HEAD.len()).rev() {
-            if raw.len() - pos >= k && raw[raw.len() - k..] == HEAD[..k] {
-                return Gemma4Channel::Hold(raw.len() - k);
-            }
-        }
-        return Gemma4Channel::None;
-    };
-    let Some(nl) = find_substr(raw, at, b"\n") else {
-        return if final_ {
-            Gemma4Channel::Skip {
-                at,
-                next: raw.len(),
-            }
-        } else {
-            Gemma4Channel::Hold(at)
-        };
-    };
-    let next = nl + 1;
-    if &raw[at + HEAD.len()..nl] == b"thought" {
-        Gemma4Channel::Open { at, body: next }
-    } else {
-        Gemma4Channel::Skip { at, next }
-    }
-}
-
 pub fn think_start(fmt: ChatFormat) -> &'static str {
     match fmt {
         ChatFormat::SolarOpen2 => "<|think:start|>",
@@ -545,6 +489,18 @@ pub struct StreamReq {
     pub tool_orders: Vec<ToolSchemaOrder>,
 }
 
+impl StreamReq {
+    pub(crate) fn at_prompt(mut self, prompt: &[u8]) -> Self {
+        // Gemma opens thinking in the prompt only after a tool result.
+        if self.chat_format == ChatFormat::Gemma4
+            && !prompt.ends_with(crate::tools::gemma4::THOUGHT_OPEN.as_bytes())
+        {
+            self.think_mode = ThinkMode::None;
+        }
+        self
+    }
+}
+
 impl Default for StreamReq {
     fn default() -> Self {
         Self {
@@ -958,7 +914,7 @@ pub struct OpenaiStream {
 
 pub fn openai_stream_start(r: &StreamReq) -> OpenaiStream {
     OpenaiStream {
-        channels: Channels::for_format(r.chat_format),
+        channels: Channels::for_format(r.chat_format, think_mode_enabled(r.think_mode)),
         iquest: iquest::Channels::for_tools(r.chat_format, r.has_tools),
         minimax: None,
         sent: ToolProjection::default(),
@@ -999,20 +955,6 @@ pub fn openai_sse_stream_update(
             }
         }
         return true;
-    }
-    if r.chat_format == ChatFormat::Gemma4
-        && st.mode == OpenaiMode::Text
-        && !st.checked_think_prefix
-    {
-        match gemma4_thought_head(raw, if final_ { Flush::Final } else { Flush::More }) {
-            ToolHead::Wait => return true,
-            ToolHead::Present => {
-                st.mode = OpenaiMode::Thinking;
-                st.emit_pos = think_start(r.chat_format).len();
-            }
-            ToolHead::Absent => {}
-        }
-        st.checked_think_prefix = true;
     }
     if st.mode == OpenaiMode::Thinking && !st.checked_think_prefix {
         match qwen_tool_head(r, raw, if final_ { Flush::Final } else { Flush::More }) {
@@ -1059,37 +1001,6 @@ pub fn openai_sse_stream_update(
             return true;
         } else {
             return true;
-        }
-    }
-    // A turn may write content and then open its thought channel (the agent
-    // tool turns do), so look for the header past the head as well.
-    if r.chat_format == ChatFormat::Gemma4 && st.mode == OpenaiMode::Text {
-        loop {
-            match gemma4_channel_step(raw, st.emit_pos, final_) {
-                Gemma4Channel::None => break,
-                Gemma4Channel::Hold(at) => {
-                    if at > st.emit_pos {
-                        sse_chat_delta_n(w, r, id, "content", &raw[st.emit_pos..at]);
-                        st.emit_pos = at;
-                    }
-                    return true;
-                }
-                Gemma4Channel::Skip { at, next } => {
-                    if at > st.emit_pos {
-                        sse_chat_delta_n(w, r, id, "content", &raw[st.emit_pos..at]);
-                    }
-                    st.emit_pos = next;
-                }
-                Gemma4Channel::Open { at, body } => {
-                    if at > st.emit_pos {
-                        sse_chat_delta_n(w, r, id, "content", &raw[st.emit_pos..at]);
-                    }
-                    st.emit_pos = body;
-                    st.mode = OpenaiMode::Thinking;
-                    st.checked_think_prefix = true;
-                    return true;
-                }
-            }
         }
     }
     if st.mode == OpenaiMode::Text && st.iquest.is_some() {
@@ -1195,6 +1106,9 @@ pub fn openai_sse_finish_live(
     completion: i32,
     calls: &[ToolCall],
 ) -> bool {
+    if let Some(channels) = &mut st.channels {
+        channels.finish_calls(calls.is_empty());
+    }
     if !openai_sse_stream_update(w, r, id, st, raw, true) {
         return false;
     }
@@ -1384,7 +1298,7 @@ pub fn anthropic_sse_start_live(
     msg.extend_from_slice(b"}}");
     sse_event(w, "message_start", &msg);
     AnthropicStream {
-        channels: Channels::for_format(r.chat_format),
+        channels: Channels::for_format(r.chat_format, think_mode_enabled(r.think_mode)),
         iquest: iquest::Channels::for_tools(r.chat_format, r.has_tools),
         sent: ToolProjection::default(),
         failed: false,
@@ -1443,18 +1357,6 @@ pub fn anthropic_sse_stream_update(
         }
         return true;
     }
-    if r.chat_format == ChatFormat::Gemma4 && st.mode == AnthMode::Text && !st.checked_think_prefix
-    {
-        match gemma4_thought_head(raw, if final_ { Flush::Final } else { Flush::More }) {
-            ToolHead::Wait => return true,
-            ToolHead::Present => {
-                st.mode = AnthMode::Thinking;
-                st.emit_pos = think_start(r.chat_format).len();
-            }
-            ToolHead::Absent => {}
-        }
-        st.checked_think_prefix = true;
-    }
     if st.mode == AnthMode::Thinking && !st.checked_think_prefix {
         match qwen_tool_head(r, raw, if final_ { Flush::Final } else { Flush::More }) {
             ToolHead::Wait => return true,
@@ -1509,56 +1411,6 @@ pub fn anthropic_sse_stream_update(
             }
         } else {
             return true;
-        }
-    }
-    // A turn may write content and then open its thought channel (the agent
-    // tool turns do), so look for the header past the head as well.
-    if r.chat_format == ChatFormat::Gemma4 && st.mode == AnthMode::Text {
-        loop {
-            match gemma4_channel_step(raw, st.emit_pos, final_) {
-                Gemma4Channel::None => break,
-                Gemma4Channel::Hold(at) => {
-                    if at > st.emit_pos {
-                        if !anthropic_sse_open_block(w, st, AnthBlock::Text) {
-                            return false;
-                        }
-                        anthropic_sse_delta_live(w, st, AnthBlock::Text, &raw[st.emit_pos..at]);
-                        st.sent_text = true;
-                        st.emit_pos = at;
-                    }
-                    return true;
-                }
-                Gemma4Channel::Skip { at, next } => {
-                    if at > st.emit_pos {
-                        if !anthropic_sse_open_block(w, st, AnthBlock::Text) {
-                            return false;
-                        }
-                        anthropic_sse_delta_live(w, st, AnthBlock::Text, &raw[st.emit_pos..at]);
-                        st.sent_text = true;
-                    }
-                    st.emit_pos = next;
-                }
-                Gemma4Channel::Open { at, body } => {
-                    if at > st.emit_pos {
-                        if !anthropic_sse_open_block(w, st, AnthBlock::Text) {
-                            return false;
-                        }
-                        anthropic_sse_delta_live(w, st, AnthBlock::Text, &raw[st.emit_pos..at]);
-                        st.sent_text = true;
-                    }
-                    // Close the text block the content opened before the
-                    // reasoning block can start.
-                    if st.open_block != AnthBlock::None
-                        && !anthropic_sse_close_block_live(w, id, st)
-                    {
-                        return false;
-                    }
-                    st.emit_pos = body;
-                    st.mode = AnthMode::Thinking;
-                    st.checked_think_prefix = true;
-                    return true;
-                }
-            }
         }
     }
     if st.mode == AnthMode::Text && st.iquest.is_some() {
@@ -1724,6 +1576,9 @@ pub fn anthropic_sse_finish_live(
     completion: i32,
     calls: &[ToolCall],
 ) -> bool {
+    if let Some(channels) = &mut st.channels {
+        channels.finish_calls(calls.is_empty());
+    }
     if !anthropic_sse_stream_update(w, r, id, st, raw, true) {
         return false;
     }
@@ -1822,9 +1677,6 @@ pub struct ResponsesStream {
     message_end: usize,
     message_tail_start: usize,
     message_tail_end: usize,
-    /// Assistant text as emitted. Gemma-4 tracks it because a channel opened
-    /// mid-turn splits the raw span; other formats keep the span.
-    message_text: Option<Vec<u8>>,
     response_id: String,
     reasoning_id: String,
     message_id: String,
@@ -1842,7 +1694,7 @@ pub fn responses_stream_init(
     message_id: &str,
 ) -> ResponsesStream {
     ResponsesStream {
-        channels: Channels::for_format(r.chat_format),
+        channels: Channels::for_format(r.chat_format, think_mode_enabled(r.think_mode)),
         iquest: iquest::Channels::for_tools(r.chat_format, r.has_tools),
         mode: if think_mode_enabled(r.think_mode) {
             RespMode::Thinking
@@ -1867,7 +1719,6 @@ pub fn responses_stream_init(
         message_end: 0,
         message_tail_start: 0,
         message_tail_end: 0,
-        message_text: (r.chat_format == ChatFormat::Gemma4).then(Vec::new),
         response_id: response_id.into(),
         reasoning_id: reasoning_id.into(),
         message_id: message_id.into(),
@@ -2137,8 +1988,6 @@ fn responses_message_text_escape_fixed(st: &ResponsesStream, raw: &[u8]) -> Vec<
         b.extend(json_escape_fragment(&channels.text));
     } else if let Some(channels) = &st.channels {
         b.extend(json_escape_fragment(&channels.text(raw, Channel::Text)));
-    } else if let Some(text) = &st.message_text {
-        b.extend(json_escape_fragment(text));
     } else if st.message_end > st.message_start {
         b.extend(json_escape_fragment(&raw[st.message_start..st.message_end]));
     }
@@ -2296,48 +2145,56 @@ fn responses_sse_completed(
     }
     b.extend_from_slice(b",\"output\":[");
     let mut wrote = false;
-    if st.reasoning_emitted_any {
-        let reasoning_status = if st.reasoning_closed_naturally {
-            "completed"
-        } else {
-            "incomplete"
-        };
-        let channel_text = st.channels.as_ref().map(|c| c.text(raw, Channel::Thinking));
-        let rtext = if let Some(text) = &channel_text {
-            text.as_slice()
-        } else if st.reasoning_end > st.reasoning_start {
-            &raw[st.reasoning_start..st.reasoning_end]
-        } else {
-            b""
-        };
-        b.extend_from_slice(
+    let mut items = [
+        (st.reasoning_index, Channel::Thinking),
+        (st.message_index, Channel::Text),
+    ];
+    items.sort_unstable_by_key(|(index, _)| *index);
+    for (index, channel) in items {
+        if index < 0 {
+            continue;
+        }
+        if wrote {
+            b.push(b',');
+        }
+        if channel == Channel::Thinking {
+            let reasoning_status = if st.reasoning_closed_naturally {
+                "completed"
+            } else {
+                "incomplete"
+            };
+            let channel_text = st.channels.as_ref().map(|c| c.text(raw, Channel::Thinking));
+            let rtext = if let Some(text) = &channel_text {
+                text.as_slice()
+            } else if st.reasoning_end > st.reasoning_start {
+                &raw[st.reasoning_start..st.reasoning_end]
+            } else {
+                b""
+            };
+            b.extend_from_slice(
             format!(
                 "{{\"id\":\"{}\",\"type\":\"reasoning\",\"status\":\"{reasoning_status}\",\"summary\":[",
                 st.reasoning_id
             )
             .as_bytes(),
         );
-        if !rtext.is_empty() {
-            b.extend_from_slice(b"{\"type\":\"summary_text\",\"text\":");
-            b.extend(json_escape_bytes(rtext));
-            b.push(b'}');
-        }
-        b.extend_from_slice(b"]}");
-        wrote = true;
-    }
-    if st.message_emitted_any {
-        if wrote {
-            b.push(b',');
-        }
-        b.extend_from_slice(
+            if !rtext.is_empty() {
+                b.extend_from_slice(b"{\"type\":\"summary_text\",\"text\":");
+                b.extend(json_escape_bytes(rtext));
+                b.push(b'}');
+            }
+            b.extend_from_slice(b"]}");
+        } else {
+            b.extend_from_slice(
             format!(
                 "{{\"id\":\"{}\",\"type\":\"message\",\"status\":\"{item_status}\",\"role\":\"assistant\",\"content\":[{{\"type\":\"output_text\",\"text\":",
                 st.message_id
             )
             .as_bytes(),
         );
-        b.extend(responses_message_text_escape_fixed(st, raw));
-        b.extend_from_slice(b",\"annotations\":[]}]}");
+            b.extend(responses_message_text_escape_fixed(st, raw));
+            b.extend_from_slice(b",\"annotations\":[]}]}");
+        }
         wrote = true;
     }
     for (i, tc) in calls.iter().enumerate() {
@@ -2381,7 +2238,11 @@ pub fn responses_sse_stream_update(
         let flush = if final_ { Flush::Final } else { Flush::More };
         while let Some(fragment) = st.channels.as_mut().unwrap().advance(raw, flush) {
             if fragment.channel == Channel::Thinking {
-                st.reasoning_closed_naturally |= fragment.closed;
+                if r.chat_format == ChatFormat::Gemma4 {
+                    st.reasoning_closed_naturally = fragment.closed;
+                } else {
+                    st.reasoning_closed_naturally |= fragment.closed;
+                }
             }
             if fragment.body.is_empty() {
                 continue;
@@ -2419,18 +2280,6 @@ pub fn responses_sse_stream_update(
             }
         }
         return true;
-    }
-    if r.chat_format == ChatFormat::Gemma4 && st.mode == RespMode::Text && !st.checked_think_prefix
-    {
-        match gemma4_thought_head(raw, if final_ { Flush::Final } else { Flush::More }) {
-            ToolHead::Wait => return true,
-            ToolHead::Present => {
-                st.mode = RespMode::Thinking;
-                st.emit_pos = think_start(r.chat_format).len();
-            }
-            ToolHead::Absent => {}
-        }
-        st.checked_think_prefix = true;
     }
     if st.mode == RespMode::Thinking && !st.checked_think_prefix {
         match qwen_tool_head(r, raw, if final_ { Flush::Final } else { Flush::More }) {
@@ -2498,48 +2347,6 @@ pub fn responses_sse_stream_update(
             return true;
         }
     }
-    // A turn may write content and then open its thought channel (the agent
-    // tool turns do), so look for the header past the head as well.
-    if r.chat_format == ChatFormat::Gemma4 && st.mode == RespMode::Text {
-        loop {
-            let (at, next, open) = match gemma4_channel_step(raw, st.emit_pos, final_) {
-                Gemma4Channel::None => break,
-                Gemma4Channel::Hold(at) => (at, at, false),
-                Gemma4Channel::Skip { at, next } => (at, next, false),
-                Gemma4Channel::Open { at, body } => (at, body, true),
-            };
-            if at > st.emit_pos {
-                if !st.message_item_opened {
-                    st.message_index = st.next_output_index;
-                    st.next_output_index += 1;
-                    responses_sse_message_added(w, st);
-                    st.message_item_opened = true;
-                }
-                if !st.message_text_part_open {
-                    responses_sse_message_text_part_added(w, st);
-                    st.message_text_part_open = true;
-                }
-                responses_sse_output_text_delta(w, st, &raw[st.emit_pos..at]);
-                if let Some(text) = st.message_text.as_mut() {
-                    text.extend_from_slice(&raw[st.emit_pos..at]);
-                }
-                if !st.message_emitted_any {
-                    st.message_start = st.emit_pos;
-                }
-                st.message_end = at;
-                st.message_emitted_any = true;
-            }
-            st.emit_pos = next;
-            if open {
-                st.mode = RespMode::Thinking;
-                st.checked_think_prefix = true;
-                return true;
-            }
-            if next == at {
-                return true;
-            }
-        }
-    }
     if st.mode == RespMode::Text && st.iquest.is_some() {
         let mut channels = st.iquest.take().unwrap();
         channels.pos = channels.pos.max(st.emit_pos);
@@ -2586,9 +2393,6 @@ pub fn responses_sse_stream_update(
                 st.message_text_part_open = true;
             }
             responses_sse_output_text_delta(w, st, &raw[st.emit_pos..limit]);
-            if let Some(text) = st.message_text.as_mut() {
-                text.extend_from_slice(&raw[st.emit_pos..limit]);
-            }
             if !st.message_emitted_any {
                 st.message_start = st.emit_pos;
             }
@@ -2615,6 +2419,9 @@ pub fn responses_sse_finish_live(
     created_at: i64,
     calls: &[ToolCall],
 ) -> bool {
+    if let Some(channels) = &mut st.channels {
+        channels.finish_calls(calls.is_empty());
+    }
     if !responses_sse_stream_update(w, r, st, raw, true) {
         return false;
     }

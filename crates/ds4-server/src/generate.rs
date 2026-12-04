@@ -2812,7 +2812,7 @@ pub(crate) fn generate_terminal_prepared(
         );
     }
     let syntax = syntax_for_model_id(engine.model_id());
-    let mut req = stream_req_from_parsed(&parsed, engine.model_id());
+    let mut req = stream_req_from_parsed(&parsed, engine.model_id()).at_prompt(&prompt);
     let mut w = Writer::new(created);
     if req.stream {
         w.out.extend_from_slice(&sse_headers(cors));
@@ -2949,6 +2949,7 @@ pub(crate) fn generate_terminal_prepared(
         }
 
         finish = terminal_finish(finish);
+        acc.finish_channels();
         match truncation_outcome(
             syntax,
             req.chat_format,
@@ -2994,7 +2995,7 @@ pub(crate) fn generate_terminal_prepared(
                 &acc.text,
                 parsed.has_tools,
                 acc.saw_tool_start,
-                think_mode_enabled(parsed.think_mode),
+                think_mode_enabled(req.think_mode),
                 req.chat_format,
                 &parsed.tool_orders,
                 finish,
@@ -3228,7 +3229,7 @@ pub(crate) fn generate_terminal_prepared(
                 model_id: engine.model_id(),
                 model: &req.model,
                 tools: req.tool_orders.len(),
-                think: req.think_mode,
+                think: parsed.think_mode,
                 prompt: &prompt,
                 tokens: &tokens,
                 cached: req.cache_read_tokens,

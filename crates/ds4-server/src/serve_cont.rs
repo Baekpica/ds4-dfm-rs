@@ -87,15 +87,14 @@ pub struct ContStepper {
     finish: &'static str,
     stop_token: bool,
     stops: Vec<String>,
-    think_mode: crate::route::ThinkMode,
+    #[cfg(feature = "native")]
+    requested_thinking: bool,
     tool_choice: ToolChoice,
-    has_tool_results: bool,
     effective_usage_frame: bool,
     #[cfg(any(feature = "native", test))]
     cors: bool,
     #[cfg(feature = "native")]
     prompt_preserves_reasoning: bool,
-    parsed_max_tokens: i32,
     required_tool_prefix: Vec<i32>,
     tool_replay: Option<(Vec<ToolCall>, String)>,
     started: bool,
@@ -122,7 +121,7 @@ impl ContStepper {
         prompt_n: i32,
         seq_room: i32,
     ) -> (Self, Vec<u8>) {
-        let req = stream_req_from_parsed(parsed, model_id);
+        let req = stream_req_from_parsed(parsed, model_id).at_prompt(&prompt);
         let mut max_tokens =
             decode_budget(parsed.max_tokens_set, parsed.max_tokens, default_tokens);
         let room = seq_room - prompt_n;
@@ -195,15 +194,14 @@ impl ContStepper {
                 finish: "length",
                 stop_token: false,
                 stops: parsed.stops.clone(),
-                think_mode: parsed.think_mode,
+                #[cfg(feature = "native")]
+                requested_thinking: think_mode_enabled(parsed.think_mode),
                 tool_choice: parsed.tool_choice,
-                has_tool_results: parsed.has_tool_results,
                 effective_usage_frame: parsed.needs & NEED_BANK_FRONTIER != 0,
                 #[cfg(any(feature = "native", test))]
                 cors,
                 #[cfg(feature = "native")]
                 prompt_preserves_reasoning: prompt_preserves_reasoning(parsed),
-                parsed_max_tokens: parsed.max_tokens,
                 required_tool_prefix: parsed.required_tool_prefix.clone(),
                 tool_replay: None,
                 started: true,
@@ -377,6 +375,7 @@ impl ContStepper {
         }
         let syntax = syntax_for_model_id(self.model_id);
         self.finish = terminal_finish(self.finish);
+        self.acc.finish_channels();
         match truncation_outcome(
             syntax,
             self.req.chat_format,
@@ -403,7 +402,7 @@ impl ContStepper {
                 &self.acc.text,
                 self.acc.track_tools,
                 self.acc.saw_tool_start,
-                crate::route::think_mode_enabled(self.think_mode),
+                crate::route::think_mode_enabled(self.req.think_mode),
                 self.req.chat_format,
                 &self.req.tool_orders,
                 self.finish,
@@ -2977,7 +2976,7 @@ mod native {
                 self.warm[bank].record = None;
                 return;
             }
-            let plan = if think_mode_enabled(stepper.think_mode) && !done_tokens.is_empty() {
+            let plan = if stepper.requested_thinking && !done_tokens.is_empty() {
                 thinking_bank_retire_key(
                     &stepper.prompt,
                     done_tokens,

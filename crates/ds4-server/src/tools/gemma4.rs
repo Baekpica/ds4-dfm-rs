@@ -9,6 +9,8 @@ use crate::json::json_escape_bytes;
 use crate::parse::ToolCall;
 
 use super::{find_substr, ParsedGenerated};
+pub(crate) mod channels;
+use channels::{Kind, Scanner};
 
 pub const THOUGHT_OPEN: &str = "<|channel>thought\n";
 pub const THOUGHT_CLOSE: &str = "<channel|>";
@@ -23,149 +25,55 @@ const QUOTE: &[u8] = b"<|\"|>";
 /// runaway emission must not recurse without limit.
 const MAX_DEPTH: u32 = 64;
 
-/// Template markers that can only be a degenerate emission once the channel
-/// and the calls are taken: a call close with no open, and a turn close the
-/// stop list missed.
-const STRAY: [&str; 5] = ["<|tool_call|>", CALL_CLOSE, CALL_OPEN, "<turn|>", "<|turn>"];
-
-/// The channel is the reasoning field, so it is split off first; calls are
-/// then taken from the rest. A call that does not parse reports `ok: false`
-/// with its text, so the caller's malformed-call handling sees it.
-pub(crate) fn parse(text: &[u8], require_thinking_closed: bool) -> ParsedGenerated {
-    let (body, reasoning) = split_channels(text, require_thinking_closed);
-    let mut content = Vec::new();
-    let mut calls = Vec::new();
-    let mut pos = 0usize;
-    while let Some(at) = find_substr(&body[pos..], CALL_OPEN.as_bytes()) {
-        let start = pos + at;
-        let args_at = start + CALL_OPEN.len();
-        let parsed = find_substr(&body[args_at..], CALL_CLOSE.as_bytes()).and_then(|close| {
-            let call = String::from_utf8_lossy(&body[args_at..args_at + close]);
-            call_body(&call).map(|call| (call, args_at + close + CALL_CLOSE.len()))
-        });
-        let Some(((name, arguments), next)) = parsed else {
-            content.extend_from_slice(&body[pos..start]);
-            return ParsedGenerated {
-                content: drop_markers(&content),
-                reasoning,
-                ok: false,
-                raw_tool_text: String::from_utf8_lossy(&body[start..]).into_owned(),
-                ..Default::default()
-            };
-        };
-        content.extend_from_slice(&body[pos..start]);
-        calls.push(ToolCall {
-            id: String::new(),
-            name,
-            arguments,
-        });
-        pos = next;
-    }
-    content.extend_from_slice(&body[pos..]);
-    ParsedGenerated {
-        content: drop_markers(&content),
-        reasoning,
-        calls,
+/// A malformed call retains its raw body for the common fallback.
+pub(crate) fn parse(text: &[u8], thought: bool) -> ParsedGenerated {
+    let mut parsed = ParsedGenerated {
         ok: true,
         ..Default::default()
+    };
+    let mut scanner = Scanner::new(thought);
+    while let Some(part) = scanner.advance(text, true) {
+        let bytes = &text[part.body.clone()];
+        match part.kind {
+            Kind::Text => parsed.content.extend_from_slice(bytes),
+            Kind::Thought => parsed.reasoning.extend_from_slice(bytes),
+            Kind::Call if parsed.ok => {
+                let call = bytes
+                    .strip_prefix(CALL_OPEN.as_bytes())
+                    .and_then(|s| s.strip_suffix(CALL_CLOSE.as_bytes()))
+                    .and_then(|s| call_body(&String::from_utf8_lossy(s)));
+                if let Some((name, arguments)) = call {
+                    parsed.calls.push(ToolCall {
+                        name,
+                        arguments,
+                        ..Default::default()
+                    });
+                } else {
+                    parsed.ok = false;
+                    parsed.calls.clear();
+                    parsed.raw_tool_text = String::from_utf8_lossy(bytes).into_owned();
+                }
+            }
+            Kind::Call => {}
+        }
     }
+    parsed
 }
 
-/// The template's channels, read wherever the model opens one. A turn may
-/// write content and then a thought channel (a tool turn does), so the
-/// opener is not assumed to sit at position 0; a header naming any other
-/// channel is a control marker and is dropped. The channel ends at its close
-/// or where a call or turn close begins, so a call that follows an unclosed
-/// channel still parses.
-fn split_channels(text: &[u8], require_thinking_closed: bool) -> (Vec<u8>, Vec<u8>) {
-    let close = THOUGHT_CLOSE.as_bytes();
-    if require_thinking_closed && find_substr(text, close).is_none() {
-        let body = text.strip_prefix(THOUGHT_OPEN.as_bytes()).unwrap_or(text);
-        return (Vec::new(), body.to_vec());
-    }
-
+/// Disabled tools and malformed-call recovery retain the visible call text.
+pub(super) fn visible(text: &[u8], thought: bool) -> (Vec<u8>, Vec<u8>) {
     let mut content = Vec::new();
     let mut reasoning = Vec::new();
-    let mut pos = 0usize;
-    let mut in_thought = false;
-
-    while pos < text.len() {
-        if in_thought {
-            let stop = [
-                find_substr(&text[pos..], close),
-                find_substr(&text[pos..], CALL_OPEN.as_bytes()),
-                find_substr(&text[pos..], b"<turn|>"),
-                find_substr(&text[pos..], b"<|tool_response>"),
-            ]
-            .into_iter()
-            .flatten()
-            .min();
-            let Some(rel) = stop else {
-                reasoning.extend_from_slice(&text[pos..]);
-                break;
-            };
-            reasoning.extend_from_slice(&text[pos..pos + rel]);
-            pos += rel;
-            if text[pos..].starts_with(close) {
-                pos += close.len();
-            }
-            in_thought = false;
-            continue;
-        }
-
-        let header = find_substr(&text[pos..], b"<|channel>").map(|r| (pos + r, true));
-        let stray = find_substr(&text[pos..], close).map(|r| (pos + r, false));
-        let call = find_substr(&text[pos..], CALL_OPEN.as_bytes()).map(|r| pos + r);
-        // A call body is copied whole: a channel literal inside an argument
-        // string is data, not a header.
-        if let Some(c) = call {
-            let header_at = header.map(|h| h.0).unwrap_or(usize::MAX);
-            let stray_at = stray.map(|s| s.0).unwrap_or(usize::MAX);
-            if c < header_at && c < stray_at {
-                let end = find_substr(&text[c..], CALL_CLOSE.as_bytes())
-                    .map(|r| c + r + CALL_CLOSE.len())
-                    .unwrap_or(text.len());
-                content.extend_from_slice(&text[pos..end]);
-                pos = end;
-                continue;
-            }
-        }
-        let next = match (header, stray) {
-            (Some(h), Some(s)) if s.0 < h.0 => Some(s),
-            (Some(h), _) => Some(h),
-            (None, s) => s,
+    let mut scanner = Scanner::new(thought);
+    while let Some(part) = scanner.advance(text, true) {
+        let dst = if part.kind == Kind::Thought {
+            &mut reasoning
+        } else {
+            &mut content
         };
-        let Some((at, is_header)) = next else {
-            content.extend_from_slice(&text[pos..]);
-            break;
-        };
-        content.extend_from_slice(&text[pos..at]);
-        if !is_header {
-            pos = at + close.len();
-            continue;
-        }
-        if text[at..].starts_with(THOUGHT_OPEN.as_bytes()) {
-            pos = at + THOUGHT_OPEN.len();
-            in_thought = true;
-            continue;
-        }
-        // A header naming another channel: drop its whole line.
-        pos = match find_substr(&text[at..], b"\n") {
-            Some(nl) => at + nl + 1,
-            None => text.len(),
-        };
+        dst.extend_from_slice(&text[part.body]);
     }
     (content, reasoning)
-}
-
-fn drop_markers(content: &[u8]) -> Vec<u8> {
-    let mut out = String::from_utf8_lossy(content).into_owned();
-    for marker in STRAY {
-        if out.contains(marker) {
-            out = out.replace(marker, "");
-        }
-    }
-    out.into_bytes()
 }
 
 /// One call body (`call:NAME{args}`, the text between the call markers) into
