@@ -770,6 +770,86 @@ extern "C" int ds4_gpu_g4_split_reserve(uint64_t bytes) {
     return !bytes || cuda_tmp_alloc(bytes, "Gemma-4 split attention");
 }
 
+/* Split scratch lifetime on top of the shared sticky buffer. A capture bakes
+ * the buffer's address, so the buffer is sized for the position bucket's
+ * widest geometry and pinned before the capture opens; the pin makes a grow
+ * refuse instead of moving the buffer under a replay. The generation is the
+ * buffer's size: it only grows, so a difference means a grow moved it and the
+ * capture must be rebuilt. */
+enum { G4_GRAPH_BUCKET = 1024u };
+
+static int g4_split_scratch_pinned = 0;
+static uint64_t g4_split_scratch_pin_bytes = 0;
+
+/* The split count a decode reaches inside the position bucket `first` belongs
+ * to, at its ceiling: full layers pass window 0, so this is the widest of the
+ * 30. */
+static uint32_t g4_split_bucket_splits(uint32_t first, uint32_t rows) {
+    const uint32_t bucket_hi = (first / G4_GRAPH_BUCKET) * G4_GRAPH_BUCKET + (G4_GRAPH_BUCKET - 1u);
+    return (bucket_hi + rows) / g4_split_span();
+}
+
+/* Bytes for `rows` rows at the bucket's ceiling, at the full layer's width,
+ * which is the widest the split path takes. */
+static uint64_t g4_split_bucket_need(uint32_t first, uint32_t rows) {
+    const uint32_t splits = g4_split_bucket_splits(first, rows);
+    const uint64_t partial = (uint64_t)rows * splits * G4_HEADS * G4_GLOBAL_HEAD_DIM;
+    const uint64_t stats = (uint64_t)rows * splits * G4_HEADS * 2u;
+    return (partial + stats) * sizeof(float);
+}
+
+/* The exact layout of this call fits in a bucket-sized reservation, so the
+ * buffer grows once per 1,024 positions instead of once per key span. */
+static float *g4_split_scratch(uint64_t partial_count, uint64_t stats_count,
+        uint32_t first, uint32_t rows) {
+    uint64_t need = (partial_count + stats_count) * sizeof(float);
+    const uint64_t bucket = g4_split_bucket_need(first, rows);
+    if (bucket > need) { need = bucket; }
+    if (need > g_cuda_tmp_bytes && (g4_split_scratch_pinned || ds4_capture_active())) {
+        fprintf(stderr, "ds4: [gemma4-graph] split scratch too small inside a capture "
+            "(%llu > %llu bytes)\n", (unsigned long long)need,
+            (unsigned long long)g_cuda_tmp_bytes);
+        return nullptr;
+    }
+    return (float *)cuda_tmp_alloc(need, "Gemma-4 split attention");
+}
+
+/* Size the buffer for `rows` rows at the bucket that holds `pos_hi` and pin
+ * it: the capture's launches bake this address. */
+static int g4_split_scratch_pin(uint32_t rows, uint32_t pos_hi) {
+    const uint64_t need = g4_split_bucket_need(pos_hi, rows);
+    if (need > g_cuda_tmp_bytes &&
+        !cuda_tmp_alloc(need, "Gemma-4 split attention (capture)")) {
+        return 0;
+    }
+    if (need > g4_split_scratch_pin_bytes) { g4_split_scratch_pin_bytes = need; }
+    g4_split_scratch_pinned = 1;
+    return 1;
+}
+
+/* The generation a captured graph was built against; a mismatch means a grow
+ * moved the buffer and the graph must be re-captured. */
+static uint64_t g4_split_scratch_generation(void) {
+    return g_cuda_tmp_bytes;
+}
+
+static void g4_split_scratch_unpin(void) {
+    g4_split_scratch_pinned = 0;
+    g4_split_scratch_pin_bytes = 0;
+}
+
+extern "C" int ds4_gpu_g4_split_scratch_pin(uint32_t rows, uint32_t pos_hi) {
+    return g4_split_scratch_pin(rows, pos_hi);
+}
+
+extern "C" uint64_t ds4_gpu_g4_split_scratch_generation(void) {
+    return g4_split_scratch_generation();
+}
+
+extern "C" void ds4_gpu_g4_split_scratch_unpin(void) {
+    g4_split_scratch_unpin();
+}
+
 /* Split-K decode / verify attention (cuda/gemma4_attn_split.cuh): the fast
  * kernel's per-key arithmetic over `splits` key ranges, joined by a combine
  * kernel. Supports rows 1..G4_HEAD_ROWS; the drafter's keys=start case is included. */
@@ -811,8 +891,10 @@ extern "C" int ds4_gpu_g4_attn_split(ds4_gpu_tensor *out, const ds4_gpu_tensor *
     if (combine_shared > 48u * 1024u && !g4_split_combine_ready()) { return 0; }
     const uint64_t partial_count = (uint64_t)rows * max_splits * heads * dim;
     const uint64_t stats_count = (uint64_t)rows * max_splits * heads * 2u;
-    float *scratch = (float *)cuda_tmp_alloc((partial_count + stats_count) * sizeof(float),
-        "Gemma-4 split attention");
+    /* Reserve the bucket's geometry, not this row's: the split count rises by
+     * one every `span` tokens, and a per-call grow would move a buffer a
+     * replay may still be reading. The layout below stays exact. */
+    float *scratch = g4_split_scratch(partial_count, stats_count, first, rows);
     if (!scratch) { return 0; }
     float *partial = scratch;
     float *stats = scratch + partial_count;
@@ -878,8 +960,10 @@ extern "C" int ds4_gpu_g4_attn_split_fp8(ds4_gpu_tensor *out, const ds4_gpu_tens
     if (combine_shared > 48u * 1024u && !g4_split_combine_ready()) { return 0; }
     const uint64_t partial_count = (uint64_t)rows * max_splits * heads * dim;
     const uint64_t stats_count = (uint64_t)rows * max_splits * heads * 2u;
-    float *scratch = (float *)cuda_tmp_alloc((partial_count + stats_count) * sizeof(float),
-        "Gemma-4 split attention");
+    /* Reserve the bucket's geometry, not this row's: the split count rises by
+     * one every `span` tokens, and a per-call grow would move a buffer a
+     * replay may still be reading. The layout below stays exact. */
+    float *scratch = g4_split_scratch(partial_count, stats_count, first, rows);
     if (!scratch) { return 0; }
     float *partial = scratch;
     float *stats = scratch + partial_count;

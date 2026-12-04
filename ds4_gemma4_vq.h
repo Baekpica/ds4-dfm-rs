@@ -231,6 +231,17 @@ int ds4_gpu_g4_graph_launch(void *exec);
 void ds4_gpu_g4_graph_sync(void);
 void ds4_gpu_g4_graph_free(void *exec);
 
+/* Split-K scratch lifetime (ds4_gemma4_gpu.cuh). A capture bakes the
+ * scratch's address, so it is sized for the bucket's widest geometry and
+ * pinned before the capture opens; the pin makes a grow refuse instead of
+ * moving the buffer under a replay. `pos_hi` is the bucket's last position,
+ * `rows` the verify width. generation() changes whenever a grow moves the
+ * buffer, so a capture can detect that it was built against a stale one;
+ * unpin() returns the buffer to grow-on-demand for the eager path. */
+int ds4_gpu_g4_split_scratch_pin(uint32_t rows, uint32_t pos_hi);
+uint64_t ds4_gpu_g4_split_scratch_generation(void);
+void ds4_gpu_g4_split_scratch_unpin(void);
+
 #ifdef __cplusplus
 }
 #endif
