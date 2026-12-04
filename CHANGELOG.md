@@ -10,6 +10,17 @@ for exact provenance. Historical entries retain their original scope.
 
 - Gemma-4 decode and MTP verify steps replay as CUDA graphs, one instance per
   row width and 1,024-position bucket after that width has walked direct. On
+  GB10 with MTP draft 2, decode rose 51.67 to 55.13 tok/s at 2K, 48.31 to
+  51.14 at 8K, 46.22 to 48.50 at 32K and 27.60 to 28.01 at 128K; the untouched
+  base reads 51.88, 48.75, 46.51 and 27.74, so the branch's direct path matches
+  it and the capture accounts for the gain. Prefill is unchanged within 1.1
+  percent, and greedy tokens and frontier logits are byte-identical. A failed
+  capture retires only its lane.
+  `DS4_GEMMA4_NO_GRAPH=1` runs every step direct.
+  [Family guide](docs/models/gemma4-vq.md). (JLFN)
+
+- Gemma-4 decode and MTP verify steps replay as CUDA graphs, one instance per
+  row width and 1,024-position bucket after that width has walked direct. On
   GB10 with MTP draft 2, decode rose 56.37 to 59.80 tok/s at 2K, 52.85 to
   56.22 at 8K, 31.59 to 33.21 at 32K and 26.58 to 27.25 at 128K; prefill is
   unchanged within 0.8%, and greedy tokens and frontier logits are

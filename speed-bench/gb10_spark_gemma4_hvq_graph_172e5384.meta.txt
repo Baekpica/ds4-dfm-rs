@@ -1,0 +1,41 @@
+Gemma-4 hVQ decode-graph qualification (speed-bench standard)
+GB10 (DGX Spark), 2026-12-04
+source 172e5384 (branch Gemma4-Hvq-Improvement)
+ds4-bench sha256 7fca2975faad77db072a35963eb81fdb9d6cdc0a33858aef69408b739729c0a9
+base ds4-bench sha256 55211e04c51b5d44e69e7bca394547aac56812265f5af5e90780561506026353
+CUDA 13.0, driver 580.178.04, clock policy 300-2200 MHz active
+busy SM clocks 2,190 MHz (20 samples at >=80% utilization)
+artifact <release-dir>, release.json parts:
+  trunk     5249442a70491fab66ae8d092777ccb40916a612c5d99858f44766fc4c2d77ee
+  mtp       2a06ea6d9324a0744953f10691c5cfb552a0b7f92890ca436a085b2c8ddd42a6
+  embedding 57154d1991fca3d97a04a05bd169bade340387f10d98e6410e87d9e44ef7ada0
+corpus speed-bench/promessi_sposi.txt sha256 f53e0d80cb2d4492d24ebd63c7000c397b16ae70f9bf09b3763e5d8323ec209f
+workload MTP draft 2, 128 greedy tokens, prefill chunk 2048, frontiers
+2048/8192/32768/131072 in one process per arm
+command
+  DS4_GEMMA4_PREFILL_CHUNK=2048 ./ds4-bench --cuda -m <release-dir> \
+    --mtp <release-dir>/gemma4-hvq8-mtp.gguf --mtp-draft 2 \
+    --prompt-file speed-bench/promessi_sposi.txt --ctx-start 2048 \
+    --ctx-max 131072 --step-mul 4 --gen-tokens 128 --csv <out.csv>
+arms
+  gb10_spark_gemma4_hvq_graph_172e5384.csv         default (captured)
+  gb10_spark_gemma4_hvq_graph_172e5384_direct.csv  DS4_GEMMA4_NO_GRAPH=1
+  gb10_spark_gemma4_hvq_base_8ae78ebc.csv          untouched base, same command
+decode tok/s, captured / direct / base:
+  2048   55.13 / 51.67 / 51.88
+  8192   51.14 / 48.31 / 48.75
+  32768  48.50 / 46.22 / 46.51
+  131072 28.01 / 27.60 / 27.74
+capture against direct: +6.7 / +5.9 / +4.9 / +1.5 percent
+prefill tok/s, captured / direct / base:
+  2048   963.76 / 967.09 / 955.85
+  8192   1197.52 / 1184.12 / 1188.04
+  32768  1106.39 / 1102.82 / 1104.30
+  131072 858.41 / 857.67 / 859.05
+capture against direct within 1.1 percent; base against direct within 0.6 percent,
+so the plain decode of the branch matches the untouched base and the graph accounts
+for the decode gain. Greedy tokens and full frontier logits: diff -r of both arms'
+dumps is empty at 2K.
+capture: one 1,028-node 3-row verify step and one-row steps per position bucket;
+2 decode and 224 verify steps replayed in 6 captures, 448 drafter steps in 8
+captures, capture host time 12.1 ms.
