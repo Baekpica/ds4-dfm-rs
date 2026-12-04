@@ -1,0 +1,40 @@
+Gemma-4 hVQ decode-graph qualification (speed-bench standard)
+NVIDIA GeForce RTX 4070 SUPER, 2026-12-04
+source 172e5384 (branch Gemma4-Hvq-Improvement)
+ds4-bench sha256 a0291c6ecbdc0c94552bf640d5123f0fbb41c10a0203e89cc5c16453b1f6dd1f
+CUDA 13.3, driver 610.43.03, SM clocks unpinned (2,760-2,790 MHz sampled mid-run)
+artifact <release-dir>, release.json parts:
+  trunk     5249442a70491fab66ae8d092777ccb40916a612c5d99858f44766fc4c2d77ee
+  mtp       2a06ea6d9324a0744953f10691c5cfb552a0b7f92890ca436a085b2c8ddd42a6
+  embedding 57154d1991fca3d97a04a05bd169bade340387f10d98e6410e87d9e44ef7ada0
+corpus speed-bench/promessi_sposi.txt sha256 f53e0d80cb2d4492d24ebd63c7000c397b16ae70f9bf09b3763e5d8323ec209f
+workload MTP draft 2, 128 greedy tokens, prefill chunk 2048, BF16 full-layer KV,
+one fresh process per frontier, frontiers 2048/8192/16384; a 32K BF16 session
+does not fit the card's 12 GiB
+environment
+  DS4_GEMMA4_MOE_CACHE_MIB=4096 DS4_GEMMA4_Q8_DOWN_TOK=32 DS4_GEMMA4_DRAFTER_DEVICE=1
+command
+  ./ds4-bench --cuda -m <release-dir> \
+    --mtp <release-dir>/gemma4-hvq8-mtp.gguf --mtp-draft 2 \
+    --prompt-file speed-bench/promessi_sposi.txt --ctx-start N --ctx-max N \
+    --gen-tokens 128 --csv <out.csv>
+arms
+  rtx4070_super_gemma4_hvq_graph_172e5384.csv         default (captured)
+  rtx4070_super_gemma4_hvq_graph_172e5384_direct.csv  DS4_GEMMA4_NO_GRAPH=1
+two fresh processes per arm; the table holds the first; the _r2 files hold the
+second pass. The captured arm's log records an 82-node and an 80-node step
+capture and 110-125 drafter replays per run, so the capture is active.
+decode tok/s, captured against direct:
+  2048  102.19 / 102.62   (second pass 102.65 / 102.67)
+  8192   93.26 /  93.15   (second pass  93.21 /  93.04)
+  16384  74.74 /  74.85   (second pass  74.88 /  74.97)
+prefill tok/s, captured against direct:
+  2048  1271.52 / 1396.55 (second pass 1401.16 / 1397.75; run 1's captured
+         arm opened the page cache, so this row alone is outside 1%)
+  8192  1832.74 / 1834.12 (second pass 1833.02 / 1833.00)
+  16384 1897.95 / 1895.46 (second pass 1902.56 / 1898.09)
+finding: the capture changes neither decode nor prefill on this host, at any
+frontier, and both arms agree within 0.2% decode. The gain measured on GB10
+(+6.5% decode at 2K) is host dispatch bound: the same GPU work replayed with
+fewer host launches saves time where dispatch starves the GPU, and this x86
+host dispatches fast enough that it does not.

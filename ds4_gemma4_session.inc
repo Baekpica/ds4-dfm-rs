@@ -8,20 +8,31 @@
  * exactly window rows would let a later row of the same chunk overwrite a
  * slot an earlier row still needs (semantics 3.4). */
 
-static bool gemma4_read_logits(ds4_session *s) {
-    if (!ds4_gpu_tensor_read(s->gemma4_graph->logits, 0, s->logits,
-            (uint64_t)DS4_N_VOCAB * sizeof(float))) {
+static bool gemma4_finish_logits(ds4_session *s) {
+    ds4_gemma4_graph *g = s->gemma4_graph;
+    if (!g || !g->logits) { return false; }
+    /* `next` is allocated with the graph (4 bytes), so a NULL here is a
+     * construction defect, not a runtime condition: falling back would make
+     * every later measurement look like the lazy path without being it. */
+    if (!g->next) {
+        fprintf(stderr, "ds4: Gemma-4 graph has no argmax tensor\n");
         return false;
     }
-    uint32_t bad = 0;
-    for (uint32_t i = 0; i < DS4_N_VOCAB; i++) {
-        if (!isfinite(s->logits[i])) { bad++; }
+    int32_t next_id = -1;
+    /* A captured step landed the argmax in pinned memory during the replay, so
+     * there is nothing to read back from the device here. */
+    if (ds4_gemma4_knob_read_logits()) {
+        return gemma4_read_logits_into(g, g->logits, 0, s->logits);
     }
-    if (bad) {
-        fprintf(stderr, "ds4: Gemma-4 logits hold %u non-finite values of %u\n",
-            bad, (uint32_t)DS4_N_VOCAB);
+    if (!gemma4_capture_argmax(g, &next_id) &&
+        (!ds4_gpu_tensor_read(g->next, 0, &next_id, sizeof(next_id)) ||
+         next_id < 0 || (uint32_t)next_id >= DS4_N_VOCAB)) {
         return false;
     }
+    g->logits_src = g->logits;
+    g->logits_src_off = 0;
+    g->host_logits_valid = false;
+    g->last_argmax = next_id;
     return true;
 }
 
@@ -84,7 +95,7 @@ static int gemma4_session_sync(ds4_session *s, const ds4_tokens *prompt,
         /* Only the final chunk's last row needs the tied-table head. */
         const bool head = start + n == end;
         if (!gemma4_forward(g, &s->engine->model, &s->engine->weights,
-                (const uint32_t *)prompt->v + start, n, start, head)) {
+                (const uint32_t *)prompt->v + start, n, start, head, start)) {
             return gemma4_session_fail(s, err, errlen);
         }
         start += n;
@@ -92,7 +103,7 @@ static int gemma4_session_sync(ds4_session *s, const ds4_tokens *prompt,
             s->progress(s->progress_ud, "prefill_chunk", (int)start, prompt->len);
         }
     }
-    if (!gemma4_read_logits(s)) { return gemma4_session_fail(s, err, errlen); }
+    if (!gemma4_finish_logits(s)) { return gemma4_session_fail(s, err, errlen); }
     ds4_tokens_copy(&s->checkpoint, prompt);
     s->checkpoint_valid = true;
     s->mtp_draft_valid = false;
@@ -109,9 +120,25 @@ static int gemma4_session_eval(ds4_session *s, int token, char *err,
                         "Gemma-4 decode needs a valid token and checkpoint");
         return 1;
     }
-    if (!gemma4_forward(g, &s->engine->model, &s->engine->weights,
-            (const uint32_t *)&token, 1u, g->position, true) ||
-        !gemma4_read_logits(s)) {
+    int32_t next_id = -1;
+    int captured = 0;
+    /* A captured step replayed the whole forward and landed the argmax in
+     * pinned memory, so neither the forward nor a device read is needed here.
+     * The capture writes the same frontier a direct forward would: g->position,
+     * g->high, the drafter's hidden flag and logits_src. */
+    if (gemma4_capture_step(g, &s->engine->model, &s->engine->weights, token, &next_id)) {
+        captured = 1;
+    } else if (!gemma4_forward(g, &s->engine->model, &s->engine->weights,
+            (const uint32_t *)&token, 1u, g->position, true, g->position)) {
+        return gemma4_session_fail(s, err, errlen);
+    } else {
+        gemma4_capture_note_direct(g, 1u);
+    }
+    if (ds4_gemma4_knob_read_logits()) {
+        if (!gemma4_read_logits_into(g, g->logits, 0, s->logits)) {
+            return gemma4_session_fail(s, err, errlen);
+        }
+    } else if (!captured && !gemma4_finish_logits(s)) {
         return gemma4_session_fail(s, err, errlen);
     }
     token_vec_push(&s->checkpoint, token);

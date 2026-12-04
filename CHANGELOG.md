@@ -8,6 +8,27 @@ for exact provenance. Historical entries retain their original scope.
 
 ## Unreleased
 
+- Gemma-4 decode and MTP verify steps replay as CUDA graphs, one instance per
+  row width and 1,024-position bucket after that width has walked direct. On
+  GB10 with MTP draft 2, decode rose 51.67 to 55.13 tok/s at 2K, 48.31 to
+  51.14 at 8K, 46.22 to 48.50 at 32K and 27.60 to 28.01 at 128K; the untouched
+  base reads 51.88, 48.75, 46.51 and 27.74, so the branch's direct path matches
+  it and the capture accounts for the gain. Prefill is unchanged within 1.1
+  percent, and greedy tokens and frontier logits are byte-identical. A failed
+  capture retires only its lane.
+  `DS4_GEMMA4_NO_GRAPH=1` runs every step direct.
+  [Family guide](docs/models/gemma4-vq.md). (JLFN)
+
+- Gemma-4 26B A4B hVQ gained an opt-in FP8 gate/up for the routed experts:
+  `DS4_GEMMA4_VQ_FP8=1` feeds the 13-bit E4M3 codewords to the E4M3 tensor
+  cores through a Gemma-owned copy of MiniMax's warp-specialized kernel with
+  a 64-row partial tile, so the shared kernel stays untouched. On an RTX 4070
+  SUPER at prefill chunk 1024, 8K prefill rises from 1,728 to 2,600 tok/s and
+  2K from 1,344 to 1,809; the layer-0 GLU is 2.1 percent relL2 against the
+  WMMA arm. Draft acceptance falls (48 to 60 verify rounds per 128 tokens at
+  8K, decode 107.2 to 86.4), so it stays opt-in pending the family's
+  teacher-forced NLL/KL gate. [Family guide](docs/models/gemma4-vq.md). (JLFN)
+
 - Added CUDA serving for Xing4.1-Preview R13+8 hVQ with published Q8_0
   and Q4_K bodies. The Rust hosts support the released chat
   template, streamed tool calls and the one-token embedded predictor.

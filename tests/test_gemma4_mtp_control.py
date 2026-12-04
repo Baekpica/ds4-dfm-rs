@@ -36,6 +36,8 @@ static int route;
 static bool g4_attn_split(void) { return split_on; }
 static bool g4_attn_split_mma(void) { return mma_on; }
 static uint64_t ds4_gemma4_full_kv_row(void) { return 2056u; }
+/* The split kernel takes the position mode; the scalar fallback does not. */
+typedef enum { G4_POS_DEVICE, G4_POS_HOST } ds4_g4_pos_mode;
 #define FP8_STUB(name, value) static int name(void *out, const void *q, const void *kv, \
         const void *pos, uint32_t rows, uint32_t first, uint32_t heads, uint32_t kv_heads, \
         uint32_t dim, uint32_t window, uint32_t ring, uint32_t keys, uint64_t bytes) { \
@@ -43,8 +45,17 @@ static uint64_t ds4_gemma4_full_kv_row(void) { return 2056u; }
     return rows == 1 && heads == G4_MTP_HEADS && kv_heads == G4_GLOBAL_KV_HEADS && \
         dim == G4_GLOBAL_HEAD_DIM && !window && !ring && keys == first && bytes == 2056u; \
 }
+#define FP8_SPLIT_STUB(name, value) static int name(void *out, const void *q, const void *kv, \
+        const void *pos, uint32_t rows, uint32_t first, uint32_t heads, uint32_t kv_heads, \
+        uint32_t dim, uint32_t window, uint32_t ring, uint32_t keys, uint64_t bytes, \
+        ds4_g4_pos_mode pos_mode) { \
+    route = value; \
+    return pos_mode == G4_POS_DEVICE && rows == 1 && heads == G4_MTP_HEADS && \
+        kv_heads == G4_GLOBAL_KV_HEADS && dim == G4_GLOBAL_HEAD_DIM && !window && !ring && \
+        keys == first && bytes == 2056u; \
+}
 FP8_STUB(ds4_gpu_g4_attn_fp8, 0)
-FP8_STUB(ds4_gpu_g4_attn_split_fp8, 1)
+FP8_SPLIT_STUB(ds4_gpu_g4_attn_split_fp8, 1)
 FP8_DECODE
 
 enum { DS4_MODEL_FAMILY_GEMMA4, DS4_BACKEND_CUDA };
@@ -64,7 +75,10 @@ typedef struct { uint32_t position, ctx; bool failed; } ds4_gemma4_graph;
 typedef struct {
     uint32_t drafts, trial_n, trial_start;
     bool hidden_valid;
+    bool trial_host_valid;
     int trial[G4_MTP_DRAFTS + 1];
+    int trial_argmax[G4_MTP_DRAFTS + 1];
+    uint32_t draft_warm[G4_MTP_DRAFTS][2];
     void *positions, *verify;
     float *host;
 } ds4_gemma4_mtp_runtime;
@@ -96,11 +110,19 @@ static int ds4_gpu_tensor_read(void *src, uint64_t off, void *dst, uint64_t n) {
 }
 static unsigned steps, verified;
 static bool gemma4_mtp_step(ds4_gemma4_mtp_runtime *r, ds4_model *m,
-        ds4_weights *w, const ds4_gemma4_mtp *b, int token, uint32_t pos, int *next) {
+        ds4_weights *w, const ds4_gemma4_mtp *b, int token, uint32_t pos,
+        uint32_t counts_at, int recorded, int *next) {
     assert(pos == *(uint32_t *)r->positions);
+    assert(!recorded);          /* the control walks the direct step only */
+    assert(counts_at == pos);   /* ... and sizes its grid for this row */
     steps++;
     *next = token + 1;
     return true;
+}
+static int gemma4_capture_draft_step(ds4_gemma4_mtp_runtime *r,
+        ds4_gemma4_graph *g, ds4_model *m, ds4_weights *w,
+        const ds4_gemma4_mtp *b, uint32_t step, int token, uint32_t pos, int *next) {
+    return 0;                   /* no capture in the control: every step walks direct */
 }
 static bool gemma4_mtp_verify(ds4_gemma4_mtp_runtime *r, ds4_model *m,
         ds4_weights *w, const int *tokens, uint32_t n, uint32_t start, int *target) {
@@ -155,7 +177,7 @@ int main(void) {
     for (int flags = 0; flags < 4; flags++) {
         split_on = flags & 1;
         mma_on = flags & 2;
-        assert(gemma4_fp8_decode(NULL, NULL, NULL, NULL, 1u, 4096u, G4_MTP_HEADS, 4096u));
+        assert(gemma4_fp8_decode(NULL, NULL, NULL, NULL, 1u, 4096u, G4_MTP_HEADS, 4096u, 4096u));
         assert(route == (split_on && mma_on));
     }
     unsetenv("DS4_MTP_SPEC_DISABLE");

@@ -85,6 +85,20 @@ enum {
  * (ds4_gemma4_ref.h:25 carries the oracle's own copy). */
 #define G4_SOFTCAP 30.0f
 
+/* The drafter's key cap, as a constant instead of the round's position: the
+ * MTP query sits at `start` while the trunk holds rows 0..start-1
+ * (candidate_generator.py:1316-1319), so its visible keys end at
+ *
+ *     min(position, G4_KEYS_BEFORE_SELF - 1) = position - 1   (head kernels)
+ *     last = min(position, G4_KEYS_BEFORE_SELF - 1)           (split kernels)
+ *
+ * A direct round could pass `start` and get the same range; a captured one
+ * cannot, because `start` is baked while the position is read on the device.
+ * The sentinel keeps that derivation entirely on the device, so one graph
+ * replays a whole position bucket. UINT32_MAX never binds: every supported
+ * context is below it. */
+#define G4_KEYS_BEFORE_SELF 0xFFFFFFFFu
+
 static inline bool gemma4_is_full(unsigned layer) {
     return layer == 5u || layer == 11u || layer == 17u || layer == 23u ||
            layer == 29u;
@@ -165,7 +179,7 @@ static inline uint64_t gemma4_activation_bytes(unsigned cap) {
         (uint64_t)2u * G4_HEADS * G4_GLOBAL_HEAD_DIM +
         2u * G4_KV_HEADS * G4_HEAD_DIM +
         G4_EXPERTS + 2u * G4_USED) * sizeof(float) +
-        rows * (sizeof(int32_t) + sizeof(uint32_t)) +
+        rows * (sizeof(int32_t) + sizeof(uint32_t)) + sizeof(int32_t) +
         ((uint64_t)G4_VOCAB + G4_HEAD_DIM / 2u + G4_GLOBAL_HEAD_DIM / 2u) * sizeof(float);
 }
 

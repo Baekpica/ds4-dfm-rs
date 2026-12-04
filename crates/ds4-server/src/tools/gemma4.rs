@@ -20,6 +20,9 @@ pub const CALL_CLOSE: &str = "<tool_call|>";
 pub const FORCED_CALL: &str = "<|tool_call>call:";
 
 const CALL_KEYWORD: &str = "call:";
+/// Markers a degenerate emission can leave inside a call body: a close with no
+/// open, or a turn close the stop list missed.
+const STRAY: [&str; 5] = ["<|tool_call|>", CALL_CLOSE, CALL_OPEN, "<turn|>", "<|turn>"];
 const QUOTE: &[u8] = b"<|\"|>";
 /// Nesting bound for one argument: a real call never nests this deep, and a
 /// runaway emission must not recurse without limit.
@@ -80,7 +83,15 @@ pub(super) fn visible(text: &[u8], thought: bool) -> (Vec<u8>, Vec<u8>) {
 /// (name, arguments as JSON). None when the body is not the template's syntax.
 pub(crate) fn call_body(body: &str) -> Option<(String, String)> {
     let body = body.strip_prefix(CALL_KEYWORD).unwrap_or(body);
-    let (name, rest) = body.split_once('{')?;
+    let (name_field, rest) = body.split_once('{')?;
+    /* A sampled format marker can land inside the call name, which the model
+     * produced as `call:<tool_call|>_call:session_title`; the name is a bare
+     * identifier, so markers are removed before it is read. A duplicated
+     * keyword survives the marker strip as `_call:name`. Only the name is
+     * cleaned: a marker inside a quoted argument is data, not framing. */
+    let cleaned = strip_stray(name_field);
+    let cleaned = cleaned.strip_prefix('_').unwrap_or(cleaned.as_str());
+    let cleaned = cleaned.strip_prefix(CALL_KEYWORD).unwrap_or(cleaned);
     let mut args = Args {
         s: rest.as_bytes(),
         i: 0,
@@ -90,7 +101,7 @@ pub(crate) fn call_body(body: &str) -> Option<(String, String)> {
     if args.i != args.s.len() {
         return None;
     }
-    Some((name.trim().to_string(), to_json(&value)))
+    Some((cleaned.trim().to_string(), to_json(&value)))
 }
 
 /// An argument value; object members keep the key order `to_json` sorts.
@@ -227,6 +238,14 @@ impl Args<'_> {
 
 fn json_string(s: &str) -> String {
     String::from_utf8_lossy(&json_escape_bytes(s.as_bytes())).into_owned()
+}
+
+fn strip_stray(s: &str) -> String {
+    let mut out = s.to_owned();
+    for marker in STRAY {
+        out = out.replace(marker, "");
+    }
+    out
 }
 
 /// JSON text with object keys in sorted order (the template's `dictsort`).

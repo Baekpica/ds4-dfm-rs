@@ -179,6 +179,10 @@ static int gemma4_payload_restore(ds4_gemma4_graph *g, FILE *fp,
      * in them: no resume below the restored frontier. */
     g->position = g->high = g->restored = n;
     g->failed = false;
+    g->logits_src = g->logits;
+    g->logits_src_off = 0;
+    g->host_logits_valid = true;
+    g->last_argmax = sample_argmax(logits, DS4_N_VOCAB);
     /* The KV rows and the logits are restored; the drafter's hidden row is
      * not in the payload, so it is republished by the next forward and this
      * cycle decodes one token instead of drafting (ds4_gemma4_mtp.inc). */

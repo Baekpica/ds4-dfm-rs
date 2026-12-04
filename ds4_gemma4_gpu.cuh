@@ -19,6 +19,7 @@
 #include "cuda/gemma4_attn_tile.cuh"
 #include "cuda/gemma_vq_decode.cuh"
 #include "cuda/gemma_vq_prefill.cuh"
+#include "cuda/gemma4_mma8w.cuh"
 #include "cuda/gemma4_attn_mma.cuh"
 #include "cuda/gemma4_attn_split.cuh"
 #include "cuda/gemma4_attn_split_mma.cuh"
@@ -27,6 +28,23 @@
 #include "cuda/gemma4_q4_decode.cuh"
 #include "cuda/gemma4_q8_down.cuh"
 #include "cuda/gemma4_cpu_moe.cuh"
+
+/* The host half of g4_split_keys_at (cuda/gemma4_attn_split.cuh): the last
+ * key a row at `position` may read. The split launches size their grid from
+ * it, and the kernel derives the same value, so the two can never disagree on
+ * the range they cover. */
+static uint32_t g4_split_keys_host(uint32_t keys, uint32_t position) {
+    if (keys == G4_KEYS_BEFORE_SELF) { return position ? position - 1u : 0u; }
+    return keys && keys <= position ? keys - 1u : position;
+}
+
+/* The same cap for the kernels that take the position by value and count keys
+ * as `keys - 1`: the drafter's sentinel resolves to the row-0 position, so a
+ * single-row launch stops at first - 1. `first` is 0 only before the first
+ * written row, which the drafter never asks for. */
+static uint32_t g4_keys_arg_host(uint32_t keys, uint32_t first) {
+    return keys == G4_KEYS_BEFORE_SELF ? first : keys;
+}
 
 /* One routed-expert scratch set, sized for `chunk` tokens and reused across
  * layers: gather rows, the three projections of the route set, and the
@@ -47,6 +65,13 @@ struct ds4_g4_moe {
     g4_vqp_item *hitems;        /* host staging for the same list */
     glmvq_matrix *hqmat;        /* host staging for the matrix table */
     uint32_t items_cap;
+    /* FP8 gate/up (cuda/gemma4_mma8w.cuh), opt-in DS4_GEMMA4_VQ_FP8=1: two
+     * item lists, the pair -> token map, the E4M3 activation and its scales,
+     * and the two BF16 projection rows. */
+    ds4_gpu_tensor *fp8_items, *fp8_token, *fp8_x8, *fp8_xs, *fp8_gate, *fp8_up;
+    ds4_gpu_tensor *fp8_ref;    /* DS4_GEMMA4_VQ_FP8_VERIFY=1 only: WMMA GLU reference */
+    mw_item *hfp8_items;
+    uint32_t fp8_items_cap;
     /* Persistent decode (cuda/gemma4_moe_persist.cuh): the gate/up output in
      * BF16, the per-layer matrix table uploaded on its first decode call,
      * and the host copy of each layer's indices that decides when to upload
@@ -520,6 +545,7 @@ extern "C" int ds4_gpu_g4_attn(ds4_gpu_tensor *out, const ds4_gpu_tensor *query,
     const uint64_t capacity = ring ? ring : (uint64_t)first + rows;
     /* `keys` 0 is first + rows; anything else must fit the cache and cover at
      * least one key, or the softmax would divide by a zero total. */
+    keys = g4_keys_arg_host(keys, first);
     if (keys && (!keys || keys > first + rows)) { return 0; }
     if (out->bytes < (uint64_t)rows * heads * dim * sizeof(float) ||
         query->bytes < (uint64_t)rows * heads * dim * sizeof(float) ||
@@ -545,6 +571,7 @@ extern "C" int ds4_gpu_g4_attn_fp8(ds4_gpu_tensor *out, const ds4_gpu_tensor *qu
     const uint64_t kv_dim = (uint64_t)kv_heads * dim;
     const uint64_t capacity = ring ? ring : (uint64_t)first + rows;
     if (row_bytes < 2u * kv_dim + 2u * kv_heads * sizeof(uint16_t)) { return 0; }
+    keys = g4_keys_arg_host(keys, first);
     if (keys && (!keys || keys > first + rows)) { return 0; }
     if (out->bytes < (uint64_t)rows * heads * dim * sizeof(float) ||
         query->bytes < (uint64_t)rows * heads * dim * sizeof(float) ||
@@ -569,6 +596,7 @@ extern "C" int ds4_gpu_g4_attn_fast(ds4_gpu_tensor *out, const ds4_gpu_tensor *q
      * 0..start-1, so the kernel must stop at keys-1. The kernel's own
      * `last = keys && keys <= position ? keys - 1 : position` already does
      * that; the old guard refused the drafter and forced it onto the oracle. */
+    keys = g4_keys_arg_host(keys, first);
     if (!out || !query || !key || !value || !positions || rows != 1u ||
         (keys && keys > first + rows) ||
         !heads || !kv_heads || !dim || dim > 512u || (heads % kv_heads)) { return 0; }
@@ -604,6 +632,7 @@ extern "C" int ds4_gpu_g4_attn_tile(ds4_gpu_tensor *out, const ds4_gpu_tensor *q
     if (group == 0u || group > 16u) { return 0; }
     const uint64_t kv_stride = (uint64_t)kv_heads * dim;
     const uint64_t capacity = ring ? ring : (uint64_t)first + rows;
+    keys = g4_keys_arg_host(keys, first);
     if (keys && (!keys || keys > first + rows)) { return 0; }
     if (out->bytes < (uint64_t)rows * heads * dim * sizeof(float) ||
         query->bytes < (uint64_t)rows * heads * dim * sizeof(float) ||
@@ -770,14 +799,130 @@ extern "C" int ds4_gpu_g4_split_reserve(uint64_t bytes) {
     return !bytes || cuda_tmp_alloc(bytes, "Gemma-4 split attention");
 }
 
+/* Split scratch lifetime on top of the shared sticky buffer. A capture bakes
+ * the buffer's address, so the buffer is sized for the position bucket's
+ * widest geometry and pinned before the capture opens; the pin makes a grow
+ * refuse instead of moving the buffer under a replay. The generation is the
+ * buffer's size: it only grows, so a difference means a grow moved it and the
+ * capture must be rebuilt. */
+enum { G4_GRAPH_BUCKET = 1024u };
+
+static int g4_split_scratch_pinned = 0;
+static uint64_t g4_split_scratch_pin_bytes = 0;
+
+/* The split count a decode reaches inside the bucket `first` belongs to, at
+ * its ceiling. The launch computes `(pos + span) / span` for the widest row,
+ * and under a capture that row sits at `bucket_hi + rows - 1`; sizing from
+ * `bucket_hi + rows` floors one split short for every width above one and the
+ * replay then writes past the buffer (measured: a 2-row captured verify,
+ * 63,233 bytes past a 1-row-sized allocation, cuda/gemma4_attn_split_mma.cuh).
+ * Full layers pass window 0, so this is the widest of the 30. */
+static uint32_t g4_split_bucket_splits(uint32_t first, uint32_t rows) {
+    const uint32_t span = g4_split_span();
+    const uint32_t bucket_hi = (first / G4_GRAPH_BUCKET) * G4_GRAPH_BUCKET + (G4_GRAPH_BUCKET - 1u);
+    const uint32_t last = rows ? bucket_hi + rows - 1u : bucket_hi;
+    return last / span + 1u;
+}
+
+/* Bytes for `rows` rows at the bucket's ceiling, at the full layer's width,
+ * which is the widest the split path takes. */
+static uint64_t g4_split_bucket_need(uint32_t first, uint32_t rows) {
+    const uint32_t splits = g4_split_bucket_splits(first, rows);
+    const uint64_t partial = (uint64_t)rows * splits * G4_HEADS * G4_GLOBAL_HEAD_DIM;
+    const uint64_t stats = (uint64_t)rows * splits * G4_HEADS * 2u;
+    return (partial + stats) * sizeof(float);
+}
+
+/* The exact layout of this call fits in a bucket-sized reservation, so the
+ * buffer grows once per 1,024 positions instead of once per key span. */
+static float *g4_split_scratch(uint64_t partial_count, uint64_t stats_count,
+        uint32_t first, uint32_t rows) {
+    uint64_t need = (partial_count + stats_count) * sizeof(float);
+    const uint64_t bucket = g4_split_bucket_need(first, rows);
+    if (bucket > need) { need = bucket; }
+    if (need > g_cuda_tmp_bytes && ds4_capture_active()) {
+        /* Inside a capture the addresses are already baked, so a grow cannot
+         * happen; the caller must have reserved the geometry first. */
+        fprintf(stderr, "ds4: [gemma4-graph] split scratch too small inside a capture "
+            "(%llu > %llu bytes)\n", (unsigned long long)need,
+            (unsigned long long)g_cuda_tmp_bytes);
+        return nullptr;
+    }
+    /* A pin whose geometry is too small only mattered to the capture that
+     * baked it, and that capture is gone by now (its graph is re-captured
+     * against the new generation). Refusing here instead would leave every
+     * later forward failing on a stale pin: measured when a 128K session
+     * failed to fit after the drafter had pinned one row, every subsequent
+     * request died with "too small inside a capture". Drop the pin and
+     * grow; the generation (the buffer's size) re-captures the graphs. */
+    if (need > g_cuda_tmp_bytes && g4_split_scratch_pinned) {
+        fprintf(stderr, "ds4: [gemma4-graph] split scratch regrown past a stale pin "
+            "(%llu > %llu bytes)\n", (unsigned long long)need,
+            (unsigned long long)g_cuda_tmp_bytes);
+        g4_split_scratch_pinned = 0;
+        g4_split_scratch_pin_bytes = 0;
+    }
+    return (float *)cuda_tmp_alloc(need, "Gemma-4 split attention");
+}
+
+/* Size the buffer for `rows` rows at the bucket that holds `pos_hi` and pin
+ * it: the capture's launches bake this address. */
+static int g4_split_scratch_pin(uint32_t rows, uint32_t pos_hi) {
+    const uint64_t need = g4_split_bucket_need(pos_hi, rows);
+    if (need > g_cuda_tmp_bytes &&
+        !cuda_tmp_alloc(need, "Gemma-4 split attention (capture)")) {
+        return 0;
+    }
+    if (need > g4_split_scratch_pin_bytes) { g4_split_scratch_pin_bytes = need; }
+    g4_split_scratch_pinned = 1;
+    return 1;
+}
+
+/* The generation a captured graph was built against; a mismatch means a grow
+ * moved the buffer and the graph must be re-captured. */
+static uint64_t g4_split_scratch_generation(void) {
+    return g_cuda_tmp_bytes;
+}
+
+static void g4_split_scratch_unpin(void) {
+    g4_split_scratch_pinned = 0;
+    g4_split_scratch_pin_bytes = 0;
+}
+
+extern "C" int ds4_gpu_g4_split_scratch_pin(uint32_t rows, uint32_t pos_hi) {
+    return g4_split_scratch_pin(rows, pos_hi);
+}
+
+extern "C" uint64_t ds4_gpu_g4_split_scratch_generation(void) {
+    return g4_split_scratch_generation();
+}
+
+extern "C" void ds4_gpu_g4_split_scratch_unpin(void) {
+    g4_split_scratch_unpin();
+}
+
+/* How many layers have their persistent MoE table bound (g4_moe_persist_bind
+ * uploaded it already). A capture needs every layer warm: the first bind of a
+ * layer writes the table with a blocking H2D copy, which voids a capture, and
+ * the grouped fallback reads the routes on the host for the same reason. */
+extern "C" uint32_t ds4_gpu_g4_moe_persist_bound(const ds4_g4_moe *m) {
+    if (!m) { return 0; }
+    uint32_t bound = 0;
+    for (uint32_t il = 0; il < G4_LAYERS; il++) {
+        if (m->hbind_ok[il]) { bound++; }
+    }
+    return bound;
+}
+
 /* Split-K decode / verify attention (cuda/gemma4_attn_split.cuh): the fast
  * kernel's per-key arithmetic over `splits` key ranges, joined by a combine
- * kernel. Supports rows 1..G4_HEAD_ROWS; the drafter's keys=start case is included. */
+ * kernel. Supports rows 1..G4_HEAD_ROWS; the drafter's shorter key range is
+ * included (G4_KEYS_BEFORE_SELF, resolved per row on the device). */
 extern "C" int ds4_gpu_g4_attn_split(ds4_gpu_tensor *out, const ds4_gpu_tensor *query,
         const ds4_gpu_tensor *key, const ds4_gpu_tensor *value,
         const ds4_gpu_tensor *positions, uint32_t rows, uint32_t first,
         uint32_t heads, uint32_t kv_heads, uint32_t dim, uint32_t window,
-        uint32_t ring, uint32_t keys) {
+        uint32_t ring, uint32_t keys, ds4_g4_pos_mode pos_mode) {
     if (!out || !query || !key || !value || !positions || !rows || rows > (uint32_t)G4_HEAD_ROWS ||
         !heads || !kv_heads || !dim || dim > 512u || (heads % kv_heads)) { return 0; }
     const uint32_t group = heads / kv_heads;
@@ -790,26 +935,41 @@ extern "C" int ds4_gpu_g4_attn_split(ds4_gpu_tensor *out, const ds4_gpu_tensor *
         value->bytes < capacity * kv_stride * sizeof(__nv_bfloat16) ||
         positions->bytes < (uint64_t)rows * sizeof(uint32_t)) { return 0; }
     const uint32_t span = g4_split_span();
+    /* `first` is the row-0 position, or -- under a capture -- the regime's
+     * highest position: the grid and the combine's shared memory are then
+     * sized for the widest row the graph can replay, and each row derives its
+     * own split bounds from the position the kernel reads. */
     uint32_t max_splits = 1u;
     for (uint32_t r = 0; r < rows; r++) {
         const uint32_t pos_r = first + r;
         const uint32_t begin_r = window && pos_r + 1u > window ? pos_r + 1u - window : 0u;
-        const uint32_t last_r = keys && keys <= pos_r ? keys - 1u : pos_r;
-        if (begin_r > last_r) { return 0; }
+        const uint32_t last_r = g4_split_keys_host(keys, pos_r);
+        /* No visible key at all (the drafter's sentinel at position 0): one
+         * split covers nothing and writes the neutral stats. For an ordinary
+         * call an empty range is the caller's error, as before. */
+        if (begin_r > last_r) {
+            if (keys == G4_KEYS_BEFORE_SELF) { continue; }
+            return 0;
+        }
         const uint32_t s_r = (last_r - begin_r + span) / span;
         if (s_r > max_splits) { max_splits = s_r; }
     }
     if (max_splits > 65535u || span > 65535u) { return 0; }
-    const uint32_t splits_arg = rows == 1u ? max_splits : (max_splits | (span << 16));
+    /* The kernel re-derives a row's split count only when it is given the
+     * span; pass it always so the two position modes launch the same code. */
+    const uint32_t splits_arg = max_splits | (span << 16);
     const uint32_t combine_shared = max_splits * (uint32_t)sizeof(float);
     if (combine_shared > 48u * 1024u && !g4_split_combine_ready()) { return 0; }
     const uint64_t partial_count = (uint64_t)rows * max_splits * heads * dim;
     const uint64_t stats_count = (uint64_t)rows * max_splits * heads * 2u;
-    float *scratch = (float *)cuda_tmp_alloc((partial_count + stats_count) * sizeof(float),
-        "Gemma-4 split attention");
+    /* Reserve the bucket's geometry, not this row's: the split count rises by
+     * one every `span` tokens, and a per-call grow would move a buffer a
+     * replay may still be reading. The layout below stays exact. */
+    float *scratch = g4_split_scratch(partial_count, stats_count, first, rows);
     if (!scratch) { return 0; }
     float *partial = scratch;
     float *stats = scratch + partial_count;
+    const uint32_t *dev_positions = pos_mode == G4_POS_DEVICE ? (const uint32_t *)positions->ptr : nullptr;
     /* Full layers (D = 512, group = 8 or 4) can run the split on tensor cores;
      * the split count, the scratch layout and the combine are the scalar
      * path's, so the option only swaps the per-split kernel. */
@@ -819,7 +979,7 @@ extern "C" int ds4_gpu_g4_attn_split(ds4_gpu_tensor *out, const ds4_gpu_tensor *
             g4_split_mma_shared(dim), ds4_current_stream()>>>(partial, stats,
             (const float *)query->ptr, (const __nv_bfloat16 *)key->ptr,
             (const __nv_bfloat16 *)value->ptr, nullptr, 0u, first, heads, kv_heads, dim,
-            window, ring, keys, kv_stride, splits_arg);
+            window, ring, keys, kv_stride, splits_arg, dev_positions);
         if (!cuda_ok(cudaGetLastError(), "Gemma-4 split MMA attention")) { return 0; }
         g4_attn_split_combine_kernel<<<dim3(heads, rows), 256u, combine_shared,
             ds4_current_stream()>>>((float *)out->ptr, partial, stats, heads, dim, splits_arg);
@@ -829,7 +989,7 @@ extern "C" int ds4_gpu_g4_attn_split(ds4_gpu_tensor *out, const ds4_gpu_tensor *
     g4_attn_split_kernel<G4_SPLIT_TILE><<<dim3(kv_heads, max_splits, rows), group * 32u,
         shared, ds4_current_stream()>>>(partial, stats, (const float *)query->ptr,
         (const __nv_bfloat16 *)key->ptr, (const __nv_bfloat16 *)value->ptr,
-        first, heads, kv_heads, dim, window, ring, keys, kv_stride, splits_arg);
+        first, heads, kv_heads, dim, window, ring, keys, kv_stride, splits_arg, dev_positions);
     if (!cuda_ok(cudaGetLastError(), "Gemma-4 split attention")) { return 0; }
     g4_attn_split_combine_kernel<<<dim3(heads, rows), 256u, combine_shared,
         ds4_current_stream()>>>((float *)out->ptr, partial, stats, heads, dim, splits_arg);
@@ -840,7 +1000,8 @@ extern "C" int ds4_gpu_g4_attn_split(ds4_gpu_tensor *out, const ds4_gpu_tensor *
 extern "C" int ds4_gpu_g4_attn_split_fp8(ds4_gpu_tensor *out, const ds4_gpu_tensor *query,
         const ds4_gpu_tensor *kv, const ds4_gpu_tensor *positions, uint32_t rows,
         uint32_t first, uint32_t heads, uint32_t kv_heads, uint32_t dim,
-        uint32_t window, uint32_t ring, uint32_t keys, uint64_t row_bytes) {
+        uint32_t window, uint32_t ring, uint32_t keys, uint64_t row_bytes,
+        ds4_g4_pos_mode pos_mode) {
     if (!out || !query || !kv || !positions || !rows || rows > (uint32_t)G4_HEAD_ROWS ||
         heads != 16u || kv_heads != 2u || dim != 512u || !row_bytes) { return 0; }
     const uint64_t kv_dim = (uint64_t)kv_heads * dim;
@@ -855,8 +1016,13 @@ extern "C" int ds4_gpu_g4_attn_split_fp8(ds4_gpu_tensor *out, const ds4_gpu_tens
     for (uint32_t r = 0; r < rows; r++) {
         const uint32_t pos_r = first + r;
         const uint32_t begin_r = window && pos_r + 1u > window ? pos_r + 1u - window : 0u;
-        const uint32_t last_r = keys && keys <= pos_r ? keys - 1u : pos_r;
-        if (begin_r > last_r) { return 0; }
+        const uint32_t last_r = g4_split_keys_host(keys, pos_r);
+        /* See ds4_gpu_g4_attn_split: the drafter's sentinel can cover no key
+         * at position 0, and the neutral split is then correct. */
+        if (begin_r > last_r) {
+            if (keys == G4_KEYS_BEFORE_SELF) { continue; }
+            return 0;
+        }
         const uint32_t s_r = (last_r - begin_r + span) / span;
         if (s_r > max_splits) { max_splits = s_r; }
     }
@@ -865,20 +1031,23 @@ extern "C" int ds4_gpu_g4_attn_split_fp8(ds4_gpu_tensor *out, const ds4_gpu_tens
         return ds4_gpu_g4_attn_fp8(out, query, kv, positions, rows, first, heads,
             kv_heads, dim, window, ring, keys, row_bytes);
     }
-    const uint32_t splits_arg = rows == 1u ? max_splits : (max_splits | (span << 16));
+    const uint32_t splits_arg = max_splits | (span << 16);
     const uint32_t combine_shared = max_splits * (uint32_t)sizeof(float);
     if (combine_shared > 48u * 1024u && !g4_split_combine_ready()) { return 0; }
     const uint64_t partial_count = (uint64_t)rows * max_splits * heads * dim;
     const uint64_t stats_count = (uint64_t)rows * max_splits * heads * 2u;
-    float *scratch = (float *)cuda_tmp_alloc((partial_count + stats_count) * sizeof(float),
-        "Gemma-4 split attention");
+    /* Reserve the bucket's geometry, not this row's: the split count rises by
+     * one every `span` tokens, and a per-call grow would move a buffer a
+     * replay may still be reading. The layout below stays exact. */
+    float *scratch = g4_split_scratch(partial_count, stats_count, first, rows);
     if (!scratch) { return 0; }
     float *partial = scratch;
     float *stats = scratch + partial_count;
+    const uint32_t *dev_positions = pos_mode == G4_POS_DEVICE ? (const uint32_t *)positions->ptr : nullptr;
     g4_attn_split_mma_kernel<true><<<dim3(kv_heads, max_splits, rows), G4_SMMA_THREADS,
         g4_split_mma_shared(dim), ds4_current_stream()>>>(partial, stats,
         (const float *)query->ptr, nullptr, nullptr, (const uint8_t *)kv->ptr, row_bytes,
-        first, heads, kv_heads, dim, window, ring, keys, 0u, splits_arg);
+        first, heads, kv_heads, dim, window, ring, keys, 0u, splits_arg, dev_positions);
     if (!cuda_ok(cudaGetLastError(), "Gemma-4 split MMA attention (E4M3 rows)")) { return 0; }
     g4_attn_split_combine_kernel<<<dim3(heads, rows), 256u, combine_shared,
         ds4_current_stream()>>>((float *)out->ptr, partial, stats, heads, dim, splits_arg);
@@ -894,7 +1063,11 @@ uint64_t ds4_gpu_g4_moe_bytes(uint32_t chunk) {
         pairs * sizeof(uint32_t) + pairs * G4_USED * sizeof(uint32_t) +
         pairs * sizeof(int32_t) + pairs * sizeof(float) +
         (uint64_t)G4_LAYERS * 3u * G4_EXPERTS * sizeof(glmvq_matrix) +
-        (uint64_t)G4_USED * G4_FF * sizeof(__nv_bfloat16);
+        (uint64_t)G4_USED * G4_FF * sizeof(__nv_bfloat16) +
+        /* FP8 gate/up scratch (cuda/gemma4_mma8w.cuh). */
+        pairs * G4_FF * sizeof(__nv_bfloat16) * 2u + pairs * sizeof(uint32_t) +
+        (uint64_t)chunk * G4_EMBED + (uint64_t)chunk * (G4_EMBED / 128u) * sizeof(float) +
+        (uint64_t)(pairs / MW_BT + G4_EXPERTS) * 2u * sizeof(mw_item);
 }
 
 ds4_g4_moe *ds4_gpu_g4_moe_create(ds4_gvq_ctx *gvq, uint32_t chunk) {
@@ -926,6 +1099,15 @@ ds4_g4_moe *ds4_gpu_g4_moe_create(ds4_gvq_ctx *gvq, uint32_t chunk) {
     m->qmat = ds4_gpu_tensor_alloc(3u * G4_EXPERTS * sizeof(glmvq_matrix));
     m->hitems = (g4_vqp_item *)calloc(m->items_cap, sizeof(g4_vqp_item));
     m->hqmat = (glmvq_matrix *)calloc(3u * G4_EXPERTS, sizeof(glmvq_matrix));
+    const uint32_t fp8_cap = (uint32_t)(pairs / MW_BT) + G4_EXPERTS;
+    m->fp8_items_cap = fp8_cap;
+    m->fp8_items = ds4_gpu_tensor_alloc((uint64_t)2u * fp8_cap * sizeof(mw_item));
+    m->fp8_token = ds4_gpu_tensor_alloc(pairs * sizeof(uint32_t));
+    m->fp8_x8 = ds4_gpu_tensor_alloc((uint64_t)chunk * G4_EMBED);
+    m->fp8_xs = ds4_gpu_tensor_alloc((uint64_t)chunk * (G4_EMBED / 128u) * sizeof(float));
+    m->fp8_gate = ds4_gpu_tensor_alloc(pairs * G4_FF * sizeof(__nv_bfloat16));
+    m->fp8_up = ds4_gpu_tensor_alloc(pairs * G4_FF * sizeof(__nv_bfloat16));
+    m->hfp8_items = (mw_item *)calloc((size_t)2u * fp8_cap, sizeof(mw_item));
     m->pmid = ds4_gpu_tensor_alloc((uint64_t)G4_USED * G4_FF * sizeof(__nv_bfloat16));
     m->ptab = ds4_gpu_tensor_alloc((uint64_t)G4_LAYERS * 3u * G4_EXPERTS *
         sizeof(glmvq_matrix));
@@ -934,7 +1116,9 @@ ds4_g4_moe *ds4_gpu_g4_moe_create(ds4_gvq_ctx *gvq, uint32_t chunk) {
         sizeof(const uint8_t *));
     if (!m->in || !m->out || !m->gate || !m->up || !m->mid || !m->order ||
         !m->routes || !m->grouped || !m->tokpair || !m->htokpair || !m->items || !m->qmat ||
-        !m->hitems || !m->hqmat || !m->pmid || !m->ptab || !m->hbind || !m->hptab_main) {
+        !m->hitems || !m->hqmat || !m->pmid || !m->ptab || !m->hbind || !m->hptab_main ||
+        !m->fp8_items || !m->fp8_token || !m->fp8_x8 || !m->fp8_xs || !m->fp8_gate ||
+        !m->fp8_up || !m->hfp8_items) {
         ds4_gpu_g4_moe_free(m);
         return nullptr;
     }
@@ -954,10 +1138,18 @@ void ds4_gpu_g4_moe_free(ds4_g4_moe *m) {
     ds4_gpu_tensor_free(m->qmat);
     ds4_gpu_tensor_free(m->pmid);
     ds4_gpu_tensor_free(m->ptab);
+    ds4_gpu_tensor_free(m->fp8_items);
+    ds4_gpu_tensor_free(m->fp8_token);
+    ds4_gpu_tensor_free(m->fp8_x8);
+    ds4_gpu_tensor_free(m->fp8_xs);
+    ds4_gpu_tensor_free(m->fp8_gate);
+    ds4_gpu_tensor_free(m->fp8_up);
+    ds4_gpu_tensor_free(m->fp8_ref);
     free(m->routes);
     free(m->grouped);
     free(m->htokpair);
     free(m->hitems);
+    free(m->hfp8_items);
     free(m->hqmat);
     free(m->hbind);
     free(m->hptab_main);
@@ -1183,6 +1375,112 @@ static void g4_moe_verify_pair(const char *what, const ds4_gpu_tensor *got,
         what, sqrt(num / (den > 0.0 ? den : 1.0)), mx, a[0], b[0]);
 }
 
+/* FP8 gate/up for the 13-bit R13+8 GVQ1 experts (cuda/gemma4_mma8w.cuh).
+ * Opt-in until gated: DS4_GEMMA4_VQ_FP8=1. Every routed matrix must be E4M3
+ * with a 13th-bit plane and a residual stage, 704 x 2,816, with 16-byte
+ * aligned streams (the kernel's cp.async windows); otherwise 0 and the WMMA
+ * arm runs, so a 12-bit or differently aligned record can never take it. */
+static int g4_fp8_matrix_ok(const glmvq_matrix &m) {
+    const bool res = m.res != NULL;
+    return m.precision == GLMVQ_E4M3 && m.plane && m.rows == G4_FF && m.cols == G4_EMBED &&
+        (!res || m.res_book) &&
+        !((uintptr_t)m.main % 16u) && !((uintptr_t)m.plane % 4u) &&
+        (!res || !((uintptr_t)m.res % 16u)) && !((uintptr_t)m.book % 16u) &&
+        (!res || !((uintptr_t)m.res_book % 16u)) && !((uintptr_t)m.gain % 4u);
+}
+
+static int g4_vq_fp8_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("DS4_GEMMA4_VQ_FP8");
+        on = v && v[0] == '1' && !v[1];
+    }
+    return on != 0;
+}
+
+/* One line on the first decision either way: a silent fallback must never
+ * read as a working arm. */
+static void g4_fp8_refuse(const char *why) {
+    static int once = 0;
+    if (!once) { once = 1; fprintf(stderr, "ds4: [gemma4-fp8] gate/up not taken: %s\n", why); }
+}
+
+static void g4_fp8_refuse_matrix(const glmvq_matrix &m) {
+    static int once = 0;
+    if (once) { return; }
+    once = 1;
+    fprintf(stderr, "ds4: [gemma4-fp8] first routed matrix %ux%u prec=%u plane=%p res=%p "
+        "rbook=%p main%%16=%u plane%%16=%u res%%16=%u book%%16=%u rbook%%16=%u gain%%4=%u\n",
+        m.rows, m.cols, (unsigned)m.precision, (const void *)m.plane, (const void *)m.res,
+        (const void *)m.res_book, (unsigned)((uintptr_t)m.main % 16u),
+        (unsigned)((uintptr_t)m.plane % 16u), (unsigned)((uintptr_t)m.res % 16u),
+        (unsigned)((uintptr_t)m.book % 16u), (unsigned)((uintptr_t)m.res_book % 16u),
+        (unsigned)((uintptr_t)m.gain % 4u));
+}
+
+static void g4_fp8_active(void) {
+    static int once = 0;
+    if (!once) { once = 1; fprintf(stderr, "ds4: [gemma4-fp8] gate/up active (E4M3 13-bit, 704-row tail)\n"); }
+}
+
+static int g4_fp8_gate_up(ds4_g4_moe *m, const uint32_t *counts, const uint32_t *offsets,
+        uint32_t rows, const ds4_gpu_tensor *input, uint64_t pairs, cudaStream_t stream) {
+    if (!m || !counts || !offsets || !rows || !input || (G4_FF & 1u) || !m->fp8_x8) {
+        g4_fp8_refuse("scratch or geometry");
+        return 0;
+    }
+    uint32_t nit = 0, e0 = G4_EXPERTS;
+    for (uint32_t e = 0; e < G4_EXPERTS; e++) {
+        if (!counts[e]) { continue; }
+        if (!g4_fp8_matrix_ok(m->hqmat[e]) || !g4_fp8_matrix_ok(m->hqmat[G4_EXPERTS + e])) {
+            g4_fp8_refuse_matrix(m->hqmat[e]);
+            g4_fp8_refuse("a routed matrix is not 13-bit E4M3 704x2816, aligned");
+            return 0;
+        }
+        if (e0 == G4_EXPERTS) { e0 = e; }
+        nit += (counts[e] + MW_BT - 1u) / MW_BT;
+    }
+    if (!nit || e0 == G4_EXPERTS || nit > m->fp8_items_cap) {
+        g4_fp8_refuse("no routed expert or the item list is over capacity");
+        return 0;
+    }
+    /* Gate at [0, nit), up at [nit, 2nit): one item per expert pair group. */
+    uint32_t k = 0;
+    for (uint32_t mat = 0; mat < 2u; mat++) {
+        for (uint32_t e = 0; e < G4_EXPERTS; e++) {
+            if (!counts[e]) { continue; }
+            const glmvq_matrix &mx = m->hqmat[mat * G4_EXPERTS + e];
+            for (uint32_t t0 = 0; t0 < counts[e]; t0 += MW_BT) {
+                const uint32_t nt = counts[e] - t0 < MW_BT ? counts[e] - t0 : MW_BT;
+                m->hfp8_items[k++] = {offsets[e] + t0, nt, mx.gain, mx.main, mx.plane,
+                    mx.res, 0u};
+            }
+        }
+    }
+    if (!ds4_gpu_tensor_write(m->fp8_items, 0, m->hfp8_items, (uint64_t)k * sizeof(mw_item))) {
+        return 0;
+    }
+    const glmvq_matrix &g0 = m->hqmat[e0], &u0 = m->hqmat[G4_EXPERTS + e0];
+    if (!g4_mw_gate_up((const mw_item *)m->fp8_items->ptr, nit,
+            (const uint8_t *)g0.book, (const uint8_t *)g0.res_book,
+            (const uint8_t *)u0.book, (const uint8_t *)u0.res_book, g0.res != NULL,
+            (const float *)input->ptr, (uint8_t *)m->fp8_x8->ptr, (float *)m->fp8_xs->ptr,
+            rows, G4_EMBED, (const uint32_t *)m->order->ptr, (uint32_t *)m->fp8_token->ptr,
+            (uint32_t)pairs, (__nv_bfloat16 *)m->fp8_gate->ptr,
+            (__nv_bfloat16 *)m->fp8_up->ptr, G4_FF, G4_EMBED, stream)) {
+        return 0;
+    }
+    /* Gemma's routed FFN is tanh-GELU; the down projection stays on WMMA. */
+    const uint64_t count = pairs * G4_FF;
+    g4_mw_gelu_kernel<<<(uint32_t)((count + GLMVQ_THREADS - 1u) / GLMVQ_THREADS),
+        GLMVQ_THREADS, 0, stream>>>((float *)m->mid->ptr,
+        (const __nv_bfloat16 *)m->fp8_gate->ptr, (const __nv_bfloat16 *)m->fp8_up->ptr,
+        count);
+    if (!cuda_ok(cudaGetLastError(), "Gemma-4 FP8 GLU")) { return 0; }
+    g4_fp8_active();
+    return 1;
+}
+
 /* Direct VQ prefill for the whole layer: gather every route row once, run
  * the fused gate/up over all experts' work items in one launch, then the
  * down projection, then scatter every route once. Returns 0 without touching
@@ -1248,9 +1546,34 @@ static int g4_moe_run_prefill(ds4_g4_moe *m, ds4_gpu_tensor *out, const ds4_gpu_
     }
     /* G4_USED routes per token, so order[token] / G4_USED is a >> 3. */
     static_assert(G4_USED == 8, "the fused gather shift assumes eight routes per token");
+    const uint64_t pairs = (uint64_t)rows * G4_USED;
+    /* The opt-in FP8 gate/up writes m->mid itself; its absence keeps the
+     * WMMA GLU below. The down projection always uses the WMMA arm. */
+    int fp8 = 0;
+    if (g4_vq_fp8_on() && g4_vq_prefill()) {
+        fp8 = g4_fp8_gate_up(m, counts, offsets, rows, input, pairs, ds4_current_stream());
+        /* One-shot layer-0 diagnostic: the same GLU on the WMMA arm, then
+         * relL2/max of the two m->mid buffers. */
+        const char *venv = getenv("DS4_GEMMA4_VQ_FP8_VERIFY");
+        static int verified = 0;
+        if (fp8 && !verified && venv && venv[0] == '1' && !venv[1]) {
+            verified = 1;
+            if (!m->fp8_ref) {
+                m->fp8_ref = ds4_gpu_tensor_alloc(pairs * G4_FF * sizeof(float));
+            }
+            if (!m->fp8_ref || !g4_vq_gemm_items((const g4_vqp_item *)m->items->ptr, count_glu,
+                    (const glmvq_matrix *)m->qmat->ptr, (const uint32_t *)m->order->ptr, 3u, true,
+                    (const float *)input->ptr, G4_EMBED, (float *)m->fp8_ref->ptr, G4_FF,
+                    ds4_current_stream())) {
+                fprintf(stderr, "ds4: [gemma4-fp8] verify reference failed\n");
+            } else {
+                g4_moe_verify_pair("fp8 glu", m->mid, m->fp8_ref, pairs * G4_FF);
+            }
+        }
+    }
     const uint32_t scatter_blocks = (uint32_t)(((uint64_t)rows * G4_EMBED + GLMVQ_THREADS - 1) /
         GLMVQ_THREADS);
-    if (!g4_vq_gemm_items((const g4_vqp_item *)m->items->ptr, count_glu,
+    if (!fp8 && !g4_vq_gemm_items((const g4_vqp_item *)m->items->ptr, count_glu,
             (const glmvq_matrix *)m->qmat->ptr, (const uint32_t *)m->order->ptr, 3u, true,
             (const float *)input->ptr, G4_EMBED,
             (float *)m->mid->ptr, G4_FF, ds4_current_stream())) {
@@ -2148,5 +2471,11 @@ uint64_t ds4_gpu_g4_moe_workspace(uint32_t chunk) {
 }
 
 #include "ds4_gemma4_hvq.cuh"
+
+/* The decode-step graph primitives last: they need ds4_capture_active,
+ * ds4_current_stream, cuda_ok (ds4_cuda.cu) and gvq_stream
+ * (ds4_glmvq_gpu.cuh, included above), and nothing in this file calls them
+ * yet. The host orchestration lives in ds4_gemma4_capture.inc. */
+#include "cuda/gemma4_graph.cuh"
 
 #endif

@@ -794,6 +794,43 @@ static bool gemma4_stream_load(ds4_gemma4_stream *s, const ds4_gemma4_layer *l,
 /* Read the next `rows` routes, stage the largest prefix whose expert union
  * fits the cache, and return that prefix. The caller runs the MoE over the
  * same prefix with the ids left in s->ids. */
+/* Admit every (layer, expert) record the pool can hold, before any request
+ * runs, so the decode step finds each route already resident. This is what
+ * lets a whole-step capture exist on this lane: an admitted set means
+ * gemma4_stream_stage finds every route with no miss, and its `free_slots`
+ * reaches zero, which is the resident condition gemma4_moe_run tests before
+ * the persistent kernels. The host route read inside stage stays, so the
+ * capture itself still refuses this lane until the step's routes are device
+ * only; admission is the prerequisite, not the whole path.
+ * Only a pool that holds the entire expert set qualifies: a smaller pool
+ * keeps the lazy fill this lane was measured with, because admitting its
+ * slots in layer order would displace the routers' own working set.
+ * Returns the number of records admitted; leaves the pool warm and consistent
+ * through the same map the runtime reads. */
+static int gemma4_stream_admit_all(ds4_gemma4_stream *s, const ds4_weights *w) {
+    const uint64_t all = (uint64_t)G4_LAYERS * G4_EXPERTS;
+    if (!s || !w || !w->gemma4 || !s->slots || !s->slot_map || s->count < all) {
+        return 0;
+    }
+    int admitted = 0;
+    uint32_t cursor = 0;
+    for (uint32_t il = 0; il < G4_LAYERS; il++) {
+        const ds4_gemma4_layer *l = &w->gemma4[il];
+        for (uint32_t e = 0; e < G4_EXPERTS; e++) {
+            if (gemma4_stream_find(s, il, e) >= 0) { continue; }
+            if (!s->free_slots) { return admitted; }
+            const uint32_t slot = cursor++ % s->count;
+            s->slots[slot].used = 0u;
+            s->slots[slot].pinned = 0u;
+            if (!gemma4_stream_load(s, l, il, e, slot, false)) { return admitted; }
+            gemma4_stream_map_set(s, slot, il, e);
+            if (s->free_slots) { s->free_slots--; }
+            admitted++;
+        }
+    }
+    return gemma4_stream_ring_flush(s) ? admitted : 0;
+}
+
 static uint32_t gemma4_stream_stage(ds4_gemma4_stream *s, const ds4_model *m,
         const ds4_weights *w, uint32_t il, const ds4_gpu_tensor *selected,
         uint32_t first, uint32_t rows, const int32_t *host_ids) {

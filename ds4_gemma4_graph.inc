@@ -17,6 +17,28 @@ struct ds4_gemma4_mtp_runtime;
 static bool gemma4_mtp_publish(struct ds4_gemma4_graph *g, uint32_t row);
 static void gemma4_mtp_drop_hidden(struct ds4_gemma4_graph *g);
 static void gemma4_mtp_runtime_free(struct ds4_gemma4_mtp_runtime *r);
+/* ds4_gemma4_capture.inc, included after this file in ds4.c: the capture owns
+ * the per-width instances, the pinned readback and the teardown. */
+static void gemma4_capture_free(struct ds4_gemma4_graph *g);
+/* The decode step, when this graph can replay one (ds4_gemma4_capture.inc).
+ * 0 leaves the caller on the direct forward. `struct ds4_gemma4_graph` is
+ * spelled out because the typedef above is not in scope yet. */
+static int gemma4_capture_step(struct ds4_gemma4_graph *g, ds4_model *m, ds4_weights *w,
+        int token, int *next);
+/* The MTP verify block, recorded as one graph over the drafter's device token
+ * rows (ds4_gemma4_capture.inc). 0 leaves the caller on the direct sequence. */
+static int gemma4_capture_verify_step(struct ds4_gemma4_graph *g, ds4_model *m,
+        ds4_weights *w, const ds4_gpu_tensor *tok_dev, ds4_gpu_tensor *verify,
+        ds4_gpu_tensor *next, uint32_t n, uint32_t pos, int32_t *target);
+static int gemma4_capture_argmax(const struct ds4_gemma4_graph *g, int32_t *next);
+static void gemma4_capture_note_direct(struct ds4_gemma4_graph *g, uint32_t rows);
+/* One captured drafter step (ds4_gemma4_capture.inc). Called from the draft
+ * loop in ds4_gemma4_mtp.inc, which this file precedes in ds4.c, so the
+ * declaration lives here. 0 leaves the caller on the direct step. */
+static int gemma4_capture_draft_step(struct ds4_gemma4_mtp_runtime *r,
+        struct ds4_gemma4_graph *g, const ds4_model *m, const ds4_weights *w,
+        const ds4_gemma4_mtp *b, uint32_t step, int token, uint32_t pos,
+        int *next);
 
 /* The attention selectors, defined with the dispatch below; the graph-open
  * log names the kernels the full-layer lane will run. */
@@ -27,11 +49,19 @@ static bool g4_attn_split_mma(void);
 /* The drafter and trunk read the same packed full-layer rows at decode widths. */
 static bool gemma4_fp8_decode(ds4_gpu_tensor *out, const ds4_gpu_tensor *q,
         const ds4_gpu_tensor *cache, const ds4_gpu_tensor *positions,
-        uint32_t rows, uint32_t first, uint32_t heads, uint32_t keys) {
-    return (g4_attn_split() && g4_attn_split_mma()
-        ? ds4_gpu_g4_attn_split_fp8 : ds4_gpu_g4_attn_fp8)(
-            out, q, cache, positions, rows, first, heads, G4_GLOBAL_KV_HEADS,
-            G4_GLOBAL_HEAD_DIM, 0u, 0u, keys, ds4_gemma4_full_kv_row());
+        uint32_t rows, uint32_t first, uint32_t heads, uint32_t keys,
+        uint32_t counts_at) {
+    /* The split kernel reads the live position on the device, which is what a
+     * captured step needs. The scalar fallback keeps the host arithmetic; a
+     * capture is only admitted on the split path. */
+    if (g4_attn_split() && g4_attn_split_mma()) {
+        return ds4_gpu_g4_attn_split_fp8(out, q, cache, positions, rows, counts_at,
+            heads, G4_GLOBAL_KV_HEADS, G4_GLOBAL_HEAD_DIM, 0u, 0u, keys,
+            ds4_gemma4_full_kv_row(), G4_POS_DEVICE);
+    }
+    return ds4_gpu_g4_attn_fp8(out, q, cache, positions, rows, first, heads,
+        G4_GLOBAL_KV_HEADS, G4_GLOBAL_HEAD_DIM, 0u, 0u, keys,
+        ds4_gemma4_full_kv_row());
 }
 
 /* cuda/gemma4_q8_down.cuh: the dense-down Q8_0 twin. */
@@ -59,6 +89,7 @@ typedef struct ds4_gemma4_graph {
     ds4_gpu_tensor *router_logits;                         /* [rows][128] */
     ds4_gpu_tensor *selected, *weights;                    /* [rows*8] */
     ds4_gpu_tensor *logits;                                /* [vocab] */
+    ds4_gpu_tensor *next;                                  /* [1] i32 device argmax */
     ds4_gpu_tensor *tokens;                                /* [rows] i32 */
     ds4_gpu_tensor *positions;                             /* [rows] u32 */
     ds4_gpu_tensor *inv_sliding, *inv_full;                /* rope tables */
@@ -69,10 +100,28 @@ typedef struct ds4_gemma4_graph {
     bool full_fp8;
     float scalar[G4_LAYERS];
     uint64_t kv_bytes;
+    /* Lazy frontier logits: greedy steps read only the 4-byte `next` id and
+     * record where the 1 MiB device logits live (`logits` or `mtp->verify`),
+     * materializing `s->logits` only when sampling, copy_logits or payload
+     * save asks for the full distribution. */
+    const ds4_gpu_tensor *logits_src;
+    uint64_t logits_src_off;
+    int32_t last_argmax;
+    bool host_logits_valid;
     /* The drafter's device state, owned by graph 0 when `--mtp` armed it. */
     struct ds4_gemma4_mtp_runtime *mtp;
     bool ready;
     bool failed;
+    /* The decode-step capture (ds4_gemma4_capture.inc). NULL until a step is
+     * eligible; the state itself carries the per-width instances, the pinned
+     * readback slots and the request-local failure latches. */
+    struct ds4_gemma4_capture *capture;
+    /* Counted by the caller, per row width: how many direct steps this graph
+     * has walked at that width. A width's capture needs one, so every lazy
+     * allocation and the persistent MoE bind are warm before a step is
+     * recorded (ds41's n_direct1 / n_direct_n, ds4_ds41_graph.inc:146-159).
+     * [0] unused. */
+    uint32_t direct_rows[G4_HEAD_ROWS + 1];
     /* A bank graph owns its KV caches only; every other pointer, the GVQ
      * context and the expert scratch belong to graph 0. Bank forwards are
      * serialized under the engine generation lock, so sharing them is
@@ -265,6 +314,7 @@ static void gemma4_graph_clear(ds4_gemma4_graph *g) {
         memset(g, 0, sizeof(*g));
         return;
     }
+    gemma4_capture_free(g);
     gemma4_mtp_runtime_free(g->mtp);
     g->mtp = NULL;
     ds4_gpu_g4_moe_free(g->moe);
@@ -285,6 +335,7 @@ static void gemma4_graph_clear(ds4_gemma4_graph *g) {
     ds4_gpu_tensor_free(g->selected);
     ds4_gpu_tensor_free(g->weights);
     ds4_gpu_tensor_free(g->logits);
+    ds4_gpu_tensor_free(g->next);
     ds4_gpu_tensor_free(g->tokens);
     ds4_gpu_tensor_free(g->positions);
     ds4_gpu_tensor_free(g->inv_sliding);
@@ -393,6 +444,7 @@ static ds4_gemma4_graph *gemma4_graph_create(ds4_model *m, ds4_weights *w,
     G4_ALLOC(selected, (uint64_t)rows * G4_USED * sizeof(uint32_t));
     G4_ALLOC(weights, (uint64_t)rows * G4_USED * sizeof(float));
     G4_ALLOC(logits, (uint64_t)G4_VOCAB * sizeof(float));
+    G4_ALLOC(next, sizeof(int32_t));
     G4_ALLOC(tokens, (uint64_t)rows * sizeof(int32_t));
     G4_ALLOC(positions, (uint64_t)rows * sizeof(uint32_t));
     G4_ALLOC(inv_sliding, G4_HEAD_DIM / 2u * sizeof(float));
@@ -511,9 +563,40 @@ static bool gemma4_graph_reset(ds4_gemma4_graph *g) {
     g->position = 0;
     g->high = g->restored = 0;
     g->failed = false;
+    g->logits_src = NULL;
+    g->logits_src_off = 0;
+    g->last_argmax = -1;
+    g->host_logits_valid = false;
     /* The published hidden belongs to a forward this reset discards. */
     gemma4_mtp_drop_hidden(g);
     return true;
+}
+
+static bool gemma4_read_logits_into(ds4_gemma4_graph *g, const ds4_gpu_tensor *src,
+        uint64_t offset, float *dst) {
+    if (!g || !src || !dst ||
+        !ds4_gpu_tensor_read(src, offset, dst, (uint64_t)DS4_N_VOCAB * sizeof(float))) {
+        return false;
+    }
+    uint32_t bad = 0;
+    for (uint32_t i = 0; i < DS4_N_VOCAB; i++) {
+        if (!isfinite(dst[i])) { bad++; }
+    }
+    if (bad) {
+        fprintf(stderr, "ds4: Gemma-4 logits hold %u non-finite values of %u\n",
+            bad, (uint32_t)DS4_N_VOCAB);
+        return false;
+    }
+    g->host_logits_valid = true;
+    g->last_argmax = sample_argmax(dst, DS4_N_VOCAB);
+    return true;
+}
+
+static bool gemma4_ensure_logits_buf(ds4_gemma4_graph *g, float *dst) {
+    if (!g || g->failed || !dst) { return false; }
+    if (g->host_logits_valid) { return true; }
+    if (!g->logits_src) { return false; }
+    return gemma4_read_logits_into(g, g->logits_src, g->logits_src_off, dst);
 }
 
 /* Whether `g` can resume at position k: the full layers keep every
@@ -959,7 +1042,7 @@ static bool gemma4_moe_run(ds4_gemma4_graph *g, const ds4_model *m,
 }
 
 static bool gemma4_layer(ds4_gemma4_graph *g, ds4_model *m, ds4_weights *w,
-        uint32_t il, uint32_t rows, uint32_t first) {
+        uint32_t il, uint32_t rows, uint32_t first, uint32_t counts_at) {
     const ds4_gemma4_layer *l = &w->gemma4[il];
     const uint32_t hash_layer = gemma4_hash_layer();
     const bool hash_stages = il == 0 || il == hash_layer;
@@ -1036,7 +1119,7 @@ static bool gemma4_layer(ds4_gemma4_graph *g, ds4_model *m, ds4_weights *w,
         if ((rows == 1u || (rows <= (uint32_t)G4_HEAD_ROWS && !gemma4_exact_prefill())) &&
             kv == G4_GLOBAL_KV_HEADS && dim == G4_GLOBAL_HEAD_DIM) {
             G4_STEP(gemma4_fp8_decode(g->attn, g->q, g->fkcache[il],
-                g->positions, rows, first, G4_HEADS, 0u),
+                g->positions, rows, first, G4_HEADS, 0u, counts_at),
                 "attention");
         } else if (rows >= 16u && kv == 2u && dim == 512u && g4_attn_mma()) {
             G4_STEP(ds4_gpu_g4_attn_mma_fp8(g->attn, g->q, g->fkcache[il],
@@ -1083,8 +1166,8 @@ static bool gemma4_layer(ds4_gemma4_graph *g, ds4_model *m, ds4_weights *w,
         if ((rows == 1u || (rows <= (uint32_t)G4_HEAD_ROWS && !gemma4_exact_prefill())) &&
             g4_attn_split()) {
             G4_STEP(ds4_gpu_g4_attn_split(g->attn, g->q, g->kcache[il], g->vcache[il],
-                g->positions, rows, first, G4_HEADS, kv, dim, full ? 0u : G4_WINDOW,
-                ring, 0u), "attention");
+                g->positions, rows, counts_at, G4_HEADS, kv, dim, full ? 0u : G4_WINDOW,
+                ring, 0u, G4_POS_DEVICE), "attention");
         } else if (rows == 1u && g4_attn_fast()) {
             G4_STEP(ds4_gpu_g4_attn_fast(g->attn, g->q, g->kcache[il], g->vcache[il],
                 g->positions, rows, first, G4_HEADS, kv, dim, full ? 0u : G4_WINDOW,
@@ -1277,24 +1360,23 @@ static bool gemma4_layer(ds4_gemma4_graph *g, ds4_model *m, ds4_weights *w,
 }
 
 
-/* tokens at absolute positions first..first+rows-1; logits for the last row. */
-static bool gemma4_forward(ds4_gemma4_graph *g, ds4_model *m, ds4_weights *w,
-        const uint32_t *tokens, uint32_t rows, uint32_t first, bool want_logits) {
-    if (!g->ready || !rows || first + rows > g->ctx || rows > g->rows) { return false; }
-    /* Counted before any layer writes: a failed forward's rows count too. */
-    if (first + rows > g->high) { g->high = first + rows; }
-    int32_t ids[G4_PREFILL_MAX];
-    uint32_t pos[G4_PREFILL_MAX];
-    if (rows > G4_PREFILL_MAX) { return false; }
-    for (uint32_t r = 0; r < rows; r++) {
-        if (tokens) { ids[r] = (int32_t)tokens[r]; }
-        pos[r] = first + r;
-    }
-    if ((tokens && !ds4_gpu_tensor_write(g->tokens, 0, ids, (uint64_t)rows * sizeof(int32_t))) ||
-        !ds4_gpu_tensor_write(g->positions, 0, pos, (uint64_t)rows * sizeof(uint32_t))) {
-        fprintf(stderr, "ds4: Gemma-4 token/position upload failed at row %u\n", first);
-        return false;
-    }
+/* The forward body: every kernel from the embedding gather to the argmax.
+ * The caller has already uploaded this row's tokens (unless it holds them on
+ * the device already) and positions into g->tokens and g->positions.
+ *
+ * Split from gemma4_forward because that upload is a blocking H2D memcpy,
+ * which a capture cannot record: a captured step uploads through the pinned
+ * zero-copy kernel instead and enters here directly.
+ *
+ * `counts_at` is the position a capture must size every position-dependent
+ * grid and shared-memory bound for: the bucket's ceiling (the last position
+ * the graph can replay), not this row's. Only a captured call passes a
+ * ceiling, and only the split-K attention launch reads quantities from it;
+ * every kernel that writes an output takes its position from g->positions on
+ * the device (G4_POS_DEVICE), so the two agree at the row's own position and
+ * a wider grid is bit-identical. */
+static bool gemma4_forward_body(ds4_gemma4_graph *g, ds4_model *m, ds4_weights *w,
+        uint32_t rows, uint32_t first, bool want_logits, uint32_t counts_at) {
     if (!ds4_gpu_embed_tokens_quant_tensor(g->cur, g->tokens, m->map, m->size,
             w->token_embd->abs_offset, w->token_embd->type, G4_VOCAB, rows, G4_EMBED)) {
         fprintf(stderr, "ds4: Gemma-4 embedding gather failed (type %d) at row %u\n",
@@ -1307,8 +1389,23 @@ static bool gemma4_forward(ds4_gemma4_graph *g, ds4_model *m, ds4_weights *w,
         return false;
     }
     const bool hash_layers = gemma4_hash_layers();
+    /* DS4_GEMMA4_GRAPH_TRACE=1 names the layer whose step voided a capture:
+     * cudaStreamCaptureStatusInvalidated means an unsupported call ran while
+     * recording, and the layer index is the only way to find it without a
+     * debugger. Diagnostic only; nothing is printed without the variable. */
+    const int cap_trace = ds4_gpu_capture_active() && getenv("DS4_GEMMA4_GRAPH_TRACE") != NULL;
+    if (cap_trace && ds4_gpu_g4_graph_capture_status() != 1) {
+        fprintf(stderr, "ds4: [gemma4-graph] capture invalidated before layer 0 (status %d)\n",
+            ds4_gpu_g4_graph_capture_status());
+        return false;
+    }
     for (uint32_t il = 0; il < G4_LAYERS; il++) {
-        if (!gemma4_layer(g, m, w, il, rows, first)) { return false; }
+        if (!gemma4_layer(g, m, w, il, rows, first, counts_at)) { return false; }
+        if (cap_trace && ds4_gpu_g4_graph_capture_status() != 1) {
+            fprintf(stderr, "ds4: [gemma4-graph] capture invalidated at layer %u (status %d)\n",
+                il, ds4_gpu_g4_graph_capture_status());
+            return false;
+        }
         gemma4_probe_at(g->cur, il, "layer out");
     if (il == 0 && rows > 1) { gemma4_probe_row(g->cur, il, "layer out", rows - 1u, G4_EMBED); }
     if (il == 0) { for (uint32_t r = 0; r < rows; r++) { gemma4_row_hash(g->cur, il, "layer out", r, G4_EMBED); } }
@@ -1326,7 +1423,16 @@ static bool gemma4_forward(ds4_gemma4_graph *g, ds4_model *m, ds4_weights *w,
      * consumes it as `last_hidden_state`); when want_logits is false (MTP
      * verify), commit publishes the kept row instead. */
     if (want_logits && g->mtp && !gemma4_mtp_publish(g, rows - 1u)) { return false; }
-    if (!want_logits) { return true; }
+    /* A logits-free forward (MTP verify) leaves `logits` untouched, so the
+     * cached frontier must not keep describing the previous forward's row:
+     * commit republishes `logits_src` when the trial is spent. */
+    if (!want_logits) {
+        g->logits_src = NULL;
+        g->logits_src_off = 0;
+        g->last_argmax = -1;
+        g->host_logits_valid = false;
+        return true;
+    }
     ds4_gpu_tensor *last = ds4_gpu_tensor_view(g->norm,
         (uint64_t)(rows - 1u) * G4_EMBED * sizeof(float), (uint64_t)G4_EMBED * sizeof(float));
     if (!last) {
@@ -1344,7 +1450,44 @@ static bool gemma4_forward(ds4_gemma4_graph *g, ds4_model *m, ds4_weights *w,
             ds4_gpu_g4_softcap(g->logits, G4_VOCAB);
     }
     ds4_gpu_tensor_free(last);
-    if (!ok) { fprintf(stderr, "ds4: Gemma-4 vocabulary head failed\n"); }
+    if (!ok) {
+        fprintf(stderr, "ds4: Gemma-4 vocabulary head failed\n");
+        return false;
+    }
+    if (g->next && !ds4_gpu_argmax_rows_tensor(g->next, g->logits, G4_VOCAB, 1u)) {
+        fprintf(stderr, "ds4: Gemma-4 vocabulary argmax failed\n");
+        return false;
+    }
+    g->logits_src = g->logits;
+    g->logits_src_off = 0;
+    g->host_logits_valid = false;
+    g->last_argmax = -1;
     gemma4_probe_at(g->logits, G4_LAYERS, "logits");
-    return ok;
+    return true;
+}
+
+/* tokens at absolute positions first..first+rows-1; logits for the last row.
+ * The strict entry point: uploads the row with the blocking H2D copy and
+ * enters the body. A captured step calls gemma4_forward_body directly after
+ * its zero-copy upload. */
+static bool gemma4_forward(ds4_gemma4_graph *g, ds4_model *m, ds4_weights *w,
+        const uint32_t *tokens, uint32_t rows, uint32_t first, bool want_logits,
+        uint32_t counts_at) {
+    if (!g->ready || !rows || first + rows > g->ctx || rows > g->rows || rows > G4_PREFILL_MAX) {
+        return false;
+    }
+    /* Counted before any layer writes: a failed forward's rows count too. */
+    if (first + rows > g->high) { g->high = first + rows; }
+    int32_t ids[G4_PREFILL_MAX];
+    uint32_t pos[G4_PREFILL_MAX];
+    for (uint32_t r = 0; r < rows; r++) {
+        if (tokens) { ids[r] = (int32_t)tokens[r]; }
+        pos[r] = first + r;
+    }
+    if ((tokens && !ds4_gpu_tensor_write(g->tokens, 0, ids, (uint64_t)rows * sizeof(int32_t))) ||
+        !ds4_gpu_tensor_write(g->positions, 0, pos, (uint64_t)rows * sizeof(uint32_t))) {
+        fprintf(stderr, "ds4: Gemma-4 token/position upload failed at row %u\n", first);
+        return false;
+    }
+    return gemma4_forward_body(g, m, w, rows, first, want_logits, counts_at);
 }

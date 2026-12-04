@@ -1,0 +1,49 @@
+Gemma-4 hVQ FP8 gate/up on one RTX 4070 SUPER (speed-bench standard)
+NVIDIA GeForce RTX 4070 SUPER, 2026-12-04
+source 172e5384 (branch Gemma4-Hvq-Improvement)
+ds4-bench sha256 a0291c6ecbdc0c94552bf640d5123f0fbb41c10a0203e89cc5c16453b1f6dd1f
+CUDA 13.3, driver 610.43.03, SM clocks unpinned (2,760-2,790 MHz sampled
+during the same session's decode-graph runs)
+artifact <release-dir>, release.json parts:
+  trunk     5249442a70491fab66ae8d092777ccb40916a612c5d99858f44766fc4c2d77ee
+  mtp       2a06ea6d9324a0744953f10691c5cfb552a0b7f92890ca436a085b2c8ddd42a6
+  embedding 57154d1991fca3d97a04a05bd169bade340387f10d98e6410e87d9e44ef7ada0
+corpus speed-bench/promessi_sposi.txt sha256 f53e0d80cb2d4492d24ebd63c7000c397b16ae70f9bf09b3763e5d8323ec209f
+workload MTP draft 2, 128 greedy tokens, prefill chunk 1024, one fresh process
+per frontier, frontiers 2048/4096/8192/16384/32768/65536/131072
+environment, FP8 arm
+  DS4_GEMMA4_FULL_KV=fp8 DS4_GEMMA4_VQ_FP8=1 DS4_GEMMA4_MOE_CACHE_MIB=4096
+  DS4_GEMMA4_Q8_DOWN_TOK=32 DS4_GEMMA4_DRAFTER_DEVICE=1
+environment, BF16 arm
+  the same without DS4_GEMMA4_FULL_KV and DS4_GEMMA4_VQ_FP8, frontiers to 16384
+  (a 32K BF16 session does not fit the card)
+command
+  ./ds4-bench --cuda -m <release-dir> \
+    --mtp <release-dir>/gemma4-hvq8-mtp.gguf --mtp-draft 2 \
+    --prompt-file speed-bench/promessi_sposi.txt --ctx-start N --ctx-max N \
+    --gen-tokens 128 --csv <out.csv>
+arms
+  rtx4070_super_gemma4_hvq_fp8_172e5384.csv    FP8 gate/up and FP8 full-layer KV
+  rtx4070_super_gemma4_hvq_fp8_172e5384_r2.csv second pass
+  rtx4070_super_gemma4_hvq_bf16_c1k_172e5384.csv  matched BF16 arm
+chunk 1024 is the size that admits a 128K FP8 session; chunk 2048 was refused
+at 128K with a 601.9 MiB deficit (KV 1.84 GiB + workspace 1403.6 MiB + margin).
+prefill tok/s, matched BF16 against FP8 at chunk 1024:
+  2048   1344.21 / 1809.08   (+34.6 percent)
+  4096   1576.74 / 2270.66   (+44.0 percent)
+  8192   1728.44 / 2599.64   (+50.4 percent)
+  16384  1786.27 / 2737.13   (+53.2 percent)
+FP8 pass one, prefill / decode:
+  2048   1809.08 / 63.67
+  4096   2270.66 / 79.63
+  8192   2599.64 / 86.42
+  16384  2737.13 / 62.49
+  32768  2600.41 / 39.33
+  65536  2249.83 / 79.07
+  131072 1742.19 / 45.82
+FP8 pass two agrees within 1.1 percent prefill at every frontier. Decode moves
+with MTP acceptance at this context (39.33 at 32K against 79.07 at 64K in the
+same arm), so it supports no speed claim here.
+limits: the arm is opt-in (DS4_GEMMA4_VQ_FP8=1) and has no long-context NLL or
+top-1 gate yet; the layer-0 GLU measured relL2 2.104e-02 against the WMMA GLU
+on GB10.

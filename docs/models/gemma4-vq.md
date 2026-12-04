@@ -72,12 +72,33 @@ spans, one CTA each, joined by a combine kernel; the full layers run it on
 tensor cores (`cuda/gemma4_attn_split_mma.cuh`). The tied head is the
 family's own BF16 GEMV, with the 30·tanh cap.
 
+**Decode capture.** A decode or verify step is recorded as one CUDA graph per
+row width and 1,024-position bucket, after that width has walked a direct
+step; the body reads each row's own position on the device, so one instance
+replays the whole bucket. A failed capture retires only its lane, the
+one-row decode graph or the verify widths, and that step re-runs direct.
+`DS4_GEMMA4_NO_GRAPH=1` runs every step direct.
+
 **Prefill (512-row chunks; `--native-chunk` up to 8,192).** The Q4_K
 projections and the expert routes are grouped over the chunk, so each expert
 matrix is decoded once per chunk (`cuda/gemma_vq_prefill.cuh`). Attention
 runs on tensor cores from 16 rows (`cuda/gemma4_attn_mma.cuh`: one CTA per KV
 head and row tile, 32-key tiles, F32 online softmax, P in BF16); the 2–8-row
 verify blocks of the drafter keep the tile kernel.
+
+**FP8 gate/up (opt-in).** `DS4_GEMMA4_VQ_FP8=1` feeds the 13-bit E4M3
+codewords to `mma.m16n8k32.e4m3` through the family's own copy of MiniMax's
+warp-specialized kernel (`cuda/gemma4_mma8w.cuh`), with the 64-row partial
+tile handled in the copy so the shared kernel stays untouched. Activations
+quantize to E4M3 with one amax scale per 128. On an RTX 4070 SUPER at prefill
+chunk 1024, a matched BF16 arm against FP8 reads 1,344 to 1,809 tok/s at 2K
+(+34.6%), 1,729 to 2,600 at 8K (+50.4%) and 1,786 to 2,737 at 16K (+53.2%);
+the 128K lane reads 1,742. The arm also carries FP8 full-layer rows, and its
+layer-0 GLU measures 2.1% relL2 against the WMMA GLU on GB10. Draft
+acceptance pays for it: at 8K the verifier keeps 2.13 tokens per round on the
+FP8 arm against 2.67 on BF16, so decode reads 86.4 against 107.2 tok/s. It
+stays opt-in until the family has a teacher-forced NLL/KL gate. The record is
+`speed-bench/rtx4070_super_gemma4_hvq_fp8_172e5384.csv`.
 
 **KV.** A sliding layer keeps `window + max(chunk, 7)` rows (at most the
 context) written at `position % rows`, so a chunk never overwrites a slot one of its earlier
@@ -472,6 +493,11 @@ Values and opt-ins:
 | Variable | Effect |
 |---|---|
 | `DS4_GEMMA4_VQ_WMMA=1` | BF16 tensor-core tiles for direct expert prefill. The default uses scalar FMA. See the [paired quality results](../evidence/campaigns/2026-12/gemma4-hvq-review.md). |
+| `DS4_GEMMA4_VQ_FP8=1` | opt-in E4M3 tensor-core gate/up for the routed experts (`cuda/gemma4_mma8w.cuh`); unset keeps the BF16 WMMA GLU |
+| `DS4_GEMMA4_VQ_FP8_VERIFY=1` | print the layer-0 FP8 GLU's relL2 and max error against the WMMA GLU |
+| `DS4_GEMMA4_NO_GRAPH=1` | run every decode and verify step by direct dispatch instead of replaying its captured graph |
+| `DS4_GEMMA4_GRAPH_NODE_DUMP=<prefix>` | write each captured graph's node list to `<prefix>.<n>.txt` (diagnostic; off by default) |
+| `DS4_GEMMA4_READ_LOGITS=1` | copy the full logits vector to the host after every forward instead of reading the device argmax; also implied by `DS4_GEMMA4_DEBUG=1` |
 | `DS4_GEMMA4_PREFILL_CHUNK` | prefill rows per forward, 1–8,192 (default 512; `--native-chunk` sets it) |
 | `DS4_GEMMA4_Q8_DOWN_TOK` | dense-down token tile: 4 (default, bit-identical), 8, 16 or 32 (opt-in; reassociates the fp32 sum) |
 | `DS4_GEMMA4_EXACT_PREFILL=1` | one-row calls per route, the chunk-exactness gate |

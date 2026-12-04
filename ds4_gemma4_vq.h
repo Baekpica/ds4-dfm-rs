@@ -145,6 +145,14 @@ int ds4_gpu_g4_attn_mma(ds4_gpu_tensor *out, const ds4_gpu_tensor *query,
     uint32_t heads, uint32_t kv_heads, uint32_t dim, uint32_t window,
     uint32_t ring, uint32_t keys);
 
+/* Where the split-K kernels take a row's position from. Device reads
+ * `positions[row]` on the GPU, the form a captured step needs because a
+ * replay keeps one baked `first`; Host adds `row` to `first`. Device is the
+ * eager default as well, so the captured and eager launches are the same
+ * kernel, and the host bound (`first`) only sizes the grid and the combine's
+ * shared memory. */
+typedef enum { G4_POS_DEVICE, G4_POS_HOST } ds4_g4_pos_mode;
+
 /* Split-K decode/verify attention (cuda/gemma4_attn_split.cuh): 1..8 rows, the key
  * range divided across CTAs and joined by a combine kernel. The per-key
  * arithmetic is the fast kernel's; the softmax combine order differs. */
@@ -152,7 +160,7 @@ int ds4_gpu_g4_attn_split(ds4_gpu_tensor *out, const ds4_gpu_tensor *query,
     const ds4_gpu_tensor *key, const ds4_gpu_tensor *value,
     const ds4_gpu_tensor *positions, uint32_t rows, uint32_t first,
     uint32_t heads, uint32_t kv_heads, uint32_t dim, uint32_t window,
-    uint32_t ring, uint32_t keys);
+    uint32_t ring, uint32_t keys, ds4_g4_pos_mode pos_mode);
 
 /* The two tensor-core paths over the full layers' combined E4M3 rows
  * (ds4_gpu_g4_attn_fp8's cache): the prefill kernel decodes the tile to f16
@@ -166,7 +174,8 @@ int ds4_gpu_g4_attn_mma_fp8(ds4_gpu_tensor *out, const ds4_gpu_tensor *query,
 int ds4_gpu_g4_attn_split_fp8(ds4_gpu_tensor *out, const ds4_gpu_tensor *query,
     const ds4_gpu_tensor *kv, const ds4_gpu_tensor *positions, uint32_t rows,
     uint32_t first, uint32_t heads, uint32_t kv_heads, uint32_t dim,
-    uint32_t window, uint32_t ring, uint32_t keys, uint64_t row_bytes);
+    uint32_t window, uint32_t ring, uint32_t keys, uint64_t row_bytes,
+    ds4_g4_pos_mode pos_mode);
 
 /* Primitives as tensor calls (cuda/gemma4_primitives.cuh owns the kernels). */
 int ds4_gpu_g4_rms(ds4_gvq_ctx *ctx, ds4_gpu_tensor *out, const ds4_gpu_tensor *in,
@@ -207,6 +216,39 @@ int ds4_gpu_g4_attn(ds4_gpu_tensor *out, const ds4_gpu_tensor *query, const ds4_
     const ds4_gpu_tensor *value, const ds4_gpu_tensor *positions, uint32_t rows, uint32_t first,
     uint32_t heads, uint32_t kv_heads, uint32_t dim, uint32_t window, uint32_t ring,
     uint32_t keys);
+
+/* Decode-step CUDA graph primitives (cuda/gemma4_graph.cuh), the family's
+ * counterpart of the ds41 set in ds4_gpu.h. begin returns 1 when a capture is
+ * open (0 for the kill switch, a nested capture, or a setup failure); end
+ * restores the stream routing on every path and returns NULL when the capture
+ * was voided or instantiation failed, so the caller runs that step by direct
+ * dispatch. launch replays, sync drains the graph stream before any product is
+ * read, free destroys one regime. The host policy (which regime to capture,
+ * buckets, accounting) is ds4_gemma4_capture.inc's, not this layer's. */
+int ds4_gpu_g4_graph_capture_begin(ds4_gvq_ctx *gvq);
+void *ds4_gpu_g4_graph_capture_end(void);
+int ds4_gpu_g4_graph_launch(void *exec);
+void ds4_gpu_g4_graph_sync(void);
+void ds4_gpu_g4_graph_free(void *exec);
+/* cudaStreamCaptureStatus of the capture stream; a diagnostic for a capture
+ * that was invalidated mid-step. */
+int ds4_gpu_g4_graph_capture_status(void);
+
+/* Split-K scratch lifetime (ds4_gemma4_gpu.cuh). A capture bakes the
+ * scratch's address, so it is sized for the bucket's widest geometry and
+ * pinned before the capture opens; the pin makes a grow refuse instead of
+ * moving the buffer under a replay. `pos_hi` is the bucket's last position,
+ * `rows` the verify width. generation() changes whenever a grow moves the
+ * buffer, so a capture can detect that it was built against a stale one;
+ * unpin() returns the buffer to grow-on-demand for the eager path. */
+int ds4_gpu_g4_split_scratch_pin(uint32_t rows, uint32_t pos_hi);
+uint64_t ds4_gpu_g4_split_scratch_generation(void);
+void ds4_gpu_g4_split_scratch_unpin(void);
+
+/* Layers whose persistent MoE table is already bound. A capture needs all
+ * G4_LAYERS: the first bind of a layer uploads with a blocking copy, and the
+ * grouped fallback reads routes on the host, so both void a capture. */
+uint32_t ds4_gpu_g4_moe_persist_bound(const ds4_g4_moe *moe);
 
 #ifdef __cplusplus
 }
