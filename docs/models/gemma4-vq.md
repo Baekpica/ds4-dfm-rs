@@ -107,7 +107,9 @@ router asks. On x86-64 AVX2, `DS4_GEMMA4_MOE_MISS=cpu` computes a decode miss
 on the host. GB10 uses the default eviction policy. `DS4_GEMMA4_MOE_CPU_LAYERS=N` and `DS4_GEMMA4_CPU_MOE=1`
 run the first N or all layers' experts on an x86-64 AVX2 host
 (`cuda/gemma4_cpu_moe.cuh`). `--ssd-streaming` streams expert records from
-the artifact through the same slot pool.
+the artifact through the same slot pool. A wide prefill keeps its grouped
+arithmetic when the pool stages only one row at a time. Decode and verify
+forwards up to eight rows can use persistent MoE. [Eight-slot comparison](../evidence/campaigns/2026-12/gemma4-hvq-review.md#eight-slot-expert-cache)
 
 ## Output protocol
 
@@ -263,9 +265,10 @@ The native 262,144-token context is measured on GB10: one process prefills
 exactly 262,144 tokens (chunk 2,048, session 6.41 GiB) at 929.37 tok/s and
 writes a sharp frontier (argmax -1.594, next -2.969) over the full vocabulary;
 [record](../benchmarks/gemma4-hvq-spark-native-262k-2026-11-30/README.md).
-Generation at that width is refused by design, because a token does not fit
-inside `G4_CONTEXT`, so decode at 262,144 stays unmeasured. It is not
-qualified on 12 GiB with the drafter.
+A full prompt leaves no room to generate. With 262,135 prompt tokens and
+eight output tokens, the integrated GB10 build decoded at 18.12 tok/s
+plain and 5.27 tok/s with draft 6. The 12 GiB placement with the drafter
+remains unqualified. [Near-window generation](../evidence/campaigns/2026-12/gemma4-hvq-review.md)
 
 ```bash
 DS4_GEMMA4_VQ_WMMA=1 DS4_GEMMA4_FULL_KV=fp8 DS4_GEMMA4_MOE_CACHE_MIB=4096 DS4_GEMMA4_PREFILL_CHUNK=1024 \
@@ -294,10 +297,15 @@ expert pool. Decode tracks draft acceptance, so 32K (68.4) reads below 64K
 
 ### DGX Spark / GB10
 
-The resident full-prompt record is the
-[2K–128K campaign](../benchmarks/gemma4-hvq-spark-128k-2026-11-29/README.md):
-the whole release in unified memory, no `--ssd-streaming` flag,
-2,048-row prefill, WMMA expert tiles, `DS4_GEMMA4_Q8_DOWN_TOK=32`,
+With resident hVQ weights, BF16 KV and plain decode, three fresh processes
+measured median prefill/decode rates of **1,115.47 / 40.94 tok/s** at 7,168
+prompt tokens and **882.13 / 25.61** at 131,072. Each run prefilled the
+whole prompt in 2,048-row chunks and generated 128 tokens.
+[Paired measurements and numerical controls](../evidence/campaigns/2026-12/gemma4-hvq-review.md)
+
+The contributor's [2K–128K campaign](../benchmarks/gemma4-hvq-spark-128k-2026-11-29/README.md)
+used the whole release in unified memory, 2,048-row prefill, WMMA expert
+tiles, `DS4_GEMMA4_Q8_DOWN_TOK=32`,
 `DS4_GEMMA4_DRAFTER_DEVICE=1`, MTP draft 2, 128 greedy tokens and three
 fresh processes per frontier. Decode
 peaks at **62.4 tok/s at 8K**; the median of the three run means is **1,540.02
@@ -393,10 +401,10 @@ same code is
 median prefill 1,223.36 tok/s against 1,056.59 before the twin (+15.8%),
 8K 1,433.7 and 64K 1,029.8, decode 25.69.
 
-The verify-width pass makes draft 2 the fast decode path on the 4070 SUPER:
-multi-row split attention (rows 2–8), multi-row persistent MoE, a fused
-vocabulary head and argmax, a device-side drafter token chain, and the
-drafter's device copy on by default. A 24-token greedy check at ctx 8,192 is
+The 4070 SUPER draft-2 run used multi-row split attention (rows 2–8),
+multi-row persistent MoE, a fused vocabulary head and argmax, a device-side
+drafter token chain and `DS4_GEMMA4_DRAFTER_DEVICE=1`.
+A 24-token greedy check at ctx 8,192 is
 identical with `DS4_GEMMA4_DRAFTER_DEVICE` off and on (peak 5,270 against
 5,864 MiB). On the 8K raw prompt with the 4.3 GB
 pool and tile 32, plain decode measures 63.47 tok/s and draft 2 109.20
@@ -488,16 +496,17 @@ Set diagnostic switches before starting a fresh process.
   decode (8K 109.20 against 63.47 tok/s, 16K 88.65 against 61.39), the MTP
   lossless gate passes (streams equal, max accepted 3, max_abs 0), and the
   verify widths use the multi-row split attention, persistent MoE and head
-  kernels. Draft 6 is below draft 2 (82.50 at 8K). GB10 has no matched MTP
-  run with this build; the earlier 13K draft-6 loss predates the verify-width
-  fixes. The exactness switch still keeps the one-row reference path for
+  kernels. Draft 6 reached 82.50 tok/s at 8K. On GB10 with the mapped
+  assistant, draft 2 raised median decode from 40.94 to 61.92 tok/s at
+  7,168 tokens and from 25.61 to 28.68 at 131,072. Draft 6 kept one
+  token per round on the eight-token near-window run. The exactness
+  switch keeps the one-row reference path for
   rows 2–8, so the exact-path byte gate does not cover the batched verify.
-- The qualified context is unset: servers booted at 262,144 and answered
-  prompts to 137K (GB10) and 126K (12 GiB card), but no gate covers the
-  range past the 64K sweep. GB10 prefills the whole native 262,144 frontier
-  in one process and yields a sharp last-row distribution
-  ([record](../benchmarks/gemma4-hvq-spark-native-262k-2026-11-30/README.md));
-  generation and answer quality at that width remain unmeasured.
+- The qualified context is unset. Servers booted at 262,144 and answered
+  prompts to 137K (GB10) and 126K (12 GiB card). GB10 completed a full
+  262,144-token prefill and generated eight tokens from a 262,135-token
+  prompt. The near-window generation test covers one text and leaves
+  answer quality at that width open. [Full-window prefill](../benchmarks/gemma4-hvq-spark-native-262k-2026-11-30/README.md) · [Near-window generation](../evidence/campaigns/2026-12/gemma4-hvq-review.md)
 - With `DS4_GEMMA4_MOE_CPU_LAYERS` between 1 and 29, or a slot pool, at ctx
   8,192, a 7,555-token prompt was refused as exceeding the context while
   N = 0 and N = 30 accepted it: the session context is right-sized below the

@@ -1,0 +1,50 @@
+Gemma-4 26B A4B hVQ integration, 2026-12-04
+Baseline: main c12c58bd plus JLFN's recipe acceptance 316df116.
+Baseline ds4-bench SHA-256 7c51c123a564d3fb3d34e6105364f94322327f0f53562ea5fce27bb6275e49db.
+Candidate source tree 943c0da7. Candidate ds4-bench SHA-256 c5d33fb5bcbca17871ddd4af4ba4fee372294d4138de8e4f485a1adedf225087.
+See docs/evidence/campaigns/2026-12/gemma4-hvq-review.md for numerical gates.
+
+DGX Spark GB10 (unified memory), CUDA 13.5.37, driver 620.70.10, sm_121.
+Boot 69466f46-e475-4987-87cd-19f83f6184c7, nvidia-clocks.service active.
+Clock policy 300–2200 MHz. For samples with at least 80% GPU utilization,
+SM min/median/max 2177/2190/2190 MHz,
+temperature 51–71 C. Minimum host MemAvailable 103.6 GiB,
+peak PSI full avg10 0.00. One process at a time, CPUs 5-9,15-19,
+host-memory-guard configured max/high 128 GiB, reserve/trip 2 GiB, PSI full limit 40.
+Effective max 115.3–115.5 GiB and high 114.3–114.5 GiB.
+
+Jlfn/gemma-4-26b-a4b-hvq-gguf at f96a3c04d066964506a41ecf858753ae0bb3b3c4
+57154d1991fca3d97a04a05bd169bade340387f10d98e6410e87d9e44ef7ada0 gemma4-hvq8-embedding.gguf 1476395648
+2a06ea6d9324a0744953f10691c5cfb552a0b7f92890ca436a085b2c8ddd42a6 gemma4-hvq8-mtp.gguf 621995136
+5249442a70491fab66ae8d092777ccb40916a612c5d99858f44766fc4c2d77ee gemma4-hvq8-trunk.gguf 5730270592
+
+Input speed-bench/promessi_sposi.txt, SHA-256 f53e0d80cb2d4492d24ebd63c7000c397b16ae70f9bf09b3763e5d8323ec209f.
+Each two-frontier CSV contains two cold, independent full-prompt runs. The suffix gives
+the repetition. --ctx-start and --ctx-max equal the row's ctx_tokens,
+--gen-tokens 128. --dump-frontier-logits-dir and --csv enabled for every arm.
+All arms used DS4_GEMMA4_PREFILL_CHUNK=2048. The integrated build uses
+Q8 tile 4 and scalar expert prefill unless specified. The recipe-only
+build uses the original dense-down and expert kernels. All runs use
+BF16 KV and plain decode unless specified. A bound assistant stays mapped
+unless device promotion is listed.
+
+base              Recipe-only build.
+release           Integrated default.
+release-tile32    DS4_GEMMA4_Q8_DOWN_TOK=32.
+release-fp8       DS4_GEMMA4_FULL_KV=fp8.
+release-mtp       --mtp <assistant.gguf> --mtp-draft 2.
+submission-wmma   DS4_GEMMA4_VQ_WMMA=1.
+publication       Tile 32, draft 2, DS4_GEMMA4_VQ_WMMA=1 and DS4_GEMMA4_DRAFTER_DEVICE=1.
+
+The plot shows each arm's median and observed min–max at each measured
+frontier. The historical seven-frontier sweep used the publication
+configuration under a different build and toolchain.
+
+Additional CSVs use separate workloads. base-pool and release-pool use
+96 prompt tokens, four output tokens, a 64-row prefill chunk and
+--ssd-streaming --ssd-streaming-cache-experts 8. Each file is one fresh run.
+native-plain and native-draft6 use two concatenated copies of the corpus
+(SHA-256 249d9819548c72d7d379f5e56624512323caff606d38030821b78e0d25bc2dae),
+262,135 input tokens and eight output tokens with --ctx-alloc 262144.
+The draft-6 run uses the mapped assistant. See the evidence record for
+the near-window logits, observed acceptance and clock samples.

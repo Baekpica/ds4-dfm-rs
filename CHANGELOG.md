@@ -52,11 +52,12 @@ for exact provenance. Historical entries retain their original scope.
   [Family guide](docs/models/gemma4-vq.md).
 - Gemma-4 26B A4B hVQ's MTP drafter now beats plain decode on an RTX 4070
   SUPER: draft 2 decodes 109.20 tok/s at 8K against 63.47 plain (2.72 kept
-  tokens per round), 92.78 at 2K and 88.65 at 16K, with the drafter copied to
-  device memory by default. Rows 1–8 take multi-row split attention,
-  persistent MoE and Q4_K kernels, a fused head argmax and a device-side
-  drafter token chain; the MTP lossless gate passes. The Q4_K decode stays
-  opt-in (acceptance 2.42, 13 percent slower). [Family guide](docs/models/gemma4-vq.md).
+  tokens per round), 92.78 at 2K and 88.65 at 16K. These runs copied the
+  drafter to device memory (`DS4_GEMMA4_DRAFTER_DEVICE=1`). The verify path
+  uses multi-row split attention, persistent MoE, a fused head argmax and a
+  device-side drafter token chain. It passed the MTP lossless gate.
+  Q4_K decode stays opt-in (acceptance 2.42, 13 percent slower).
+  [Family guide](docs/models/gemma4-vq.md).
   (JLFN)
 - Gemma-4's dense FFN down runs through a Q8_0 twin that fixes the dot width
   at compile time: 1,942.9 to 2,515.6 tok/s prefill at 8K on an RTX 4070

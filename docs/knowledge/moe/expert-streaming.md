@@ -14,6 +14,8 @@ On the mixed GLM 2K fixture with a 24 GiB expert pool, retaining recent routes m
 
 ## Numerical constraints and performance bound
 
+Use the logical forward width when dispatching arithmetic for staged experts. An eight-slot Gemma pool split wide prefill into one-row transfers. Selecting the decode kernel at each transfer moved 80-position NLL from 3.934 to 4.330. Keeping prefill arithmetic across the transfers brought it to 3.981 and restored the 96-token frontier. [Dispatch](../../../ds4_gemma4_graph.inc) · [Regression](../../../tests/test_gemma4_mix.py) · [GB10 controls and workload](../../evidence/campaigns/2026-12/gemma4-hvq-review.md)
+
 For identical weight bytes and execution width, compare outputs between mapped and padded-cache paths, including eviction and failure cases. The ideal supply time is missed bytes divided by measured storage throughput, plus unhidden I/O latency. Observe logical reads, actual storage bytes, initial file residency and time to first token. A hit in the OS page cache can conceal a cold-file bottleneck. [Verification conditions](../../serving/ssd-streaming.md)
 
 ## Implementation and evidence
