@@ -2447,8 +2447,11 @@ fn partial_block(
 ) -> Option<PartialBlock> {
     if driver == BankDriver::Absent {
         // These serial graphs restore their retained window at a common prefix.
-        return (!matches!(family, ModelFamily::Ernie55Vq | ModelFamily::Xing41Vq))
-            .then_some(PartialBlock::Lane);
+        return (!matches!(
+            family,
+            ModelFamily::Ernie55Vq | ModelFamily::Xing41Vq | ModelFamily::Gemma4Vq
+        ))
+        .then_some(PartialBlock::Lane);
     }
     (facts.partial_reuse == Some(false)).then_some(PartialBlock::Runtime)
 }
@@ -3984,12 +3987,14 @@ mod tests {
             mtp_mode: MtpMode::On,
             mtp_path: Some("assistant.gguf".into()),
             mtp_draft: Some(2),
+            prefix_reuse: PrefixReuse::Partial,
             ..ServingRequest::default()
         };
         let resolve = |r| plan(r, ModelFamily::Gemma4Vq, Variant::Gemma4A4bVq);
         let auto = resolve(req.clone());
         assert!(auto.may_listen(), "{:?}", auto.issues);
         assert!(auto.uses_serial_mtp());
+        assert_eq!(auto.effective.prefix_reuse, ReuseKind::Partial);
         assert_eq!(auto.effective.max_seqs, 1);
 
         req.mtp_draft = Some(crate::GEMMA4_MTP_DRAFTS + 1);
