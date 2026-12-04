@@ -168,7 +168,7 @@ int main(void) {
     for (int flags = 0; flags < 4; flags++) {
         split_on = flags & 1;
         mma_on = flags & 2;
-        assert(gemma4_fp8_decode(NULL, NULL, NULL, NULL, 1u, 4096u, G4_MTP_HEADS, 4096u));
+        assert(gemma4_fp8_decode(NULL, NULL, NULL, NULL, 1u, 4096u, G4_MTP_HEADS, 4096u, 4096u));
         assert(route == (split_on && mma_on));
     }
     unsetenv("DS4_MTP_SPEC_DISABLE");

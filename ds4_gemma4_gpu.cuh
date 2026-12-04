@@ -856,6 +856,19 @@ extern "C" void ds4_gpu_g4_split_scratch_unpin(void) {
     g4_split_scratch_unpin();
 }
 
+/* How many layers have their persistent MoE table bound (g4_moe_persist_bind
+ * uploaded it already). A capture needs every layer warm: the first bind of a
+ * layer writes the table with a blocking H2D copy, which voids a capture, and
+ * the grouped fallback reads the routes on the host for the same reason. */
+extern "C" uint32_t ds4_gpu_g4_moe_persist_bound(const ds4_g4_moe *m) {
+    if (!m) { return 0; }
+    uint32_t bound = 0;
+    for (uint32_t il = 0; il < G4_LAYERS; il++) {
+        if (m->hbind_ok[il]) { bound++; }
+    }
+    return bound;
+}
+
 /* Split-K decode / verify attention (cuda/gemma4_attn_split.cuh): the fast
  * kernel's per-key arithmetic over `splits` key ranges, joined by a combine
  * kernel. Supports rows 1..G4_HEAD_ROWS; the drafter's keys=start case is included. */

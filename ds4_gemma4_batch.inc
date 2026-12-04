@@ -157,7 +157,7 @@ static bool gemma4_bank_prefill(ds4_gemma4_batch_runtime *rt, ds4_engine *e,
     if (!rt || !e || bank >= rt->max_seq) { return false; }
     rt->bank_logits_valid[bank] = 0;
     if (!gemma4_forward(&rt->graph[bank], &e->model, &e->weights, (const uint32_t *)tokens,
-            rows, pos, mode == G4_FINAL_ROWS)) {
+            rows, pos, mode == G4_FINAL_ROWS, pos)) {
         rt->graph[bank].failed = true;
         return false;
     }

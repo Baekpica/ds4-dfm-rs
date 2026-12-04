@@ -230,6 +230,9 @@ void *ds4_gpu_g4_graph_capture_end(void);
 int ds4_gpu_g4_graph_launch(void *exec);
 void ds4_gpu_g4_graph_sync(void);
 void ds4_gpu_g4_graph_free(void *exec);
+/* cudaStreamCaptureStatus of the capture stream; a diagnostic for a capture
+ * that was invalidated mid-step. */
+int ds4_gpu_g4_graph_capture_status(void);
 
 /* Split-K scratch lifetime (ds4_gemma4_gpu.cuh). A capture bakes the
  * scratch's address, so it is sized for the bucket's widest geometry and
@@ -241,6 +244,11 @@ void ds4_gpu_g4_graph_free(void *exec);
 int ds4_gpu_g4_split_scratch_pin(uint32_t rows, uint32_t pos_hi);
 uint64_t ds4_gpu_g4_split_scratch_generation(void);
 void ds4_gpu_g4_split_scratch_unpin(void);
+
+/* Layers whose persistent MoE table is already bound. A capture needs all
+ * G4_LAYERS: the first bind of a layer uploads with a blocking copy, and the
+ * grouped fallback reads routes on the host, so both void a capture. */
+uint32_t ds4_gpu_g4_moe_persist_bound(const ds4_g4_moe *moe);
 
 #ifdef __cplusplus
 }

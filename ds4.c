@@ -75586,6 +75586,19 @@ int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt) {
             *out = NULL;
             return 1;
         }
+        if (e->gemma4_stream) {
+            /* A pool that holds the whole expert set admits it once, after the
+             * plan is attached, so every decode route is resident from the
+             * first token and the persistent kernels take the decode lane
+             * (ds4_gemma4_stream.inc). A smaller pool expects misses and keeps
+             * its lazy fill. */
+            const int admitted = gemma4_stream_admit_all(e->gemma4_stream, &e->weights);
+            if (admitted) {
+                fprintf(stderr, "ds4: Gemma-4 expert cache admitted %d records "
+                    "up front (%u slots never used)\n", admitted,
+                    e->gemma4_stream->free_slots);
+            }
+        }
         if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_BEAM_VQ &&
             !beam_gpu_bind(&e->weights, &e->model)) {
             fprintf(stderr, "ds4: Beam source pointer binding failed\n");
@@ -79030,6 +79043,7 @@ static int ling3vl_session_eval(ds4_session *s, int token, char *err,
 #include "ds4_ling31_session.inc"
 #include "ds4_gemma4_session.inc"
 #include "ds4_gemma4_mtp.inc"
+#include "ds4_gemma4_capture.inc"
 #include "ds4_beam_session.inc"
 #include "ds4_minimax_session.inc"
 #include "ds4_inkling2_session.inc"

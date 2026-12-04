@@ -206,6 +206,9 @@ extern "C" void *ds4_gpu_g4_graph_capture_end(void) {
     cudaGraph_t graph = NULL;
     const cudaError_t e = cudaStreamEndCapture(g_gemma4_graph_stream, &graph);
     if (e != cudaSuccess || !graph) {
+        /* A voided capture reports the call that broke it, which is the only
+         * record of why: the restriction list is not queryable after the
+         * fact. */
         fprintf(stderr, "ds4: [gemma4-graph] capture voided: %s\n", cudaGetErrorString(e));
         (void)cudaGetLastError();
         if (graph) {
@@ -251,6 +254,21 @@ extern "C" void ds4_gpu_g4_graph_sync(void) {
         return;
     }
     (void)cuda_ok(cudaStreamSynchronize(g_gemma4_graph_stream), "gemma4 graph sync");
+}
+
+/* The stream's capture status, for a diagnostic when a capture has already
+ * been invalidated: cudaStreamCaptureStatusInvalidated means an unsupported
+ * call was recorded and the graph was dropped. */
+extern "C" int ds4_gpu_g4_graph_capture_status(void) {
+    if (!g_gemma4_graph_stream) {
+        return (int)cudaStreamCaptureStatusNone;
+    }
+    cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(g_gemma4_graph_stream, &cs) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return -1;
+    }
+    return (int)cs;
 }
 
 extern "C" void ds4_gpu_g4_graph_free(void *exec) {

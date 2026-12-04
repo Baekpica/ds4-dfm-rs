@@ -308,7 +308,8 @@ static bool gemma4_mtp_step(ds4_gemma4_mtp_runtime *r, const ds4_model *m,
          * shared attention passes that tensor with G4_POS_DEVICE. */
         if (full && g->full_fp8) {
             G4M_STEP(gemma4_fp8_decode(r->attn, r->q, gemma4_shared_fp8(g),
-                r->positions, 1u, start, G4_MTP_HEADS, start), "shared attention (E4M3)");
+                r->positions, 1u, start, G4_MTP_HEADS, start, start),
+                "shared attention (E4M3)");
         } else if (g4_attn_split()) {
             G4M_STEP(ds4_gpu_g4_attn_split(r->attn, r->q, gemma4_shared_k(g, full),
                 gemma4_shared_v(g, full), g->positions, 1u, start, G4_MTP_HEADS, kv_heads,
@@ -391,14 +392,14 @@ static bool gemma4_mtp_verify(ds4_gemma4_mtp_runtime *r, ds4_model *m, ds4_weigh
     if (dev_tokens) {
         if (!ds4_gpu_tensor_copy(g->tokens, 0, r->tokens, 0,
                 (uint64_t)n * sizeof(int32_t)) ||
-            !gemma4_forward(g, m, w, NULL, n, pos, false)) {
+            !gemma4_forward(g, m, w, NULL, n, pos, false, pos)) {
             fprintf(stderr, "ds4: Gemma-4 drafter verify forward failed\n");
             return false;
         }
     } else {
         uint32_t ids[G4_MTP_DRAFTS + 1];
         for (uint32_t i = 0; i < n; i++) { ids[i] = (uint32_t)tokens[i]; }
-        if (!gemma4_forward(g, m, w, ids, n, pos, false)) {
+        if (!gemma4_forward(g, m, w, ids, n, pos, false, pos)) {
             fprintf(stderr, "ds4: Gemma-4 drafter verify forward failed\n");
             return false;
         }
