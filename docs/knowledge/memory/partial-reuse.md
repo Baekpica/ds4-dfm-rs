@@ -18,6 +18,8 @@ Xing's DSA index keys retain every position. A fork copies the retained key pref
 
 Compare reused and cold next-token results, restore payloads and cached/computed token counts. Test identical resends and actual client continuations. A recurrent snapshot containing only its final state can accelerate a prompt extending that history. Bound net TTFT savings by skipped prefill minus restore, copy and replay time.
 
+A prefix ending inside a Gemma WMMA prefill chunk changes the GEMM widths. At 175 kept rows of a 351-token prompt, warm, fork and disk banks agreed with all 16 tokens from an independent serial session prefilled at the same split. The one-shot reference agreed for six tokens. Compare at the actual kept boundary and report both streams. [Gemma hVQ integration](../../evidence/campaigns/2026-12/gemma4-hvq-review.md)
+
 ## Implementation and evidence
 
 [Serial sync regression](../../../tests/test_mimo2_sync_keep.py) · [MiMo session](../../../ds4_mimo2_session.inc) · [Motif fork test](../../../tests/test_motif3_batch.c) · [Motif campaign at cf817c7](../../evidence/campaigns/2026-08/motif3-partial-reuse-2026-08-22.md) · [MiMo reuse limits](../../models/mimo2-vq.md) · [Serving contract](../../serving/contract.md)

@@ -35,8 +35,9 @@
 //! noise floor, the most they move a row's top-1 lead over its runner-up;
 //! a pick a reference ranks within it is a near tie, any other flip reuse.
 //! Session items compare the top-1 at the frontier and after each forced
-//! token; banks expose only their greedy streams. Exactness is reported,
-//! not required.
+//! token. Banks expose only their greedy streams. An off-grid Gemma bank
+//! must match a serial session prefilled at the same split. Its one-shot
+//! token agreement is also reported.
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -826,7 +827,36 @@ fn streams(want: &[i32], got: Result<(i32, Vec<i32>)>) -> Measured {
     }
 }
 
-fn bank_items(model: &Model, p: &Prompts, ctx: i32) -> Vec<(Item, Measured)> {
+// A warm bank resumes at the prefix boundary. When that boundary cuts a
+// prefill chunk, use a fresh serial session with the same two prefill widths.
+fn resumed_stream(
+    cold: &[i32],
+    split: Option<(usize, &[i32])>,
+    got: Result<(i32, Vec<i32>)>,
+) -> Measured {
+    let (tokens, reference) = match (&got, split) {
+        (Ok((kept, tokens)), Some((at, reference))) if usize::try_from(*kept).ok() == Some(at) => {
+            (tokens, reference)
+        }
+        _ => return streams(cold, got),
+    };
+    let matched = cold.iter().zip(tokens).take_while(|(a, b)| a == b).count();
+    let mut checked = streams(reference, got);
+    if let Measured::Works(detail) | Measured::Wrong(detail) = &mut checked {
+        detail.push_str(&format!(
+            " against split prefill, one-shot {matched}/{}",
+            cold.len()
+        ));
+    }
+    checked
+}
+
+fn bank_items(
+    model: &Model,
+    p: &Prompts,
+    ctx: i32,
+    split: Option<&[i32]>,
+) -> Vec<(Item, Measured)> {
     let refused = |e: Error| -> Vec<(Item, Measured)> {
         Item::BANK
             .iter()
@@ -888,11 +918,12 @@ fn bank_items(model: &Model, p: &Prompts, ctx: i32) -> Vec<(Item, Measured)> {
             Measured::Refused(e.message.clone()),
         ),
     };
+    let split = split.map(|tokens| (p.m, tokens));
     vec![
-        (Item::BankWarm, streams(&want, warm)),
-        (Item::BankFork, streams(&want, fork)),
+        (Item::BankWarm, resumed_stream(&want, split, warm)),
+        (Item::BankFork, resumed_stream(&want, split, fork)),
         (Item::BankPartial, streams(&want, partial)),
-        (Item::BankDisk, streams(&want, disk)),
+        (Item::BankDisk, resumed_stream(&want, split, disk)),
         (Item::BankWidth, width),
     ]
 }
@@ -943,8 +974,18 @@ pub fn serving_check(model: &Model, prompt: &[i32], ctx: i32) -> Result<Checklis
         mtp_bound: false,
         rows: Vec::new(),
     };
+    let mut split = None;
     let p = match model.session(ctx) {
-        Ok(mut s) => session_items(&mut s, prompt, vocab, &mut list)?,
+        Ok(mut s) => {
+            let p = session_items(&mut s, prompt, vocab, &mut list)?;
+            if model.family() == ModelFamily::Gemma4Vq
+                && list.grid > 0
+                && p.m % list.grid as usize != 0
+            {
+                split = Some(extended(&mut s, &p.t, p.m, &[], vocab)?.tokens);
+            }
+            p
+        }
         Err(e) => {
             for item in Item::SESSION {
                 list.rows.push((item, Measured::Refused(e.message.clone())));
@@ -953,7 +994,8 @@ pub fn serving_check(model: &Model, prompt: &[i32], ctx: i32) -> Result<Checklis
             Prompts::new(prompt, list.split, &[])
         }
     };
-    list.rows.extend(bank_items(model, &p, ctx));
+    list.rows
+        .extend(bank_items(model, &p, ctx, split.as_deref()));
     // The MTP row runs only when the drafter is bound: a model served
     // without its sidecar keeps the unchecked placeholder, and a bound one
     // must prove the stream, not just the declaration.
@@ -1351,6 +1393,28 @@ mod tests {
         ));
         let wrong = rows(vec![vec![0.0, 2.0, 1.0], vec![0.0, 0.0, 9.0]]);
         assert!(matches!(compare(&both, &wrong, 5), Measured::Wrong(_)));
+    }
+
+    #[test]
+    fn bank_replay_checks_its_split() {
+        let cold = &[1, 2, 3];
+        let split: &[i32] = &[1, 8, 3];
+        assert!(matches!(
+            resumed_stream(cold, Some((4, split)), Ok((4, split.to_vec()))),
+            Measured::Works(_)
+        ));
+        assert!(matches!(
+            resumed_stream(cold, Some((4, split)), Ok((4, cold.to_vec()))),
+            Measured::Wrong(_)
+        ));
+        assert_eq!(
+            resumed_stream(cold, Some((4, split)), Ok((0, split.to_vec()))),
+            Measured::Cold
+        );
+        assert!(matches!(
+            resumed_stream(cold, Some((4, split)), Ok((3, split.to_vec()))),
+            Measured::Wrong(_)
+        ));
     }
 
     #[test]
