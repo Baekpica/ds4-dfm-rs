@@ -196,7 +196,27 @@ pub(super) fn asset(root: &Path, name: &str) -> Result<Vec<u8>> {
 struct Part {
     name: String,
     role: Role,
+    format_version: u64,
     entry: Value,
+}
+
+impl Part {
+    fn open(&self, path: &Path) -> Result<GgufFile> {
+        let g = GgufFile::open(path)?;
+        if g.get_u32("gemma4_vq.format_version").map(u64::from) != Some(self.format_version)
+            || g.get_string("gemma4_vq.recipe_id")
+                != Some(text(&self.entry, "part_recipe_id")?.as_bytes())
+        {
+            return Err(fail("part recipe/format version mismatch"));
+        }
+        if g.get_string("gemma4_vq.part_role") != Some(self.role.metadata())
+            || g.get_string("gemma4_vq.source_revision")
+                != Some(text(&self.entry, "source_revision")?.as_bytes())
+        {
+            return Err(fail("part role/source revision mismatch"));
+        }
+        Ok(g)
+    }
 }
 
 /// The release version decides which recipe id must accompany it. The shared
@@ -231,6 +251,7 @@ fn release_parts(root: &Path, feature: Gemma4VqFeature) -> Result<Vec<Part>> {
     {
         return Err(fail("release format/recipe/source model"));
     }
+    let format_version = number(&release, "format_version")?;
     let mut names = HashSet::new();
     let mut counts = HashMap::new();
     let mut selected = Vec::new();
@@ -255,6 +276,7 @@ fn release_parts(root: &Path, feature: Gemma4VqFeature) -> Result<Vec<Part>> {
         let part = Part {
             name: name.to_owned(),
             role,
+            format_version,
             entry: entry.clone(),
         };
         match role {
@@ -292,8 +314,10 @@ fn parts(root: &Path, feature: Gemma4VqFeature) -> Result<Vec<Part>> {
     release_parts(root, feature)
 }
 
-pub(super) fn first_part(root: &Path) -> Result<PathBuf> {
-    Ok(root.join(&parts(root, Gemma4VqFeature::Trunk)?[0].name))
+pub(super) fn first_part(root: &Path) -> Result<GgufFile> {
+    let selected = parts(root, Gemma4VqFeature::Trunk)?;
+    let part = &selected[0];
+    part.open(&root.join(&part.name))
 }
 
 pub(super) fn part_count(root: &Path) -> Result<u32> {
@@ -311,7 +335,7 @@ pub(super) fn tensor_directory(root: &Path) -> Result<Vec<TensorInfo>> {
     let mut out = Vec::new();
     for part in parts(root, Gemma4VqFeature::Trunk)? {
         let path = root.join(&part.name);
-        let g = GgufFile::open(&path)?;
+        let g = part.open(&path)?;
         out.extend(TensorInventory::from_file(&path, &g)?.tensors);
     }
     Ok(out)
@@ -394,14 +418,8 @@ pub(super) fn open_dir(root: &Path, feature: Gemma4VqFeature) -> Result<TensorIn
 /// Hash and parse one part with part-relative offsets.
 fn verify_part(root: &Path, part: &Part) -> Result<(PathBuf, u64, TensorInventory)> {
     let path = root.join(&part.name);
-    let g = GgufFile::open(&path)?;
+    let g = part.open(&path)?;
     random_access(g.as_bytes());
-    if g.get_string("gemma4_vq.part_role") != Some(part.role.metadata())
-        || g.get_string("gemma4_vq.source_revision")
-            != Some(text(&part.entry, "source_revision")?.as_bytes())
-    {
-        return Err(fail("part role/source revision mismatch"));
-    }
     let inv = super::streamed(|| TensorInventory::from_file(&path, &g))?;
     if inv.shards.len() != 1 || inv.alignment != ALIGN {
         return Err(fail("part is not one aligned GGUF"));
@@ -730,6 +748,34 @@ mod tests {
         }
     }
 
+    #[test]
+    fn rejects_a_different_part_recipe() {
+        let Ok(dir) = std::env::var("GEMMA4_VQ_RELEASE") else {
+            return;
+        };
+        let root = Path::new(&dir);
+        let mut parts = release_parts(root, Gemma4VqFeature::Trunk).unwrap();
+        let part = parts.last_mut().unwrap();
+        let original = part.entry["part_recipe_id"].clone();
+        let hvq = "gemma-4-26b-a4b-hvq";
+        let ivq = "gemma-4-26b-a4b-family";
+        part.entry["part_recipe_id"] = json!(if part.entry["part_recipe_id"] == hvq {
+            ivq
+        } else {
+            hvq
+        });
+        assert!(matches!(
+            verify_part(root, part),
+            Err(TensorError::Gemma4Vq("part recipe/format version mismatch"))
+        ));
+        part.entry["part_recipe_id"] = original;
+        part.format_version += 1;
+        assert!(matches!(
+            verify_part(root, part),
+            Err(TensorError::Gemma4Vq("part recipe/format version mismatch"))
+        ));
+    }
+
     /// Binds the reader to a real release directory when the operator offers
     /// one: `GEMMA4_VQ_RELEASE=<dir> cargo test -p ds4-core --lib gemma4`.
     /// Identity, files.json, both part hashes, the GVQ1 headers, the book
@@ -745,7 +791,15 @@ mod tests {
         assert_eq!(id.split_count, 2);
         let inventory = open_dir(root, Gemma4VqFeature::Trunk).expect("open the release");
         crate::gemma4_vq::validate_inventory(&inventory, Gemma4VqFeature::Trunk).expect("layout");
-        assert_eq!(inventory.tensors.len(), 12_177);
+        let release = json(&json_bytes(&root.join(RELEASE)).unwrap()).unwrap();
+        let declared = array(&release, "parts").unwrap();
+        let tensors = |entry: &Value| number(entry, "tensors").unwrap() as usize;
+        let trunk: usize = declared
+            .iter()
+            .filter(|p| p["role"] != "mtp")
+            .map(tensors)
+            .sum();
+        assert_eq!(inventory.tensors.len(), trunk);
         assert_eq!(inventory.shards.len(), 2);
         // The embedding part is last, so native finds the token table there.
         assert_eq!(
@@ -754,10 +808,11 @@ mod tests {
         );
         // The drafter, when this release ships it: 48 more tensors, its own
         // layout, and the trunk part still first.
-        if let Ok(with_mtp) = open_dir(root, Gemma4VqFeature::Mtp) {
+        if let Some(drafter) = declared.iter().find(|p| p["role"] == "mtp") {
+            let with_mtp = open_dir(root, Gemma4VqFeature::Mtp).expect("open the declared drafter");
             crate::gemma4_vq::validate_inventory(&with_mtp, Gemma4VqFeature::Mtp)
                 .expect("mtp layout");
-            assert_eq!(with_mtp.tensors.len(), 12_177 + 48);
+            assert_eq!(with_mtp.tensors.len(), trunk + tensors(drafter));
             assert_eq!(with_mtp.shards.len(), 3);
         }
     }

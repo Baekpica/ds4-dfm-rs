@@ -204,7 +204,7 @@ pub(crate) fn resident_bytes(root: &std::path::Path, feature: Gemma4VqFeature) -
 }
 
 pub(super) fn metadata(root: &std::path::Path) -> Result<GgufFile> {
-    Ok(GgufFile::open(&release::first_part(root)?)?)
+    release::first_part(root)
 }
 
 /// A part this family owns: its architecture string, or any metadata under

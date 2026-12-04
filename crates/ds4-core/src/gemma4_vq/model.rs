@@ -8,7 +8,7 @@ use std::path::Path;
 use serde_json::Value;
 
 use super::release;
-use crate::{identify_file, GgufFile, Identified, IdentifyError};
+use crate::{identify_file, Identified, IdentifyError};
 
 fn error(value: impl ToString) -> IdentifyError {
     IdentifyError::Artifact(value.to_string())
@@ -37,7 +37,7 @@ pub(super) fn identify(root: &Path) -> Result<Identified, IdentifyError> {
     let bytes = release::asset(root, "config.json").map_err(error)?;
     let value: Value = serde_json::from_slice(&bytes).map_err(error)?;
     config(&value)?;
-    let g = GgufFile::open(&release::first_part(root).map_err(error)?)?;
+    let g = release::first_part(root).map_err(error)?;
     let mut id = identify_file(&g)?;
     if id.shape.variant != crate::Variant::Gemma4A4bVq {
         return Err(error("configuration/part architecture mismatch"));
