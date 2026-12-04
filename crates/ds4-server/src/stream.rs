@@ -66,20 +66,6 @@ fn qwen_tool_head(r: &StreamReq, raw: &[u8], flush: Flush) -> ToolHead {
     ToolHead::Absent
 }
 
-/// Gemma-4 opens its own thought channel, also on a turn that did not ask
-/// for thinking (after a tool result the template renders no empty one), so
-/// a Gemma text stream first checks whether its head is that opener.
-fn gemma4_thought_head(raw: &[u8], flush: Flush) -> ToolHead {
-    let marker = crate::tools::gemma4::THOUGHT_OPEN.as_bytes();
-    if raw.starts_with(marker) {
-        return ToolHead::Present;
-    }
-    if flush == Flush::More && marker.starts_with(raw) {
-        return ToolHead::Wait;
-    }
-    ToolHead::Absent
-}
-
 pub fn think_start(fmt: ChatFormat) -> &'static str {
     match fmt {
         ChatFormat::SolarOpen2 => "<|think:start|>",
@@ -503,6 +489,18 @@ pub struct StreamReq {
     pub tool_orders: Vec<ToolSchemaOrder>,
 }
 
+impl StreamReq {
+    pub(crate) fn at_prompt(mut self, prompt: &[u8]) -> Self {
+        // Gemma opens thinking in the prompt only after a tool result.
+        if self.chat_format == ChatFormat::Gemma4
+            && !prompt.ends_with(crate::tools::gemma4::THOUGHT_OPEN.as_bytes())
+        {
+            self.think_mode = ThinkMode::None;
+        }
+        self
+    }
+}
+
 impl Default for StreamReq {
     fn default() -> Self {
         Self {
@@ -916,7 +914,7 @@ pub struct OpenaiStream {
 
 pub fn openai_stream_start(r: &StreamReq) -> OpenaiStream {
     OpenaiStream {
-        channels: Channels::for_format(r.chat_format),
+        channels: Channels::for_format(r.chat_format, think_mode_enabled(r.think_mode)),
         iquest: iquest::Channels::for_tools(r.chat_format, r.has_tools),
         minimax: None,
         sent: ToolProjection::default(),
@@ -957,20 +955,6 @@ pub fn openai_sse_stream_update(
             }
         }
         return true;
-    }
-    if r.chat_format == ChatFormat::Gemma4
-        && st.mode == OpenaiMode::Text
-        && !st.checked_think_prefix
-    {
-        match gemma4_thought_head(raw, if final_ { Flush::Final } else { Flush::More }) {
-            ToolHead::Wait => return true,
-            ToolHead::Present => {
-                st.mode = OpenaiMode::Thinking;
-                st.emit_pos = think_start(r.chat_format).len();
-            }
-            ToolHead::Absent => {}
-        }
-        st.checked_think_prefix = true;
     }
     if st.mode == OpenaiMode::Thinking && !st.checked_think_prefix {
         match qwen_tool_head(r, raw, if final_ { Flush::Final } else { Flush::More }) {
@@ -1122,6 +1106,9 @@ pub fn openai_sse_finish_live(
     completion: i32,
     calls: &[ToolCall],
 ) -> bool {
+    if let Some(channels) = &mut st.channels {
+        channels.finish_calls(calls.is_empty());
+    }
     if !openai_sse_stream_update(w, r, id, st, raw, true) {
         return false;
     }
@@ -1311,7 +1298,7 @@ pub fn anthropic_sse_start_live(
     msg.extend_from_slice(b"}}");
     sse_event(w, "message_start", &msg);
     AnthropicStream {
-        channels: Channels::for_format(r.chat_format),
+        channels: Channels::for_format(r.chat_format, think_mode_enabled(r.think_mode)),
         iquest: iquest::Channels::for_tools(r.chat_format, r.has_tools),
         sent: ToolProjection::default(),
         failed: false,
@@ -1369,18 +1356,6 @@ pub fn anthropic_sse_stream_update(
             return false;
         }
         return true;
-    }
-    if r.chat_format == ChatFormat::Gemma4 && st.mode == AnthMode::Text && !st.checked_think_prefix
-    {
-        match gemma4_thought_head(raw, if final_ { Flush::Final } else { Flush::More }) {
-            ToolHead::Wait => return true,
-            ToolHead::Present => {
-                st.mode = AnthMode::Thinking;
-                st.emit_pos = think_start(r.chat_format).len();
-            }
-            ToolHead::Absent => {}
-        }
-        st.checked_think_prefix = true;
     }
     if st.mode == AnthMode::Thinking && !st.checked_think_prefix {
         match qwen_tool_head(r, raw, if final_ { Flush::Final } else { Flush::More }) {
@@ -1601,6 +1576,9 @@ pub fn anthropic_sse_finish_live(
     completion: i32,
     calls: &[ToolCall],
 ) -> bool {
+    if let Some(channels) = &mut st.channels {
+        channels.finish_calls(calls.is_empty());
+    }
     if !anthropic_sse_stream_update(w, r, id, st, raw, true) {
         return false;
     }
@@ -1716,7 +1694,7 @@ pub fn responses_stream_init(
     message_id: &str,
 ) -> ResponsesStream {
     ResponsesStream {
-        channels: Channels::for_format(r.chat_format),
+        channels: Channels::for_format(r.chat_format, think_mode_enabled(r.think_mode)),
         iquest: iquest::Channels::for_tools(r.chat_format, r.has_tools),
         mode: if think_mode_enabled(r.think_mode) {
             RespMode::Thinking
@@ -2167,48 +2145,56 @@ fn responses_sse_completed(
     }
     b.extend_from_slice(b",\"output\":[");
     let mut wrote = false;
-    if st.reasoning_emitted_any {
-        let reasoning_status = if st.reasoning_closed_naturally {
-            "completed"
-        } else {
-            "incomplete"
-        };
-        let channel_text = st.channels.as_ref().map(|c| c.text(raw, Channel::Thinking));
-        let rtext = if let Some(text) = &channel_text {
-            text.as_slice()
-        } else if st.reasoning_end > st.reasoning_start {
-            &raw[st.reasoning_start..st.reasoning_end]
-        } else {
-            b""
-        };
-        b.extend_from_slice(
+    let mut items = [
+        (st.reasoning_index, Channel::Thinking),
+        (st.message_index, Channel::Text),
+    ];
+    items.sort_unstable_by_key(|(index, _)| *index);
+    for (index, channel) in items {
+        if index < 0 {
+            continue;
+        }
+        if wrote {
+            b.push(b',');
+        }
+        if channel == Channel::Thinking {
+            let reasoning_status = if st.reasoning_closed_naturally {
+                "completed"
+            } else {
+                "incomplete"
+            };
+            let channel_text = st.channels.as_ref().map(|c| c.text(raw, Channel::Thinking));
+            let rtext = if let Some(text) = &channel_text {
+                text.as_slice()
+            } else if st.reasoning_end > st.reasoning_start {
+                &raw[st.reasoning_start..st.reasoning_end]
+            } else {
+                b""
+            };
+            b.extend_from_slice(
             format!(
                 "{{\"id\":\"{}\",\"type\":\"reasoning\",\"status\":\"{reasoning_status}\",\"summary\":[",
                 st.reasoning_id
             )
             .as_bytes(),
         );
-        if !rtext.is_empty() {
-            b.extend_from_slice(b"{\"type\":\"summary_text\",\"text\":");
-            b.extend(json_escape_bytes(rtext));
-            b.push(b'}');
-        }
-        b.extend_from_slice(b"]}");
-        wrote = true;
-    }
-    if st.message_emitted_any {
-        if wrote {
-            b.push(b',');
-        }
-        b.extend_from_slice(
+            if !rtext.is_empty() {
+                b.extend_from_slice(b"{\"type\":\"summary_text\",\"text\":");
+                b.extend(json_escape_bytes(rtext));
+                b.push(b'}');
+            }
+            b.extend_from_slice(b"]}");
+        } else {
+            b.extend_from_slice(
             format!(
                 "{{\"id\":\"{}\",\"type\":\"message\",\"status\":\"{item_status}\",\"role\":\"assistant\",\"content\":[{{\"type\":\"output_text\",\"text\":",
                 st.message_id
             )
             .as_bytes(),
         );
-        b.extend(responses_message_text_escape_fixed(st, raw));
-        b.extend_from_slice(b",\"annotations\":[]}]}");
+            b.extend(responses_message_text_escape_fixed(st, raw));
+            b.extend_from_slice(b",\"annotations\":[]}]}");
+        }
         wrote = true;
     }
     for (i, tc) in calls.iter().enumerate() {
@@ -2252,7 +2238,11 @@ pub fn responses_sse_stream_update(
         let flush = if final_ { Flush::Final } else { Flush::More };
         while let Some(fragment) = st.channels.as_mut().unwrap().advance(raw, flush) {
             if fragment.channel == Channel::Thinking {
-                st.reasoning_closed_naturally |= fragment.closed;
+                if r.chat_format == ChatFormat::Gemma4 {
+                    st.reasoning_closed_naturally = fragment.closed;
+                } else {
+                    st.reasoning_closed_naturally |= fragment.closed;
+                }
             }
             if fragment.body.is_empty() {
                 continue;
@@ -2290,18 +2280,6 @@ pub fn responses_sse_stream_update(
             }
         }
         return true;
-    }
-    if r.chat_format == ChatFormat::Gemma4 && st.mode == RespMode::Text && !st.checked_think_prefix
-    {
-        match gemma4_thought_head(raw, if final_ { Flush::Final } else { Flush::More }) {
-            ToolHead::Wait => return true,
-            ToolHead::Present => {
-                st.mode = RespMode::Thinking;
-                st.emit_pos = think_start(r.chat_format).len();
-            }
-            ToolHead::Absent => {}
-        }
-        st.checked_think_prefix = true;
     }
     if st.mode == RespMode::Thinking && !st.checked_think_prefix {
         match qwen_tool_head(r, raw, if final_ { Flush::Final } else { Flush::More }) {
@@ -2441,6 +2419,9 @@ pub fn responses_sse_finish_live(
     created_at: i64,
     calls: &[ToolCall],
 ) -> bool {
+    if let Some(channels) = &mut st.channels {
+        channels.finish_calls(calls.is_empty());
+    }
     if !responses_sse_stream_update(w, r, st, raw, true) {
         return false;
     }
@@ -2933,6 +2914,79 @@ mod stream_failure_tests {
         let out = String::from_utf8(w.out).unwrap();
         assert!(
             out.contains("Paris.") && !out.contains("<|channel>"),
+            "{out}"
+        );
+    }
+
+    /// The agent tool turns wrote content first and opened the channel after
+    /// it (2026-11-29). The header is held back at the chunk boundary, then
+    /// framed as reasoning, in every API stream.
+    #[test]
+    fn gemma4_late_channel_stays_out_of_every_api_stream() {
+        let full: &[u8] = b"plan.\n\n<|channel>thought\nthink<channel|>Done.";
+        let held: &[u8] = &full[..13];
+
+        let r = StreamReq {
+            syntax: ModelSyntax::Gemma4,
+            chat_format: ChatFormat::Gemma4,
+            think_mode: ThinkMode::None,
+            ..StreamReq::default()
+        };
+        let mut w = Writer::new(CREATED_TEST);
+        let mut st = openai_stream_start(&r);
+        openai_sse_stream_update(&mut w, &r, "chat_test", &mut st, held, false);
+        let first = String::from_utf8(w.out.clone()).unwrap();
+        assert!(
+            first.contains("plan.") && !first.contains("<|chan"),
+            "{first}"
+        );
+        w.out.clear();
+        openai_sse_stream_update(&mut w, &r, "chat_test", &mut st, full, false);
+        openai_sse_finish_live(&mut w, &r, "chat_test", &mut st, full, "stop", 7, 4, &[]);
+        let out = String::from_utf8(w.out).unwrap();
+        assert!(
+            out.contains("\"reasoning_content\":\"think\"")
+                && out.contains("\"content\":\"Done.\"")
+                && !out.contains("<|channel>"),
+            "{out}"
+        );
+
+        let mut r = r;
+        r.api = Api::Anthropic;
+        let mut w = Writer::new(CREATED_TEST);
+        let mut st = anthropic_sse_start_live(&mut w, &r, "msg_test", 7);
+        anthropic_sse_stream_update(&mut w, &r, "msg_test", &mut st, held, false);
+        anthropic_sse_stream_update(&mut w, &r, "msg_test", &mut st, full, false);
+        anthropic_sse_finish_live(&mut w, &r, "msg_test", &mut st, full, "stop", None, 4, &[]);
+        let out = String::from_utf8(w.out).unwrap();
+        assert!(
+            out.contains("Done.") && out.contains("think") && !out.contains("<|channel>"),
+            "{out}"
+        );
+
+        r.api = Api::Responses;
+        r.reasoning_summary_emit = true;
+        let mut w = Writer::new(CREATED_TEST);
+        let mut st = responses_stream_init(&r, TEST_RESP_ID, TEST_RS_ID, TEST_MSG_ID);
+        st.active = true;
+        responses_sse_created(&mut w, &r, &mut st, CREATED_TEST);
+        responses_sse_stream_update(&mut w, &r, &mut st, held, false);
+        responses_sse_stream_update(&mut w, &r, &mut st, full, false);
+        responses_sse_finish_live(
+            &mut w,
+            &r,
+            &mut st,
+            full,
+            "stop",
+            7,
+            4,
+            1,
+            CREATED_TEST,
+            &[],
+        );
+        let out = String::from_utf8(w.out).unwrap();
+        assert!(
+            out.contains("Done.") && out.contains("think") && !out.contains("<|channel>"),
             "{out}"
         );
     }

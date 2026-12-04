@@ -227,6 +227,9 @@ int ds4_bridge_ling31_trial(ds4_bridge_session *s, int32_t first, int32_t max_to
                             int32_t *tokens, int32_t *target, int32_t cap,
                             char *err, size_t errlen);
 int ds4_bridge_ling31_commit(ds4_bridge_session *s, int32_t keep, char *err, size_t errlen);
+int ds4_bridge_gemma4_trial(ds4_bridge_session *s, int32_t first, int32_t max_tokens,
+        int32_t *tokens, int32_t *target, int32_t cap, char *err, size_t errlen);
+int ds4_bridge_gemma4_commit(ds4_bridge_session *s, int32_t keep, char *err, size_t errlen);
 int ds4_bridge_hy4_trial(ds4_bridge_session *s, int32_t first, int32_t max_tokens,
                               int32_t *tokens, int32_t *target, int32_t cap,
                               char *err, size_t errlen);

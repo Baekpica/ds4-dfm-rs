@@ -51,26 +51,30 @@ __global__ static void g4_attn_split_kernel(float *partial, float *stats,
         uint32_t window, uint32_t ring, uint32_t keys, uint64_t kv_stride,
         uint32_t splits) {
     extern __shared__ __align__(16) __nv_bfloat16 tile[];
-    const uint32_t kv_head = blockIdx.x, split = blockIdx.y;
+    const uint32_t kv_head = blockIdx.x, split = blockIdx.y, row = blockIdx.z;
+    const uint32_t max_splits = splits & 0xffffu;
+    const uint32_t host_span = splits >> 16;
     const uint32_t group = heads / kv_heads;
     const uint32_t warp = threadIdx.x / 32u;
     const uint32_t lane = threadIdx.x % 32u;
     const uint32_t head = kv_head * group + warp;
-    const uint32_t position = first;
-    const uint32_t begin = window && position + 1 > window ? position + 1 - window : 0u;
+    const uint32_t position = first + row;
+    const uint32_t begin = window && position + 1u > window ? position + 1u - window : 0u;
     const uint32_t last = keys && keys <= position ? keys - 1u : position;
-    const uint32_t span = (last >= begin) ? (last - begin + splits) / splits : 0u;
+    uint32_t row_splits = (host_span && last >= begin) ? (last - begin + host_span) / host_span : max_splits;
+    if (row_splits < 1u) { row_splits = 1u; }
+    const uint32_t span = (last >= begin) ? (last - begin + row_splits) / row_splits : 0u;
     const uint32_t k0 = begin + split * span;
     const uint32_t k1 = k0 + span - 1u < last ? k0 + span - 1u : last;
-    const uint32_t head_at = split * heads + head;
-    if (span == 0u || k0 > last || begin > last) {
+    const uint64_t head_at = ((uint64_t)row * max_splits + split) * heads + head;
+    if (split >= row_splits || span == 0u || k0 > last || begin > last) {
         if (lane == 0) {
             stats[head_at * 2u + 0u] = -INFINITY;
             stats[head_at * 2u + 1u] = 0.0f;
         }
         return;
     }
-    const float *q = query + (uint64_t)head * dim;
+    const float *q = query + ((uint64_t)row * heads + head) * dim;
     const uint32_t per_lane = (dim + 31u) / 32u;
     float qv[16], acc[16];
     for (uint32_t i = 0; i < per_lane && i < 16u; i++) {
@@ -135,31 +139,36 @@ __global__ static void g4_attn_split_kernel(float *partial, float *stats,
 __global__ static void g4_attn_split_combine_kernel(float *out, const float *partial,
         const float *stats, uint32_t heads, uint32_t dim, uint32_t splits) {
     extern __shared__ float weight[];
-    const uint32_t head = blockIdx.x;
+    const uint32_t head = blockIdx.x, row = blockIdx.y;
+    const uint32_t max_splits = splits & 0xffffu;
+    const uint64_t base_s = (uint64_t)row * max_splits;
     float m = -INFINITY;
-    for (uint32_t s = 0; s < splits; s++) {
-        m = fmaxf(m, stats[((uint64_t)s * heads + head) * 2u + 0u]);
+    for (uint32_t s = 0; s < max_splits; s++) {
+        m = fmaxf(m, stats[((base_s + s) * heads + head) * 2u + 0u]);
     }
     const float ref = m == -INFINITY ? 0.0f : m;
-    for (uint32_t s = threadIdx.x; s < splits; s += blockDim.x) {
-        weight[s] = expf(stats[((uint64_t)s * heads + head) * 2u + 0u] - ref);
+    for (uint32_t s = threadIdx.x; s < max_splits; s += blockDim.x) {
+        weight[s] = expf(stats[((base_s + s) * heads + head) * 2u + 0u] - ref);
     }
     __syncthreads();
     float l = 0.0f;
     if (threadIdx.x == 0) {
-        for (uint32_t s = 0; s < splits; s++) {
-            l += stats[((uint64_t)s * heads + head) * 2u + 1u] * weight[s];
+        for (uint32_t s = 0; s < max_splits; s++) {
+            l += stats[((base_s + s) * heads + head) * 2u + 1u] * weight[s];
         }
     }
     __shared__ float inv_shared;
     if (threadIdx.x == 0) { inv_shared = l > 0.0f ? 1.0f / l : 0.0f; }
     __syncthreads();
     const float inv = inv_shared;
-    float *dst = out + (uint64_t)head * dim;
+    float *dst = out + ((uint64_t)row * heads + head) * dim;
     for (uint32_t d = threadIdx.x; d < dim; d += blockDim.x) {
         float acc = 0.0f;
-        for (uint32_t s = 0; s < splits; s++) {
-            acc += partial[((uint64_t)s * heads + head) * dim + d] * weight[s];
+        for (uint32_t s = 0; s < max_splits; s++) {
+            const float w = weight[s];
+            if (w > 0.0f) {
+                acc += partial[((base_s + s) * heads + head) * dim + d] * w;
+            }
         }
         dst[d] = acc * inv;
     }

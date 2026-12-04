@@ -25,8 +25,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use super::{
-    fail, q8_scale_finite, Result, ALIGN, Q4_BYTES, Q4_K, Q8_0, Q8_BYTES, RECIPE, RECIPE_R8,
-    VARIANT,
+    fail, q8_scale_finite, recipe_accepted, Result, ALIGN, Q4_BYTES, Q4_K, Q8_0, Q8_BYTES, VARIANT,
 };
 use crate::gguf::{GgufError, GgufFile};
 use crate::mapped::page_size;
@@ -35,10 +34,6 @@ use crate::tensors::{ShardPlan, TensorError, TensorInfo, TensorInventory};
 const MAX_METADATA: u64 = 64 * 1024 * 1024;
 const RELEASE: &str = "release.json";
 const FILES: &str = "files.json";
-/// Format version 1 is the plain 13-bit artifact; version 2 is R13+8 and
-/// carries its own recipe id, so the two cannot be mistaken for each other.
-const FORMAT_VERSION: u64 = 1;
-const RESIDUAL_FORMAT_VERSION: u64 = 2;
 const CONTEXT: u64 = 262_144;
 /// A Q4_K header has two f16 scales; retain an incomplete four-byte header.
 const SCALE_TAIL: usize = 3;
@@ -201,17 +196,37 @@ pub(super) fn asset(root: &Path, name: &str) -> Result<Vec<u8>> {
 struct Part {
     name: String,
     role: Role,
+    format_version: u64,
     entry: Value,
 }
 
-/// The release version decides which recipe id must accompany it.
+impl Part {
+    fn open(&self, path: &Path) -> Result<GgufFile> {
+        let g = GgufFile::open(path)?;
+        if g.get_u32("gemma4_vq.format_version").map(u64::from) != Some(self.format_version)
+            || g.get_string("gemma4_vq.recipe_id")
+                != Some(text(&self.entry, "part_recipe_id")?.as_bytes())
+        {
+            return Err(fail("part recipe/format version mismatch"));
+        }
+        if g.get_string("gemma4_vq.part_role") != Some(self.role.metadata())
+            || g.get_string("gemma4_vq.source_revision")
+                != Some(text(&self.entry, "source_revision")?.as_bytes())
+        {
+            return Err(fail("part role/source revision mismatch"));
+        }
+        Ok(g)
+    }
+}
+
+/// The release version decides which recipe id must accompany it. The shared
+/// predicate keeps this path and the part metadata in step.
 fn version_recipe(release: &serde_json::Value) -> Result<bool> {
     let recipe = text(release, "recipe_id")?;
-    Ok(match number(release, "format_version")? {
-        FORMAT_VERSION => recipe.as_bytes() == RECIPE,
-        RESIDUAL_FORMAT_VERSION => recipe.as_bytes() == RECIPE_R8,
-        _ => false,
-    })
+    let version = number(release, "format_version")?;
+    Ok(u32::try_from(version)
+        .ok()
+        .is_some_and(|version| recipe_accepted(version, recipe.as_bytes())))
 }
 
 /// The verified release entrypoint: the device-copied parts in release order
@@ -236,6 +251,7 @@ fn release_parts(root: &Path, feature: Gemma4VqFeature) -> Result<Vec<Part>> {
     {
         return Err(fail("release format/recipe/source model"));
     }
+    let format_version = number(&release, "format_version")?;
     let mut names = HashSet::new();
     let mut counts = HashMap::new();
     let mut selected = Vec::new();
@@ -260,6 +276,7 @@ fn release_parts(root: &Path, feature: Gemma4VqFeature) -> Result<Vec<Part>> {
         let part = Part {
             name: name.to_owned(),
             role,
+            format_version,
             entry: entry.clone(),
         };
         match role {
@@ -297,8 +314,10 @@ fn parts(root: &Path, feature: Gemma4VqFeature) -> Result<Vec<Part>> {
     release_parts(root, feature)
 }
 
-pub(super) fn first_part(root: &Path) -> Result<PathBuf> {
-    Ok(root.join(&parts(root, Gemma4VqFeature::Trunk)?[0].name))
+pub(super) fn first_part(root: &Path) -> Result<GgufFile> {
+    let selected = parts(root, Gemma4VqFeature::Trunk)?;
+    let part = &selected[0];
+    part.open(&root.join(&part.name))
 }
 
 pub(super) fn part_count(root: &Path) -> Result<u32> {
@@ -316,7 +335,7 @@ pub(super) fn tensor_directory(root: &Path) -> Result<Vec<TensorInfo>> {
     let mut out = Vec::new();
     for part in parts(root, Gemma4VqFeature::Trunk)? {
         let path = root.join(&part.name);
-        let g = GgufFile::open(&path)?;
+        let g = part.open(&path)?;
         out.extend(TensorInventory::from_file(&path, &g)?.tensors);
     }
     Ok(out)
@@ -399,14 +418,8 @@ pub(super) fn open_dir(root: &Path, feature: Gemma4VqFeature) -> Result<TensorIn
 /// Hash and parse one part with part-relative offsets.
 fn verify_part(root: &Path, part: &Part) -> Result<(PathBuf, u64, TensorInventory)> {
     let path = root.join(&part.name);
-    let g = GgufFile::open(&path)?;
+    let g = part.open(&path)?;
     random_access(g.as_bytes());
-    if g.get_string("gemma4_vq.part_role") != Some(part.role.metadata())
-        || g.get_string("gemma4_vq.source_revision")
-            != Some(text(&part.entry, "source_revision")?.as_bytes())
-    {
-        return Err(fail("part role/source revision mismatch"));
-    }
     let inv = super::streamed(|| TensorInventory::from_file(&path, &g))?;
     if inv.shards.len() != 1 || inv.alignment != ALIGN {
         return Err(fail("part is not one aligned GGUF"));
@@ -674,6 +687,42 @@ mod tests {
         }
     }
 
+    // hVQ is a version 1 payload with the routed experts' indices and gains
+    // refitted, so it is accepted beside the iVQ id under version 1 and never
+    // under version 2, whose contract carries the residual tensors it lacks.
+    #[test]
+    fn version_recipe_accepts_hvq_under_version_one_only() {
+        let v1 = json!({"format_version": 1, "recipe_id": "gemma-4-26b-a4b-family"});
+        let v1_hvq = json!({"format_version": 1, "recipe_id": "gemma-4-26b-a4b-hvq"});
+        let v2_r8 = json!({"format_version": 2, "recipe_id": "gemma-4-26b-a4b-family-r8"});
+        assert!(version_recipe(&v1).unwrap(), "the iVQ version 1 id");
+        assert!(
+            version_recipe(&v1_hvq).unwrap(),
+            "the hVQ id under version 1"
+        );
+        assert!(
+            version_recipe(&v2_r8).unwrap(),
+            "the R13+8 id under version 2"
+        );
+
+        // Crossed: the hVQ id under version 2 would claim residual tensors it
+        // does not carry, and the R13+8 id under version 1 would claim a plain
+        // payload that is not what the build wrote.
+        assert!(
+            !version_recipe(&json!({"format_version": 2, "recipe_id": "gemma-4-26b-a4b-hvq"}))
+                .unwrap()
+        );
+        assert!(!version_recipe(
+            &json!({"format_version": 1, "recipe_id": "gemma-4-26b-a4b-family-r8"})
+        )
+        .unwrap());
+        // An unknown id is refused rather than treated as one of the three.
+        assert!(!version_recipe(
+            &json!({"format_version": 1, "recipe_id": "gemma-4-26b-a4b-other"})
+        )
+        .unwrap());
+    }
+
     #[test]
     fn roles_carry_their_residency() {
         let trunk = json!({"role": "trunk", "residency": "resident", "required": true});
@@ -699,6 +748,34 @@ mod tests {
         }
     }
 
+    #[test]
+    fn rejects_a_different_part_recipe() {
+        let Ok(dir) = std::env::var("GEMMA4_VQ_RELEASE") else {
+            return;
+        };
+        let root = Path::new(&dir);
+        let mut parts = release_parts(root, Gemma4VqFeature::Trunk).unwrap();
+        let part = parts.last_mut().unwrap();
+        let original = part.entry["part_recipe_id"].clone();
+        let hvq = "gemma-4-26b-a4b-hvq";
+        let ivq = "gemma-4-26b-a4b-family";
+        part.entry["part_recipe_id"] = json!(if part.entry["part_recipe_id"] == hvq {
+            ivq
+        } else {
+            hvq
+        });
+        assert!(matches!(
+            verify_part(root, part),
+            Err(TensorError::Gemma4Vq("part recipe/format version mismatch"))
+        ));
+        part.entry["part_recipe_id"] = original;
+        part.format_version += 1;
+        assert!(matches!(
+            verify_part(root, part),
+            Err(TensorError::Gemma4Vq("part recipe/format version mismatch"))
+        ));
+    }
+
     /// Binds the reader to a real release directory when the operator offers
     /// one: `GEMMA4_VQ_RELEASE=<dir> cargo test -p ds4-core --lib gemma4`.
     /// Identity, files.json, both part hashes, the GVQ1 headers, the book
@@ -714,7 +791,15 @@ mod tests {
         assert_eq!(id.split_count, 2);
         let inventory = open_dir(root, Gemma4VqFeature::Trunk).expect("open the release");
         crate::gemma4_vq::validate_inventory(&inventory, Gemma4VqFeature::Trunk).expect("layout");
-        assert_eq!(inventory.tensors.len(), 12_177);
+        let release = json(&json_bytes(&root.join(RELEASE)).unwrap()).unwrap();
+        let declared = array(&release, "parts").unwrap();
+        let tensors = |entry: &Value| number(entry, "tensors").unwrap() as usize;
+        let trunk: usize = declared
+            .iter()
+            .filter(|p| p["role"] != "mtp")
+            .map(tensors)
+            .sum();
+        assert_eq!(inventory.tensors.len(), trunk);
         assert_eq!(inventory.shards.len(), 2);
         // The embedding part is last, so native finds the token table there.
         assert_eq!(
@@ -723,10 +808,11 @@ mod tests {
         );
         // The drafter, when this release ships it: 48 more tensors, its own
         // layout, and the trunk part still first.
-        if let Ok(with_mtp) = open_dir(root, Gemma4VqFeature::Mtp) {
+        if let Some(drafter) = declared.iter().find(|p| p["role"] == "mtp") {
+            let with_mtp = open_dir(root, Gemma4VqFeature::Mtp).expect("open the declared drafter");
             crate::gemma4_vq::validate_inventory(&with_mtp, Gemma4VqFeature::Mtp)
                 .expect("mtp layout");
-            assert_eq!(with_mtp.tensors.len(), 12_177 + 48);
+            assert_eq!(with_mtp.tensors.len(), trunk + tensors(drafter));
             assert_eq!(with_mtp.shards.len(), 3);
         }
     }

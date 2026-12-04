@@ -1,0 +1,32 @@
+Gemma-4 26B A4B hVQ record, one NVIDIA GeForce RTX 4070 SUPER, 2026-11-29
+Source: the submission's binary; ds4-bench SHA256 9f840e48303a376f7437fd0c2ab8c7e24a2def15007d0e2a46a6fb90aed228a1.
+Artifact $MODEL_DIR (the hVQ release directory), recipe gemma-4-26b-a4b-hvq,
+format 1, 7.29 GiB in three parts; part hashes are in the release's
+release.json and model card.
+Corpus speed-bench/promessi_sposi.txt SHA256
+f53e0d80cb2d4492d24ebd63c7000c397b16ae70f9bf09b3763e5d8323ec209f.
+Host: one NVIDIA GeForce RTX 4070 SUPER, 12,282 MiB, driver 610.43.03, CUDA 13.3.73, sm_89; SM clocks unpinned. SM clocks: median 2,775 MHz, maximum 2,805, idle 210.
+Protocol: full prompt per request, one fresh ds4-bench process per frontier,
+so every request prefills its whole prompt and no prompt token is reused.
+Exact prompt lengths (prefill_tokens equals ctx_tokens), 128 forced greedy
+tokens, MTP draft 2 from device. DS4_GEMMA4_FULL_KV=fp8, DS4_GEMMA4_MOE_CACHE_MIB=4096,
+DS4_GEMMA4_PREFILL_CHUNK=1024, DS4_GEMMA4_Q8_DOWN_TOK=32,
+DS4_GEMMA4_DRAFTER_DEVICE=1; no --ssd-streaming flag.
+Each row:
+  DS4_... ./ds4-bench --cuda -m $MODEL_DIR --prompt-file speed-bench/promessi_sposi.txt
+    --ctx-start N --ctx-max N --gen-tokens 128 --mtp $MODEL_DIR/gemma4-hvq8-mtp.gguf
+    --mtp-draft 2 --csv <row>.csv
+Three complete passes; all requests returned 128 tokens and zero cached
+prompt tokens.
+Run means and medians: 2,153.06 prefill / 82.88 decode (median of the three run means).
+Frontier medians, prefill/decode:
+2048: 1715.1/95.0
+4096: 2138.2/90.2
+8192: 2433.5/107.9
+16384: 2580.2/87.4
+32768: 2461.5/68.4
+65536: 2138.7/73.9
+131072: 1668.3/58.1
+Limits: The E4M3 full-layer rows have no long-context NLL and top-1 gate.
+32K sits below 64K for draft-acceptance reasons. The native 262,144 is not
+qualified on a 12 GiB card.

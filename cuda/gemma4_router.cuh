@@ -52,4 +52,55 @@ __global__ void __launch_bounds__(256) g4_router_dot_kernel(
     }
 }
 
+template <uint32_t NT>
+__global__ void __launch_bounds__(256) g4_router_dot_rows_kernel(
+        const __nv_bfloat16 *__restrict__ weight, const float *__restrict__ input,
+        float *__restrict__ output, uint32_t rows, uint32_t cols) {
+    const uint32_t lane = threadIdx.x & 31u, part = threadIdx.x >> 5u;
+    const uint32_t row = blockIdx.x;
+    if (row >= rows) { return; }
+    const __nv_bfloat16 *w = weight + (uint64_t)row * cols;
+    float sum[NT] = {};
+    for (uint32_t col = (part * 32u + lane) * 8u; col < cols; col += 8u * 32u * 8u) {
+        const uint4 wv = __ldg((const uint4 *)(w + col));
+        const float w0 = g4_bf16_lo(wv.x), w1 = g4_bf16_hi(wv.x);
+        const float w2 = g4_bf16_lo(wv.y), w3 = g4_bf16_hi(wv.y);
+        const float w4 = g4_bf16_lo(wv.z), w5 = g4_bf16_hi(wv.z);
+        const float w6 = g4_bf16_lo(wv.w), w7 = g4_bf16_hi(wv.w);
+        #pragma unroll
+        for (uint32_t t = 0; t < NT; t++) {
+            const float *xp = input + (uint64_t)t * cols + col;
+            const float4 a = *(const float4 *)xp;
+            const float4 b = *(const float4 *)(xp + 4u);
+            float s = sum[t];
+            s = fmaf(w0, g4_round(a.x), s);
+            s = fmaf(w1, g4_round(a.y), s);
+            s = fmaf(w2, g4_round(a.z), s);
+            s = fmaf(w3, g4_round(a.w), s);
+            s = fmaf(w4, g4_round(b.x), s);
+            s = fmaf(w5, g4_round(b.y), s);
+            s = fmaf(w6, g4_round(b.z), s);
+            s = fmaf(w7, g4_round(b.w), s);
+            sum[t] = s;
+        }
+    }
+    __shared__ float partial[NT][8];
+    #pragma unroll
+    for (uint32_t t = 0; t < NT; t++) {
+        float s = sum[t];
+        #pragma unroll
+        for (unsigned stride = 16u; stride; stride >>= 1u) {
+            s += __shfl_xor_sync(0xffffffffu, s, stride);
+        }
+        if (!lane) { partial[t][part] = s; }
+    }
+    __syncthreads();
+    if (threadIdx.x < NT) {
+        const uint32_t t = threadIdx.x;
+        float value = 0.0f;
+        for (uint32_t i = 0; i < 8u; i++) { value += partial[t][i]; }
+        output[(uint64_t)t * rows + row] = g4_round(value);
+    }
+}
+
 #endif

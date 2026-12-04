@@ -44,6 +44,27 @@ for exact provenance. Historical entries retain their original scope.
   partial reuse, session snapshots and disk KV. [Family guide](docs/models/ernie55-vq.md) ·
   [GB10 measurements](docs/evidence/campaigns/2026-11/ernie55-optimization-2026-11-30.md) ·
   [PR #162](https://github.com/Baekpica/ds4-dfm-rs/pull/162).
+- Gemma-4 26B A4B hVQ is accepted under format version 1. The container is
+  the plain 13-bit payload with the routed experts' indices and row gains
+  refitted, so the loader, kernels and tensor inventory are unchanged and
+  each GGUF format version and recipe must match the enclosing release.
+  Contributed by jlFN. [PR #163](https://github.com/Baekpica/ds4-dfm-rs/pull/163) ·
+  [Family guide](docs/models/gemma4-vq.md).
+- Gemma-4 26B A4B hVQ's MTP drafter now beats plain decode on an RTX 4070
+  SUPER: draft 2 decodes 109.20 tok/s at 8K against 63.47 plain (2.72 kept
+  tokens per round), 92.78 at 2K and 88.65 at 16K. These runs copied the
+  drafter to device memory (`DS4_GEMMA4_DRAFTER_DEVICE=1`). The verify path
+  uses multi-row split attention, persistent MoE, a fused head argmax and a
+  device-side drafter token chain. It passed the MTP lossless gate.
+  Q4_K decode stays opt-in (acceptance 2.42, 13 percent slower).
+  [Family guide](docs/models/gemma4-vq.md).
+  (JLFN)
+- Gemma-4's dense FFN down runs through a Q8_0 twin that fixes the dot width
+  at compile time: 1,942.9 to 2,515.6 tok/s prefill at 8K on an RTX 4070
+  SUPER (bit-identical at tile 4), 2,676.6 at the opt-in tile 32, and the
+  GB10 2K–64K median rises from 1,056.6 to 1,223.4 tok/s.
+  [Family guide](docs/models/gemma4-vq.md) ·
+  [4070 record](speed-bench/rtx4070_super_gemma4_hvq_72e0a0fc.meta.txt). (JLFN)
 - Inkling-2-Small hVQ improved from 1,239.9 to 1,428.9 tok/s for incremental
   prefill and from 29.72 to 31.53 tok/s for plain decode across 2K–64K, and
   from 617.3 / 20.66 to 846.2 / 24.63 at the 258K frontier; a cold 258K

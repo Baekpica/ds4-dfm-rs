@@ -216,6 +216,16 @@ int ds4_session_step37_trial(ds4_session *s, int first, int max_tokens,
     (void)cap; (void)err; (void)errlen;
     STUB("ds4_session_step37_trial");
 }
+int ds4_host_gemma4_trial(ds4_session *s, int first, int max_tokens,
+        int *tokens, int *target, int cap, char *err, size_t len) {
+    (void)s; (void)first; (void)max_tokens; (void)tokens; (void)target; (void)cap;
+    (void)err; (void)len;
+    STUB("ds4_host_gemma4_trial");
+}
+int ds4_host_gemma4_commit(ds4_session *s, int keep, char *err, size_t len) {
+    (void)s; (void)keep; (void)err; (void)len;
+    STUB("ds4_host_gemma4_commit");
+}
 int ds4_session_step37_commit(ds4_session *s, int keep, char *err, size_t errlen) {
     (void)s; (void)keep; (void)err; (void)errlen;
     STUB("ds4_session_step37_commit");

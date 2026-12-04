@@ -607,6 +607,25 @@ int ds4_bridge_ling31_commit(ds4_bridge_session *s, int32_t keep, char *err, siz
     return ds4_session_ling31_commit(s->session, keep, err, errlen);
 }
 
+int ds4_bridge_gemma4_trial(ds4_bridge_session *s, int32_t first, int32_t max_tokens,
+        int32_t *tokens, int32_t *target, int32_t cap, char *err, size_t errlen)
+{
+    if (!s || !s->session) {
+        set_err(err, errlen, "session is NULL");
+        return -1;
+    }
+    return ds4_host_gemma4_trial(s->session, first, max_tokens, tokens, target, cap, err, errlen);
+}
+
+int ds4_bridge_gemma4_commit(ds4_bridge_session *s, int32_t keep, char *err, size_t errlen)
+{
+    if (!s || !s->session) {
+        set_err(err, errlen, "session is NULL");
+        return 1;
+    }
+    return ds4_host_gemma4_commit(s->session, keep, err, errlen);
+}
+
 int ds4_bridge_hy4_trial(ds4_bridge_session *s, int32_t first, int32_t max_tokens,
                               int32_t *tokens, int32_t *target, int32_t cap,
                               char *err, size_t errlen)

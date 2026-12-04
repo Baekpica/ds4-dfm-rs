@@ -161,9 +161,9 @@ int main(void) {
     }
     std::vector<glmvq_matrix> table(3u * G4_EXPERTS);
     for (uint32_t i = 0; i < G4_EXPERTS; i++) {
-        table[i] = desc(gate[0], d_book, d_res_gu);
-        table[G4_EXPERTS + i] = desc(up[0], d_book, d_res_gu);
-        table[2u * G4_EXPERTS + i] = desc(down[0], d_book, d_res_down);
+        table[i] = desc(gate[i % used], d_book, d_res_gu);
+        table[G4_EXPERTS + i] = desc(up[i % used], d_book, d_res_gu);
+        table[2u * G4_EXPERTS + i] = desc(down[i % used], d_book, d_res_down);
     }
     for (uint32_t e = 0; e < used; e++) {
         table[selected[e]] = desc(gate[e], d_book, d_res_gu);
@@ -327,6 +327,71 @@ int main(void) {
             ref_ms / persist_ms, sms);
         CUDA_OK(cudaEventDestroy(a));
         CUDA_OK(cudaEventDestroy(b));
+    }
+
+    /* D: multi-row verify pass (rows = 3, matching draft-2) against 3x 1-row
+     * persistent passes. Duplicate experts across rows exercise shared-expert
+     * deduplication, while 22 distinct expert IDs exercise ms >= 20 global
+     * mid spill in g4_moe_down_rows_kernel (preserving ascending-expert sum). */
+    {
+        constexpr uint32_t NT = 3u;
+        const uint32_t sel_rows[NT * G4_USED] = {
+            5, 120, 17, 99, 3, 42, 60, 8,
+            8, 99, 11, 27, 45, 66, 84, 105,
+            12, 33, 51, 70, 88, 109, 121, 5,
+        };
+        const float w_rows[NT * G4_USED] = {
+            0.31f, 0.77f, 0.12f, 0.55f, 0.93f, 0.24f, 0.68f, 0.41f,
+            0.19f, 0.63f, 0.84f, 0.29f, 0.47f, 0.72f, 0.15f, 0.52f,
+            0.44f, 0.81f, 0.36f, 0.69f, 0.22f, 0.58f, 0.75f, 0.11f,
+        };
+        std::vector<float> in_rows(NT * embed);
+        for (uint32_t i = 0; i < NT * embed; i++) {
+            in_rows[i] = std::sin((i + 1) * 0.097f) + 0.25f * std::cos((i + 5) * 0.043f);
+        }
+        uint32_t *d_sel_rows = (uint32_t *)upload(sel_rows, sizeof(sel_rows));
+        float *d_w_rows = (float *)upload(w_rows, sizeof(w_rows));
+        float *d_in_rows = (float *)upload(in_rows.data(), in_rows.size() * sizeof(float));
+        __nv_bfloat16 *d_pmid_rows = nullptr, *d_pmid_ref_row = nullptr;
+        CUDA_OK(cudaMalloc(&d_pmid_rows, (size_t)NT * used * ff * sizeof(__nv_bfloat16)));
+        CUDA_OK(cudaMalloc(&d_pmid_ref_row, (size_t)used * ff * sizeof(__nv_bfloat16)));
+        float *d_out_rows = nullptr;
+        CUDA_OK(cudaMalloc(&d_out_rows, (size_t)NT * embed * sizeof(float)));
+
+        const uint32_t gu_stage = (uint32_t)G4_MOE_GU_ROWS_STAGE;
+        const uint32_t down_stage = (uint32_t)G4_MOE_DOWN_ROWS_STAGE;
+        CUDA_OK(cudaFuncSetAttribute(g4_moe_gu_rows_kernel<G4_MOE_WARPS, NT>,
+            cudaFuncAttributeMaxDynamicSharedMemorySize, gu_stage));
+        CUDA_OK(cudaFuncSetAttribute(g4_moe_down_rows_kernel<G4_MOE_WARPS, NT>,
+            cudaFuncAttributeMaxDynamicSharedMemorySize, down_stage));
+        g4_moe_gu_rows_kernel<G4_MOE_WARPS, NT><<<ctas, G4_MOE_THREADS, gu_stage>>>(
+            d_table, 0, d_sel_rows, d_in_rows, d_pmid_rows);
+        g4_moe_down_rows_kernel<G4_MOE_WARPS, NT><<<ctas, G4_MOE_THREADS, down_stage>>>(
+            d_table, 0, d_sel_rows, d_pmid_rows, d_w_rows, d_out_rows);
+        CUDA_OK(cudaGetLastError());
+        CUDA_OK(cudaDeviceSynchronize());
+
+        std::vector<float> got_rows(NT * embed), want_rows(NT * embed);
+        CUDA_OK(cudaMemcpy(got_rows.data(), d_out_rows, got_rows.size() * sizeof(float),
+            cudaMemcpyDeviceToHost));
+        for (uint32_t t = 0; t < NT; t++) {
+            g4_moe_gu_kernel<G4_MOE_WARPS><<<ctas, G4_MOE_THREADS, G4_MOE_GU_STAGE>>>(
+                d_table, 0, d_sel_rows + t * used, d_in_rows + (size_t)t * embed, d_pmid_ref_row);
+            g4_moe_down_kernel<G4_MOE_WARPS><<<ctas, G4_MOE_THREADS, G4_MOE_DOWN_STAGE>>>(
+                d_table, 0, d_sel_rows + t * used, d_pmid_ref_row, d_w_rows + t * used, d_out);
+            CUDA_OK(cudaGetLastError());
+            CUDA_OK(cudaDeviceSynchronize());
+            CUDA_OK(cudaMemcpy(want_rows.data() + (size_t)t * embed, d_out,
+                (size_t)embed * sizeof(float), cudaMemcpyDeviceToHost));
+        }
+        report("full_rows3", got_rows.data(), want_rows.data(), NT * embed, 0.0);
+
+        CUDA_OK(cudaFree(d_sel_rows));
+        CUDA_OK(cudaFree(d_w_rows));
+        CUDA_OK(cudaFree(d_in_rows));
+        CUDA_OK(cudaFree(d_pmid_rows));
+        CUDA_OK(cudaFree(d_pmid_ref_row));
+        CUDA_OK(cudaFree(d_out_rows));
     }
 
     std::printf("{\"failures\":%u}\n", failures);

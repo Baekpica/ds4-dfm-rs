@@ -1401,9 +1401,14 @@ pub fn resolve_plan(
             quote: None,
         };
     };
-    // The native open refuses Beam banks beside the DFlash2 drafter, so the
-    // drafter puts Beam on its serial lane.
-    let caps = if caps.family == ModelFamily::BeamVq && req.mtp_path.is_some() {
+    // Beam cannot open banks beside DFlash2. On Gemma, an explicit draft
+    // request takes the serial lane when the operator left bank width on auto.
+    let serial_sidecar = match caps.family {
+        ModelFamily::BeamVq => req.mtp_path.is_some(),
+        ModelFamily::Gemma4Vq => req.max_seqs == MaxSeqs::Auto && req.mtp_mode == MtpMode::On,
+        _ => false,
+    };
+    let caps = if serial_sidecar {
         ServingCaps {
             banks: BankLane::Serial,
             bank_support: Support::None,
@@ -1476,6 +1481,7 @@ pub fn resolve_plan(
         caps.family,
         ModelFamily::Glm53
             | ModelFamily::Glm53Vq
+            | ModelFamily::Gemma4Vq
             | ModelFamily::Ling31Vq
             | ModelFamily::Hy4
             | ModelFamily::Xing41Vq
@@ -2441,8 +2447,11 @@ fn partial_block(
 ) -> Option<PartialBlock> {
     if driver == BankDriver::Absent {
         // These serial graphs restore their retained window at a common prefix.
-        return (!matches!(family, ModelFamily::Ernie55Vq | ModelFamily::Xing41Vq))
-            .then_some(PartialBlock::Lane);
+        return (!matches!(
+            family,
+            ModelFamily::Ernie55Vq | ModelFamily::Xing41Vq | ModelFamily::Gemma4Vq
+        ))
+        .then_some(PartialBlock::Lane);
     }
     (facts.partial_reuse == Some(false)).then_some(PartialBlock::Runtime)
 }
@@ -3968,6 +3977,45 @@ mod tests {
     fn gemma4_context_defaults_to_native() {
         let caps = serving_caps(ModelFamily::Gemma4Vq, Variant::Gemma4A4bVq);
         assert_eq!(native_ctx_default(caps), Some(262_144));
+    }
+
+    #[test]
+    fn gemma4_draft_selects_serial() {
+        let mut req = ServingRequest {
+            backend: Backend::Cuda,
+            ctx: 8192,
+            mtp_mode: MtpMode::On,
+            mtp_path: Some("assistant.gguf".into()),
+            mtp_draft: Some(2),
+            prefix_reuse: PrefixReuse::Partial,
+            ..ServingRequest::default()
+        };
+        let resolve = |r| plan(r, ModelFamily::Gemma4Vq, Variant::Gemma4A4bVq);
+        let auto = resolve(req.clone());
+        assert!(auto.may_listen(), "{:?}", auto.issues);
+        assert!(auto.uses_serial_mtp());
+        assert_eq!(auto.effective.prefix_reuse, ReuseKind::Partial);
+        assert_eq!(auto.effective.max_seqs, 1);
+
+        req.mtp_draft = Some(crate::GEMMA4_MTP_DRAFTS + 1);
+        assert!(resolve(req.clone())
+            .issues
+            .iter()
+            .any(|i| i.code == "mtp_draft"));
+        req.mtp_draft = Some(crate::GEMMA4_MTP_DRAFTS);
+        for n in [1, 2] {
+            req.max_seqs = MaxSeqs::Fixed(n);
+            assert!(resolve(req.clone())
+                .issues
+                .iter()
+                .any(|i| i.code == "mtp_lane"));
+        }
+        req.max_seqs = MaxSeqs::Auto;
+        req.mtp_mode = MtpMode::Auto;
+        let banks = resolve(req);
+        assert!(banks.may_listen());
+        assert_eq!(banks.effective.mtp_mode, MtpMode::Off);
+        assert!(banks.effective.max_seqs > 1);
     }
 
     #[test]

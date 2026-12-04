@@ -2854,6 +2854,7 @@ impl Session<'_> {
         if !matches!(
             self.host.family,
             ModelFamily::Step37
+                | ModelFamily::Gemma4Vq
                 | ModelFamily::Hy4
                 | ModelFamily::Ling3Vl
                 | ModelFamily::Dots3Note
@@ -3917,6 +3918,11 @@ impl Session<'_> {
         if self.host.family == ModelFamily::Step37 {
             return self.eval_block_argmax::<4>(first, max_tokens, eos, limit);
         }
+        if self.host.family == ModelFamily::Gemma4Vq {
+            return self.eval_block_argmax::<{ GEMMA4_MTP_DRAFTS as usize + 1 }>(
+                first, max_tokens, eos, limit,
+            );
+        }
         if self.host.family == ModelFamily::Xing41Vq {
             return self.eval_block_argmax::<2>(first, max_tokens, eos, limit);
         }
@@ -4752,6 +4758,8 @@ mod tests {
         static GLM_TRIAL_CALLS: Cell<u32> = const { Cell::new(0) };
         static GLM_FIRST: Cell<i32> = const { Cell::new(0) };
         static GLM_KEEP: Cell<i32> = const { Cell::new(0) };
+        static GEMMA_VERIFY: Cell<Option<(SpecVerifyFn, *mut std::ffi::c_void)>> = const { Cell::new(None) };
+        static GEMMA_KEEP: Cell<i32> = const { Cell::new(0) };
         static SYNC_KEEP: Cell<i32> = const { Cell::new(-1) };
     }
 
@@ -4780,6 +4788,52 @@ mod tests {
             STEP_GENERATION.with(|g| g.set(g.get() + 1));
         }
         1
+    }
+
+    #[no_mangle]
+    unsafe extern "C" fn ds4_bridge_gemma4_trial(
+        _s: *mut ds4_bridge_session,
+        first: i32,
+        max: i32,
+        tokens: *mut i32,
+        target: *mut i32,
+        cap: i32,
+        _err: *mut c_char,
+        _errlen: usize,
+    ) -> i32 {
+        if first < 0 {
+            if first == -2 {
+                STEP_GENERATION.with(|g| g.set(g.get() + 1));
+            }
+            return -1;
+        }
+        assert_eq!(first, 10);
+        assert!(cap >= 3 && max >= 3);
+        // The two draft tokens match their target rows.
+        unsafe {
+            std::ptr::copy_nonoverlapping([10, 11, 12].as_ptr(), tokens, 3);
+            if let Some((verify, ud)) = GEMMA_VERIFY.with(Cell::get) {
+                let mut rows = [[-80.0; 14]; 3];
+                for (i, row) in rows.iter_mut().enumerate() {
+                    row[11 + i] = 0.0;
+                }
+                verify(ud, rows[0].as_ptr(), 14, 14, tokens, 3, target);
+            } else {
+                std::ptr::copy_nonoverlapping([11, 12, 13].as_ptr(), target, 3);
+            }
+        }
+        3
+    }
+
+    #[no_mangle]
+    extern "C" fn ds4_bridge_gemma4_commit(
+        _s: *mut ds4_bridge_session,
+        keep: i32,
+        _err: *mut c_char,
+        _errlen: usize,
+    ) -> i32 {
+        GEMMA_KEEP.with(|value| value.set(keep));
+        0
     }
 
     #[no_mangle]
@@ -4999,19 +5053,10 @@ mod tests {
     #[no_mangle]
     extern "C" fn ds4_bridge_session_set_spec_sampler(
         _s: *mut ds4_bridge_session,
-        _verify: Option<
-            unsafe extern "C" fn(
-                *mut std::ffi::c_void,
-                *const f32,
-                usize,
-                u32,
-                *const i32,
-                u32,
-                *mut i32,
-            ),
-        >,
-        _ud: *mut std::ffi::c_void,
+        verify: Option<SpecVerifyFn>,
+        ud: *mut std::ffi::c_void,
     ) -> i32 {
+        GEMMA_VERIFY.with(|cb| cb.set(verify.map(|f| (f, ud))));
         0
     }
 
@@ -5042,14 +5087,19 @@ mod tests {
     #[no_mangle]
     extern "C" fn ds4_bridge_eval_speculative_argmax(
         _s: *mut ds4_bridge_session,
-        _first: i32,
-        _max: i32,
+        first: i32,
+        max: i32,
         _eos: i32,
-        _accepted: *mut i32,
-        _cap: i32,
+        accepted: *mut i32,
+        cap: i32,
         _err: *mut c_char,
         _errlen: usize,
     ) -> i32 {
+        if first == 10 && max == 3 && cap >= 3 {
+            // The combined native API commits the full matching prefix.
+            unsafe { std::ptr::copy_nonoverlapping([10, 11, 12].as_ptr(), accepted, 3) };
+            return 3;
+        }
         -1
     }
 
@@ -5406,6 +5456,60 @@ mod tests {
                 _ => &[],
             };
             assert_eq!(session.host.tokens(), expected);
+        }
+    }
+
+    #[test]
+    fn gemma_commits_host_cut() {
+        let sampled = Sampler {
+            temperature: 0.8,
+            top_p: 0.95,
+            ..Sampler::GREEDY
+        };
+        for sampler in [Sampler::GREEDY, sampled] {
+            let mut stream = None;
+            for keep in 1..=3 {
+                let mut session = std::mem::ManuallyDrop::new(Session {
+                    raw: NonNull::<ds4_bridge_session>::dangling(),
+                    shape: SHAPE_FLASH,
+                    host: SessionLedger::new(ModelFamily::Gemma4Vq, SessionBackend::Cuda, 1024, 64),
+                    _model: PhantomData,
+                    _not_send: PhantomData,
+                });
+                session.host.replace_checkpoint(&[9]);
+                let mut rng = 1;
+                let accepted = session
+                    .eval_speculative(10, 3, 99, sampler, &mut rng, &mut |p| {
+                        assert_eq!(p, [10, 11, 12]);
+                        keep
+                    })
+                    .unwrap();
+                assert_eq!(accepted, [10, 11, 12][..keep]);
+                assert_eq!(GEMMA_KEEP.with(Cell::get), keep as i32);
+                assert_eq!(session.host.tokens(), &[9, 10, 11, 12][..keep + 1]);
+                let pending = session.host.pending_draw.map(|draw| draw.token);
+                assert_eq!(pending, (sampler == sampled && keep == 3).then_some(13));
+                assert_eq!(rng != 1, sampler == sampled);
+                assert_eq!(rng, *stream.get_or_insert(rng));
+            }
+        }
+    }
+
+    #[test]
+    fn gemma_trial_error_invalidates_written_state() {
+        for first in [-1, -2] {
+            STEP_GENERATION.with(|g| g.set(1));
+            let mut session = std::mem::ManuallyDrop::new(Session {
+                raw: NonNull::<ds4_bridge_session>::dangling(),
+                shape: SHAPE_FLASH,
+                host: SessionLedger::new(ModelFamily::Gemma4Vq, SessionBackend::Cuda, 1024, 64),
+                _model: PhantomData,
+                _not_send: PhantomData,
+            });
+            session.host.replace_checkpoint(&[9]);
+            assert!(session.eval_speculative_argmax(first, 3, 99).is_err());
+            assert_eq!(session.host.valid, first == -1);
+            assert_eq!(session.generation(), session.native_generation());
         }
     }
 

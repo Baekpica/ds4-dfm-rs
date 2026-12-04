@@ -683,20 +683,26 @@ fn cold_sync(io: &mut impl SerialKvIo, tokens: &[i32]) -> Result<i32, GenerateEr
     Ok(0)
 }
 
-/// A prompt that leaves the live tokens (an agent client re-rendering the
-/// last answer): engines that rewind (MiMo, EXAONE) keep the common prefix.
+/// Native state may rewind within the common tokens when the last turn changes.
+#[cfg(any(feature = "native", test))]
+fn rewind_reuse(io: &mut impl SerialKvIo, live: &[i32], tokens: &[i32]) -> Option<i32> {
+    let common = live.iter().zip(tokens).take_while(|(a, b)| a == b).count();
+    if common == 0 {
+        return None;
+    }
+    let start = io.sync_start(tokens);
+    (start > 0 && start as usize <= common).then(|| record_prefix_reuse(io, tokens, common))
+}
+
 #[cfg(any(feature = "native", test))]
 fn rewound_sync(
     io: &mut impl SerialKvIo,
     live: &[i32],
     tokens: &[i32],
 ) -> Result<i32, GenerateError> {
-    let common = live.iter().zip(tokens).take_while(|(a, b)| a == b).count();
-    let start = io.sync_start(tokens);
-    if start <= 0 || start as usize > common {
+    let Some(cached) = rewind_reuse(io, live, tokens) else {
         return cold_sync(io, tokens);
-    }
-    let cached = record_prefix_reuse(io, tokens, common);
+    };
     io.sync(tokens)?;
     Ok(cached)
 }
@@ -1127,6 +1133,18 @@ fn disk_sync_prompt_impl(
         }
     };
     let Some((path, envelope)) = candidate else {
+        // A disk miss leaves the live state available for a token-prefix rewind.
+        if let Some(cached) = rewind_reuse(io, &live, canonical_tokens) {
+            sync_maybe_checkpoint(
+                io,
+                canonical_tokens,
+                Some(store),
+                identity,
+                cached,
+                prefill_checkpoints,
+            )?;
+            return Ok(cached);
+        }
         // Order matters: a record that exists but cannot be used, then a
         // conversation too short to have been stored, then plain absence.
         let short =
@@ -2812,7 +2830,7 @@ pub(crate) fn generate_terminal_prepared(
         );
     }
     let syntax = syntax_for_model_id(engine.model_id());
-    let mut req = stream_req_from_parsed(&parsed, engine.model_id());
+    let mut req = stream_req_from_parsed(&parsed, engine.model_id()).at_prompt(&prompt);
     let mut w = Writer::new(created);
     if req.stream {
         w.out.extend_from_slice(&sse_headers(cors));
@@ -2949,6 +2967,7 @@ pub(crate) fn generate_terminal_prepared(
         }
 
         finish = terminal_finish(finish);
+        acc.finish_channels();
         match truncation_outcome(
             syntax,
             req.chat_format,
@@ -2994,7 +3013,7 @@ pub(crate) fn generate_terminal_prepared(
                 &acc.text,
                 parsed.has_tools,
                 acc.saw_tool_start,
-                think_mode_enabled(parsed.think_mode),
+                think_mode_enabled(req.think_mode),
                 req.chat_format,
                 &parsed.tool_orders,
                 finish,
@@ -3228,7 +3247,7 @@ pub(crate) fn generate_terminal_prepared(
                 model_id: engine.model_id(),
                 model: &req.model,
                 tools: req.tool_orders.len(),
-                think: req.think_mode,
+                think: parsed.think_mode,
                 prompt: &prompt,
                 tokens: &tokens,
                 cached: req.cache_read_tokens,
@@ -4385,6 +4404,9 @@ fn serial_mtp_ready(family: ds4_core::ModelFamily, sidecar: bool, dots3: bool, d
         ds4_core::ModelFamily::Glm53
         | ds4_core::ModelFamily::Glm53Vq
         | ds4_core::ModelFamily::Ling31Vq => ds4_core::check_mtp_draft(family, draft).is_ok(),
+        ds4_core::ModelFamily::Gemma4Vq => {
+            sidecar && ds4_core::check_mtp_draft(family, draft).is_ok()
+        }
         ds4_core::ModelFamily::IQuestQ1 => {
             (2..=ds4_core::IQuestPlan::MAX_MTP_DRAFT as i32).contains(&draft)
         }
@@ -4423,6 +4445,16 @@ fn glm_serial_mtp_gate() {
         assert!(!serial_mtp_ready(family, false, false, 0));
         assert!(!serial_mtp_ready(family, false, false, 4));
     }
+}
+
+#[test]
+fn gemma4_serial_mtp_needs_the_drafter_part() {
+    use ds4_core::ModelFamily::Gemma4Vq;
+    assert!(serial_mtp_ready(Gemma4Vq, true, false, 2));
+    assert!(serial_mtp_ready(Gemma4Vq, true, false, 6));
+    assert!(!serial_mtp_ready(Gemma4Vq, false, false, 2));
+    assert!(!serial_mtp_ready(Gemma4Vq, true, false, 0));
+    assert!(!serial_mtp_ready(Gemma4Vq, true, false, 7));
 }
 
 #[test]
@@ -6206,6 +6238,32 @@ mod disk_sync_tests {
             assert_eq!(io.reuse, taken);
             assert_eq!(io.syncs, [tokens]);
         }
+    }
+
+    #[test]
+    fn disk_miss_keeps_live_prefix() {
+        let (dir, mut store) = store("rewind");
+        store.opt.min_tokens = 8;
+        let mut io = FakeSerial::new(&[1, 2, 3, 4], b"old");
+        io.planned_start = Some(2);
+        let tokens = [1, 2, 3, 5];
+        let cached = super::disk_sync_template(
+            &mut io,
+            Some(&mut store),
+            0,
+            2,
+            b"new",
+            &tokens,
+            DiskSyncPolicy {
+                save_current: false,
+                load: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(cached, 2);
+        assert_eq!(io.reuse, ReuseTaken::Partial);
+        assert_eq!(io.syncs, [tokens]);
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

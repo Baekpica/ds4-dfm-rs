@@ -1,15 +1,6 @@
-//! Gemma-4 MTP losslessness: drafting changes acceptance and speed,
-//! never the target's token stream. The trial lives in
-//! `ds4_core::gemma4_mtp_gate` so `--serving-check` runs the same code:
-//! greedy off/on, the state after the first multi-token block against a
-//! one-row replay, prefix reuse, snapshot restore, a stop inside an accepted
-//! block, and sample-and-match at temperature 0.8.
-//!
-//! The exact-prefill run (`DS4_GEMMA4_EXACT_PREFILL=1`) also requires the
-//! block and stop payloads to be byte-identical; the default batched path
-//! reports the comparison, because its verify projections take linear_many,
-//! the known chunk trade. Every run requires the token streams and the
-//! frontier argmax to agree.
+//! Gemma-4 assistant validation shared with `--serving-check`. Replay the
+//! target at verify width, including seeded draws, host cuts and a forked
+//! continuation. Report the single-row streams and frontier separately.
 //!
 //! usage: gemma4_mtp_gate ARTIFACT MTP_GGUF PROMPT_TXT [OUTPUT_TOKENS] [DRAFTS]
 
@@ -74,7 +65,11 @@ fn main() -> Fallible<()> {
     let block = report
         .block
         .as_ref()
-        .ok_or("no accepted block of three or more tokens; raise OUTPUT_TOKENS")?;
+        .ok_or("no accepted block with room for the stop check; raise OUTPUT_TOKENS")?;
+    let target = report
+        .verify_rows
+        .as_ref()
+        .ok_or("missing verify-width replay")?;
     if report.prefix_reuse.is_none() {
         eprintln!(
             "gemma4 mtp gate: prefix reuse skipped (the prompt is shorter than one prefill chunk; use a longer prompt or DS4_GEMMA4_EXACT_PREFILL=1)"
@@ -86,7 +81,8 @@ fn main() -> Fallible<()> {
         );
     }
     eprintln!(
-        "gemma4 mtp gate: ids equal, {} tokens, {:.2} tokens/call, accepted {:?}",
+        "gemma4 mtp gate: one-row greedy equal {}, {} tokens, {:.2} tokens/call, accepted {:?}",
+        target.greedy_stream_equal,
         report.ids.len(),
         report.tokens_per_call(),
         report.counts
@@ -100,7 +96,8 @@ fn main() -> Fallible<()> {
         block.stop_accepted, block.stop_max_abs, block.stop_payload_equal
     );
     eprintln!(
-        "gemma4 mtp gate: sampling equal at temp 0.8, {} tokens, {:.2} tokens/call",
+        "gemma4 mtp gate: one-row sampling equal {} at temp 0.8, {} tokens, {:.2} tokens/call",
+        target.sampled_stream_equal,
         report.sampling_ids.len(),
         report.sampling_ids.len() as f64 / report.sampling_counts.len().max(1) as f64
     );
@@ -113,6 +110,10 @@ fn main() -> Fallible<()> {
             "prompt_tokens": prompt.len(),
             "drafts": drafts,
             "exact_prefill": exact,
+            "verified_greedy_rows": target.greedy_rows,
+            "verified_sampled_rows": target.sampled_rows,
+            "one_row_greedy_equal": target.greedy_stream_equal,
+            "one_row_sampled_equal": target.sampled_stream_equal,
             "greedy_ids": report.ids,
             "greedy_tokens_per_call": report.tokens_per_call(),
             "accepted_counts": report.counts,

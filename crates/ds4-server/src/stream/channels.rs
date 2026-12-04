@@ -1,11 +1,11 @@
 //! Incremental channel framing over the accumulator's append-only raw bytes,
-//! for the channel-framed families: Inkling and Beam's Harmony.
+//! for the channel-framed families.
 
 use std::ops::Range;
 
 use super::ChatFormat;
 use crate::render::inkling;
-use crate::tools::beam;
+use crate::tools::{beam, gemma4::channels as gemma4};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) enum Channel {
@@ -69,8 +69,18 @@ static BEAM: Grammar = Grammar {
 };
 
 #[derive(Debug)]
+enum Framing {
+    Marked(&'static Grammar),
+    Gemma {
+        scanner: gemma4::Scanner,
+        held: Option<gemma4::Span>,
+        calls_as_text: bool,
+    },
+}
+
+#[derive(Debug)]
 pub(super) struct Channels {
-    grammar: &'static Grammar,
+    framing: Framing,
     pos: usize,
     channel: Channel,
     text: Vec<Range<usize>>,
@@ -83,14 +93,19 @@ fn find(hay: &[u8], needle: &str) -> Option<usize> {
 }
 
 impl Channels {
-    pub(super) fn for_format(format: ChatFormat) -> Option<Self> {
-        let grammar = match format {
-            ChatFormat::Inkling => &INKLING,
-            ChatFormat::Beam => &BEAM,
+    pub(super) fn for_format(format: ChatFormat, thought: bool) -> Option<Self> {
+        let framing = match format {
+            ChatFormat::Inkling => Framing::Marked(&INKLING),
+            ChatFormat::Beam => Framing::Marked(&BEAM),
+            ChatFormat::Gemma4 => Framing::Gemma {
+                scanner: gemma4::Scanner::new(thought),
+                held: None,
+                calls_as_text: false,
+            },
             _ => return None,
         };
         Some(Self {
-            grammar,
+            framing,
             pos: 0,
             channel: Channel::Header,
             text: Vec::new(),
@@ -98,8 +113,45 @@ impl Channels {
         })
     }
 
+    pub(super) fn finish_calls(&mut self, calls_empty: bool) {
+        if let Framing::Gemma { calls_as_text, .. } = &mut self.framing {
+            *calls_as_text = calls_empty;
+        }
+    }
+
     pub(super) fn advance(&mut self, raw: &[u8], flush: Flush) -> Option<Fragment> {
-        let g = self.grammar;
+        let g = match &mut self.framing {
+            Framing::Marked(grammar) => *grammar,
+            Framing::Gemma {
+                scanner,
+                held,
+                calls_as_text,
+            } => {
+                if held.is_some() && flush == Flush::More {
+                    return None;
+                }
+                let span = held
+                    .take()
+                    .or_else(|| scanner.advance(raw, flush == Flush::Final))?;
+                // A later malformed call makes the whole tool sequence visible text.
+                if span.kind == gemma4::Kind::Call && flush == Flush::More {
+                    *held = Some(span);
+                    return None;
+                }
+                let channel = match span.kind {
+                    gemma4::Kind::Text => Channel::Text,
+                    gemma4::Kind::Thought => Channel::Thinking,
+                    gemma4::Kind::Call if *calls_as_text => Channel::Text,
+                    gemma4::Kind::Call => Channel::Tool,
+                };
+                self.record(channel, &span.body);
+                return Some(Fragment {
+                    channel,
+                    body: span.body,
+                    closed: span.closed,
+                });
+            }
+        };
         while self.pos < raw.len() && self.channel != Channel::Done {
             if self.channel == Channel::Header {
                 if raw[self.pos..].starts_with(g.lead.as_bytes()) {
@@ -149,18 +201,7 @@ impl Channels {
             if body.is_empty() && end.is_none() && flush == Flush::More {
                 return None;
             }
-            let ranges = match channel {
-                Channel::Text => Some(&mut self.text),
-                Channel::Thinking => Some(&mut self.thinking),
-                _ => None,
-            };
-            if let Some(ranges) = ranges.filter(|_| !body.is_empty()) {
-                if let Some(last) = ranges.last_mut().filter(|r| r.end == body.start) {
-                    last.end = body.end;
-                } else {
-                    ranges.push(body.clone());
-                }
-            }
+            self.record(channel, &body);
             self.pos = limit;
             if let Some((at, marker)) = end {
                 self.pos = if marker == g.lead {
@@ -185,6 +226,21 @@ impl Channels {
         None
     }
 
+    fn record(&mut self, channel: Channel, body: &Range<usize>) {
+        let ranges = match channel {
+            Channel::Text => Some(&mut self.text),
+            Channel::Thinking => Some(&mut self.thinking),
+            _ => None,
+        };
+        if let Some(ranges) = ranges.filter(|_| !body.is_empty()) {
+            if let Some(last) = ranges.last_mut().filter(|r| r.end == body.start) {
+                last.end = body.end;
+            } else {
+                ranges.push(body.clone());
+            }
+        }
+    }
+
     pub(super) fn text(&self, raw: &[u8], channel: Channel) -> Vec<u8> {
         let ranges = if channel == Channel::Thinking {
             &self.thinking
@@ -204,7 +260,7 @@ mod tests {
     use super::*;
 
     fn frames(raw: &[u8], split: usize) -> (Vec<u8>, Vec<u8>, usize) {
-        let mut ch = Channels::for_format(ChatFormat::Beam).unwrap();
+        let mut ch = Channels::for_format(ChatFormat::Beam, false).unwrap();
         let (mut thinking, mut text, mut tools) = (Vec::new(), Vec::new(), 0);
         for (cut, flush) in [(split, Flush::More), (raw.len(), Flush::Final)] {
             while let Some(f) = ch.advance(&raw[..cut], flush) {

@@ -20,6 +20,10 @@ extern "C" {
 
 typedef struct ds4_g4_moe ds4_g4_moe;
 
+/* Split attention borrows the CUDA process scratch shared by serialized forwards. */
+uint64_t ds4_gpu_g4_split_growth(uint64_t bytes);
+int ds4_gpu_g4_split_reserve(uint64_t bytes);
+
 /* Routed-expert scratch for `chunk` tokens (the engine's prefill chunk). */
 uint64_t ds4_gpu_g4_moe_bytes(uint32_t chunk);
 ds4_g4_moe *ds4_gpu_g4_moe_create(ds4_gvq_ctx *gvq, uint32_t chunk);
@@ -30,9 +34,13 @@ void ds4_gpu_g4_moe_free(ds4_g4_moe *moe);
 int ds4_gpu_g4_moe_run(ds4_g4_moe *moe, ds4_gpu_tensor *out, const ds4_gpu_tensor *input,
     const ds4_gpu_tensor *selected, const ds4_gpu_tensor *weights,
     const uint32_t *matrices, uint32_t rows, uint32_t layer);
-/* The same run with the route ids already on the host (the SSD stage reads
- * them once); `routes` is rows * G4_USED expert indices. */
+/* For one CPU-miss row, -1 omits a route computed on the host. The
+ * selected-tensor entry takes the router's unmodified top-k from the SSD stage. */
 int ds4_gpu_g4_moe_run_ids(ds4_g4_moe *moe, ds4_gpu_tensor *out, const ds4_gpu_tensor *input,
+    const ds4_gpu_tensor *weights, const uint32_t *matrices,
+    const int32_t *routes, uint32_t rows, uint32_t layer);
+int ds4_gpu_g4_moe_run_ids_sel(ds4_g4_moe *moe, ds4_gpu_tensor *out,
+    const ds4_gpu_tensor *input, const ds4_gpu_tensor *selected,
     const ds4_gpu_tensor *weights, const uint32_t *matrices,
     const int32_t *routes, uint32_t rows, uint32_t layer);
 /* One layer's host arm (DS4_GEMMA4_MOE_CPU_LAYERS=N): reads the routes from
@@ -60,6 +68,10 @@ int ds4_gpu_g4_moe_add_one(ds4_gpu_tensor *out, const ds4_gpu_tensor *d,
 int ds4_gpu_g4_moe_run_persist(ds4_g4_moe *moe, ds4_gpu_tensor *out,
     const ds4_gpu_tensor *input, const ds4_gpu_tensor *selected,
     const ds4_gpu_tensor *weights, const uint32_t *matrices, uint32_t layer);
+int ds4_gpu_g4_moe_run_persist_rows(ds4_g4_moe *moe, ds4_gpu_tensor *out,
+    const ds4_gpu_tensor *input, const ds4_gpu_tensor *selected,
+    const ds4_gpu_tensor *weights, const uint32_t *matrices,
+    uint32_t rows, uint32_t layer);
 
 /* One-token Q4_K decode (cuda/gemma4_q4_decode.cuh): `count` matrices sharing
  * one input, laid out matrix by matrix in one launch with the weights staged
@@ -133,7 +145,7 @@ int ds4_gpu_g4_attn_mma(ds4_gpu_tensor *out, const ds4_gpu_tensor *query,
     uint32_t heads, uint32_t kv_heads, uint32_t dim, uint32_t window,
     uint32_t ring, uint32_t keys);
 
-/* Split-K decode attention (cuda/gemma4_attn_split.cuh): one row, the key
+/* Split-K decode/verify attention (cuda/gemma4_attn_split.cuh): 1..8 rows, the key
  * range divided across CTAs and joined by a combine kernel. The per-key
  * arithmetic is the fast kernel's; the softmax combine order differs. */
 int ds4_gpu_g4_attn_split(ds4_gpu_tensor *out, const ds4_gpu_tensor *query,
@@ -187,6 +199,9 @@ int ds4_gpu_g4_head(ds4_gvq_ctx *ctx, ds4_gpu_tensor *logits, uint32_t index,
  * 0 when the record is not a BF16 table of the expected width. */
 int ds4_gpu_g4_head_rows(ds4_gvq_ctx *ctx, ds4_gpu_tensor *logits, uint32_t index,
     const ds4_gpu_tensor *input, uint32_t rows, float cap);
+int ds4_gpu_g4_mtp_head_argmax(ds4_gvq_ctx *ctx, ds4_gpu_tensor *out_id,
+    uint64_t out_offset, ds4_gpu_tensor *scratch, uint32_t index,
+    const ds4_gpu_tensor *input);
 int ds4_gpu_g4_layer_scale(ds4_gpu_tensor *x, uint64_t count, float scalar);
 int ds4_gpu_g4_attn(ds4_gpu_tensor *out, const ds4_gpu_tensor *query, const ds4_gpu_tensor *key,
     const ds4_gpu_tensor *value, const ds4_gpu_tensor *positions, uint32_t rows, uint32_t first,

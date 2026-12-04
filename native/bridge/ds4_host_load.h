@@ -540,4 +540,10 @@ typedef struct ds4_host_mem_policy {
 
 void ds4_host_mem_policy_install(const ds4_host_mem_policy *p);
 
+/* Gemma's private native trial leaves the verified rows pending for Rust. */
+struct ds4_session;
+int ds4_host_gemma4_trial(struct ds4_session *s, int first, int max_tokens,
+        int *tokens, int *target, int cap, char *err, size_t len);
+int ds4_host_gemma4_commit(struct ds4_session *s, int keep, char *err, size_t len);
+
 #endif

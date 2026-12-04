@@ -7,9 +7,10 @@
 
 use crate::json::json_escape_bytes;
 use crate::parse::ToolCall;
-use crate::stream::ChatFormat;
 
-use super::{find_substr, split_reasoning_response, ParsedGenerated};
+use super::{find_substr, ParsedGenerated};
+pub(crate) mod channels;
+use channels::{Kind, Scanner};
 
 pub const THOUGHT_OPEN: &str = "<|channel>thought\n";
 pub const THOUGHT_CLOSE: &str = "<channel|>";
@@ -24,63 +25,55 @@ const QUOTE: &[u8] = b"<|\"|>";
 /// runaway emission must not recurse without limit.
 const MAX_DEPTH: u32 = 64;
 
-/// Template markers that can only be a degenerate emission once the channel
-/// and the calls are taken: a call close with no open, and a turn close the
-/// stop list missed.
-const STRAY: [&str; 5] = ["<|tool_call|>", CALL_CLOSE, CALL_OPEN, "<turn|>", "<|turn>"];
-
-/// The channel is the reasoning field, so it is split off first; calls are
-/// then taken from the rest. A call that does not parse reports `ok: false`
-/// with its text, so the caller's malformed-call handling sees it.
-pub(crate) fn parse(text: &[u8], require_thinking_closed: bool) -> ParsedGenerated {
-    let (body, reasoning) =
-        split_reasoning_response(text, ChatFormat::Gemma4, require_thinking_closed);
-    let mut content = Vec::new();
-    let mut calls = Vec::new();
-    let mut pos = 0usize;
-    while let Some(at) = find_substr(&body[pos..], CALL_OPEN.as_bytes()) {
-        let start = pos + at;
-        let args_at = start + CALL_OPEN.len();
-        let parsed = find_substr(&body[args_at..], CALL_CLOSE.as_bytes()).and_then(|close| {
-            let call = String::from_utf8_lossy(&body[args_at..args_at + close]);
-            call_body(&call).map(|call| (call, args_at + close + CALL_CLOSE.len()))
-        });
-        let Some(((name, arguments), next)) = parsed else {
-            content.extend_from_slice(&body[pos..start]);
-            return ParsedGenerated {
-                content: drop_markers(&content),
-                reasoning,
-                ok: false,
-                raw_tool_text: String::from_utf8_lossy(&body[start..]).into_owned(),
-                ..Default::default()
-            };
-        };
-        content.extend_from_slice(&body[pos..start]);
-        calls.push(ToolCall {
-            id: String::new(),
-            name,
-            arguments,
-        });
-        pos = next;
-    }
-    content.extend_from_slice(&body[pos..]);
-    ParsedGenerated {
-        content: drop_markers(&content),
-        reasoning,
-        calls,
+/// A malformed call retains its raw body for the common fallback.
+pub(crate) fn parse(text: &[u8], thought: bool) -> ParsedGenerated {
+    let mut parsed = ParsedGenerated {
         ok: true,
         ..Default::default()
-    }
-}
-
-fn drop_markers(content: &[u8]) -> Vec<u8> {
-    let mut out = String::from_utf8_lossy(content).into_owned();
-    for marker in STRAY {
-        if out.contains(marker) {
-            out = out.replace(marker, "");
+    };
+    let mut scanner = Scanner::new(thought);
+    while let Some(part) = scanner.advance(text, true) {
+        let bytes = &text[part.body.clone()];
+        match part.kind {
+            Kind::Text => parsed.content.extend_from_slice(bytes),
+            Kind::Thought => parsed.reasoning.extend_from_slice(bytes),
+            Kind::Call if parsed.ok => {
+                let call = bytes
+                    .strip_prefix(CALL_OPEN.as_bytes())
+                    .and_then(|s| s.strip_suffix(CALL_CLOSE.as_bytes()))
+                    .and_then(|s| call_body(&String::from_utf8_lossy(s)));
+                if let Some((name, arguments)) = call {
+                    parsed.calls.push(ToolCall {
+                        name,
+                        arguments,
+                        ..Default::default()
+                    });
+                } else {
+                    parsed.ok = false;
+                    parsed.calls.clear();
+                    parsed.raw_tool_text = String::from_utf8_lossy(bytes).into_owned();
+                }
+            }
+            Kind::Call => {}
         }
     }
-    out.into_bytes()
+    parsed
+}
+
+/// Disabled tools and malformed-call recovery retain the visible call text.
+pub(super) fn visible(text: &[u8], thought: bool) -> (Vec<u8>, Vec<u8>) {
+    let mut content = Vec::new();
+    let mut reasoning = Vec::new();
+    let mut scanner = Scanner::new(thought);
+    while let Some(part) = scanner.advance(text, true) {
+        let dst = if part.kind == Kind::Thought {
+            &mut reasoning
+        } else {
+            &mut content
+        };
+        dst.extend_from_slice(&text[part.body]);
+    }
+    (content, reasoning)
 }
 
 /// One call body (`call:NAME{args}`, the text between the call markers) into
@@ -312,5 +305,54 @@ mod tests {
         assert_eq!(parsed.content, b"Sure.");
         assert_eq!(parsed.reasoning, b"plan\n");
         assert_eq!(parsed.raw_tool_text, "<|tool_call>call:f{a}<tool_call|>");
+    }
+
+    /// The agent tool turns wrote content, then the channel, then a call. The
+    /// marker never belongs to content, and the call after an unclosed
+    /// channel still parses.
+    #[test]
+    fn a_channel_opened_after_content_stays_out_of_content() {
+        let parsed = parse(
+            b"plan.\n\n<|channel>thought\nthink\n<channel|>Done.<|tool_call>call:f{a:1}<tool_call|>",
+            false,
+        );
+        assert!(parsed.ok);
+        assert_eq!(parsed.content, b"plan.\n\nDone.");
+        assert_eq!(parsed.reasoning, b"think\n");
+        assert_eq!(parsed.calls.len(), 1);
+    }
+
+    #[test]
+    fn an_unclosed_channel_does_not_swallow_the_call() {
+        let parsed = parse(
+            b"plan.\n\n<|channel>thought\n<|tool_call>call:f{a:1}<tool_call|>",
+            false,
+        );
+        assert!(parsed.ok);
+        assert_eq!(parsed.content, b"plan.\n\n");
+        assert!(parsed.reasoning.is_empty());
+        assert_eq!(parsed.calls.len(), 1);
+    }
+
+    #[test]
+    fn a_header_naming_another_channel_is_dropped() {
+        let parsed = parse(
+            b"<|channel>90%\n<|channel>thought\n<|tool_call>call:f{a:1}<tool_call|>",
+            false,
+        );
+        assert!(parsed.ok);
+        assert!(parsed.content.is_empty());
+        assert_eq!(parsed.calls.len(), 1);
+    }
+
+    #[test]
+    fn a_channel_literal_inside_a_call_is_data() {
+        let parsed = parse(
+            b"<|tool_call>call:f{a:<|\"|><|channel>thought\nx<|\"|>}<tool_call|>",
+            false,
+        );
+        assert!(parsed.ok);
+        assert_eq!(parsed.calls.len(), 1);
+        assert!(parsed.calls[0].arguments.contains("<|channel>thought"));
     }
 }

@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="540" viewBox="0 0 960 540">
+<style>
+text { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; }
+.title { font-size: 26px; font-weight: 700; fill: #1f2933; }
+.axis-label { font-size: 14px; font-weight: 600; fill: #334155; }
+.tick { font-size: 12px; fill: #64748b; }
+.legend { font-size: 13px; font-weight: 600; fill: #1f2933; }
+</style>
+<rect width="960" height="540" fill="#ffffff"/>
+<text class="title" x="480.0" y="34" text-anchor="middle">Gemma-4 26B A4B hVQ full prompt on RTX 4070 SUPER (299e53ac)</text>
+<line x1="82" y1="468.00" x2="878" y2="468.00" stroke="#e2e8f0" stroke-width="1"/>
+<text class="tick" x="70" y="472.00" text-anchor="end">0</text>
+<line x1="82" y1="334.00" x2="878" y2="334.00" stroke="#e2e8f0" stroke-width="1"/>
+<text class="tick" x="70" y="338.00" text-anchor="end">1k</text>
+<line x1="82" y1="200.00" x2="878" y2="200.00" stroke="#e2e8f0" stroke-width="1"/>
+<text class="tick" x="70" y="204.00" text-anchor="end">2k</text>
+<line x1="82" y1="66.00" x2="878" y2="66.00" stroke="#e2e8f0" stroke-width="1"/>
+<text class="tick" x="70" y="70.00" text-anchor="end">3k</text>
+<text class="tick" x="890" y="472.00" text-anchor="start">0</text>
+<text class="tick" x="890" y="391.60" text-anchor="start">10</text>
+<text class="tick" x="890" y="311.20" text-anchor="start">20</text>
+<text class="tick" x="890" y="230.80" text-anchor="start">30</text>
+<text class="tick" x="890" y="150.40" text-anchor="start">40</text>
+<text class="tick" x="890" y="70.00" text-anchor="start">50</text>
+<line x1="82.00" y1="66" x2="82.00" y2="468" stroke="#e2e8f0" stroke-width="1"/>
+<text class="tick" x="82.00" y="492" text-anchor="middle">0</text>
+<line x1="324.92" y1="66" x2="324.92" y2="468" stroke="#e2e8f0" stroke-width="1"/>
+<text class="tick" x="324.92" y="492" text-anchor="middle">20k</text>
+<line x1="567.84" y1="66" x2="567.84" y2="468" stroke="#e2e8f0" stroke-width="1"/>
+<text class="tick" x="567.84" y="492" text-anchor="middle">40k</text>
+<line x1="810.76" y1="66" x2="810.76" y2="468" stroke="#e2e8f0" stroke-width="1"/>
+<text class="tick" x="810.76" y="492" text-anchor="middle">60k</text>
+<line x1="82" y1="66" x2="82" y2="468" stroke="#334155" stroke-width="1.4"/>
+<line x1="878" y1="66" x2="878" y2="468" stroke="#334155" stroke-width="1.4"/>
+<line x1="82" y1="468" x2="878" y2="468" stroke="#334155" stroke-width="1.4"/>
+<text class="axis-label" x="480.0" y="520" text-anchor="middle">ctx size</text>
+<text class="axis-label" x="22" y="267.0" text-anchor="middle" transform="rotate(-90 22 267.0)">prefill t/s</text>
+<text class="axis-label" x="938" y="267.0" text-anchor="middle" transform="rotate(90 938 267.0)">generation t/s</text>
+<polyline fill="none" stroke="#2563eb" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" points="106.88,226.05 131.75,154.89 156.62,139.64 181.50,109.07 206.38,98.40 231.25,93.22 256.12,90.99 281.00,92.24 305.88,96.17 330.75,99.91 355.62,98.90 380.50,99.75 405.38,94.43 430.25,95.91 455.12,97.54 480.00,101.61 504.88,102.08 529.75,104.12 554.62,106.78 579.50,109.14 604.38,111.66 629.25,114.26 654.12,125.09 679.00,117.22 703.88,119.68 728.75,122.24 753.62,124.61 778.50,126.90 803.38,129.65 828.25,131.74 853.12,133.99 878.00,136.53"/>
+<polyline fill="none" stroke="#dc2626" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" points="106.88,112.71 131.75,99.37 156.62,116.57 181.50,98.40 206.38,102.34 231.25,103.87 256.12,107.08 281.00,114.08 305.88,116.09 330.75,119.55 355.62,122.28 380.50,116.81 405.38,120.67 430.25,122.76 455.12,122.60 480.00,123.81 504.88,125.09 529.75,129.36 554.62,129.68 579.50,132.25 604.38,133.54 629.25,134.90 654.12,135.55 679.00,138.20 703.88,139.16 728.75,141.01 753.62,143.10 778.50,144.63 803.38,145.52 828.25,146.08 853.12,148.25 878.00,151.14"/>
+<rect x="694" y="66" width="176" height="62" rx="6" fill="#ffffff" stroke="#cbd5e1"/>
+<rect x="708" y="78" width="12" height="12" fill="#2563eb"/>
+<text class="legend" x="730" y="89">prefill</text>
+<rect x="708" y="104" width="12" height="12" fill="#dc2626"/>
+<text class="legend" x="730" y="115">generation</text>
+</svg>

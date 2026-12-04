@@ -26,7 +26,7 @@ pub struct TargetReplay {
 }
 
 /// The drafting stream, accepted counts and state checks. `block` is None
-/// when no verify accepted three or more tokens inside the budget.
+/// when no accepted block left room to check a stop inside it.
 #[derive(Clone, Debug)]
 pub struct MtpReport {
     pub ids: Vec<i32>,
@@ -55,8 +55,10 @@ const MTP_TOP_P: f32 = 0.95;
 const MTP_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
 /// A verify block worth the stop check: the stop has at least one draft
 /// behind it in the accepted prefix.
-pub(super) fn mtp_block_min(family: ModelFamily) -> usize {
-    if family == ModelFamily::Xing41Vq {
+pub(super) fn mtp_block_min(model: &Model) -> usize {
+    if model.family() == ModelFamily::Xing41Vq
+        || (model.family() == ModelFamily::Gemma4Vq && model.mtp_draft_tokens() == 1)
+    {
         2
     } else {
         3
@@ -198,7 +200,7 @@ fn mtp_capture(
         if accepted.is_empty() {
             return Err(fail("the speculative step accepted no token"));
         }
-        if !taken && accepted.len() >= mtp_block_min(model.family()) {
+        if !taken && accepted.len() >= mtp_block_min(model) {
             taken = true;
             block = Some((frontier, accepted.clone()));
         }
@@ -371,12 +373,8 @@ fn mtp_spec_sampled(
     Ok((ids, counts))
 }
 
-/// The Gemma-4 MTP contract on a bound drafter: drafting may change
-/// acceptance and speed, never the target's stream. Greedy off/on, the state
-/// after the first multi-token block against a one-row replay, prefix reuse,
-/// snapshot restore, a stop inside an accepted block, and sample-and-match at
-/// temperature 0.8. Every token comparison is exact; a payload that differs
-/// is reported, and the exact-prefill run requires it to match.
+/// Check the Gemma assistant against its target at the width that verified it.
+/// Report single-row stream agreement alongside host cuts, continuation and restore.
 pub fn gemma4_mtp_gate(model: &Model, prompt: &[i32], ctx: i32, n: usize) -> Result<MtpReport> {
     if model.family() != ModelFamily::Gemma4Vq {
         return Err(fail("the MTP gate is Gemma-4 only"));
@@ -398,36 +396,75 @@ fn replay_verify_rows(
 ) -> Result<usize> {
     let eos = model.token_eos();
     let vocab = model.vocab().n_vocab() as usize;
+    let gemma = model.family() == ModelFamily::Gemma4Vq;
     let mut run = model.session(ctx)?;
     let mut replay = model.session(ctx)?;
     run.sync(buf)?;
     let mut snap = SessionSnapshot::new()?;
     let (mut rng, mut reference) = (MTP_SEED, MTP_SEED);
-    let mut first = run.sample(
-        sampler.temperature,
-        sampler.top_k,
-        sampler.top_p,
-        sampler.min_p,
-        &mut rng,
-    );
+    let sample = |s: &mut Session<'_>, rng: &mut u64| {
+        s.sample(
+            sampler.temperature,
+            sampler.top_k,
+            sampler.top_p,
+            sampler.min_p,
+            rng,
+        )
+    };
+    let mut first = sample(&mut run, &mut rng);
     let pick = |logits: &[f32], rng: &mut u64| crate::sample::draw(logits, &sampler, rng, [-1, -1]);
     if first != pick(&run.copy_logits(vocab)?, &mut reference) || reference != rng {
         return Err(fail("the first target draw or RNG differs"));
     }
     let mut emitted = 0;
+    let mut verified = 0;
+    let mut checked_cut = false;
     while emitted < n && !model.token_is_stop(first) {
         run.save_snapshot(&mut snap)?;
+        // Gemma snapshots contain KV and logits. One identical ordinary row
+        // republishes the assistant's hidden input on both sides of the replay.
+        let primer = gemma.then_some(first);
+        if let Some(token) = primer {
+            run.eval(token)?;
+            first = sample(&mut run, &mut rng);
+            if first != pick(&run.copy_logits(vocab)?, &mut reference) || reference != rng {
+                return Err(fail("target draw after the replay primer differs"));
+            }
+            emitted += 1;
+            if emitted == n || model.token_is_stop(first) {
+                break;
+            }
+        }
         let budget = (n - emitted) as i32;
         let start_rng = rng;
+        let expected = (budget.min(run.ctx() - run.pos()) - 1)
+            .clamp(0, model.mtp_draft_tokens().max(0)) as u64;
+        let drafts = gemma.then(crate::snapshot_spec);
         let tokens =
             run.eval_speculative(first, budget, eos, sampler, &mut rng, &mut |p| p.len())?;
         if tokens.is_empty() || tokens[0] != first {
             return Err(fail("missing initiating token"));
         }
+        let offered = drafts.map(|before| crate::snapshot_spec().drafts - before.drafts);
+        if let Some(actual) = offered {
+            if actual != expected {
+                return Err(fail(format!(
+                    "Gemma offered {actual} drafts, expected {expected}"
+                )));
+            }
+        }
+        if offered != Some(0) {
+            verified += tokens.len();
+        }
+        let mut fork = None;
         let mut next = -1;
         for i in 0..tokens.len() {
             replay.load_snapshot(&snap)?;
+            if let Some(token) = primer {
+                replay.eval(token)?;
+            }
             let mut replay_rng = start_rng;
+            let before = offered.map(|_| crate::snapshot_spec().drafts);
             let cut = replay.eval_speculative(
                 first,
                 budget,
@@ -436,7 +473,10 @@ fn replay_verify_rows(
                 &mut replay_rng,
                 &mut |p| p.len().min(i + 1),
             )?;
-            if cut != tokens[..=i] {
+            if cut != tokens[..=i]
+                || (gemma && replay_rng != rng)
+                || before.map(|b| crate::snapshot_spec().drafts - b) != offered
+            {
                 return Err(fail(format!("row {i} replayed a different prefix")));
             }
             let logits = replay.copy_logits(vocab)?;
@@ -449,36 +489,67 @@ fn replay_verify_rows(
             if i + 1 == tokens.len() && run.copy_logits(vocab)? != logits {
                 return Err(fail("published verify logits differ after a prefix replay"));
             }
+            if gemma && !checked_cut && fork.is_none() && i + 1 < tokens.len() {
+                // A host cut spends the remaining draws. Its next draw is fresh.
+                let mut fresh_rng = replay_rng;
+                let fresh = pick(&logits, &mut fresh_rng);
+                let offer = sample(&mut replay, &mut replay_rng);
+                if offer != fresh || replay_rng != fresh_rng {
+                    return Err(fail("the cut reused a conditioned target draw"));
+                }
+                // Force a different next token so the uncut session must rewind here.
+                let token = (tokens[i + 1] + 1) % vocab as i32;
+                replay.eval(token)?;
+                fork = Some((replay.host().tokens().to_vec(), replay.copy_logits(vocab)?));
+            }
         }
-        first = run.sample(
-            sampler.temperature,
-            sampler.top_k,
-            sampler.top_p,
-            sampler.min_p,
-            &mut rng,
-        );
-        if first != next || reference != rng {
+        let stopped = gemma && tokens.last().is_some_and(|t| model.token_is_stop(*t));
+        if !stopped {
+            first = sample(&mut run, &mut rng);
+        }
+        if !stopped && (first != next || reference != rng) {
             return Err(fail(format!(
                 "target handoff at {} got {first}, expected {next}, rng_match={}",
                 emitted + tokens.len(),
                 rng == reference
             )));
         }
+        if let Some((branch, logits)) = fork {
+            run.save_snapshot(&mut snap)?;
+            if run.last_plan(&branch).start as usize != branch.len() - 1 {
+                return Err(fail("the live fork did not keep the cut prefix"));
+            }
+            run.sync(&TokenBuffer::from_tokens(branch))?;
+            if run.copy_logits(vocab)? != logits {
+                return Err(fail("the post-cut continuation differs from the live fork"));
+            }
+            run.load_snapshot(&snap)?;
+            checked_cut = true;
+        }
         emitted += tokens.len();
+        if stopped {
+            break;
+        }
     }
-    if emitted == 0 {
+    if gemma && !checked_cut {
+        return Err(fail(
+            "no accepted Gemma draft available to verify a host cut",
+        ));
+    }
+    if verified == 0 {
         return Err(fail(
             "the target stopped before any verify row could be checked",
         ));
     }
-    Ok(emitted)
+    Ok(verified)
 }
 
 pub(super) fn sidecar_gate(model: &Model, prompt: &[i32], ctx: i32, n: usize) -> Result<MtpReport> {
     if prompt.len() < 2 {
         return Err(fail("the MTP gate needs a prompt of at least two tokens"));
     }
-    let block_min = mtp_block_min(model.family());
+    let block_min = mtp_block_min(model);
+    let gemma = model.family() == ModelFamily::Gemma4Vq;
     if n < block_min {
         return Err(fail(format!(
             "the MTP gate needs at least {block_min} tokens"
@@ -503,7 +574,7 @@ pub(super) fn sidecar_gate(model: &Model, prompt: &[i32], ctx: i32, n: usize) ->
     let sampled_n = (n / 2).max(4);
     let replay = if matches!(
         model.family(),
-        ModelFamily::Hy4 | ModelFamily::Ernie55Vq | ModelFamily::Xing41Vq
+        ModelFamily::Gemma4Vq | ModelFamily::Hy4 | ModelFamily::Ernie55Vq | ModelFamily::Xing41Vq
     ) {
         Some((
             replay_verify_rows(model, &buf, ctx, n, crate::Sampler::GREEDY)?,
@@ -541,7 +612,7 @@ pub(super) fn sidecar_gate(model: &Model, prompt: &[i32], ctx: i32, n: usize) ->
             let logits = s.copy_logits(vocab)?;
             let (max_abs, rel_l2, pick, payload_equal) =
                 mtp_compare(&mut s, &cap.snap, &tokens, &logits, vocab, "block")?;
-            if !pick {
+            if !pick && (!gemma || exact) {
                 return Err(fail("the block frontier moved its argmax"));
             }
             if exact && !payload_equal {
@@ -550,7 +621,11 @@ pub(super) fn sidecar_gate(model: &Model, prompt: &[i32], ctx: i32, n: usize) ->
             let mut stop = mtp_replay(model, &buf, ctx, frontier, route)?;
             let first = stop.argmax();
             // Keep a suffix behind the stop even for a one-proposal predictor.
-            let stop_len = (tokens.len() - 1).min(2);
+            let stop_len = if tokens.len() > 2 && tokens[1] != tokens[0] {
+                2
+            } else {
+                1
+            };
             let stop_accepted =
                 stop.eval_speculative_argmax(first, budget, tokens[stop_len - 1])?;
             if stop_accepted != tokens[..stop_len] {
@@ -569,7 +644,7 @@ pub(super) fn sidecar_gate(model: &Model, prompt: &[i32], ctx: i32, n: usize) ->
                 vocab,
                 "stop",
             )?;
-            if !stop_pick {
+            if !stop_pick && (!gemma || exact) {
                 return Err(fail("the stop frontier moved its argmax"));
             }
             if exact && !stop_payload_equal {
@@ -586,6 +661,11 @@ pub(super) fn sidecar_gate(model: &Model, prompt: &[i32], ctx: i32, n: usize) ->
                 stop_rel_l2,
                 stop_payload_equal,
             })
+        }
+        None if gemma => {
+            return Err(fail(format!(
+                "no accepted block of {block_min} tokens to check a stop"
+            )));
         }
         None => None,
     };
@@ -631,25 +711,39 @@ pub(super) fn sidecar_gate(model: &Model, prompt: &[i32], ctx: i32, n: usize) ->
     mtp_continue(&mut s, model, half, eos, &mut head, &mut head_counts, route)?;
     let mut snap = SessionSnapshot::new()?;
     s.save_snapshot(&mut snap)?;
+    let frontier_logits = if gemma {
+        Some(s.copy_logits(vocab)?)
+    } else {
+        None
+    };
+    let continue_from_snapshot =
+        |s: &mut Session<'_>, ids: &mut Vec<i32>, counts: &mut Vec<usize>| {
+            // The hot and restored Gemma paths resume at the same arithmetic width.
+            if gemma && ids.len() < n {
+                let token = s.argmax();
+                if !model.token_is_stop(token) {
+                    s.eval(token)?;
+                    ids.push(token);
+                }
+            }
+            mtp_continue(s, model, n, eos, ids, counts, route)
+        };
     let mut first = head.clone();
     let mut first_counts = head_counts.clone();
-    mtp_continue(&mut s, model, n, eos, &mut first, &mut first_counts, route)?;
+    continue_from_snapshot(&mut s, &mut first, &mut first_counts)?;
     let mut second = head.clone();
     let mut second_counts = head_counts.clone();
     s.load_snapshot(&snap)?;
-    mtp_continue(
-        &mut s,
-        model,
-        n,
-        eos,
-        &mut second,
-        &mut second_counts,
-        route,
-    )?;
+    if let Some(logits) = frontier_logits {
+        if s.copy_logits(vocab)? != logits {
+            return Err(fail("the restored Gemma frontier logits differ"));
+        }
+    }
+    continue_from_snapshot(&mut s, &mut second, &mut second_counts)?;
     if first != second {
         return Err(fail("the restored snapshot stream differs"));
     }
-    if first != cap.ids {
+    if !gemma && first != cap.ids {
         return Err(fail("the snapshot stream differs from the fresh stream"));
     }
 

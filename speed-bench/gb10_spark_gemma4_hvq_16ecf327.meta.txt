@@ -1,0 +1,75 @@
+gemma4 hVQ matched speed sweep (speed-bench standard), 2026-11-29
+Source: the submission's binary, ds4-bench SHA256 below (the dense-down Q8_0
+twin); the earlier default measured 1,056.59 prefill / 25.73 decode in the
+same campaign.
+Binary ds4-bench SHA256 16ecf32783a98ebc93ae985a4c66328e912bdcb72c85d22d79dff146e8127963;
+ds4 SHA256 aa7e0ebfdadda15b80f7467d326975783acd105c76052f714c815377ff2799a9.
+Build: make ds4 ds4-bench, CUDA 13.0.88, native sm_121a.
+Artifact $MODEL_DIR (the hVQ release directory), recipe gemma-4-26b-a4b-hvq,
+format 1:
+  trunk 5,730,270,592 bytes sha256 5249442a70491fab66ae8d092777ccb40916a612c5d99858f44766fc4c2d77ee
+  embedding 1,476,395,648 bytes sha256 57154d1991fca3d97a04a05bd169bade340387f10d98e6410e87d9e44ef7ada0
+  mtp 621,995,136 bytes sha256 2a06ea6d9324a0744953f10691c5cfb552a0b7f92890ca436a085b2c8ddd42a6 (not loaded)
+Corpus speed-bench/promessi_sposi.txt SHA256 f53e0d80cb2d4492d24ebd63c7000c397b16ae70f9bf09b3763e5d8323ec209f.
+Host: one GB10 / DGX Spark, 48 SMs, 121.6 GiB unified, driver 580.178.04.
+Boot: 5cf65259-af8a-42b9-84aa-884f44ae8dd5; nvidia-clocks.service active
+(300-2200 MHz), no profiler overrides.
+Protocol: 2048..65536 step 2048, 2,048 NEW prompt tokens (one frontier chunk)
+per frontier, 128 forced greedy tokens, default PDL, no drafter, all K/V
+resident, family default prefill chunk 512. This is an incremental frontier
+sweep, not a full-prompt replay; the 4070 card in
+docs/benchmarks/gemma4-hvq-4070-64k-2026-11-29 measures full prompts.
+Guard command (same in all runs):
+python3 tools/host_memory_guard.py --max-gib 128 --high-gib 128 --reserve-gib 2
+  --trip-gib 2 --psi-full-limit 40 --timeout 2400 --log <run>/memory.jsonl --
+  ./ds4-bench --cuda -m $MODEL_DIR
+  --prompt-file speed-bench/promessi_sposi.txt --ctx-start 2048 --ctx-max 65536
+  --step-incr 2048 --gen-tokens 128 --csv <run>/bench.csv
+Runtime controls: none. All three runs exited 0.
+sweep-1: prefill 1223.64, decode 25.62; available min 107.65 GiB, PSI full 0.0
+sweep-2: prefill 1223.36, decode 25.69; available min 107.67 GiB, PSI full 0.0
+sweep-3: prefill 1219.75, decode 25.71; available min 107.61 GiB, PSI full 0.0
+Clocks over all three runs: 582 samples, 348 busy; busy 2,164-2,190 MHz
+(2,184 x234, 2,190 x89); temperature 35-61 C; reported power max 48.69 W.
+Summary: median of three arithmetic run means over 32 frontier rates
+(not pooled token/wall throughput): 1,223.36 prefill, 25.69 decode tok/s.
+Against the earlier default measured in the same campaign: +15.79% prefill,
+-0.16% decode.
+Per-frontier medians of three, prefill/decode:
+2048: 1189.75/28.39
+4096: 1463.63/28.18
+6144: 1434.64/28.13
+8192: 1433.69/27.86
+10240: 1424.39/27.71
+12288: 1394.99/27.47
+14336: 1373.70/27.35
+16384: 1351.60/27.16
+18432: 1341.16/26.98
+20480: 1327.44/26.77
+22528: 1295.72/26.55
+24576: 1282.55/26.36
+26624: 1259.09/26.28
+28672: 1252.89/26.10
+30720: 1238.74/25.82
+32768: 1214.53/25.71
+34816: 1212.13/25.50
+36864: 1198.65/25.35
+38912: 1181.06/25.14
+40960: 1166.39/25.04
+43008: 1156.40/24.84
+45056: 1140.50/24.68
+47104: 1133.44/24.55
+49152: 1117.03/24.35
+51200: 1106.68/24.27
+53248: 1097.52/24.07
+55296: 1081.20/23.95
+57344: 1068.26/23.79
+59392: 1061.68/23.65
+61440: 1051.70/23.51
+63488: 1039.86/23.34
+65536: 1029.75/23.21
+Files: speed-bench/gb10_spark_gemma4_hvq_16ecf327_{1,2,3}.csv (32 rows each);
+plot speed-bench/gb10_spark_gemma4_hvq_16ecf327_ts.svg (run 1).
+The dense-down twin is bit-identical to the shared kernel at tile 4, so the
+increase against that default is an exact-arithmetic change; tile 8/32 remain
+opt-in and are not measured here.

@@ -167,4 +167,134 @@ __global__ void __launch_bounds__(G4_Q4_WARPS * 32, 4) g4_q4_glu_kernel(
     if (!lane) { out[row] = g4_round(g4_gelu(gs) * g4_round(us)); }
 }
 
+/* Multi-row Q4_K decode (NT = 1..8): stages the 8-row Q4_K group once in
+ * shared memory, decodes each super-block once in registers, and accumulates
+ * across all NT tokens in the exact g4_q4_acc lane order. */
+template <uint32_t NT>
+__device__ __forceinline__ void g4_q4_acc_rows(const uint8_t *block, const float *input,
+        uint32_t cols, uint32_t base, float sum[NT]) {
+    const uint32_t lane = threadIdx.x & 31, group = lane >> 3, offset = (lane & 7) * 4;
+    const uint4 h = *(const uint4 *)block;
+    const uint32_t packed = *(const uint32_t *)(block + 16 + lane * 4);
+    const float d = __half2float(__ushort_as_half(h.x & 65535u));
+    const float dm = __half2float(__ushort_as_half(h.x >> 16));
+    float sl, ml, sh, mh;
+    g4_q4_scales(h, group * 2, &sl, &ml);
+    g4_q4_scales(h, group * 2 + 1, &sh, &mh);
+    sl *= d;
+    sh *= d;
+    ml *= dm;
+    mh *= dm;
+    float low[4], high[4];
+    #pragma unroll
+    for (uint32_t j = 0; j < 4; j++) {
+        const uint32_t byte = packed >> (j * 8) & 255u;
+        low[j] = sl * (byte & 15u) - ml;
+        high[j] = sh * (byte >> 4) - mh;
+    }
+    const uint32_t col_off = base + group * 64 + offset;
+    #pragma unroll
+    for (uint32_t t = 0; t < NT; t++) {
+        const float *x = input + (uint64_t)t * cols + col_off;
+        const float4 lo = __ldg((const float4 *)x);
+        const float4 hi = __ldg((const float4 *)(x + 32));
+        float s = sum[t];
+        s = fmaf(low[0], lo.x, s);
+        s = fmaf(low[1], lo.y, s);
+        s = fmaf(low[2], lo.z, s);
+        s = fmaf(low[3], lo.w, s);
+        s = fmaf(high[0], hi.x, s);
+        s = fmaf(high[1], hi.y, s);
+        s = fmaf(high[2], hi.z, s);
+        s = fmaf(high[3], hi.w, s);
+        sum[t] = s;
+    }
+}
+
+template <uint32_t NT>
+__global__ void __launch_bounds__(G4_Q4_WARPS * 32, 4) g4_q4_many_rows_kernel(
+        g4_q4_many many, const float *input, uint32_t cols) {
+    extern __shared__ uint4 staged[];
+    const uint8_t *weight = many.weight[0];
+    float *out = many.out[0];
+    uint32_t rows = many.rows[0], first = 0;
+    #pragma unroll
+    for (uint32_t c = 1; c < G4_Q4_MANY; c++) {
+        if (blockIdx.x >= many.first[c]) {
+            weight = many.weight[c];
+            out = many.out[c];
+            rows = many.rows[c];
+            first = many.first[c];
+        }
+    }
+    const uint32_t lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const uint32_t blocks = cols / G4_Q4_BLOCK, group = blockIdx.x - first;
+    const uint32_t row16 = blocks * (G4_Q4_BYTES / sizeof(uint4));
+    const uint32_t staged_rows = min(G4_Q4_WARPS, rows - group * G4_Q4_WARPS);
+    const uint4 *src = (const uint4 *)weight + (uint64_t)group * G4_Q4_WARPS * row16;
+    for (uint32_t i = threadIdx.x; i < staged_rows * row16; i += blockDim.x) {
+        staged[i] = __ldcs(src + i);
+    }
+    __syncthreads();
+    const uint32_t row = group * G4_Q4_WARPS + warp;
+    float sum[NT] = {};
+    if (row < rows) {
+        const uint8_t *w = (const uint8_t *)(staged + warp * row16);
+        for (uint32_t b = 0; b < blocks; b++) {
+            g4_q4_acc_rows<NT>(w + b * G4_Q4_BYTES, input, cols, b * G4_Q4_BLOCK, sum);
+        }
+    }
+    #pragma unroll
+    for (uint32_t t = 0; t < NT; t++) {
+        float s = sum[t];
+        #pragma unroll
+        for (int stride = 16; stride; stride >>= 1) {
+            s += __shfl_xor_sync(0xffffffffu, s, stride);
+        }
+        if (row < rows && !lane) {
+            out[(uint64_t)t * rows + row] = __bfloat162float(__float2bfloat16_rn(s));
+        }
+    }
+}
+
+template <uint32_t NT>
+__global__ void __launch_bounds__(G4_Q4_WARPS * 32, 4) g4_q4_glu_rows_kernel(
+        const uint8_t *gate, const uint8_t *up, float *out, const float *input,
+        uint32_t cols, uint32_t rows) {
+    extern __shared__ uint4 staged[];
+    const uint32_t lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const uint32_t blocks = cols / G4_Q4_BLOCK, group = blockIdx.x;
+    const uint32_t row16 = blocks * (G4_Q4_BYTES / sizeof(uint4));
+    const uint32_t staged_rows = min(G4_Q4_WARPS, rows - group * G4_Q4_WARPS);
+    uint4 *sg = staged, *su = staged + G4_Q4_WARPS * row16;
+    const uint4 *g = (const uint4 *)gate + (uint64_t)group * G4_Q4_WARPS * row16;
+    const uint4 *u = (const uint4 *)up + (uint64_t)group * G4_Q4_WARPS * row16;
+    for (uint32_t i = threadIdx.x; i < staged_rows * row16; i += blockDim.x) {
+        sg[i] = __ldcs(g + i);
+        su[i] = __ldcs(u + i);
+    }
+    __syncthreads();
+    const uint32_t row = group * G4_Q4_WARPS + warp;
+    if (row >= rows) { return; }
+    const uint8_t *wg = (const uint8_t *)(sg + warp * row16);
+    const uint8_t *wu = (const uint8_t *)(su + warp * row16);
+    float gs[NT] = {}, us[NT] = {};
+    for (uint32_t b = 0; b < blocks; b++) {
+        g4_q4_acc_rows<NT>(wg + b * G4_Q4_BYTES, input, cols, b * G4_Q4_BLOCK, gs);
+        g4_q4_acc_rows<NT>(wu + b * G4_Q4_BYTES, input, cols, b * G4_Q4_BLOCK, us);
+    }
+    #pragma unroll
+    for (uint32_t t = 0; t < NT; t++) {
+        float g_val = gs[t], u_val = us[t];
+        #pragma unroll
+        for (int stride = 16; stride; stride >>= 1) {
+            g_val += __shfl_xor_sync(0xffffffffu, g_val, stride);
+            u_val += __shfl_xor_sync(0xffffffffu, u_val, stride);
+        }
+        if (!lane) {
+            out[(uint64_t)t * rows + row] = g4_round(g4_gelu(g_val) * g4_round(u_val));
+        }
+    }
+}
+
 #endif

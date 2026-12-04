@@ -73,7 +73,7 @@ static ds4_gemma4_batch_runtime *gemma4_batch_create(ds4_engine *e, uint32_t ctx
     rt->max_seq = max_seq;
     rt->prefill_cap = cap;
     rt->graph = xcalloc(max_seq, sizeof(*rt->graph));
-    ds4_gemma4_graph *owner = gemma4_graph_create(&e->model, &e->weights, ctx, cap);
+    ds4_gemma4_graph *owner = gemma4_graph_create(&e->model, &e->weights, ctx, cap, 0u);
     if (!owner) {
         gemma4_batch_free(rt);
         return NULL;
