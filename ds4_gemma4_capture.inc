@@ -57,6 +57,7 @@ typedef struct ds4_gemma4_capture {
     double t_capture;               /* cumulative host time spent capturing */
     int off1;                       /* a one-row capture failed: decode walks direct */
     int offn;                       /* a verify-width capture failed: verifies walk direct */
+    int landed;                     /* nextv holds the preceding replay's argmax */
 } ds4_gemma4_capture;
 
 /* The last captured step's argmax, read from the pinned landing with no
@@ -64,7 +65,10 @@ typedef struct ds4_gemma4_capture {
  * back to the device read. Declared here and called from
  * ds4_gemma4_session.inc (included before this file). */
 static int gemma4_capture_argmax(const ds4_gemma4_graph *g, int32_t *next) {
-    if (!g || !g->capture) { return 0; }
+    /* Only the step that just replayed may serve its landing: a direct
+     * forward, a prefill head or a verify round leaves the pinned value
+     * describing an earlier step. */
+    if (!g || !g->capture || !g->capture->landed) { return 0; }
     const int32_t id = g->capture->nextv[0];
     if (id < 0 || (uint32_t)id >= DS4_N_VOCAB) { return 0; }
     *next = id;
@@ -132,6 +136,7 @@ static void gemma4_capture_span(const ds4_gemma4_graph *g, uint32_t first,
  * not stand in for a four-row verify (ds41's n_direct1 / n_direct_n). */
 static void gemma4_capture_note_direct(ds4_gemma4_graph *g, uint32_t rows) {
     if (!g || rows > (uint32_t)G4_HEAD_ROWS) { return; }
+    if (g->capture) { g->capture->landed = 0; }
     if (g->direct_rows[rows] != UINT32_MAX) { g->direct_rows[rows]++; }
 }
 
@@ -316,6 +321,7 @@ static int gemma4_capture_step(ds4_gemma4_graph *g, ds4_model *m, ds4_weights *w
     ds4_gpu_g4_graph_sync();
     *next = cap->nextv[0];
     if (*next < 0 || (uint32_t)*next >= DS4_N_VOCAB) { return 0; }
+    cap->landed = 1;
     g->position = first + 1u;
     if (g->position > g->high) { g->high = g->position; }
     if (g->mtp) { g->mtp->hidden_valid = true; }
@@ -374,9 +380,12 @@ static int gemma4_capture_verify_step(ds4_gemma4_graph *g, ds4_model *m,
             return 0;
         }
     }
-    /* The capture only recorded the sequence; execute it once. */
+    /* The capture only recorded the sequence; execute it once. A verify is
+     * not a one-row decode landing, so the pinned row 0 must not answer a
+     * later argmax. */
     if (!ds4_gpu_g4_graph_launch(cap->exec[n])) { return 0; }
     ds4_gpu_g4_graph_sync();
+    cap->landed = 0;
     for (uint32_t r = 0; r < n; r++) {
         if (cap->nextv[r] < 0 || (uint32_t)cap->nextv[r] >= DS4_N_VOCAB) { return 0; }
         target[r] = cap->nextv[r];
