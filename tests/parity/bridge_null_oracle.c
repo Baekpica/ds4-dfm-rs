@@ -218,6 +218,10 @@ int main(void) {
     }
     if (ds4_bridge_session_ctx(NULL) != -1) fail("ctx");
     if (ds4_bridge_session_argmax(NULL) != -1) fail("argmax");
+    if (ds4_bridge_gemma4_trial(NULL, 1, 3, NULL, NULL, 3, err, sizeof(err)) != -1 ||
+        ds4_bridge_gemma4_commit(NULL, 1, err, sizeof(err)) == 0) {
+        fail("Gemma drafter NULL session");
+    }
     if (ds4_bridge_xing41_mtp_logits(NULL, NULL, 0) != 0 ||
         ds4_bridge_xing41_trial(NULL, 1, 2, NULL, NULL, 2, err, sizeof(err)) != -1 ||
         ds4_bridge_xing41_commit(NULL, 1, err, sizeof(err)) == 0) {

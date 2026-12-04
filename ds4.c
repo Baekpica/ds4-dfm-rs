@@ -79258,6 +79258,32 @@ static void inkling_trial_failed(ds4_session *s) {
 }
 #endif
 
+int ds4_host_gemma4_trial(ds4_session *s, int first, int max_tokens,
+        int *tokens, int *target, int cap, char *err, size_t len) {
+#ifdef DS4_NO_GPU
+    (void)s; (void)first; (void)max_tokens; (void)tokens; (void)target;
+    (void)cap; (void)err; (void)len;
+    return 0;
+#else
+    const int n = ds4_session_gemma4_trial(s, first, max_tokens, tokens, target, cap, err, len);
+    /* The model has several stop IDs; only the prefix through the first is eligible. */
+    for (int i = 0; i < n; i++) {
+        if (ds4_token_is_stop(s->engine, tokens[i])) { return i + 1; }
+    }
+    return n;
+#endif
+}
+
+int ds4_host_gemma4_commit(ds4_session *s, int keep, char *err, size_t len) {
+#ifdef DS4_NO_GPU
+    (void)s; (void)keep;
+    payload_set_err(err, len, "Gemma-4 MTP requires CUDA");
+    return 1;
+#else
+    return ds4_session_gemma4_commit(s, keep, err, len);
+#endif
+}
+
 #ifndef DS4_NO_GPU
 #define GLM53_MTP_SESSION
 #include "ds4_glm53_mtp.inc"

@@ -51,6 +51,11 @@ impl crate::Session<'_> {
                 ds4_sys::ds4_bridge_ernie_trial as Trial,
                 ds4_sys::ds4_bridge_ernie_commit as Commit,
             )
+        } else if self.host.family == crate::ModelFamily::Gemma4Vq {
+            (
+                ds4_sys::ds4_bridge_gemma4_trial as Trial,
+                ds4_sys::ds4_bridge_gemma4_commit as Commit,
+            )
         } else if self.host.family == crate::ModelFamily::Xing41Vq {
             (
                 ds4_sys::ds4_bridge_xing41_trial as Trial,

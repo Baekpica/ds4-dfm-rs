@@ -80,6 +80,7 @@ freeze or permission to bind native internals.
 | `ds4_bridge_glm53_commit` | restore the recorded accepted prefix, including recurrent state, pool tails and predictor frontier; never re-forward to commit |
 | `ds4_bridge_ling31_trial` | Ling-3.1 recursive drafts and one batched verify; borrowed token/target outputs, 0 for ordinary fallback and -1 on failure |
 | `ds4_bridge_ling31_commit` | keep the accepted prefix of the pending trial; reject rows roll back without re-forward |
+| `ds4_bridge_gemma4_trial` / `ds4_bridge_gemma4_commit` | verify assistant proposals against the target, then publish the logits, hidden row and KV frontier for the prefix Rust keeps |
 | `ds4_bridge_session_argmax` | greedy next id |
 | `ds4_bridge_session_ctx` | session context length |
 | `ds4_bridge_session_rewind` | `ds4_session_rewind` |
