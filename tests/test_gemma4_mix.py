@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the CPU-miss graph dispatch with a counting expert pool, without CUDA."""
+"""Run the mixed and staged graph dispatch with a counting expert pool."""
 from pathlib import Path
 import subprocess
 import tempfile
@@ -8,6 +8,9 @@ repo = Path(__file__).resolve().parents[1]
 graph = (repo / "ds4_gemma4_graph.inc").read_text()
 start = graph.index("static bool gemma4_moe_run_mix(")
 mix = graph[start:graph.index("\n}\n", start) + 3]
+start = graph.index("    for (uint32_t done = 0; done < rows;)",
+                    graph.index("static bool gemma4_moe_run("))
+stages = graph[start:graph.index("\n}\n", start)]
 code = r'''
 #include <assert.h>
 #include <stdbool.h>
@@ -18,7 +21,7 @@ code = r'''
 #include "ds4_gemma4_plan.h"
 
 typedef struct { char data[G4_EMBED * sizeof(float)]; } ds4_gpu_tensor;
-typedef struct { int32_t ids[G4_USED], slot_map[G4_EXPERTS]; uint32_t free_slots; } stream;
+typedef struct { int32_t ids[G4_USED], slot_map[G4_EXPERTS]; uint32_t free_slots, stage_rows; } stream;
 typedef struct { stream *stream; ds4_gpu_tensor *selected, *weights, *norm, *exp_acc, *attn;
                  void *moe, *gvq; } ds4_gemma4_graph;
 typedef int ds4_model;
@@ -36,6 +39,7 @@ static bool ds4_gpu_tensor_write(ds4_gpu_tensor *t, int off, const void *src, si
 static int gemma4_stream_find(stream *s, unsigned l, unsigned e) { (void)l; return s->slot_map[e]; }
 static unsigned gemma4_stream_stage(stream *s, const void *m, const void *w, unsigned l,
         const ds4_gpu_tensor *t, unsigned first, unsigned rows, const int32_t *host) {
+    if (s->stage_rows) { return rows < s->stage_rows ? rows : s->stage_rows; }
     (void)m; (void)w; (void)l; assert(first == 0 && rows == 1);
     memcpy(s->ids, host ? (const void *)host : (const void *)t->data, sizeof(s->ids)); ++staged;
     for (int i = 0; i < G4_USED; ++i) {
@@ -71,7 +75,11 @@ static int ds4_gpu_g4_moe_run_ids(void *moe, void *out, void *in, const ds4_gpu_
 static int ds4_gpu_g4_moe_run_ids_sel(void *moe, void *out, void *in, const ds4_gpu_tensor *selected,
         const ds4_gpu_tensor *w, const uint32_t *experts, const int32_t *ids,
         unsigned rows, unsigned l) {
-    (void)moe; (void)out; (void)in; (void)experts; (void)l; assert(rows == 1);
+    (void)out; (void)in; (void)experts; (void)l; assert(rows == 1);
+    if (moe) {
+        if (selected) { ++persist; } else { ++per_expert; }
+        return 1;
+    }
     if (memcmp(selected->data, ids, sizeof(int32_t) * G4_USED)) { valid = 0; }
     ++persist;
     gpu(w, ids);
@@ -88,6 +96,30 @@ static int ds4_gpu_g4_moe_add_one(void *out, const ds4_gpu_tensor *d, float w, u
     (void)out; (void)n; float f; memcpy(&f, d->data, sizeof(f)); result += f * w; return 1;
 }
 MIX
+static ds4_gpu_tensor *ds4_gpu_tensor_view(ds4_gpu_tensor *t, uint64_t off, uint64_t bytes) {
+    (void)off; (void)bytes; return t;
+}
+static void ds4_gpu_tensor_free(ds4_gpu_tensor *t) { (void)t; }
+static bool run_stages(ds4_gemma4_graph *g, unsigned rows) {
+    const ds4_model *m = NULL;
+    const ds4_weights *w = NULL;
+    const uint32_t *experts = NULL;
+    const unsigned il = 0;
+STAGES
+}
+static int check_stage(unsigned rows, unsigned expected) {
+    stream s = {.stage_rows = 1};
+    ds4_gpu_tensor t = {0};
+    ds4_gemma4_graph g = {.stream = &s, .moe = &s, .selected = &t, .weights = &t,
+                          .norm = &t, .exp_acc = &t};
+    persist = per_expert = 0;
+    if (run_stages(&g, rows) && persist == (int)expected && per_expert == (int)(rows - expected)) {
+        return 0;
+    }
+    fprintf(stderr, "rows=%u, one-row stages used persistent %d times, expected %u\n",
+            rows, persist, expected);
+    return 1;
+}
 static int check(unsigned resident, unsigned free_slots) {
     stream s = {.free_slots = free_slots};
     memset(s.slot_map, -1, sizeof(s.slot_map));
@@ -116,10 +148,11 @@ static int check(unsigned resident, unsigned free_slots) {
 }
 int main(void) {
     int fail = check(1, 0) | check(0, 1) | check(2, 1) | check(0, 0) | check(8, 0);
+    fail |= check_stage(G4_HEAD_ROWS, G4_HEAD_ROWS) | check_stage(G4_HEAD_ROWS + 1u, 0);
     if (!fail) { puts("Gemma-4 mixed routes: ok"); }
     return fail;
 }
-'''.replace("MIX", mix)
+'''.replace("MIX", mix).replace("STAGES", stages)
 with tempfile.TemporaryDirectory() as tmp:
     path = Path(tmp)
     (path / "mix.c").write_text(code)

@@ -934,9 +934,14 @@ static bool gemma4_moe_run(ds4_gemma4_graph *g, const ds4_model *m,
         ds4_gpu_tensor *in = ds4_gpu_tensor_view(g->norm,
             (uint64_t)done * G4_EMBED * sizeof(float),
             (uint64_t)chunk * G4_EMBED * sizeof(float));
-        ds4_gpu_tensor *sel = ds4_gpu_tensor_view(g->selected,
-            (uint64_t)done * G4_USED * sizeof(uint32_t),
-            (uint64_t)chunk * G4_USED * sizeof(uint32_t));
+        /* Slot pressure can split a wide prefill into single rows. Keep the
+         * decode and verify kernels tied to the original forward width. */
+        ds4_gpu_tensor *sel = NULL;
+        if (rows <= (uint32_t)G4_HEAD_ROWS) {
+            sel = ds4_gpu_tensor_view(g->selected,
+                (uint64_t)done * G4_USED * sizeof(uint32_t),
+                (uint64_t)chunk * G4_USED * sizeof(uint32_t));
+        }
         ds4_gpu_tensor *wt = ds4_gpu_tensor_view(g->weights,
             (uint64_t)done * G4_USED * sizeof(float),
             (uint64_t)chunk * G4_USED * sizeof(float));
