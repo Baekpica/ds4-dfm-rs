@@ -41,9 +41,13 @@ const THOUGHT_TOKEN: &[u8] = b"<|channel>thought";
  * sometimes a space, and then the reasoning starts on that same line). None
  * when the bytes there are not a complete opener. */
 fn thought_open_end(raw: &[u8], at: usize) -> Option<usize> {
-    if !raw.get(at..)?.starts_with(THOUGHT_TOKEN) { return None; }
+    if !raw.get(at..)?.starts_with(THOUGHT_TOKEN) {
+        return None;
+    }
     let mut n = at + THOUGHT_TOKEN.len();
-    while n < raw.len() && raw[n].is_ascii_whitespace() { n += 1; }
+    while n < raw.len() && raw[n].is_ascii_whitespace() {
+        n += 1;
+    }
     Some(n)
 }
 
@@ -246,7 +250,8 @@ impl Scanner {
              * here, while the whitespace before the header is still part of
              * this unemitted span, so the opener takes its leading whitespace
              * with it instead of publishing a stray newline as content. */
-            if !self.thought && matches!(marker, Some(m) if m == HEADER)
+            if !self.thought
+                && matches!(marker, Some(m) if m == HEADER)
                 && raw[self.pos..end].iter().all(|b| b.is_ascii_whitespace())
             {
                 if let Some(open_end) = thought_open_end(raw, end) {
