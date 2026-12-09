@@ -8,6 +8,15 @@ for exact provenance. Historical entries retain their original scope.
 
 ## Unreleased
 
+- Added Baekpica's Ling-3.2-flash VQ release (12-bit hVQ experts, Q4_K
+  body, BF16 mmproj) to the Rust CUDA hosts: text, images and video at the
+  native 262,144 tokens, two embedded MTP drafts, and text to 1,048,576
+  tokens with YaRN. Over 2K–64K on one GB10, two drafts averaged
+  1,020.8 prefill / 23.49 decode tok/s and MTP off 1,025.5 / 18.58.
+  Q4_K prefill projections run on E4M3 tensor cores, and Ling's SSD
+  embedding rows are prefetched per chunk.
+  [PR #172](https://github.com/Baekpica/ds4-dfm-rs/pull/172) · [Family contract](docs/models/ling32-flash-vq.md) · [GB10 rounds](docs/evidence/campaigns/2026-12/ling32-optimization.md).
+
 - Added CUDA serving for Xing4.1-Preview R13+8 hVQ with published Q8_0
   and Q4_K bodies. The Rust hosts support the released chat
   template, streamed tool calls and the one-token embedded predictor.

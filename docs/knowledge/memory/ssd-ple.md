@@ -21,3 +21,5 @@ Use the sidecar's BF16-rounded scaled E4M3 values and verify the gather against 
 [PLE cache](../../../ds4_ple.c) · [CUDA gather](../../../cuda/qwen38_ple.cu) · [Format fixture](../../../tests/test_ple_fp8.py) · [Cache and prefetch campaign](../../evidence/campaigns/2026-09/qwen38-long-context-prefill-2026-09-04.md) · [Paired FP8 sweep](../../models/qwen38-ple-fp8.md)
 
 Cold 2K gathering drops from 723 major faults to zero. [Xing mapped embedding row prefetch](../../evidence/campaigns/2026-12/xing41-optimization.md#mapped-embedding-row-prefetch)
+
+Ling-3.1-1019 and Ling-3.2 read their 8,192-byte BF16 embedding rows from SSD per chunk: queuing a cold 2,048-row chunk with the shared helper cut its wait from 50–220 to 5–12 ms, 1,006.5 → 1,028.8 prefill tok/s at 2K–64K. [Ling-3.2 campaign](../../evidence/campaigns/2026-12/ling32-optimization.md#ssd-embedding-row-prefetch)

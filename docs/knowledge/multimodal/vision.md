@@ -19,3 +19,5 @@ Compare processor output geometry and positions, projected rows, logits and task
 ## Implementation and evidence
 
 [Qwen attention tests](../../../tests/test_qwen_vision_attention.c) · [MiMo media kernels](../../../cuda/mimo2_media.cuh) · [MiMo window test](../../../tests/mimo2_vision_window.cu) · [Model-free and HTTP evidence](../../benchmarks/mimo2-media-2026-09-26/README.md)
+
+Ling-3.2 feeds a video's two frames of each pair to the two Conv3D halves as one attention segment and doubles a still. Its largest pair (2,304 × 4,096 pixels, 36,864 patches) runs the ViT MLP in 4,096-patch chunks, the tower's scratch is sized per request and freed before the prefill, and media runs on the serial graph beside text banks. A second full-context bank and the tower do not fit beside a 1M bank, so boots above the native context serve text only. [Ling-3.2 contract](../../models/ling32-flash-vq.md#media) · [Tower](../../../ds4_ling3vl_vision.inc)

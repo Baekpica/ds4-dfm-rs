@@ -113,8 +113,10 @@ draft's hidden. A verify forward runs the 1 + D rows once, journals each
 row's KDA state (one 276 MiB slot per draft) and restores the accepted
 prefix; draft-layer latent rows are rebuilt from the true hidden rows, and
 prefill fills them too, so drafts attend the whole prompt. Verify rows equal
-decode rows up to cross-width FP order; `tests/ling31_mtp_gate` checks every
-emitted token against a one-row decode within a BF16 tie margin. The verify
+decode rows up to cross-width FP order; `tests/ling31_mtp_gate` scores the
+verify logits, and the same tokens prefilled at the verify width, against a
+one-row decode: the verify's worst per-step KL must stay within that floor's.
+Token gaps are reported, not gated. The verify
 forward keeps each KDA head's state in registers across its rows (three
 rows: 127 → 97 µs per layer).
 

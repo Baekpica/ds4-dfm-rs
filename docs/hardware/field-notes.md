@@ -112,10 +112,22 @@ Later campaigns carry their own toolchain and clock records.
   pinned pool left 3.6 GiB available, yet a 60 s cold prefill drove the
   user slice's memory pressure to 58% (> 50% for 20 s) and oomd killed
   the run. Budget pinned and device allocations against reclaim pressure.
+- **CUDA free memory excludes the page cache.** During a 1M Ling-3.2
+  prefill the SSD embedding rows' cache took up to 0.41 GiB of it, and the
+  first long request grew 0.92 GiB past its graph: a serial lane priced
+  with 640 MiB fell under its 4 GiB floor and refused the next request
+  (503). A cache drop returns only the cache's share. [Ling-3.2 1M](../evidence/campaigns/2026-12/ling32-optimization.md#1m-context)
 - **Drop caches before a model launch.** A previous run's page cache and
   the driver's freed-page pool stalled a 107 GiB A.X-K2 server at the
   guard's MemoryHigh (PSI 45%); the same launch after `clear_cache` came
-  up at PSI 0.
+  up at PSI 0. Then check `MemAvailable` itself: a reading 7 GiB low after
+  the drop put a Ling-3.2 serving check's scope at MemoryHigh, where it
+  re-read 975 GB of mapped weights in 27 minutes with the GPU idle, at PSI
+  18%, under the 40% trip. A build just before a launch leaves memory
+  fragmented, which the drop does not compact: after `make ci` two Ling-3.2
+  loads stalled in direct compaction (2,700 stalls; PSI full 42% at 13.7 GiB
+  available, where the guard stopped the first, then 35%), and the third
+  loaded at PSI 0.
 - **Probe a decode access pattern's read-only ceiling.** 240-byte rows per
   warp capped a read-only probe at 191 GB/s; the expert down kernel ran
   within 10% of it, so no prefetch variant could win.
