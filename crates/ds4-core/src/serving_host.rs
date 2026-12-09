@@ -1288,7 +1288,7 @@ pub fn attach_host_quote(
         // media reserve.
         (Variant::Inkling2SmallVq, Some(path)) => crate::inkling2_vq::has_vision(path).then_some(0),
         // Ling-3.2 maps its CLIP part while media encodes.
-        (Variant::Ling32FlashVq, Some(path)) => {
+        (Variant::Ling32FlashVq, Some(path)) if crate::serving::serves_media(caps, req.ctx) => {
             crate::ling31_vq::part_bytes(path, crate::Ling31Feature::Vision).ok()
         }
         _ => None,

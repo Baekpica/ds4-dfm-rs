@@ -2247,8 +2247,15 @@ impl Model {
             tuning.vision_path =
                 minimax_vq::vision_path(Path::new(path)).map(|p| p.to_string_lossy().into_owned());
         }
-        // So does Ling-3.2 (read only while media encodes).
-        if identified.shape.variant == Variant::Ling32FlashVq {
+        // So does Ling-3.2 (read only while media encodes), at contexts that
+        // serve media.
+        let ling32_media = tuning.serving_budget.as_ref().map_or(true, |req| {
+            serving::serves_media(
+                serving_caps(identified.shape.family, identified.shape.variant),
+                req.ctx,
+            )
+        });
+        if identified.shape.variant == Variant::Ling32FlashVq && ling32_media {
             tuning.vision_path = ling31_vq::vision_part(Path::new(path))
                 .map_err(|e| Error {
                     code: 1,

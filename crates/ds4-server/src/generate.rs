@@ -236,6 +236,11 @@ pub trait DecodeIo {
     fn vision_probe(&self, _data: &[u8]) -> Result<VisionProbe, GenerateError> {
         Err(GenerateError::Unsupported("vision encoder is not loaded"))
     }
+    /// Whether the engine opened its vision weights (Ling-3.2 opens them only
+    /// at contexts that serve media).
+    fn has_vision(&self) -> bool {
+        true
+    }
     fn vision_tokens(&self, data: &[u8]) -> Result<Vec<i32>, GenerateError> {
         let marker = match syntax_for_model_id(self.model_id()) {
             ModelSyntax::Glm53 => 154854,
@@ -2418,6 +2423,11 @@ fn prepare_ling32(
     if parsed.images.len() + parsed.videos.len() > MAX_INPUTS {
         return Err(GenerateError::BadRequest(
             "Ling-3.2 accepts up to four images or videos",
+        ));
+    }
+    if !engine.has_vision() {
+        return Err(GenerateError::BadRequest(
+            "Ling-3.2 serves images and video at contexts up to 262,144 only",
         ));
     }
     let mut vision = Vec::new();
@@ -4958,6 +4968,10 @@ impl DecodeIo for NativeDecode<'_> {
 
     fn eot_id(&self) -> i32 {
         self.model.vocab().eot_id
+    }
+
+    fn has_vision(&self) -> bool {
+        self.model.has_vision()
     }
 
     fn vision_probe(&self, data: &[u8]) -> Result<VisionProbe, GenerateError> {
