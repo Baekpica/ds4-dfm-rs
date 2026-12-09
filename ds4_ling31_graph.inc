@@ -253,6 +253,7 @@ static bool ling31_graph_alloc(ds4_ling31_graph *g, const ds4_model *m, const ds
     g->gvq = ds4_gpu_gvq_create_linear(w->glmvq_gpu, ling31_gvq_scratch(cap), cap);
     g->moe = g->gvq ? ds4_gpu_l31_moe_create(g->gvq, cap) : NULL;
     if (!g->gvq || !g->moe) { ling31_graph_free(g); return false; }
+    if (ling31_is_32()) { ds4_gpu_l31_q4f8(g->gvq); }
 #define L31_ALLOC(field, cols, type) do { \
         const uint64_t bytes_ = (uint64_t)cap * (cols) * sizeof(type); \
         g->field = ds4_gpu_tensor_alloc(bytes_); \

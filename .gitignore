@@ -297,6 +297,7 @@ tests/naive_banks
 /glm-vq-gate
 /tests/test_glm_vq_flash
 /tests/test_glm_vq_q4p
+/tests/test_glm_vq_q4f8
 /tests/test_glm_vq_kda
 /tests/test_glm_vq_verify
 /tests/test_glm_vq_res
