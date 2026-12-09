@@ -674,13 +674,15 @@ and [host memory guard](../serving/host-memory-guard.md). Preserve unrelated own
   512-row chunks, MTP fits 16K serially (8K in a bank with a 3 GiB floor),
   and more banks fit at shorter contexts (two at 32K). Checkpoint slots take
   what the bank fit leaves. See the [family page](ling31-flash-vq.md#serving).
-- Ling-3.2-flash VQ leaves 11.60–11.84 GiB beside its trunk. At its native
+- Ling-3.2-flash VQ leaves 11.60–12.02 GiB beside its trunk. At its native
   262,144 tokens the media graph (one more bank, the tower's scratch and
   feature rows) leaves no room for a bank lane, so text, images and video share
-  one serial graph at 4,096-row chunks (512 with MTP).
+  one serial graph at 4,096-row chunks (512 with MTP); 131,072 is serial too,
+  65,536 fits two banks.
   At 1,048,576 tokens it serves text only with MTP off: the default 4 GiB
-  floor runs the serial lane at 512-row chunks, `--mem-floor-gb 2` one bank
-  at 4,096 rows. See the [family page](ling32-flash-vq.md#serving).
+  floor runs the serial lane at 512 or 1,024 rows (by free memory after
+  load), `--mem-floor-gb 2` one bank at 4,096 rows. See the
+  [family page](ling32-flash-vq.md#serving).
 - Beam-1.0 VQ plans its native 1,048,576 tokens in one bank (115.4 of 117.2
   GiB with the 4 GiB floor). With the DFlash2 drafter the 1M plan leaves
   0.12 GiB and is unverified; `--mtp` serves one sequence on the serial lane.

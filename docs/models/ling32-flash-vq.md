@@ -88,14 +88,14 @@ for what limits it.
 The surface is Ling-3.1's: banks, partial reuse, disk KV, snapshots and
 embedded MTP, qualified by `ds4 --serving-check`
 ([capabilities](../serving/capabilities.md)). After the trunk loads,
-11.60–11.84 GiB are free on the 121.6 GiB reference host, by boot. Fits keep
+11.60–12.02 GiB are free on the 121.6 GiB reference host, by boot. Fits keep
 the floor plus a 1 GiB first-request allowance (Ling-3.1: 640 MiB).
 
 Media needs a graph of its own beside a bank lane: one more bank of rows,
 the tower's scratch for the largest pair (1.37 GiB), 16,384 feature rows
 and packed frames (0.63 GiB) and the mapped tower (0.85 GiB). At 262,144
 not even one bank fits beside that, so the default boot serves text and
-media on one serial graph, The boot quote plans banks before the model
+media on one serial graph. The boot quote plans banks before the model
 opens; the native fit, which also counts the CUDA runtime, refuses them,
 and the server prints the serial plan it runs.
 
@@ -103,6 +103,7 @@ and the server prints the serial plan it runs.
 |---|---|---|
 | default (262,144 context) | serial lane, 4,096-row chunks, exact reuse | a 2,048-pixel document (4,126 tokens) in 23.4 s, a 512 × 384 clip (1,229 tokens) in 4.1 s, the largest pair (a 4,096 × 2,304 frame, 9,253 tokens) in 88.9 s, 9,955 text tokens in 10.7 s; 5.7 GiB free after |
 | `--mtp-mode on --mtp-draft 2` | serial lane at 512-row chunks beside the 1.56 GiB MTP block | 1,992 text tokens in 5.3 s, the document in 25.1 s, 9,955 text tokens in 14.5 s |
+| `-c 131072` | serial lane: not even one bank fits beside the media graph | 11.87 GiB free after load |
 | `-c 65536` | two text banks beside the media graph; no checkpoint slot fits, so reuse is exact | 0.20 GiB spare after the fit |
 | `-c 32768` | two text banks, three checkpoint slots, partial reuse | 0.89 GiB spare after the fit |
 | `-c 65536 --mtp-mode on --mtp-draft 2` | serial lane: with the MTP block no bank fits beside the media graph | 10.45 GiB free after load |
@@ -129,7 +130,7 @@ MTP off.
 
 | Floor | Plan | Measured |
 |---|---|---|
-| 4 GiB (default) | serial lane, 512-row chunks (the bank's 5 GiB headroom does not fit) | 133,765-token needle found in 387.5 s (345 tok/s); the next turn reused 133,775 tokens in 1.2 s; free memory 4.0–4.4 GiB |
+| 4 GiB (default) | serial lane (the bank's 5 GiB headroom does not fit), 1,024-row chunks at 12.02 GiB free after load, 512 at 11.61 | 1,016,938-token needle found in 7,756.5 s (131 tok/s, 1,024 rows); the next turn reused 1,016,948 tokens in 3.0 s, then an unrelated request was answered; CUDA free memory then read 3.71 GiB. At 512 rows a 133,765-token needle took 387.5 s (345 tok/s) |
 | `--mem-floor-gb 2` | one bank, two checkpoint slots, 4,096-row chunks, 0.60 GiB spare | 1,016,938-token needle found in 4,187.5 s (243 tok/s); the next turn reused 1,016,948 tokens in 3.1 s; CUDA free memory then read 1.82 GiB, under the floor |
 
 The first long 1M request grew 0.92 GiB past its graph, hence the 1 GiB
@@ -181,7 +182,8 @@ corpus varies by frontier (20.9–27.3 tok/s).
 
 ## Limits
 
-- At 262,144 media leaves no room for a bank lane (see [Serving](#serving)).
+- At 262,144 and 131,072 media leaves no room for a bank lane (see
+  [Serving](#serving)).
 - The largest pair took 88.9 s, about 10 s of it the 9,253-token prefill:
   the tower's attention is an F32 CUDA-core kernel, quadratic in a segment's
   patches. Vision performance is the next phase.

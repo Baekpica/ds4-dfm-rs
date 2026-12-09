@@ -111,17 +111,21 @@ took up to 0.41 GiB more (a cache drop returned it).
 
 Ling-3.2's allowance is 1 GiB in both the serial quote and the bank fit's
 boot burst (`LING32_FIT_BURST_MB`, `LING32_BURST_MB`). The quote then picks
-512-row chunks: a 133,765-token needle (an Italian password at half depth)
-was found in 387.5 s (345 tok/s), the follow-up reused 133,775 tokens in
-1.2 s, later requests were admitted and free memory stayed 4.0–4.4 GiB (the
-guard's MemAvailable minimum 3.87 GiB, PSI 0). An allowance of 1,280 MiB
-left no serial plan: the host quote reads MemAvailable, 11.49 GiB after
-load, and rejected the boot.
+512-row chunks at 11.61 GiB free: a 133,765-token needle (an Italian
+password at half depth) was found in 387.5 s (345 tok/s), the follow-up
+reused 133,775 tokens in 1.2 s, later requests were admitted and free memory
+stayed 4.0–4.4 GiB (the guard's MemAvailable minimum 3.87 GiB, PSI 0). With
+12.02 GiB free after another load it picks 1,024 rows: the same password at
+half depth in 3,050,000 characters of the novel, repeated (1,016,938
+tokens), was found in 7,756.5 s (131 tok/s), the follow-up reused 1,016,948
+tokens in 3.0 s and an unrelated request was then answered in 0.4 s. CUDA
+free memory read 3.71 GiB after; MemAvailable stayed at least 4.08 GiB (PSI
+0.9). An allowance of 1,280 MiB left no serial plan: the host quote reads
+MemAvailable, 11.49 GiB after load, and rejected the boot.
 
 `--mem-floor-gb 2` fits one bank with two checkpoint slots at 4,096-row
-chunks (0.60 GiB spare). The same password at half depth in 3,050,000
-characters of the novel, repeated, made a 1,016,938-token prompt: found
-after 4,187.5 s (243 tok/s), and the follow-up reused 1,016,948 tokens in
+chunks (0.60 GiB spare). The same 1,016,938-token prompt was found after
+4,187.5 s (243 tok/s), and the follow-up reused 1,016,948 tokens in
 3.1 s. MemAvailable stayed at least 2.22 GiB (PSI 0), but the server's CUDA
 free memory read 1.82 GiB after the two turns, under its 2 GiB floor: later
 requests on this profile were not measured.
