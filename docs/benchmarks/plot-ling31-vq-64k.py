@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Render the Ling-3.1-flash VQ 2K-64K sweeps in the model-card style.
+"""Render the Ling-3.1/3.2-flash VQ 2K-64K sweeps in the model-card style.
 
 Three fresh ds4-bench processes per variant: MTP off over 2K-64K and two
 embedded MTP drafts over the frontiers their CSVs hold (v2: 2K-32K, as the
 MTP part, a 64K session and the bench's host snapshot left under 2 GiB on a
 128 GB Spark; 1019: 2K-64K). Requires matplotlib.
-usage: plot-ling31-vq-64k.py DATA_DIR [TITLE]
+usage: plot-ling31-vq-64k.py DATA_DIR [TITLE [CUDA]]
 """
 import csv
 import json
@@ -21,6 +21,7 @@ import matplotlib.pyplot as plt
 
 DATA = Path(sys.argv[1])
 TITLE = sys.argv[2] if len(sys.argv) > 2 else "Ling-3.1-flash · VQ experts + Q4_K/FP8 nonexperts"
+CUDA = sys.argv[3] if len(sys.argv) > 3 else "13.4"
 DATE = DATA.name[-10:]
 GENERATED = 128
 STEP = 2048
@@ -103,7 +104,7 @@ def plot(report):
     axes[-1].set_xlim(2, 64)
     fig.text(0.5, 0.06, "Curves: per-frontier medians; bands: observed min–max of three fresh runs per variant.\n"
              "Legend: median of run means. 2,048-token incremental prefill + 128 forced greedy tokens per frontier.\n"
-             "ds4-bench · embedded MTP layer · forced non-EOS greedy · CUDA 13.4 · 300–2200 MHz",
+             f"ds4-bench · embedded MTP layer · forced non-EOS greedy · CUDA {CUDA} · 300–2200 MHz",
              ha="center", va="center", fontsize=9, color="#4b5563", linespacing=1.6)
     fig.subplots_adjust(top=0.87, bottom=0.17, left=0.1, right=0.97, hspace=0.3)
     fig.savefig(DATA / "throughput.png", dpi=180)
@@ -112,7 +113,7 @@ def plot(report):
 
 def tables(report):
     plain, mtp = report["variants"]["plain"], report["variants"].get("mtp2")
-    lines = ["# Ling-3.1-flash VQ 2K–64K samples", "",
+    lines = [f"# {TITLE.split(' · ')[0]} VQ 2K–64K samples", "",
              "Per-frontier medians (min–max across three fresh runs). 2,048-token",
              "incremental prefill and 128 forced greedy tokens per frontier.", "",
              "| Frontier | Prefill, MTP off | Decode, MTP off | Prefill, MTP 2 | Decode, MTP 2 |",

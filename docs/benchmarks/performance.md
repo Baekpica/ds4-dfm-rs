@@ -356,6 +356,27 @@ acceptance (20.4–30.1 per frontier). The
 shapes and quality screens. Throughput does not qualify serving limits or
 long-context quality.
 
+## Ling-3.2-flash VQ
+
+Ling-3.2-flash with 12-bit hVQ routed experts on every MoE layer, a Q4_K
+body and a BF16 mmproj
+([model card](https://huggingface.co/Baekpica/Ling-3.2-flash-VQ-GGUF))
+records **1,020.8 prefill / 23.49 decode** tok/s with two embedded MTP
+drafts over 2K–64K, and **1,025.5 / 18.58** with MTP off, at
+`c7217b96`: medians of three run means in fresh `ds4-bench` processes
+per variant on one DGX Spark / GB10, 2,048-token incremental prefills and
+128 forced greedy tokens per frontier
+([record](ling32-flash-vq-spark-64k-2026-12-09/README.md)). Busy clocks read
+2,177–2,190 MHz under the 300–2,200 MHz policy. The port on the
+Ling-3.1-1019 kernels ran 887.5 / 18.89 in one process; three prefill
+changes raised that process's prefill to 1,028.8
+([rounds](../evidence/campaigns/2026-12/ling32-optimization.md)).
+
+![Ling-3.2-flash VQ prefill and decode on one DGX Spark](ling32-flash-vq-spark-64k-2026-12-09/throughput.png)
+
+The [family page](../models/ling32-flash-vq.md#1m-context-yarn) has the 1M
+measurements.
+
 ## Beam-1.0 VQ
 
 Beam-1.0-501B-A23B with GVQ1 routed experts (13-bit on layers 3–10, 12-bit
