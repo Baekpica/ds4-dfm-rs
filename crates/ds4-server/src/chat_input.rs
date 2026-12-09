@@ -79,17 +79,38 @@ pub fn render(
         }
     }
     prepare_image_text(model_id, &mut messages);
-    let tools = tools(parsed)?;
+    let mut tools = tools(parsed)?;
+    let ling32 = model_id == Variant::Ling32FlashVq as i32;
+    if ling32 {
+        messages
+            .iter_mut()
+            .chain(&mut tools)
+            .for_each(escape_ling32);
+    }
     let mode = match parsed.think_mode {
         ThinkMode::None => ChatThinkMode::None,
         ThinkMode::Low => ChatThinkMode::Low,
         ThinkMode::High => ChatThinkMode::High,
         ThinkMode::Max => ChatThinkMode::Max,
     };
-    template
+    let text = template
         .render_chat(&messages, &tools, ChatOptions::new(model_id, mode))
-        .map(String::into_bytes)
-        .map_err(input_error)
+        .map_err(input_error)?;
+    if ling32 {
+        return Ok(ds4_core::ling32_media::escape_rendered(&text).into_bytes());
+    }
+    Ok(text.into_bytes())
+}
+
+// Ling-3.2's processor escapes its media markers in every conversation and
+// tool string, so user text never becomes a media token.
+fn escape_ling32(value: &mut Value) {
+    match value {
+        Value::String(text) => *text = ds4_core::ling32_media::escape(text),
+        Value::Array(items) => items.iter_mut().for_each(escape_ling32),
+        Value::Object(map) => map.values_mut().for_each(escape_ling32),
+        _ => {}
+    }
 }
 
 fn tools(parsed: &ParsedRequest) -> Result<Vec<Value>, GenerateError> {

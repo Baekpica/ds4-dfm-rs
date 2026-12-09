@@ -67,6 +67,7 @@
 /naive-n05-flash-spark-handoff/
 /ling-3.1-flash-vq-handoff/
 /ling-3.1-flash-1019-vq-handoff/
+/ling-3.2-flash-vq-handoff/
 /xing4.1-preview-vq-handoff/
 /ds4_native
 /ds4_server_test
@@ -245,6 +246,7 @@ tests/naive_banks
 /tests/libglm_vq_mma.so
 /tests/glm_vq_quality
 /tests/ling31_quality
+/tests/ling32_goldens
 /tests/beam_quality
 /tests/minimax_quality
 /tests/gemma4_quality
@@ -295,6 +297,7 @@ tests/naive_banks
 /glm-vq-gate
 /tests/test_glm_vq_flash
 /tests/test_glm_vq_q4p
+/tests/test_glm_vq_q4f8
 /tests/test_glm_vq_kda
 /tests/test_glm_vq_verify
 /tests/test_glm_vq_res

@@ -2155,6 +2155,7 @@ pub fn dump_validate(path: &std::path::Path) -> String {
                         Variant::Glm53Flash => SHAPE_GLM53_FLASH,
                         Variant::Glm53FlashVq => crate::shape::SHAPE_GLM53_VQ,
                         Variant::Ling31FlashVq => crate::shape::SHAPE_LING31_VQ,
+                        Variant::Ling32FlashVq => crate::shape::SHAPE_LING32_VQ,
                         Variant::BeamVq => crate::shape::SHAPE_BEAM_VQ,
                         Variant::MinimaxVq => crate::shape::SHAPE_MINIMAX_VQ,
                         Variant::Axk2Vq => crate::shape::SHAPE_AXK2_VQ,

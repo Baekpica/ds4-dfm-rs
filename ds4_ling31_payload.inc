@@ -23,8 +23,9 @@ static uint64_t ling31_payload_body(const ds4_ling31_graph *g, uint32_t n) {
 }
 
 static uint64_t ling31_payload_bytes(const ds4_ling31_graph *g, uint32_t n) {
-    if (!g->ready || g->failed || g->mtp_n || !n || n > g->ctx_cap || g->position != n ||
-        (g->mtp_drafts && g->mtp_len != n - 1u)) { return 0; }
+    // Media spans (Ling-3.2) carry no serialized identity: never saved.
+    if (!g->ready || g->failed || g->mtp_n || g->media.count || !n || n > g->ctx_cap ||
+        g->position != n || (g->mtp_drafts && g->mtp_len != n - 1u)) { return 0; }
     return DS4_SESSION_PAYLOAD_U32_FIELDS * sizeof(uint32_t) + ling31_payload_body(g, n);
 }
 
@@ -104,6 +105,10 @@ static int ling31_payload_restore(ds4_ling31_graph *g, FILE *fp, uint64_t *left,
     /* A failed or partial restore can never be reused as a committed prefix. */
     g->failed = true;
     g->position = 0;
+    /* The payload describes its own rows: spans left from a media request
+     * would make the next sync rebuild from row 0 and discard the restore. */
+    ds4_gpu_tensor_free(g->media.features);
+    memset(&g->media, 0, sizeof(g->media));
     *tokens_out = NULL;
     const uint32_t n = h[7];
     if (!g->ready || !n || n > g->ctx_cap || h[0] != DS4_SESSION_PAYLOAD_MAGIC ||

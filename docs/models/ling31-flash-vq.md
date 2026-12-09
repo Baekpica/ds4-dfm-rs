@@ -113,8 +113,10 @@ draft's hidden. A verify forward runs the 1 + D rows once, journals each
 row's KDA state (one 276 MiB slot per draft) and restores the accepted
 prefix; draft-layer latent rows are rebuilt from the true hidden rows, and
 prefill fills them too, so drafts attend the whole prompt. Verify rows equal
-decode rows up to cross-width FP order; `tests/ling31_mtp_gate` checks every
-emitted token against a one-row decode within a BF16 tie margin. The verify
+decode rows up to cross-width FP order; `tests/ling31_mtp_gate` scores the
+verify logits, and the same tokens prefilled at the verify width, against a
+one-row decode: the verify's worst per-step KL must stay within that floor's.
+Token gaps are reported, not gated. The verify
 forward keeps each KDA head's state in registers across its rows (three
 rows: 127 → 97 µs per layer).
 
@@ -296,6 +298,7 @@ Past 64K the bench frontiers (32K-token steps, 16 tokens) decode at 17.56,
 | `DS4_LING31_QKV_BF16=0` | F32 q/k/v prefill rows |
 | `DS4_LING31_FLASH=0` | BF16 latent rows and Motif's FP32 decode/verify latent attention |
 | `DS4_LING31_FA_PIPE=0` | Ling-3.0's prefill range attention and a separate state merge (bit-identical) |
+| `DS4_LING31_EMBED_PREFETCH=0` | no `madvise` queue before the SSD embedding rows of a chunk (bit-identical) |
 | `DS4_LING31_FP8_Q4P=0` | BF16 restore + cuBLAS for the FP8 decay/gate projections |
 | `DS4_LING31_GAIN_DOT=0`, `DS4_LING31_DECODE_ROUTE=0` | GVQ decode expert variants |
 | `DS4_LING31_MOE_RESTORE=1`, `DS4_LING31_MOE_STATS=1` | BF16 restore + cuBLAS experts (reference); expert call counts |

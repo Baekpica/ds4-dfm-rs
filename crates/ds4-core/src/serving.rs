@@ -687,6 +687,14 @@ pub fn native_ctx_default(caps: ServingCaps) -> Option<u32> {
     }
 }
 
+/// Whether a boot at `ctx` encodes media. A serial media graph keeps its own
+/// full-context bank beside the text lane's, so above the native context such
+/// a family serves text only (Ling-3.2 at 1,048,576: another 5.9 GiB bank and
+/// the 2 GiB tower workspace exceed one 128 GB host).
+pub(crate) fn serves_media(caps: ServingCaps, ctx: i32) -> bool {
+    !caps.media_serial || native_ctx_default(caps).map_or(true, |native| ctx <= native as i32)
+}
+
 pub fn serving_caps(family: ModelFamily, variant: Variant) -> ServingCaps {
     // V4.1 has no ds4_session, but its native prompt-end checkpoint provides
     // exact prefix reuse and KVC disk restoration. Common off|exact|auto
@@ -957,7 +965,8 @@ pub fn serving_caps(family: ModelFamily, variant: Variant) -> ServingCaps {
             qualified_ctx: None,
             qualified_banks: None,
             qualified_prompt: None,
-            media_serial: false,
+            // Ling-3.2 media runs on the serial graph beside text banks.
+            media_serial: variant == Variant::Ling32FlashVq,
         },
         // Banks own their KV rows (FP8 full-layer rows, sliding rings) over
         // graph 0's scratch; partial reuse checkpoints the rings' windows.
@@ -1610,6 +1619,12 @@ pub fn resolve_plan(
             "image requests use the serial lane beside text banks",
         ));
     }
+    if !serves_media(caps, req.ctx) {
+        issues.push(warn(
+            "media_text_only",
+            format!("ctx {} above the native context serves text only", req.ctx),
+        ));
+    }
 
     if facts.ipc_pending && req.check_config {
         issues.push(error(
@@ -1825,6 +1840,7 @@ impl ServingCaps {
             Variant::Glm53Flash => "glm5-next",
             Variant::Glm53FlashVq => "GLM-5.3-Flash-VQ",
             Variant::Ling31FlashVq => "ling31_vq",
+            Variant::Ling32FlashVq => "ling32_vq",
             Variant::BeamVq => "beam_vq",
             Variant::MinimaxVq => "minimax_m3_vq",
             Variant::Xing41PreviewVq => "xing41_vq",
@@ -4650,6 +4666,22 @@ mod tests {
         assert!(p.issues.iter().any(|i| i.code == "disk_unverified"));
         assert_eq!(p.caps.unwrap().snapshot, Support::Present);
         assert!(p.issues.iter().any(|i| i.code == "media_serial"));
+    }
+
+    #[test]
+    fn ling32_yarn_serves_text_only() {
+        let at = |ctx| {
+            let req = ServingRequest {
+                ctx,
+                ..ServingRequest::default()
+            };
+            plan(req, ModelFamily::Ling31Vq, Variant::Ling32FlashVq)
+                .issues
+                .iter()
+                .any(|i| i.code == "media_text_only")
+        };
+        assert!(!at(262_144));
+        assert!(at(1_048_576));
     }
 
     #[test]

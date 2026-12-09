@@ -1,3 +1,5 @@
+#include "native/mapped_rows.h"
+
 /* Native GPU state only. Rust owns artifact validation and input processing.
  *
  * Ling-3.1-flash alternates 63 recurrent KDA blocks with 9 latent MLA blocks
@@ -13,6 +15,27 @@
  * (ds4_ling31_gpu.cuh), MLA rope/cache/attention Ling-3.0's primitives with
  * k_b/v_b restored once from the FP8 kv_b. */
 
+/* Ling-3.2 media: one span per still image or video temporal patch, in
+ * prompt order. `features` holds the projected rows only while the prompt is
+ * prefilled; the span geometry stays, since every later position (decode,
+ * MTP, verify) is shifted by it. */
+/* One request places at most L32_MEDIA_ROWS rows (the host's limit too). */
+enum { L32_MEDIA_SPANS = 64, L32_MEDIA_ROWS = 16384 };
+typedef struct {
+    ds4_gpu_tensor *features;
+    ds4_ling3vl_image_span spans[L32_MEDIA_SPANS];
+    uint32_t count, rows;
+} ds4_l32_media;
+
+/* Ling-3.2 media work at its limits: the tower for the largest frame pair,
+ * the F32 feature rows and the host's packed frame pairs. */
+static uint64_t ling32_media_bytes(uint32_t ctx) {
+    const uint64_t rows = ctx < L32_MEDIA_ROWS ? ctx : L32_MEDIA_ROWS;
+    const uint64_t frames = rows * 4u * 2u * L3V_VIT_PATCH_DIM;
+    return ling3vl_vision_pair_bytes(L3V_VIT_PATCH_LIMIT, L31_EMBD) +
+        (rows * L31_EMBD + frames) * sizeof(float);
+}
+
 typedef struct {
     uint32_t ctx_cap, row_cap, position;
     bool ready, failed, borrowed;
@@ -21,8 +44,9 @@ typedef struct {
      * BF16 q/k/v prefill rows (DS4_LING31_QKV_BF16=0 keeps them F32), the
      * tensor-core decode/verify attention (DS4_LING31_FLASH=0: Motif's) and
      * the pipelined prefill range attention (DS4_LING31_FA_PIPE=0: Ling-3.0's,
+     * bit-identical) and SSD embedding row prefetch (DS4_LING31_EMBED_PREFETCH=0,
      * bit-identical). Latent rows are FP8 (ling31_latent_mode). */
-    bool fused, qkv_bf16, flash, pipe, router_tf32, q4_many, norm_bf16, residual_bf16;
+    bool fused, qkv_bf16, flash, pipe, router_tf32, q4_many, norm_bf16, residual_bf16, embed_prefetch;
     ds4_l31_latent latent_mode;
     uint64_t workspace_bytes, state_bytes, control_bytes, kv_bytes;
 #define L31_FIELD(field, cols, type) ds4_gpu_tensor *field;
@@ -42,6 +66,7 @@ typedef struct {
     uint32_t matrices[LING31_LAYERS + 1u][3u * L31_EXPERTS];
     int32_t *host_positions;
     float *host_embed; // 1019: requested BF16 SSD rows widened exactly for cur.
+    ds4_l32_media media;
     /* MTP (mtp_drafts > 0): the recursive draft hidden, a verify's hidden
      * rows (row 0 is the pre-trial hidden) and logits, and the KDA journal
      * (slot r: state after verify row r). Draft-layer rows [0, mtp_len) are
@@ -68,6 +93,7 @@ static void ling31_graph_free(ds4_ling31_graph *g) {
     }
     ds4_gpu_tensor_free(g->last_hidden);
     ds4_gpu_tensor_free(g->state_pool);
+    ds4_gpu_tensor_free(g->media.features);
     if (g->borrowed) {
         memset(g, 0, sizeof(*g));
         return;
@@ -104,6 +130,8 @@ static bool ling31_graph_reset(ds4_ling31_graph *g) {
     g->position = 0u;
     g->failed = false;
     g->mtp_len = g->mtp_n = 0u;
+    ds4_gpu_tensor_free(g->media.features);
+    memset(&g->media, 0, sizeof(g->media));
     /* A recurrent block's state is its history: a reset zeroes it. */
     return ds4_gpu_tensor_fill_f32(g->state_pool, 0.0f, g->state_bytes / sizeof(float)) != 0;
 }
@@ -228,6 +256,7 @@ static bool ling31_graph_alloc(ds4_ling31_graph *g, const ds4_model *m, const ds
     g->gvq = ds4_gpu_gvq_create_linear(w->glmvq_gpu, ling31_gvq_scratch(cap), cap);
     g->moe = g->gvq ? ds4_gpu_l31_moe_create(g->gvq, cap) : NULL;
     if (!g->gvq || !g->moe) { ling31_graph_free(g); return false; }
+    if (ling31_is_32()) { ds4_gpu_l31_q4f8(g->gvq); }
 #define L31_ALLOC(field, cols, type) do { \
         const uint64_t bytes_ = (uint64_t)cap * (cols) * sizeof(type); \
         g->field = ds4_gpu_tensor_alloc(bytes_); \
@@ -280,6 +309,7 @@ static bool ling31_graph_alloc(ds4_ling31_graph *g, const ds4_model *m, const ds
     const char *flash = getenv("DS4_LING31_FLASH"), *pipe = getenv("DS4_LING31_FA_PIPE");
     const char *router = getenv("DS4_LING31_ROUTER_TF32"), *many = getenv("DS4_LING31_Q4_MANY");
     const char *norm16 = getenv("DS4_LING31_NORM_BF16"), *residual16 = getenv("DS4_LING31_RESIDUAL_BF16");
+    const char *prefetch = getenv("DS4_LING31_EMBED_PREFETCH");
     g->fused = !(fused && !strcmp(fused, "0"));
     g->flash = !(flash && !strcmp(flash, "0"));
     g->pipe = !(pipe && !strcmp(pipe, "0"));
@@ -288,6 +318,7 @@ static bool ling31_graph_alloc(ds4_ling31_graph *g, const ds4_model *m, const ds
     g->q4_many = !(many && !strcmp(many, "0"));
     g->norm_bf16 = !(norm16 && !strcmp(norm16, "0"));
     g->residual_bf16 = !(residual16 && !strcmp(residual16, "0"));
+    g->embed_prefetch = !(prefetch && !strcmp(prefetch, "0"));
     g->ready = true;
     if (!ling31_graph_reset(g)) { ling31_graph_free(g); return false; }
     ds4_log(stderr, DS4_LOG_TIMING,
@@ -302,6 +333,7 @@ static bool ling31_graph_alloc(ds4_ling31_graph *g, const ds4_model *m, const ds
 static bool ling31_graph_bank(ds4_ling31_graph *g, const ds4_ling31_graph *owner) {
     *g = *owner;
     g->borrowed = true;
+    memset(&g->media, 0, sizeof(g->media)); // media stays on the serial graph
     g->state_pool = g->last_hidden = NULL;
     for (uint32_t il = 0; il < DS4_MAX_LAYER; il++) {
         g->recurrent[il] = g->q_tail[il] = g->k_tail[il] = g->v_tail[il] = NULL;
@@ -547,9 +579,9 @@ static bool l31_mla(ds4_ling31_graph *g, const ds4_model *m, const ds4_layer_wei
         /* Interleaved rope on every head's 64-dim tail and on the shared key
          * tail of the 576-wide latent row, before either is cached. */
         !ds4_gpu_ling3vl_mrope(g->q, g->positions, g->inv_freq, rows, L31_HEADS, L31_KEY,
-            L31_NOPE, L31_ROPE, L31_ROPE / 2u, 0u, g->rope_attn) ||
+            L31_NOPE, L31_ROPE, L31_ROPE / 2u, 0u, L31_HW_PAIRS, g->rope_attn) ||
         !ds4_gpu_ling3vl_mrope(g->kv_raw, g->positions, g->inv_freq, rows, 1u, L31_KV_ROW,
-            L31_KV_LORA, L31_ROPE, L31_ROPE / 2u, 0u, g->rope_attn) ||
+            L31_KV_LORA, L31_ROPE, L31_ROPE / 2u, 0u, L31_HW_PAIRS, g->rope_attn) ||
         !ds4_gpu_l31_latent_norm(g->kv_norm, g->kv_raw, g->kv_norm_w[il], rows, DS4_RMS_EPS) ||
         !ds4_gpu_l31_store_latent(g->latent[il], g->k_pe[il], g->kv_norm, g->kv_raw, rows, pos,
             g->ctx_cap, g->latent_mode)) { return false; }
@@ -685,17 +717,65 @@ static bool l31_trunk(ds4_ling31_graph *g, const ds4_model *m, const ds4_weights
     return true;
 }
 
+/* M-RoPE (t, h, w) of rows pos..pos+rows-1 (HF get_rope_index):
+ *
+ *   text        t = h = w = p, then p += 1
+ *   media span  t = b, h = b + y, w = b + x over its merged grid, then
+ *               p = b + max(grid_h, grid_w) / 2
+ *
+ * so a row's position is its index less the rows every earlier span saved. */
+static void l31_positions(ds4_ling31_graph *g, uint32_t rows, uint32_t pos) {
+    const ds4_l32_media *media = &g->media;
+    uint32_t shift = 0u, s = 0u;
+    for (uint32_t r = pos; r < pos + rows; r++) {
+        while (s < media->count && r >= media->spans[s].position + media->spans[s].rows) {
+            const ds4_ling3vl_image_span *done = &media->spans[s++];
+            const uint32_t advance = (done->grid_h > done->grid_w ? done->grid_h : done->grid_w) / 2u;
+            shift += done->rows - advance;
+        }
+        int32_t *p = g->host_positions + 3u * (r - pos);
+        if (s < media->count && r >= media->spans[s].position) {
+            const ds4_ling3vl_image_span *span = &media->spans[s];
+            const uint32_t k = r - span->position, gw = span->grid_w / 2u;
+            const int32_t base = (int32_t)(span->position - shift);
+            p[0] = base;
+            p[1] = base + (int32_t)(k / gw);
+            p[2] = base + (int32_t)(k % gw);
+            continue;
+        }
+        p[0] = p[1] = p[2] = (int32_t)(r - shift);
+    }
+}
+
+/* Projected rows over the placeholder embeddings this chunk just wrote. */
+static bool l31_media_apply(ds4_ling31_graph *g, uint32_t rows, uint32_t pos) {
+    const ds4_l32_media *media = &g->media;
+    const uint64_t row_bytes = (uint64_t)L31_EMBD * sizeof(float);
+    for (uint32_t i = 0; i < media->count; i++) {
+        const ds4_ling3vl_image_span *s = &media->spans[i];
+        const uint32_t start = pos > s->position ? pos : s->position;
+        const uint32_t stop = pos + rows < s->position + s->rows ? pos + rows : s->position + s->rows;
+        if (start >= stop) { continue; }
+        // A span row without its features would prefill a placeholder embedding.
+        if (!media->features ||
+            !ds4_gpu_tensor_copy(g->cur, (uint64_t)(start - pos) * row_bytes, media->features,
+                (uint64_t)(s->feature + start - s->position) * row_bytes,
+                (uint64_t)(stop - start) * row_bytes)) { return false; }
+    }
+    return true;
+}
+
 static bool l31_embed(ds4_ling31_graph *g, const ds4_model *m, const ds4_weights *w,
         const int *tokens, uint32_t rows, uint32_t pos) {
-    for (uint32_t r = 0; r < rows; r++) {
-        for (uint32_t a = 0; a < 3u; a++) { g->host_positions[r * 3u + a] = (int32_t)(pos + r); }
-    }
+    l31_positions(g, rows, pos);
     if (!ds4_gpu_tensor_write(g->token, 0u, tokens, (uint64_t)rows * sizeof(int32_t)) ||
         !ds4_gpu_tensor_write(g->positions, 0u, g->host_positions, (uint64_t)rows * 3u * sizeof(int32_t))) {
         return false;
     }
     if (g->host_embed) {
         const uint16_t *table = (const uint16_t *)(m->map + w->token_embd->abs_offset);
+        // SSD rows: a cold 2,048-row chunk waited 50-220 ms on single faults.
+        if (g->embed_prefetch) { ds4_prefetch_rows(table, L31_EMBD * sizeof(uint16_t), DS4_N_VOCAB, tokens, rows); }
         for (uint32_t r = 0; r < rows; r++) {
             if (tokens[r] < 0 || (uint32_t)tokens[r] >= DS4_N_VOCAB) { return false; }
             const uint16_t *row = table + (uint64_t)tokens[r] * L31_EMBD;
@@ -737,7 +817,8 @@ static bool ling31_forward(ds4_ling31_graph *g, const ds4_model *m, const ds4_we
     /* A failed enqueue leaves partially written KV and recurrent state; the
      * session must reset before another forward. */
     g->failed = true;
-    if (!l31_embed(g, m, w, tokens, rows, pos) || !l31_trunk(g, m, w, rows, pos)) { return false; }
+    if (!l31_embed(g, m, w, tokens, rows, pos) || !l31_media_apply(g, rows, pos) ||
+        !l31_trunk(g, m, w, rows, pos)) { return false; }
     const bool logits = head == LING31_HEAD_LAST;
     if (!(g->mtp_drafts ? l31_mtp_head(g, m, w, tokens, rows, pos, logits)
                         : l31_head(g, m, w, rows - 1u, logits))) { return false; }

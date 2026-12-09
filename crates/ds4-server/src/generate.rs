@@ -113,6 +113,7 @@ pub struct VisionPromptInput {
     /// A MiniMax image or video, preprocessed by the prepare pass.
     pub minimax: Option<Arc<ds4_core::minimax_media::Visual>>,
     pub hy4: Option<Arc<ds4_core::hy4_media::Visual>>,
+    pub ling32: Option<Arc<ds4_core::ling32_media::Visual>>,
 }
 
 #[derive(Clone, Debug)]
@@ -234,6 +235,11 @@ pub trait DecodeIo {
     }
     fn vision_probe(&self, _data: &[u8]) -> Result<VisionProbe, GenerateError> {
         Err(GenerateError::Unsupported("vision encoder is not loaded"))
+    }
+    /// Whether the engine opened its vision weights (Ling-3.2 opens them only
+    /// at contexts that serve media).
+    fn has_vision(&self) -> bool {
+        true
     }
     fn vision_tokens(&self, data: &[u8]) -> Result<Vec<i32>, GenerateError> {
         let marker = match syntax_for_model_id(self.model_id()) {
@@ -1305,8 +1311,9 @@ pub fn generation_blocked(parsed: &ParsedRequest, model_id: i32) -> Option<&'sta
             syntax,
             ModelSyntax::Mimo2 | ModelSyntax::MinimaxVq | ModelSyntax::Hy4
         )
+        && model_id != ds4_core::Variant::Ling32FlashVq as i32
     {
-        return Some("video input requires MiMo, MiniMax or Hy4");
+        return Some("video input requires MiMo, MiniMax, Hy4 or Ling-3.2");
     }
     // Inkling-2 keeps Inkling's syntax but has no audio tower.
     if !parsed.audios.is_empty() && model_id == ds4_core::Variant::Inkling2SmallVq as i32 {
@@ -2208,6 +2215,9 @@ fn prepare_media(
     if syntax_for_model_id(engine.model_id()) == ModelSyntax::MinimaxVq {
         return prepare_minimax(engine, parsed, tokens, None).map_err(PrepareError::generation);
     }
+    if engine.model_id() == ds4_core::Variant::Ling32FlashVq as i32 {
+        return prepare_ling32(engine, parsed, tokens);
+    }
     if !parsed.videos.is_empty() {
         return Err(GenerateError::Unsupported("video input requires MiMo"));
     }
@@ -2331,6 +2341,7 @@ fn prepare_media(
             frames: Vec::new(),
             minimax: None,
             hy4: None,
+            ling32: None,
         });
         image_index += 1;
     }
@@ -2388,10 +2399,75 @@ fn prepare_minimax(
                 frames: Vec::new(),
                 minimax: Some(Arc::new(visual)),
                 hy4: None,
+                ling32: None,
             });
         }
     }
     expand_minimax(engine, parsed, tokens, vision).map_err(PrepareError::Generate)
+}
+
+/// Ling-3.2 stills and videos in prompt order, decoded and packed here; the
+/// placeholders expand as the official processor expands them.
+fn prepare_ling32(
+    engine: &dyn DecodeIo,
+    parsed: &ParsedRequest,
+    tokens: Vec<i32>,
+) -> Result<MediaPrompt, GenerateError> {
+    use ds4_core::ling32_media;
+    // The message below states the limit.
+    const _: () = assert!(ling32_media::MEDIA_ROWS == 16_384);
+    if !parsed.audios.is_empty() {
+        return Err(GenerateError::Unsupported(
+            "audio input is not supported by Ling-3.2",
+        ));
+    }
+    if !engine.has_vision() {
+        return Err(GenerateError::BadRequest(
+            "Ling-3.2 serves images and video at contexts up to 262,144 only",
+        ));
+    }
+    let mut vision = Vec::new();
+    for message in &parsed.messages {
+        for part in &message.parts {
+            let Some((is_video, data)) = visual_input(parsed, part)? else {
+                continue;
+            };
+            let visual = if is_video {
+                ling32_media::video(data)
+            } else {
+                ling32_media::image(data)
+            }
+            .map_err(GenerateError::Engine)?;
+            vision.push(VisionPromptInput {
+                data: data.clone(),
+                token_offset: 0,
+                frames: Vec::new(),
+                minimax: None,
+                hy4: None,
+                ling32: Some(Arc::new(visual)),
+            });
+        }
+    }
+    let visuals: Vec<_> = vision.iter().filter_map(|v| v.ling32.as_deref()).collect();
+    let rows: usize = visuals
+        .iter()
+        .map(|v| v.pairs.len() * v.pair_tokens() as usize)
+        .sum();
+    if rows > ling32_media::MEDIA_ROWS as usize {
+        return Err(GenerateError::BadRequest(
+            "Ling-3.2 media exceed 16,384 placeholder rows",
+        ));
+    }
+    let tokens = ling32_media::expand(&tokens, &visuals, |text| {
+        engine.tokenize_text(text).map_err(|e| e.to_string())
+    })
+    .map_err(GenerateError::Engine)?;
+    Ok(MediaPrompt {
+        tokens,
+        vision,
+        audios: Vec::new(),
+        videos: Vec::new(),
+    })
 }
 
 fn visual_input<'a>(
@@ -2518,6 +2594,7 @@ fn prepare_hy4(
             frames: Vec::new(),
             minimax: None,
             hy4: Some(Arc::new(visual)),
+            ling32: None,
         });
     }
     if vision.len() != count || inputs.next().is_some() {
@@ -2574,6 +2651,7 @@ fn prepare_mimo(
                         frames: Vec::new(),
                         minimax: None,
                         hy4: None,
+                        ling32: None,
                     });
                     index += 1;
                 }
@@ -2667,6 +2745,7 @@ fn prepare_mimo(
                         frames: packed,
                         minimax: None,
                         hy4: None,
+                        ling32: None,
                     });
                 }
             }
@@ -4887,6 +4966,10 @@ impl DecodeIo for NativeDecode<'_> {
         self.model.vocab().eot_id
     }
 
+    fn has_vision(&self) -> bool {
+        self.model.has_vision()
+    }
+
     fn vision_probe(&self, data: &[u8]) -> Result<VisionProbe, GenerateError> {
         self.model
             .vision_probe(data)
@@ -4962,6 +5045,10 @@ impl DecodeIo for NativeDecode<'_> {
             .iter()
             .filter_map(|image| image.minimax.as_deref())
             .collect::<Vec<_>>();
+        let ling32 = images
+            .iter()
+            .filter_map(|image| image.ling32.as_deref())
+            .collect::<Vec<_>>();
         let images = images
             .iter()
             .map(|image| ds4_core::VisionInput {
@@ -4993,6 +5080,8 @@ impl DecodeIo for NativeDecode<'_> {
             session.sync_hy4_media(&tokens, &hy4)
         } else if !minimax.is_empty() {
             session.sync_minimax_media(&tokens, &minimax)
+        } else if !ling32.is_empty() {
+            session.sync_ling32_media(&tokens, &ling32)
         } else if videos_in.is_empty() {
             session.sync_media(&tokens, &images, &audios)
         } else {
@@ -7587,6 +7676,7 @@ mod mimo_prepare {
             frames: Vec::new(),
             minimax: Some(visual.clone()),
             hy4: None,
+            ling32: None,
         };
         let tokens = vec![ds4_core::minimax_media::IMAGE_PAD];
         let prepared =

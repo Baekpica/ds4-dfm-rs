@@ -184,6 +184,19 @@ typedef struct {
     uint32_t token_count;
 } ds4_inkling_audio;
 
+/* Ling-3.2-flash media span: one still image or one video temporal patch.
+ * Each frame is grid_h * grid_w normalized 16x16 patch rows, (c, y, x) per
+ * row, in 2x2-block order; `second` is the pair's other frame (NULL: a still
+ * repeats `first`). The span covers grid_h * grid_w / 4 placeholders from
+ * `token_offset`. */
+typedef struct {
+    const float *first;
+    const float *second;
+    uint32_t token_offset;
+    uint32_t grid_h;
+    uint32_t grid_w;
+} ds4_ling32_span;
+
 typedef struct {
     int id;
     float logit;
@@ -1393,6 +1406,10 @@ int ds4_session_sync_keep(ds4_session *s, const int *tokens, int n_tokens);
 int ds4_session_sync_ling3vl(ds4_session *s, const ds4_tokens *prompt,
                              const ds4_ling3vl_image_input *images,
                              uint32_t image_count, char *err, size_t errlen);
+/* Encodes every span inside the session, then prefills from row 0. */
+int ds4_session_sync_ling32(ds4_session *s, const ds4_tokens *prompt,
+                            const ds4_ling32_span *spans, uint32_t count,
+                            char *err, size_t errlen);
 /* Crop spans cover every image row. Always refills; retains GPU features for MTP. */
 int ds4_session_sync_step37(ds4_session *s, const ds4_tokens *prompt,
                              const ds4_step37_pixels *crops, uint32_t crop_count,

@@ -19,3 +19,5 @@ Ling's local preparation moves at least 640 MB, a 2.72 ms floor at 235 GB/s. The
 ## Implementation and evidence
 
 [Shared CUDA KDA](../../../cuda/glm_vq_kda.cuh) · [KDA fixture](../../../tests/test_glm_vq_kda.cu) · [GLM precision-selection tests](../../../tests/test_glm_vq_select_q4.py) · [Checkpoint and replay](state-management.md)
+
+One-row decode leaves each layer's 4.19 MB F32 state dirty in L2; the next DRAM-bound kernel pays its write-back (15–22 µs per Ling-3.2 layer, in the expert gate/up or the following Q4 projections). Streaming, `evict_first` and write-through store hints did not move it. [Ling-3.2 decode](../../evidence/campaigns/2026-12/ling32-optimization.md#decode)

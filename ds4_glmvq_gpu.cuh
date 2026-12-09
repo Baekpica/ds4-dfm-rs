@@ -4,6 +4,7 @@
 #include <type_traits>
 #include "cuda/glm_vq_linear.cuh"
 #include "cuda/glm_vq_q4m.cuh"
+#include "cuda/glm_vq_q4f8.cuh"
 #include "cuda/glm_vq_q4p.cuh"
 #include "cuda/glm_vq_kda.cuh"
 #include "cuda/glm_vq_attention.cuh"
@@ -57,6 +58,7 @@ struct ds4_gvq_ctx {
     bool gain_dot;
     bool q4_round;
     bool q4_prefill;
+    bool q4f8 = false;      // q4p's prefill Q4_K on E4M3 operands (cuda/glm_vq_q4f8.cuh)
     bool direct_fp8;
     bool direct_kv;
     bool latent_attn;
@@ -793,6 +795,18 @@ template <typename OUT = float, typename IN = float>
 static int gvq_q4p_run(ds4_gvq_ctx *ctx, ds4_gpu_tensor *const *outs, const uint32_t *weights,
         uint32_t count, const ds4_gpu_tensor *input, uint32_t rows) {
     const uint32_t cols = ctx->model->source[weights[0]].cols;
+    if (ctx->q4f8) {
+        const glmvq_q4f8_input in = glmvq_q4f8_layout(ctx->scratch->ptr, rows, cols);
+        if (!cuda_ok(glmvq_q4f8_prepare(in, (const IN *)input->ptr, rows, cols, ctx->stream), "Q4 E4M3 prefill input")) {
+            return 0;
+        }
+        for (uint32_t c = 0; c < count; c++) {
+            const glmvq_source &s = ctx->model->source[weights[c]];
+            if (!cuda_ok(glmvq_q4f8_gemm((const uint8_t *)s.data, in, (OUT *)outs[c]->ptr, s.rows, s.cols, rows,
+                    ctx->stream), "Q4 E4M3 prefill")) { return 0; }
+        }
+        return 1;
+    }
     const glmvq_q4p_input in = glmvq_q4p_layout(ctx->scratch->ptr, rows, cols);
     if (!cuda_ok(glmvq_q4p_prepare(in, (const IN *)input->ptr, rows, cols, ctx->stream), "GLM VQ Q4 prefill input")) {
         return 0;

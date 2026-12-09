@@ -79,6 +79,7 @@ This keeps the changes reviewable for a possible future upstream contribution.
 | [Step 3.7 Flash](../serving/capabilities.md) ([initial integration](../evidence/experiments/step37-initial.md), [MQ83 serving gates](../evidence/campaigns/2026-09/step37-serving-2026-09-13.md)) | `general.architecture=step35` | MQ83 full/sliding GQA, post-SiLU expert clamps, optional Q8 MTP and F16 vision |
 | [Ling-3.0-flash-VL](ling3-flash-vl.md) | `general.architecture=bailingmoe3` | 35 recurrent KDA blocks and 7 latent MLA blocks, 512 grouped-sigmoid experts, separate Qwen3-VL mmproj |
 | [Ling-3.1-flash VQ](ling31-flash-vq.md) | `release.json` directory of GVQ1 parts (`ling31_vq`) | 63 KDA and 9 latent MLA blocks, 512 VQ experts top-8, optional embedded MTP block; banks over shared scratch, prompt-end checkpoints, `LG31` disk payloads |
+| [Ling-3.2-flash VQ](ling32-flash-vq.md) | `release.json` directory of GVQ1 parts (`ling32_vq`) | the Ling-3.1 trunk with 12-bit hVQ experts, M-RoPE and a 4,096-wide CLIP mmproj for images and video; media on the serial lane beside text banks, text only above 262,144 |
 | [Beam-1.0 VQ](beam-vq.md) | `release.json` directory of GVQ1 parts (`beam_vq`) | 43 SWA-512 and 9 NoPE full GQA layers (FP8 rows), 256 VQ experts top-8, host-read BF16 embedding, Harmony output; banks, partial reuse, disk KV, serial DFlash2 drafting |
 | [A.X-K2 VQ](axk2-vq.md) | `release.json` directory of GVQ1 parts (`axk2_vq`) | 61 MLA layers with the DSA top-2,048 indexer (FP8 latent and key rows), gated RMSNorm, 256 VQ experts top-8 (9/10-bit GVQ1 v2), host-read BF16 embedding, Hermes tools; banks, partial reuse, disk KV, no drafter |
 | [MiMo-V2.6-Flash RL / MOPD](#mimo-release-scope) | `general.architecture=mimo2` | 9 full-attention and 39 SWA-128 layers, 256 experts top-8, three embedded MTP blocks; artifact-specific gates |
@@ -673,6 +674,15 @@ and [host memory guard](../serving/host-memory-guard.md). Preserve unrelated own
   512-row chunks, MTP fits 16K serially (8K in a bank with a 3 GiB floor),
   and more banks fit at shorter contexts (two at 32K). Checkpoint slots take
   what the bank fit leaves. See the [family page](ling31-flash-vq.md#serving).
+- Ling-3.2-flash VQ leaves 11.60–12.02 GiB beside its trunk. At its native
+  262,144 tokens the media graph (one more bank, the tower's scratch and
+  feature rows) leaves no room for a bank lane, so text, images and video share
+  one serial graph at 4,096-row chunks (512 with MTP); 131,072 is serial too,
+  65,536 fits two banks.
+  At 1,048,576 tokens it serves text only with MTP off: the default 4 GiB
+  floor runs the serial lane at 512 or 1,024 rows (by free memory after
+  load), `--mem-floor-gb 2` one bank at 4,096 rows. See the
+  [family page](ling32-flash-vq.md#serving).
 - Beam-1.0 VQ plans its native 1,048,576 tokens in one bank (115.4 of 117.2
   GiB with the 4 GiB floor). With the DFlash2 drafter the 1M plan leaves
   0.12 GiB and is unverified; `--mtp` serves one sequence on the serial lane.

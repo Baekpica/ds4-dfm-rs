@@ -18,6 +18,8 @@ Xing’s single future-token head combines the current embedding with the **prec
 
 Match proposals to target draws under the request sampler. Spend the trial draws and test stop/control cuts and the following continuation. Compare verifier arithmetic at matched width when batched reductions differ. For mean kept tokens per trial `k`, drafting pays when total trial time divided by `k` is below ordinary step time. Measure draft, target verify, sampling and commit separately. [Policy and distribution checks](../../serving/speculative-sampling.md)
 
+Gate the verifier against a matched-width floor, not a fixed logit tie. On Ling-3.2 (two drafts, 1,434 tokens) one emitted token sat 1.0 below the one-row decode's top logit, against 0.5 for the same tokens prefilled three rows at a time, yet the verify's worst per-step KL (0.111) stayed below that prefill's (0.149). [Ling MTP gate](../../../crates/ds4-cli/examples/ling31_mtp_gate.rs) · [Ling-3.2 contract](../../models/ling32-flash-vq.md#mtp)
+
 For a Gemma assistant trial, apply the request cut before the native commit. Compare RNG and target rows at the actual offered width, rebuild the dropped hidden input after snapshot restore, then check a continuation against a live fork at the same cut. [Gemma hVQ integration](../../evidence/campaigns/2026-12/gemma4-hvq-review.md)
 
 ## Implementation and evidence

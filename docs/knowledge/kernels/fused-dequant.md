@@ -25,3 +25,5 @@ R2 measures the Q4_K body, parallel router and paired projections together. [Xin
 R4 plain decode reaches 20.22 tok/s at 64K with chunk 4096. [Xing shared decode activations](../../evidence/campaigns/2026-12/xing41-optimization.md#shared-decode-activations)
 
 R8 reaches 751.92/20.30 at 64K with 254/256 matching top picks. [Xing fused prefill inputs](../../evidence/campaigns/2026-12/xing41-optimization.md#fused-prefill-inputs)
+
+An E4M3 byte `0x0q` is `q/512` for every nibble, so a masked Q4_K word is an FP8 MMA operand at twice the FP16 rate; activations take one E4M3 scale per token. Copy warps hand registers to the MMA warps with `setmaxnreg`, so only arch-specific `sm_121a` builds run it. On Ling-3.2 prefill the 2K–32K frontier KL was 0.0104 (512-row chunk noise 0.0093) with SwiGLU-fed down projections kept FP16, 0.0138 without; 2K–64K prefill 887.5 → 992.3 tok/s. A scale per 64 values cost 13% kernel time without lowering the KL. [E4M3 Q4_K GEMM](../../../cuda/glm_vq_q4f8.cuh) · [Fixture](../../../tests/test_glm_vq_q4f8.cu) · [Ling-3.2 campaign](../../evidence/campaigns/2026-12/ling32-optimization.md#q4_k-on-e4m3-tensor-cores)

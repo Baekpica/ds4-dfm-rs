@@ -164,6 +164,14 @@ typedef struct {
     uint32_t token_count;
 } ds4_bridge_inkling_audio;
 
+typedef struct {
+    const float *first;  /* borrowed [grid_h*grid_w,768] patch rows */
+    const float *second; /* the pair's other frame; NULL repeats first */
+    uint32_t token_offset;
+    uint32_t grid_h;
+    uint32_t grid_w;
+} ds4_bridge_ling32_span;
+
 /* All functions: 0 on success, nonzero on failure.  err is optional; when
  * provided it is NUL-terminated on failure.  Token pointers are borrowed
  * for the duration of the call only. */
@@ -204,6 +212,10 @@ int ds4_bridge_sync_step37(ds4_bridge_session *s,
                             const int32_t *tokens, int n_tokens,
                             const ds4_bridge_step37_pixels *crops, uint32_t crop_count,
                             char *err, size_t errlen);
+int ds4_bridge_sync_ling32(ds4_bridge_session *s,
+                           const int32_t *tokens, int n_tokens,
+                           const ds4_bridge_ling32_span *spans, uint32_t count,
+                           char *err, size_t errlen);
 int ds4_bridge_sync_inkling(ds4_bridge_session *s,
                              const int32_t *tokens, int n_tokens,
                              const ds4_bridge_inkling_pixels *images, uint32_t image_count,

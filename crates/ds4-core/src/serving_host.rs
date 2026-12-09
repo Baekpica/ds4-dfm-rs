@@ -243,6 +243,8 @@ const FIT_BURST_MB: u64 = 2048;
 // Ling-3.1 preallocates its graphs; first requests grew it 0.41-0.48 GiB
 // (cuBLASLt and MMQ kernel images the driver loads on first use).
 const LING31_FIT_BURST_MB: u64 = 640;
+// Ling-3.2's first 1M serial request grew 0.92 GiB past its graph.
+const LING32_FIT_BURST_MB: u64 = 1024;
 const SESSION_FIT_ENV: &str = "DS4_SESSION_GRAPH_FIT";
 const SESSION_HEADROOM_ENV: &str = "DS4_SESSION_GRAPH_HEADROOM_MB";
 const SESSION_HEADROOM_MB: u64 = 1024;
@@ -1031,6 +1033,19 @@ fn quote_native_rows(
         } else {
             0
         }
+    } else if caps.variant == Variant::Ling32FlashVq {
+        if host.vision || facts.vision_loaded {
+            // Beside a live bank lane the serial graph borrows graph 0's
+            // workspace and adds one bank (ds4_ling31_batch.inc).
+            let serial = if facts.cont_lane == Some(true) {
+                per_bank
+            } else {
+                0
+            };
+            ling32_media_bytes(ctx) + serial
+        } else {
+            0
+        }
     } else if caps.media_serial || host.vision {
         shape
             .map(|s| u64::from(s.n_embd).saturating_mul(8192).saturating_mul(2))
@@ -1274,6 +1289,10 @@ pub fn attach_host_quote(
         // Inkling-2's vision part pages in per image; its workspace is the
         // media reserve.
         (Variant::Inkling2SmallVq, Some(path)) => crate::inkling2_vq::has_vision(path).then_some(0),
+        // Ling-3.2 maps its CLIP part while media encodes.
+        (Variant::Ling32FlashVq, Some(path)) if crate::serving::serves_media(caps, req.ctx) => {
+            crate::ling31_vq::part_bytes(path, crate::Ling31Feature::Vision).ok()
+        }
         _ => None,
     };
     let vision_bytes = if caps.family == ModelFamily::Hy4 {
@@ -2219,6 +2238,21 @@ fn ling_media_bytes(s: Shape, ctx: u64) -> u64 {
         + patches / 4 * u64::from(s.n_embd);
     let rows = ctx.min(u64::from(LING_MEDIA_ROWS));
     (tower + rows * u64::from(s.n_embd)) * SIZEOF_F32
+}
+
+// C `ling32_media_bytes`: the tower's scratch for its largest frame pair (a
+// one-frame clip at 2304 x 4096, its MLP in 4,096-patch chunks), then the F32
+// feature rows and the host's packed frame pairs at the request row limit.
+fn ling32_media_bytes(ctx: u64) -> u64 {
+    const PATCHES: u64 = 36_864;
+    const FF_ROWS: u64 = 4_096;
+    const WIDTH: u64 = 4096;
+    let frame = u64::from(3 * ling3vl::VISION_PATCH * ling3vl::VISION_PATCH);
+    let tower = PATCHES * (2 * frame + 6 * ling3vl::VISION_EMBED + 12)
+        + FF_ROWS * ling3vl::VISION_FF
+        + PATCHES / 4 * WIDTH;
+    let rows = ctx.min(u64::from(crate::ling32_media::MEDIA_ROWS));
+    (tower + rows * WIDTH + rows * 4 * 2 * frame) * SIZEOF_F32
 }
 
 // Native checkpoints contain only SWA windows; full prefixes stay in the bank.
@@ -3694,7 +3728,9 @@ fn quote_fit_headroom(req: &ServingRequest, caps: ServingCaps, facts: &EngineFac
         return (FIT_STATIC_MB * MIB).max(serial);
     }
     let burst =
-        env_nonnegative_mb(FIT_BURST_ENV).unwrap_or(if caps.family == ModelFamily::Ling31Vq {
+        env_nonnegative_mb(FIT_BURST_ENV).unwrap_or(if caps.variant == Variant::Ling32FlashVq {
+            LING32_FIT_BURST_MB
+        } else if caps.family == ModelFamily::Ling31Vq {
             LING31_FIT_BURST_MB
         } else {
             FIT_BURST_MB
@@ -4205,8 +4241,8 @@ mod tests {
     use crate::shape::{
         Variant, SHAPE_BEAM_VQ, SHAPE_DOTS3_NOTE_PREV, SHAPE_GLM53_FLASH, SHAPE_GLM53_VQ,
         SHAPE_INKLING_SMALL, SHAPE_K2_HORIZON_375B, SHAPE_KEXAONE_236B, SHAPE_LING30_FLASH_VL,
-        SHAPE_LING31_VQ, SHAPE_MOTIF3, SHAPE_QWEN38_FLASH_NEXT, SHAPE_SOLAR_OPEN2_250B,
-        SHAPE_STEP37_FLASH,
+        SHAPE_LING31_VQ, SHAPE_LING32_VQ, SHAPE_MOTIF3, SHAPE_QWEN38_FLASH_NEXT,
+        SHAPE_SOLAR_OPEN2_250B, SHAPE_STEP37_FLASH,
     };
     use std::io::Write;
 
@@ -4899,6 +4935,41 @@ mod tests {
             plan.quote.unwrap().floor,
             4 * GIB + LING31_FIT_BURST_MB * MIB
         );
+    }
+
+    #[test]
+    fn ling32_yarn_keeps_floor() {
+        let _env = lock_test_env();
+        let _rows = EnvGuard::unset(LING31_PREFILL_CHUNK_ENV);
+        let _latent = EnvGuard::unset(LING31_LATENT_ENV);
+        let _fit = EnvGuard::unset(FIT_HEADROOM_ENV);
+        let _burst = EnvGuard::unset(FIT_BURST_ENV);
+        // 11.49 GiB available after load at 1M. 1,024 rows left 3.9-4.3 GiB
+        // after the first requests, under the floor every later one needs.
+        let req = ServingRequest {
+            ctx: 1_048_576,
+            mem_floor_gb: 4,
+            ..ServingRequest::default()
+        };
+        let caps = serving_caps(ModelFamily::Ling31Vq, Variant::Ling32FlashVq);
+        let weights = 105 * GIB;
+        let mut facts = EngineFacts {
+            banks_fitted: Some(1),
+            cont_lane: Some(false),
+            partial_reuse: Some(false),
+            ..EngineFacts::default()
+        };
+        let host = QuoteHost {
+            weights_bytes: weights,
+            mtp_bytes: 0,
+            available_bytes: weights + 11 * GIB + 500 * MIB,
+            native_chunk: None,
+            vision: false,
+        };
+        fill_quote_facts(&mut facts, &req, caps, Some(SHAPE_LING32_VQ), host);
+        let plan = resolve_plan(&req, Some(caps), &facts);
+        assert!(plan.may_listen(), "{:?}", plan.issues);
+        assert_eq!(facts.native_chunk, Some(512));
     }
 
     #[test]

@@ -441,6 +441,8 @@ typedef enum {
     DS4_VARIANT_K2H_VQ          = 26,
     DS4_VARIANT_ERNIE55_VQ      = 27,
     DS4_VARIANT_XING41_VQ       = 28,
+    /* Ling-3.2-flash: Ling-3.1's family and runtime, plus its vision part. */
+    DS4_VARIANT_LING32_FLASH_VQ = 29,
 } ds4_variant;
 
 typedef struct {
@@ -3121,6 +3123,11 @@ static void model_apply_host_shape(void) {
         break;
     case DS4_VARIANT_LING31_FLASH_VQ:
         g_ds4_shape = DS4_SHAPE_LING31_VQ;
+        break;
+    case DS4_VARIANT_LING32_FLASH_VQ:
+        g_ds4_shape = DS4_SHAPE_LING31_VQ;
+        g_ds4_shape.variant = DS4_VARIANT_LING32_FLASH_VQ;
+        g_ds4_shape.name = "Ling-3.2-flash-VQ";
         break;
     case DS4_VARIANT_BEAM_VQ:
         g_ds4_shape = DS4_SHAPE_BEAM_VQ;
@@ -62984,7 +62991,11 @@ static int ling31_batch_ctx_create_impl(ds4_engine *e, int ctx_size, int max_seq
         const uint64_t outstanding = ds4_gpu_substrate_outstanding();
         free_b = free_b > outstanding ? free_b - outstanding : 0;
         const uint64_t headroom = ds4_batch_fit_headroom_bytes(ctx_size);
-        while (chosen && base + (uint64_t)(chosen - 1u) * ling31_bank_bytes(ctx, drafts) + headroom > free_b) {
+        /* Ling-3.2 media runs on a serial graph that borrows graph 0; the
+         * mapped tower pages in at the first encode. */
+        const uint64_t serial = e->vision_ready && ling31_is_32()
+            ? ling31_bank_bytes(ctx, drafts) + ling32_media_bytes(ctx) + e->vision_model.size : 0;
+        while (chosen && base + (uint64_t)(chosen - 1u) * ling31_bank_bytes(ctx, drafts) + serial + headroom > free_b) {
             chosen--;
         }
         if (!chosen || (mode == L31_STRICT_BANKS && chosen < (uint32_t)max_seq)) {
@@ -62992,7 +63003,7 @@ static int ling31_batch_ctx_create_impl(ds4_engine *e, int ctx_size, int max_seq
                     " (ctx=%d max_seq=%d free=%.2f GiB)", ctx_size, max_seq, (double)free_b / 1073741824.0);
             return 1;
         }
-        const uint64_t spare = free_b - (base + (uint64_t)(chosen - 1u) * ling31_bank_bytes(ctx, drafts) + headroom);
+        const uint64_t spare = free_b - (base + (uint64_t)(chosen - 1u) * ling31_bank_bytes(ctx, drafts) + serial + headroom);
         const uint64_t fit = spare / ling31_state_bytes();
         slots = fit < L31_BANK_CHECKPOINTS ? (uint32_t)fit : L31_BANK_CHECKPOINTS;
         fprintf(stderr, "ds4: Ling-3.1 banks=%u checkpoint slots=%u (%.2f GiB spare)\n",
@@ -74596,6 +74607,7 @@ int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt) {
              DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_GLM53 &&
              DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_STEP37 &&
              DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_LING3VL &&
+             DS4_MODEL_VARIANT != DS4_VARIANT_LING32_FLASH_VQ &&
              DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_MIMO2 &&
              DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_HY4 &&
              DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_MINIMAX_VQ &&
@@ -74648,6 +74660,13 @@ int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt) {
         } else if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_INKLING2_VQ) {
             /* The release's vision part, staged per request like MiniMax's. */
             inkling2_vision_bind(&e->inkling2_vision, &e->vision_model);
+        } else if (DS4_MODEL_VARIANT == DS4_VARIANT_LING32_FLASH_VQ) {
+            /* Ling-3.0's tower with a 4096-wide projector; the release's
+             * vision part, mapped like a --vision file. */
+            ling3vl_vision_bind_width(&e->ling3vl_vision_weights, &e->vision_model, L31_EMBD);
+            e->vision_image_token = (int)LING3VL_IMAGE_TOKEN;
+            e->vision_start_token = (int)LING3VL_VISION_START_TOKEN;
+            e->vision_end_token = (int)LING3VL_VISION_END_TOKEN;
         } else if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_LING3VL) {
             ling3vl_vision_bind(&e->ling3vl_vision_weights, &e->vision_model);
             e->vision_image_token = (int)LING3VL_IMAGE_TOKEN;
@@ -76378,9 +76397,17 @@ static uint32_t ling31_session_drafts(const ds4_engine *e) {
     return e->mtp_draft_tokens < L31_MTP_DRAFTS ? (uint32_t)e->mtp_draft_tokens : L31_MTP_DRAFTS;
 }
 
+/* The live bank runtime a Ling-3.2 serial graph at `ctx` borrows, if any. */
+static ds4_ling31_batch_runtime *ling31_serial_owner(const ds4_engine *e, uint32_t ctx) {
+    ds4_ling31_batch_runtime *rt = g_ling31_live;
+    return rt && rt->ctx_size == ctx && rt->graph[0].mtp_drafts == ling31_session_drafts(e) ? rt : NULL;
+}
+
 static bool ling31_session_fit(const ds4_engine *e, uint32_t ctx, uint32_t cap,
                                ds4_session_graph_fit_quote *q) {
-    const uint64_t need = ling31_memory(ctx, cap).total_bytes + ling31_mtp_bytes(ctx, ling31_session_drafts(e));
+    const uint32_t drafts = ling31_session_drafts(e);
+    const uint64_t need = ling31_serial_owner(e, ctx) ? ling31_bank_bytes(ctx, drafts)
+        : ling31_memory(ctx, cap).total_bytes + ling31_mtp_bytes(ctx, drafts);
     if (q) { memset(q, 0, sizeof(*q)); q->need_bytes = need; }
     if (e->backend != DS4_BACKEND_CUDA || !need) { return false; }
     uint64_t available = 0, total = 0;
@@ -76878,16 +76905,23 @@ static int ds4_session_alloc_graph(ds4_session *s) {
     if (ds4_session_is_ling31(s)) {
         const uint32_t ctx = (uint32_t)s->ctx_size;
         const uint32_t drafts = ling31_session_drafts(e);
-        const uint64_t estimate = ling31_memory(ctx, s->prefill_cap).total_bytes + ling31_mtp_bytes(ctx, drafts);
+        ds4_ling31_batch_runtime *owner = ling31_serial_owner(e, ctx);
+        const uint64_t estimate = owner ? ling31_bank_bytes(ctx, drafts)
+            : ling31_memory(ctx, s->prefill_cap).total_bytes + ling31_mtp_bytes(ctx, drafts);
         ds4_gov_publish_use(DS4_GOVC_SERIAL_SESSION, estimate, 0);
         const uint64_t before = session_tensors_census_live();
         ds4_gpu_mem_scope_begin(DS4_MEMC_SESSION_TENSORS);
-        const bool ok = ling31_session_fit(e, ctx, s->prefill_cap, NULL) &&
-            ling31_graph_alloc(&s->ling31_graph, &e->model, &e->weights, ctx, s->prefill_cap, drafts);
+        const bool ok = ling31_session_fit(e, ctx, s->prefill_cap, NULL) && (owner
+            ? ling31_graph_bank(&s->ling31_graph, &owner->graph[0])
+            : ling31_graph_alloc(&s->ling31_graph, &e->model, &e->weights, ctx, s->prefill_cap, drafts));
         ds4_gpu_mem_scope_end();
         if (!ok) {
             ling31_graph_free(&s->ling31_graph); s->ling31_graph_ready = false;
             s->graph_alloc_bytes = 0; ds4_gov_publish_use(DS4_GOVC_SERIAL_SESSION, 0, 0); return 1;
+        }
+        if (owner) {
+            g_ling31_serial.graph = &s->ling31_graph;
+            g_ling31_serial.owner = owner;
         }
         s->ling31_graph_ready = true;
         const uint64_t after = session_tensors_census_live();
@@ -77989,6 +78023,10 @@ void ds4_session_free(ds4_session *s) {
             iquest_graph_free(&s->iquest_graph); s->iquest_graph_ready = false;
             ds4_gov_publish_use(DS4_GOVC_SERIAL_SESSION, 0, 0);
         } else if (ds4_session_is_ling31(s)) {
+            if (g_ling31_serial.graph == &s->ling31_graph) {
+                g_ling31_serial.graph = NULL;
+                g_ling31_serial.owner = NULL;
+            }
             ling31_graph_free(&s->ling31_graph); s->ling31_graph_ready = false;
             ds4_gov_publish_use(DS4_GOVC_SERIAL_SESSION, 0, 0);
         } else if (ds4_session_is_beam(s)) {
@@ -79864,7 +79902,7 @@ int ds4_session_sync(ds4_session *s, const ds4_tokens *prompt, char *err, size_t
     }
 #ifndef DS4_NO_GPU
     if (ds4_session_is_iquest(s)) { return iquest_session_sync(s, prompt, err, errlen); }
-    if (ds4_session_is_ling31(s)) { return ling31_session_sync(s, prompt, err, errlen); }
+    if (ds4_session_is_ling31(s)) { return ling31_session_sync(s, prompt, NULL, err, errlen); }
     if (ds4_session_is_gemma4(s)) { return gemma4_session_sync(s, prompt, err, errlen); }
     if (ds4_session_is_beam(s)) { return beam_session_sync(s, prompt, err, errlen); }
     if (ds4_session_is_minimax(s)) { return minimax_session_sync(s, prompt, err, errlen); }
@@ -80497,6 +80535,18 @@ int ds4_session_sync_ling3vl(ds4_session *s, const ds4_tokens *prompt,
         }
     }
     return ling3vl_session_sync(s, prompt, &media, err, errlen);
+#endif
+}
+
+int ds4_session_sync_ling32(ds4_session *s, const ds4_tokens *prompt,
+                            const ds4_ling32_span *spans, uint32_t count,
+                            char *err, size_t errlen) {
+#ifdef DS4_NO_GPU
+    (void)s; (void)prompt; (void)spans; (void)count;
+    payload_set_err(err, errlen, "Ling-3.2 media requires CUDA");
+    return 1;
+#else
+    return ling32_session_sync(s, prompt, spans, count, err, errlen);
 #endif
 }
 

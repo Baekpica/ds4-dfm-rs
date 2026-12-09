@@ -1983,6 +1983,13 @@ tests/ling31_quality: $(DS4_RS_SOURCES) native/bridge/ds4_bridge.o $(CORE_OBJS)
 		$(DS4_RS_LIBS)
 	cp -f "$(DS4_RS_TARGET_DIR)/release/examples/ling31_quality" $@
 
+tests/ling32_goldens: $(DS4_RS_SOURCES) native/bridge/ds4_bridge.o $(CORE_OBJS)
+	cargo rustc -p ds4-cli --example ling32_goldens --release --features native -- \
+		-C metadata=$(DS4_RS_LINK_FINGERPRINT) \
+		$(patsubst %,-C link-arg=$(DS4_RS_ROOT)/%,$(DS4_RS_LINK_OBJS)) \
+		$(DS4_RS_LIBS)
+	cp -f "$(DS4_RS_TARGET_DIR)/release/examples/ling32_goldens" $@
+
 tests/beam_quality: $(DS4_RS_SOURCES) native/bridge/ds4_bridge.o $(CORE_OBJS)
 	cargo rustc -p ds4-cli --example beam_quality --release --features native -- \
 		-C metadata=$(DS4_RS_LINK_FINGERPRINT) \
@@ -2242,6 +2249,14 @@ tests/test_glm_vq_q4p: tests/test_glm_vq_q4p.cu cuda/glm_vq_q4p.cuh cuda/glm_vq_
 test-glm-vq-q4p: tests/test_glm_vq_q4p
 	./tests/test_glm_vq_q4p
 
+tests/test_glm_vq_q4f8: tests/test_glm_vq_q4f8.cu cuda/glm_vq_q4f8.cuh cuda/glm_vq_q4p.cuh \
+	cuda/glm_vq_q4.cuh cuda/q4_k.cuh cuda/glm_vq_ops.cuh
+	$(NVCC) $(NVCCFLAGS) -I. -o $@ $<
+
+.PHONY: test-glm-vq-q4f8
+test-glm-vq-q4f8: tests/test_glm_vq_q4f8
+	./tests/test_glm_vq_q4f8
+
 tests/test_glm_vq_kda: tests/test_glm_vq_kda.cu cuda/glm_vq_kda.cuh cuda/glm_vq_ops.cuh
 	$(NVCC) $(NVCCFLAGS) -I. -o $@ $<
 
@@ -2365,7 +2380,7 @@ tests/test_glm_vq_quote.o: $(GLMVQ_NATIVE_DEPS) $(GLM53_NATIVE_DEPS)
 ds4_cuda.o ds4_cuda_range_test.o: ds4_glmvq.h ds4_glmvq_gpu.cuh \
 	cuda/glm_vq.cuh cuda/glm_vq_ops.cuh cuda/glm_vq_linear.cuh cuda/glm_vq_q4.cuh cuda/glm_vq_q4m.cuh cuda/q4_k.cuh \
 	cuda/glm_vq_kda.cuh cuda/glm_vq_attention.cuh cuda/glm_vq_index.cuh cuda/glm_vq_mma.cuh cuda/glm_vq_decode.cuh cuda/glm_vq_fp8.cuh \
-	cuda/glm_vq_flash.cuh cuda/glm_vq_gemv.cuh cuda/glm_vq_mma8.cuh cuda/glm_vq_q4p.cuh
+	cuda/glm_vq_flash.cuh cuda/glm_vq_gemv.cuh cuda/glm_vq_mma8.cuh cuda/glm_vq_q4p.cuh cuda/glm_vq_q4f8.cuh
 tests/test_glm53_loader tests/test_glm53_vision_loader tests/test_glm53_image \
 	tests/test_glm53_vision.o tests/test_glm53_bounds.o tests/test_glm53_stream \
 	tests/test_glm53_payload: $(GLM53_NATIVE_DEPS)
@@ -2890,7 +2905,7 @@ BUILD_PROGRAMS := \
     tests/libglm_vq_decode.so tests/libglm_vq_fp8.so tests/libglm_vq_index.so \
     tests/libglm_vq_linear.so tests/libglm_vq_mma.so tests/libglm_vq_test.so tests/ling31_mtp_gate \
     tests/gemma4_head_rows tests/gemma4_moe_persist tests/gemma4_mtp_gate tests/gemma4_q4_decode \
-    tests/gemma4_ring tests/gemma4_drafter_knob tests/gemma4_q8_down_gate tests/ling31_quality tests/minimax_quality tests/gemma4_quality tests/hy4_quality tests/ernie55_quality tests/test_hy4_cuda tests/minimax_state tests/minimax_vision tests/axk2_quality tests/k2h_quality tests/mimo2_vq_quality tests/mimo2_ga8 \
+    tests/gemma4_ring tests/gemma4_drafter_knob tests/gemma4_q8_down_gate tests/ling31_quality tests/ling32_goldens tests/minimax_quality tests/gemma4_quality tests/hy4_quality tests/ernie55_quality tests/test_hy4_cuda tests/minimax_state tests/minimax_vision tests/axk2_quality tests/k2h_quality tests/mimo2_vq_quality tests/mimo2_ga8 \
     tests/naive_attention_profile tests/naive_banks tests/naive_bind tests/naive_dense \
     tests/naive_draft_bind tests/naive_draft_graph tests/naive_draft_ops tests/naive_gate \
     tests/naive_graph tests/naive_index_profile tests/naive_index_u2_profile tests/naive_memory \
@@ -2924,7 +2939,7 @@ BUILD_PROGRAMS := \
     tests/test_glm53_vision tests/test_glm53_vision_loader tests/test_glm53_vision_norm \
     tests/test_glm53_weight tests/test_glm53_width tests/test_glm_vq_bind tests/test_glm_vq_cache \
     tests/test_glm_vq_flash tests/test_glm_vq_kda tests/test_glm_vq_kv tests/test_glm_vq_mtp_mode \
-    tests/test_glm_vq_owner tests/test_glm_vq_q4 tests/test_glm_vq_q4p tests/test_glm_vq_quote \
+    tests/test_glm_vq_owner tests/test_glm_vq_q4 tests/test_glm_vq_q4p tests/test_glm_vq_q4f8 tests/test_glm_vq_quote \
     tests/test_glm_vq_res tests/test_glm_vq_sparse tests/test_glm_vq_verify \
     tests/test_inkling_attention tests/test_inkling_attn_prep tests/test_inkling_batch \
     tests/test_inkling_encoders tests/test_inkling_forward tests/test_inkling_kernels \

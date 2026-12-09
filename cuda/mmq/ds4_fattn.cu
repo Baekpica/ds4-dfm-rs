@@ -2343,6 +2343,8 @@ enum {
     L31_PF_SMEM   = 2 * L31_PF_STAGE * 2,
 };
 
+template <bool B> struct l31_pf_open { static constexpr bool value = B; };
+
 __device__ __forceinline__ void l31_pf_cp_wait_0() {
     asm volatile("cp.async.wait_group 0;\n" ::);
 }
@@ -2452,6 +2454,10 @@ void ling31_fattn_pipe_kernel(
     const uint32_t k_col = (lane >> 3) * 8u;
     const uint32_t v_row = ((lane >> 3) & 1u) * 8u + (lane & 7u);
     const uint32_t v_col = (lane >> 4) * 8u;
+    // A full tile below a warp's first query has no masked score (prefix
+    // segments: every tile but the last).
+    const bool warp_alive = tq0 + warp * 16u + 15u < n_query;
+    const uint32_t warp_pos = query_pos0 + tq0 + warp * 16u;
 
     stage_tile(kv_pos0, 0u);
     uint32_t slot = 0u;
@@ -2463,7 +2469,20 @@ void ling31_fattn_pipe_kernel(
             solar_ws_cp_wait_1();
         } else {
             l31_pf_cp_wait_0();
+            // The merge's running state lands in L2 while the last tile runs
+            // (its exposed loads were 11% of a 4,096-key segment).
+            if (MERGE) {
+                for (uint32_t i = threadIdx.x; i < L31_PF_TQ * 4u; i += THREADS) {
+                    if (tq0 + i / 4u >= n_query) { continue; }
+                    asm volatile("prefetch.global.L2 [%0];" ::
+                        "l"(heads + ((size_t)(tq0 + i / 4u) * n_head + h) * L3_FA_V + (i % 4u) * 32u));
+                }
+                if (threadIdx.x < L31_PF_TQ && tq0 + threadIdx.x < n_query) {
+                    asm volatile("prefetch.global.L2 [%0];" :: "l"(lse + (size_t)(tq0 + threadIdx.x) * n_head + h));
+                }
+            }
         }
+        const bool open = !MASKED && warp_alive && tile_len == TK && kt0 + TK - 1u <= warp_pos;
         __syncthreads();
         const __nv_bfloat16 (*s_k)[L3_FA_QK_ROW] =
             reinterpret_cast<const __nv_bfloat16 (*)[L3_FA_QK_ROW]>(ring + (size_t)slot * L31_PF_STAGE);
@@ -2471,6 +2490,9 @@ void ling31_fattn_pipe_kernel(
             reinterpret_cast<const __nv_bfloat16 (*)[L3_FA_V_ROW]>(
                 ring + (size_t)slot * L31_PF_STAGE + TK * L3_FA_QK_ROW);
 
+        // Both mask variants of the tile body are straight-line code.
+        auto steps = [&](auto unmasked) {
+        constexpr bool OPEN = decltype(unmasked)::value;
 #pragma unroll
         for (int step = 0; step < (int)TK / 16; step++) {
             const uint32_t kbase = (uint32_t)step * 16u;
@@ -2501,7 +2523,7 @@ void ling31_fattn_pipe_kernel(
                     const int r = l / 2;
                     const uint32_t p = kt0 + kbase + nb * 8u + (lane % 4u) * 2u + (l % 2u);
                     float score = scores[nb].x[l] * scale;
-                    if (!alive[r] || p > qpos[r] || p >= kt0 + tile_len) {
+                    if (!OPEN && (!alive[r] || p > qpos[r] || p >= kt0 + tile_len)) {
                         score = -INFINITY;
                     } else if constexpr (MASKED) {
                         const size_t row = tq0 + qrow[r];
@@ -2530,7 +2552,8 @@ void ling31_fattn_pipe_kernel(
 #pragma unroll
                 for (int l = 0; l < motif_tile_c::ne; l++) {
                     const int r = l / 2;
-                    const float weight = scores[nb].x[l] == -INFINITY || row_m[r] == -INFINITY
+                    const float weight = OPEN ? __expf(scores[nb].x[l] - row_m[r]) :
+                        scores[nb].x[l] == -INFINITY || row_m[r] == -INFINITY
                         ? 0.0f : __expf(scores[nb].x[l] - row_m[r]);
                     scores[nb].x[l] = weight;
                     tile_sum[r] += weight;
@@ -2566,6 +2589,8 @@ void ling31_fattn_pipe_kernel(
                 mma(output[cb + 1], probabilities, values1);
             }
         }
+        };
+        if (open) { steps(l31_pf_open<true>{}); } else { steps(l31_pf_open<false>{}); }
         // The next copy targets this slot; every warp must be done with it.
         __syncthreads();
         slot ^= 1u;
