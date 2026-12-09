@@ -30,7 +30,7 @@ geometry ([model.rs](../../crates/ds4-core/src/ling31_vq/model.rs)).
 ## Media
 
 [media.rs](../../crates/ds4-core/src/ling31_vq/media.rs) follows the pinned
-processor: a still resizes with Pillow bicubic to at most 4,194,304 pixels
+processor: a still up to 8K UHD resizes with Pillow bicubic to at most 4,194,304 pixels
 and becomes one frame doubled by the tower; an MP4/MOV video (frames up to
 8K UHD, decoded from memory) samples 2 fps, at most
 32 frames, OpenCV cubic to the shared pixel budget, and pairs frames, an odd

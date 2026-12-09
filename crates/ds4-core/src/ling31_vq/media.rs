@@ -33,9 +33,8 @@ const VIDEO_MIN_PIXELS: f64 = 43_008.0;
 const VIDEO_TOTAL_PIXELS: f64 = 4_718_592.0;
 const VIDEO_FPS: f64 = 2.0;
 const VIDEO_MAX_FRAMES: u64 = 32;
-/// 8K UHD: one decoded RGB frame stays under 100 MB.
-#[cfg(target_os = "linux")]
-const VIDEO_SOURCE_MAX_PIXELS: u64 = 7_680 * 4_320;
+/// 8K UHD: one decoded RGB still or frame stays under 100 MB.
+const SOURCE_MAX_PIXELS: u64 = 7_680 * 4_320;
 /// ffprobe and ffmpeg read MP4/MOV from stdin and open nothing else.
 #[cfg(target_os = "linux")]
 const DEMUX: [&str; 8] = [
@@ -182,6 +181,17 @@ pub fn pack(rgb: &[u8], height: u32, width: u32, table: &[[f32; 256]; 3]) -> Vec
 
 /// A PNG or JPEG still: both resize stages, then one frame.
 pub fn image(data: &[u8]) -> Result<Visual, String> {
+    // The header bounds the decode: a 20 MiB JPEG may declare 12 GiB of RGB.
+    let (sw, sh) = image::ImageReader::new(std::io::Cursor::new(data))
+        .with_guessed_format()
+        .map_err(|e| e.to_string())?
+        .into_dimensions()
+        .map_err(|e| format!("cannot read PNG/JPEG dimensions: {e}"))?;
+    if u64::from(sw) * u64::from(sh) > SOURCE_MAX_PIXELS {
+        return Err(format!(
+            "images above {SOURCE_MAX_PIXELS} pixels are not accepted"
+        ));
+    }
     let rgb = vit_image::decode(data)?;
     let (h, w) = fetch_size(rgb.height, rgb.width, IMAGE_MIN_PIXELS, FETCH_MAX_PIXELS)?;
     let rgb = resized(rgb, w, h);
@@ -368,9 +378,9 @@ fn video_file(mut input: std::fs::File) -> Result<Visual, String> {
     use std::io::Seek;
     let (total, duration, sh, sw) = probe(input.try_clone().map_err(|e| e.to_string())?)?;
     // The declared size bounds the decode: one frame here, one in ffmpeg.
-    if u64::from(sh) * u64::from(sw) > VIDEO_SOURCE_MAX_PIXELS {
+    if u64::from(sh) * u64::from(sw) > SOURCE_MAX_PIXELS {
         return Err(format!(
-            "video frames above {VIDEO_SOURCE_MAX_PIXELS} pixels are not accepted"
+            "video frames above {SOURCE_MAX_PIXELS} pixels are not accepted"
         ));
     }
     input.rewind().map_err(|e| e.to_string())?;
@@ -617,6 +627,24 @@ mod tests {
     fn norm_tables_match() {
         assert_eq!(digest(norm_table(Norm::Image)), IMAGE_TABLE);
         assert_eq!(digest(norm_table(Norm::Video)), VIDEO_TABLE);
+    }
+
+    #[test]
+    fn still_size_bounds_decode() {
+        // A 16x16 JPEG decodes; the same bytes declaring 8000x8000 in SOF0
+        // are refused from the header, before any pixel is allocated.
+        let mut jpeg = Vec::new();
+        image::DynamicImage::ImageRgb8(image::RgbImage::new(16, 16))
+            .write_to(
+                &mut std::io::Cursor::new(&mut jpeg),
+                image::ImageFormat::Jpeg,
+            )
+            .unwrap();
+        assert!(image(&jpeg).is_ok());
+        let sof = jpeg.windows(2).position(|m| m == [0xFF, 0xC0]).unwrap();
+        jpeg[sof + 5..sof + 9].copy_from_slice(&8000u16.to_be_bytes().repeat(2));
+        let err = image(&jpeg).unwrap_err();
+        assert!(err.contains("not accepted"), "{err}");
     }
 
     #[test]
