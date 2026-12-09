@@ -31,11 +31,12 @@ const RECIPE_V2: &[u8] = b"ling31-vq8-mix8r13-60r12-mtp13-q4h-q8e-q4fg-v2";
 /// Activation-calibrated 1019 checkpoint, with a host-read BF16 embedding.
 const RECIPE_1019: &[u8] = b"ling31-1019-ivq8-all12-q4k-embssd-v1";
 const SOURCE_1019: &str = "dddfee4bb43519a92761fbc5cefe3f0d3ff4aded";
-/// Ling-3.2's media markers (tokenizer.json at SOURCE_32).
-pub(crate) const IMAGE_PAD: i32 = 157_157;
-pub(crate) const VIDEO_PAD: i32 = 156_909;
-pub(crate) const VISION_START: i32 = 157_158;
-pub(crate) const VISION_END: i32 = 157_159;
+/// Ling-3.2's media markers (tokenizer.json at SOURCE_32): Ling-3.0-VL's,
+/// plus the video wrapper.
+pub(crate) const IMAGE_PAD: i32 = crate::ling3vl::IMAGE_TOKEN as i32;
+pub(crate) const VIDEO_PAD: i32 = crate::ling3vl::VIDEO_TOKEN as i32;
+pub(crate) const VISION_START: i32 = crate::ling3vl::VISION_START_TOKEN as i32;
+pub(crate) const VISION_END: i32 = crate::ling3vl::VISION_END_TOKEN as i32;
 pub(crate) const VIDEO_START: i32 = 157_160;
 pub(crate) const VIDEO_END: i32 = 157_161;
 pub(crate) const MEDIA_TOKENS: [(i32, &str); 6] = [

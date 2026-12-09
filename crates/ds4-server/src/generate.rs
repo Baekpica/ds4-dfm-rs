@@ -2414,15 +2414,11 @@ fn prepare_ling32(
     tokens: Vec<i32>,
 ) -> Result<MediaPrompt, GenerateError> {
     use ds4_core::ling32_media;
-    const MAX_INPUTS: usize = 4;
+    // The message below states the limit.
+    const _: () = assert!(ling32_media::MEDIA_ROWS == 16_384);
     if !parsed.audios.is_empty() {
         return Err(GenerateError::Unsupported(
             "audio input is not supported by Ling-3.2",
-        ));
-    }
-    if parsed.images.len() + parsed.videos.len() > MAX_INPUTS {
-        return Err(GenerateError::BadRequest(
-            "Ling-3.2 accepts up to four images or videos",
         ));
     }
     if !engine.has_vision() {

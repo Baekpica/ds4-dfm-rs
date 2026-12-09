@@ -94,8 +94,9 @@ static int ling31_session_sync(ds4_session *s, const ds4_tokens *prompt, ds4_l32
     return 0;
 }
 
-/* Ling-3.2 placeholders: 157157 per image row, 156909 per video row. */
-enum { LING32_IMAGE_PAD = 157157, LING32_VIDEO_PAD = 156909 };
+/* Ling-3.2 placeholders: Ling-3.0-VL's image token per image row, 156909
+ * per video row. */
+enum { LING32_IMAGE_PAD = LING3VL_IMAGE_TOKEN, LING32_VIDEO_PAD = 156909 };
 
 static bool ling32_is_pad(int token) {
     return token == LING32_IMAGE_PAD || token == LING32_VIDEO_PAD;

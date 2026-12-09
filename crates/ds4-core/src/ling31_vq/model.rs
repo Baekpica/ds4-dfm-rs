@@ -83,7 +83,7 @@ mod tests {
     // Ling-3.2 nests the text topology; its routed clamp starts at layer 64
     // (3.1: 65) and its rotary sections drive the H/W-interleaved M-RoPE.
     #[test]
-    fn ling32_config_contract_rejects_topology_changes() {
+    fn ling32_config_rejects_drift() {
         let original: Value = serde_json::from_str(include_str!("config32.json")).unwrap();
         assert_eq!(config(&original).unwrap(), crate::Variant::Ling32FlashVq);
         for pointer in [

@@ -223,7 +223,7 @@ fn cv_taps(dst: usize, len: usize) -> Vec<([usize; 4], [i32; 4])> {
 
 /// OpenCV `resize(INTER_CUBIC)` on RGB8: no antialiasing, an exact integer
 /// horizontal pass, then the vertical pass as its x86 baseline build runs it.
-pub fn cv_cubic(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<u8> {
+fn cv_cubic(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<u8> {
     let (xs, ys) = (cv_taps(dw, sw), cv_taps(dh, sh));
     let mut rows = vec![0i32; sh * dw * 3];
     for (y, row) in rows.chunks_exact_mut(dw * 3).enumerate() {
@@ -614,14 +614,14 @@ mod tests {
     }
 
     #[test]
-    fn normalization_matches_the_processor() {
+    fn norm_tables_match() {
         assert_eq!(digest(norm_table(Norm::Image)), IMAGE_TABLE);
         assert_eq!(digest(norm_table(Norm::Video)), VIDEO_TABLE);
     }
 
     #[test]
-    fn resize_matches_the_processor_table() {
-        // PREPROCESS.md section 2.2: (h, w) -> stage 1 -> final.
+    fn resize_matches_processor() {
+        // (h, w) -> fetch stage -> processor stage, as the pinned processor sizes them.
         let cases = [
             ((28, 28), (64, 64), (64, 64)),
             ((10, 40), (32, 128), (32, 128)),
@@ -654,8 +654,8 @@ mod tests {
     }
 
     #[test]
-    fn video_sampling_matches_the_processor_table() {
-        // PREPROCESS.md section 3.4: frames sampled and their resized size.
+    fn video_sampling_matches() {
+        // Frames sampled and their resized size, as bailingmm_utils_video.py computes them.
         let fps30 = |s: f64| ((s * 30.0) as u64, s);
         for ((total, duration), (h, w), n, size) in [
             (fps30(10.0), (720, 1280), 20, (512, 896)),
@@ -673,7 +673,7 @@ mod tests {
     }
 
     #[test]
-    fn escape_keeps_only_whole_wrappers() {
+    fn escape_whole_wrappers() {
         assert_eq!(escape("a<|image_pad|>b"), "a<\\|image_pad|>b");
         let wrapper = "<|vision_start|><|image_pad|><|vision_end|>";
         assert_eq!(
@@ -684,7 +684,7 @@ mod tests {
     }
 
     #[test]
-    fn expansion_writes_newline_and_timestamps() {
+    fn expand_newline_and_times() {
         let frame = |patches: usize| vec![0.0; patches * PATCH_VALUES];
         let still = Visual {
             pairs: vec![(frame(8), None)],

@@ -4938,7 +4938,7 @@ mod tests {
     }
 
     #[test]
-    fn ling32_yarn_serial_keeps_the_floor() {
+    fn ling32_yarn_keeps_floor() {
         let _env = lock_test_env();
         let _rows = EnvGuard::unset(LING31_PREFILL_CHUNK_ENV);
         let _latent = EnvGuard::unset(LING31_LATENT_ENV);
