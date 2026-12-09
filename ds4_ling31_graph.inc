@@ -1,3 +1,5 @@
+#include "native/mapped_rows.h"
+
 /* Native GPU state only. Rust owns artifact validation and input processing.
  *
  * Ling-3.1-flash alternates 63 recurrent KDA blocks with 9 latent MLA blocks
@@ -769,6 +771,8 @@ static bool l31_embed(ds4_ling31_graph *g, const ds4_model *m, const ds4_weights
     }
     if (g->host_embed) {
         const uint16_t *table = (const uint16_t *)(m->map + w->token_embd->abs_offset);
+        // SSD rows: a cold 2,048-row chunk waited 50-220 ms on single faults.
+        ds4_prefetch_rows(table, L31_EMBD * sizeof(uint16_t), DS4_N_VOCAB, tokens, rows);
         for (uint32_t r = 0; r < rows; r++) {
             if (tokens[r] < 0 || (uint32_t)tokens[r] >= DS4_N_VOCAB) { return false; }
             const uint16_t *row = table + (uint64_t)tokens[r] * L31_EMBD;
