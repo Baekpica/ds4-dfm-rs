@@ -991,7 +991,7 @@ fn mimo_video_stays_on_the_serial_lane() {
     assert_eq!(route.lane, ds4_server::LANE_SERIAL);
     assert_eq!(
         generation_blocked(&parsed, 6),
-        Some("video input requires MiMo, MiniMax or Hy4")
+        Some("video input requires MiMo, MiniMax, Hy4 or Ling-3.2")
     );
     assert_eq!(generation_blocked(&parsed, 12), None);
     assert_eq!(generation_blocked(&parsed, 20), None);
