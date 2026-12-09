@@ -1983,6 +1983,13 @@ tests/ling31_quality: $(DS4_RS_SOURCES) native/bridge/ds4_bridge.o $(CORE_OBJS)
 		$(DS4_RS_LIBS)
 	cp -f "$(DS4_RS_TARGET_DIR)/release/examples/ling31_quality" $@
 
+tests/ling32_goldens: $(DS4_RS_SOURCES) native/bridge/ds4_bridge.o $(CORE_OBJS)
+	cargo rustc -p ds4-cli --example ling32_goldens --release --features native -- \
+		-C metadata=$(DS4_RS_LINK_FINGERPRINT) \
+		$(patsubst %,-C link-arg=$(DS4_RS_ROOT)/%,$(DS4_RS_LINK_OBJS)) \
+		$(DS4_RS_LIBS)
+	cp -f "$(DS4_RS_TARGET_DIR)/release/examples/ling32_goldens" $@
+
 tests/beam_quality: $(DS4_RS_SOURCES) native/bridge/ds4_bridge.o $(CORE_OBJS)
 	cargo rustc -p ds4-cli --example beam_quality --release --features native -- \
 		-C metadata=$(DS4_RS_LINK_FINGERPRINT) \
@@ -2890,7 +2897,7 @@ BUILD_PROGRAMS := \
     tests/libglm_vq_decode.so tests/libglm_vq_fp8.so tests/libglm_vq_index.so \
     tests/libglm_vq_linear.so tests/libglm_vq_mma.so tests/libglm_vq_test.so tests/ling31_mtp_gate \
     tests/gemma4_head_rows tests/gemma4_moe_persist tests/gemma4_mtp_gate tests/gemma4_q4_decode \
-    tests/gemma4_ring tests/gemma4_drafter_knob tests/gemma4_q8_down_gate tests/ling31_quality tests/minimax_quality tests/gemma4_quality tests/hy4_quality tests/ernie55_quality tests/test_hy4_cuda tests/minimax_state tests/minimax_vision tests/axk2_quality tests/k2h_quality tests/mimo2_vq_quality tests/mimo2_ga8 \
+    tests/gemma4_ring tests/gemma4_drafter_knob tests/gemma4_q8_down_gate tests/ling31_quality tests/ling32_goldens tests/minimax_quality tests/gemma4_quality tests/hy4_quality tests/ernie55_quality tests/test_hy4_cuda tests/minimax_state tests/minimax_vision tests/axk2_quality tests/k2h_quality tests/mimo2_vq_quality tests/mimo2_ga8 \
     tests/naive_attention_profile tests/naive_banks tests/naive_bind tests/naive_dense \
     tests/naive_draft_bind tests/naive_draft_graph tests/naive_draft_ops tests/naive_gate \
     tests/naive_graph tests/naive_index_profile tests/naive_index_u2_profile tests/naive_memory \

@@ -196,7 +196,7 @@ static void mrope(cudaStream_t stream, unsigned ctx, unsigned stride) {
     int32_t *d_pos = upload(pos, ROWS * 3);
     const uint64_t pairs = (uint64_t)ROWS * HEADS * HALF;
     ling3vl_mrope<<<(pairs + 255u) / 256u, 256, 0, stream>>>(
-        d_x, d_pos, d_inv, HEADS, STRIDE, OFFSET, HALF, 8u, 8u + 12u, pairs, attn);
+        d_x, d_pos, d_inv, HEADS, STRIDE, OFFSET, HALF, 8u, 8u + 12u, 0u, pairs, attn);
     CUDA(cudaStreamSynchronize(stream));
     CUDA(cudaMemcpy(x.data(), d_x, x.size() * sizeof(float), cudaMemcpyDeviceToHost));
 

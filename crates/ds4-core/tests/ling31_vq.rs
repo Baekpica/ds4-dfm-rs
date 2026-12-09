@@ -14,11 +14,16 @@ fn root() -> PathBuf {
     PathBuf::from(std::env::var_os("DS4_LING31_MODEL").expect("DS4_LING31_MODEL"))
 }
 
-fn fixture() -> Value {
-    serde_json::from_str(include_str!(
-        "../../../tests/fixtures/ling31/evaluation-token-ids.json"
-    ))
-    .unwrap()
+// Ling-3.2 renders the same text bytes through its multimodal template; its
+// fixture adds the image and video wrappers the server expands.
+fn fixture(variant: Variant) -> Value {
+    let text = match variant {
+        Variant::Ling32FlashVq => {
+            include_str!("../../../tests/fixtures/ling32/evaluation-token-ids.json")
+        }
+        _ => include_str!("../../../tests/fixtures/ling31/evaluation-token-ids.json"),
+    };
+    serde_json::from_str(text).unwrap()
 }
 
 fn ids(v: &Value) -> Vec<i32> {
@@ -101,10 +106,33 @@ fn release_1019_all12_parts() {
 }
 
 #[test]
+#[ignore = "requires the Ling-3.2 release in DS4_LING31_MODEL; hashes every part, no GPU"]
+fn release_32_parts() {
+    // Ling-3.2 keeps the 1019 language tensors under its own variant; its
+    // CLIP part is listed and hashed but never joins the language inventory.
+    let root = root();
+    let id = identify_gguf(&root).unwrap();
+    assert_eq!(id.shape.family, ModelFamily::Ling31Vq);
+    assert_eq!(id.shape.variant, Variant::Ling32FlashVq);
+    assert_eq!(id.shape.name, "Ling-3.2-flash-VQ");
+    assert_eq!(id.split_count, 70);
+    ds4_core::validate_gguf(&root).unwrap();
+    let mtp = TensorInventory::open_ling31(&root, ds4_core::Ling31Feature::Mtp).unwrap();
+    assert_eq!(mtp.shards.len(), 72);
+    assert_eq!(mtp.tensors.len(), 107_480);
+    assert_eq!(
+        mtp.tensors.last().unwrap().name,
+        "model.word_embeddings.weight"
+    );
+    assert!(mtp.tensors.iter().all(|t| !t.name.starts_with("v.")));
+    println!("LING32_RELEASE_PASS parts=72 tensors=107480");
+}
+
+#[test]
 #[ignore = "requires the release JSON assets in DS4_LING31_MODEL; no GPU"]
 fn official_template_and_tokenizer() {
     let root = root();
-    let fixture = fixture();
+    let fixture = fixture(identify_gguf(&root).unwrap().shape.variant);
     let vocab = Vocab::load_path(&root, ModelFamily::Ling31Vq).unwrap();
     let template = Template::from_model(&root).unwrap().unwrap();
     for case in fixture["cases"].as_array().unwrap() {

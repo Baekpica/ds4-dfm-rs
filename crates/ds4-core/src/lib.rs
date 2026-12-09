@@ -111,6 +111,7 @@ pub use ling31_vq::Feature as Ling31Feature;
 
 pub use gemma4_vq::Gemma4VqFeature;
 pub use inkling2_vq::Feature as Inkling2Feature;
+pub use ling31_vq::media as ling32_media;
 pub use ling3vl::{Ling3VlError, Ling3VlLayer, Ling3VlPlan, Ling3VlVisionPlan};
 pub use mem::{
     snapshot_mem, MemCell as HostMemCell, MemCensus, MemObserve, MemSnap, MEMC_COUNT, MEMD_COUNT,
@@ -2246,6 +2247,15 @@ impl Model {
             tuning.vision_path =
                 minimax_vq::vision_path(Path::new(path)).map(|p| p.to_string_lossy().into_owned());
         }
+        // So does Ling-3.2 (read only while media encodes).
+        if identified.shape.variant == Variant::Ling32FlashVq {
+            tuning.vision_path = ling31_vq::vision_part(Path::new(path))
+                .map_err(|e| Error {
+                    code: 1,
+                    message: e.to_string(),
+                })?
+                .map(|p| p.to_string_lossy().into_owned());
+        }
         // So does Inkling-2 (read only for images).
         if identified.shape.family == ModelFamily::Inkling2Vq {
             tuning.vision_path =
@@ -3269,6 +3279,49 @@ impl Session<'_> {
                 ptrs.as_ptr(),
                 starts.len() as u32,
                 tag,
+                err.as_mut_ptr().cast(),
+                err.len(),
+            )
+        };
+        self.host.invalidate();
+        if rc != 0 {
+            return Err(fail(rc, &err));
+        }
+        self.host.replace_checkpoint(ids);
+        Ok(())
+    }
+
+    /// Ling-3.2 media: every placeholder run of `tokens` (a still, or one
+    /// frame pair of a video) through the tower, then a prefill from row 0.
+    pub fn sync_ling32_media(
+        &mut self,
+        tokens: &TokenBuffer,
+        visuals: &[&ling32_media::Visual],
+    ) -> Result<()> {
+        self.check_sync(tokens)?;
+        let ids = tokens.as_slice();
+        let runs =
+            ling32_media::runs(ids, visuals).map_err(|message| Error { code: 1, message })?;
+        let spans: Vec<_> = runs
+            .iter()
+            .map(|run| ds4_sys::ds4_bridge_ling32_span {
+                first: run.first.as_ptr(),
+                second: run.second.map_or(std::ptr::null(), <[f32]>::as_ptr),
+                token_offset: run.start,
+                grid_h: run.grid_h,
+                grid_w: run.grid_w,
+            })
+            .collect();
+        let mut err = [0u8; 512];
+        // The frames stay borrowed until this synchronous encode and refill
+        // returns; native keeps only the span geometry.
+        let rc = unsafe {
+            ds4_sys::ds4_bridge_sync_ling32(
+                self.raw.as_ptr(),
+                ids.as_ptr(),
+                ids.len() as i32,
+                spans.as_ptr(),
+                spans.len() as u32,
                 err.as_mut_ptr().cast(),
                 err.len(),
             )

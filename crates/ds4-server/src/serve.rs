@@ -1329,7 +1329,8 @@ fn serial_media(model_id: i32, needs: u32) -> bool {
     needs & crate::route::NEED_PROMPT_EMBEDS != 0
         || (needs & NEED_IMAGE != 0
             && (syntax_for_model_id(model_id) == ModelSyntax::Mimo2
-                || model_id == ds4_core::Variant::Glm53FlashVq as i32))
+                || model_id == ds4_core::Variant::Glm53FlashVq as i32
+                || model_id == ds4_core::Variant::Ling32FlashVq as i32))
 }
 
 fn route_for_model(
@@ -1833,6 +1834,7 @@ fn ensure_serial_session_fit<W: Write>(
     for variant in [
         ds4_core::Variant::Ling30FlashVl,
         ds4_core::Variant::Ling31FlashVq,
+        ds4_core::Variant::Ling32FlashVq,
     ] {
         let ling = ds4_core::shape_for_variant(variant);
         let ling_orig_ctx = ling.rope_orig_ctx as i64;
@@ -5051,6 +5053,7 @@ mod owner_tests {
         for (variant, orig) in [
             (ds4_core::Variant::Ling30FlashVl, 131_072),
             (ds4_core::Variant::Ling31FlashVq, 262_144),
+            (ds4_core::Variant::Ling32FlashVq, 262_144),
         ] {
             for boot_ctx in [orig, orig + 1, 2 * orig] {
                 let cfg = serial_fit_cfg(boot_ctx);

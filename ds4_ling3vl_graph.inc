@@ -569,10 +569,10 @@ static bool ling3vl_layer_mla(ds4_ling3vl_graph *g, const ds4_model *m,
          * key row, in place, before either is cached or absorbed. */
         !ds4_gpu_ling3vl_mrope(b->b_q, g->positions, g->inv_freq, n, L3V_HEADS,
                                L3V_KEY_MLA, L3V_NOPE, L3V_ROPE, L3V_SECTION_T,
-                               L3V_SECTION_H, g->rope_attn_factor) ||
+                               L3V_SECTION_H, 0u, g->rope_attn_factor) ||
         !ds4_gpu_ling3vl_mrope(g->kv_raw, g->positions, g->inv_freq, n, 1u,
                                L3V_KV_ROW, L3V_KV_LORA, L3V_ROPE,
-                               L3V_SECTION_T, L3V_SECTION_H,
+                               L3V_SECTION_T, L3V_SECTION_H, 0u,
                                g->rope_attn_factor) ||
         /* kv_raw is 576-wide; the norm covers only the 512-value latent. */
         !ds4_gpu_ling3vl_rms_norm(g->kv_norm, g->kv_raw, m->map, m->size,

@@ -168,18 +168,20 @@ __global__ static void ling3vl_router(
  * text positions -- which set all three axes to the same index -- reduce this
  * to ordinary 1-D RoPE.  Only an image or video span separates the axes.
  * Pairs are adjacent (2p, 2p+1), matching `rope_interleave` on this family,
- * not the half-offset NeoX layout. */
+ * not the half-offset NeoX layout. Ling-3.2 alternates H and W over its
+ * first `hw_pairs` pairs (H, W, H, ...) ahead of the contiguous sections. */
 __global__ static void ling3vl_mrope(
         float *x, const int32_t *positions, const float *inv_freq,
         unsigned heads, unsigned head_stride, unsigned offset,
         unsigned half, unsigned section_t, unsigned section_th,
-        uint64_t pairs, float attn_factor) {
+        unsigned hw_pairs, uint64_t pairs, float attn_factor) {
     const uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= pairs) { return; }
     const unsigned pair = (unsigned)(i % half);
     const uint64_t head_row = i / half;
     const unsigned row = (unsigned)(head_row / heads);
-    const unsigned axis = pair < section_t ? 0u : (pair < section_th ? 1u : 2u);
+    const unsigned axis = pair < hw_pairs ? 1u + (pair & 1u)
+        : pair < section_t ? 0u : (pair < section_th ? 1u : 2u);
     const double phase =
         (double)positions[(uint64_t)row * 3u + axis] * (double)inv_freq[pair];
     double sine, cosine;

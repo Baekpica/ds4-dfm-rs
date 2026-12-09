@@ -23,8 +23,9 @@ static uint64_t ling31_payload_body(const ds4_ling31_graph *g, uint32_t n) {
 }
 
 static uint64_t ling31_payload_bytes(const ds4_ling31_graph *g, uint32_t n) {
-    if (!g->ready || g->failed || g->mtp_n || !n || n > g->ctx_cap || g->position != n ||
-        (g->mtp_drafts && g->mtp_len != n - 1u)) { return 0; }
+    // Media spans (Ling-3.2) carry no serialized identity: never saved.
+    if (!g->ready || g->failed || g->mtp_n || g->media.count || !n || n > g->ctx_cap ||
+        g->position != n || (g->mtp_drafts && g->mtp_len != n - 1u)) { return 0; }
     return DS4_SESSION_PAYLOAD_U32_FIELDS * sizeof(uint32_t) + ling31_payload_body(g, n);
 }
 

@@ -6,9 +6,12 @@ static bool ds4_ling31_layer_is_mla(uint32_t il) {
     return il == LING31_MTP || (il + 1u) % LING31_LAYER_GROUP == 0u;
 }
 
-// Routed clamp for layers 65-71, shared clamp for 64-71; MTP is unclamped.
+static bool ling31_is_32(void) { return DS4_MODEL_VARIANT == DS4_VARIANT_LING32_FLASH_VQ; }
+
+// Routed clamp for layers 65-71 (Ling-3.2: 64-71), shared clamp for 64-71
+// (each checkpoint's expert_swiglu_limit_list); MTP is unclamped.
 static float ling31_clamp(uint32_t il, bool shared) {
-    const uint32_t first = shared ? 64u : 65u;
+    const uint32_t first = shared || ling31_is_32() ? 64u : 65u;
     return il >= first && il < LING31_LAYERS ? 10.0f : INFINITY;
 }
 
@@ -119,7 +122,8 @@ static bool ling31_has_mtp(const ds4_model *m) {
 static bool ling31_embedding_ssd(const ds4_model *m) {
     ds4_str recipe;
     return model_get_string(m, "ling_vq.recipe_id", &recipe) &&
-        ds4_streq(recipe, "ling31-1019-ivq8-all12-q4k-embssd-v1");
+        (ds4_streq(recipe, "ling31-1019-ivq8-all12-q4k-embssd-v1") ||
+         ds4_streq(recipe, "ling32-hvq8-all12-q4k-visbf16-embssd-v1"));
 }
 
 static void ling31_bind(ds4_weights *w, const ds4_model *m) {
@@ -141,6 +145,9 @@ enum {
     L31_EMBD = 4096, L31_HEADS = 64, L31_KDA_HEAD = 128, L31_KDA_DIM = L31_HEADS * L31_KDA_HEAD,
     L31_CONV = 4, L31_Q_RANK = 1536, L31_KV_LORA = 512, L31_ROPE = 64, L31_NOPE = 128,
     L31_KEY = L31_NOPE + L31_ROPE, L31_VALUE = 128, L31_KV_ROW = L31_KV_LORA + L31_ROPE,
+    // Ling-3.2's M-RoPE: pairs 0-23 alternate H and W, 24-31 carry T. Text
+    // rows set t = h = w, which is Ling-3.1's 1-D RoPE bit for bit.
+    L31_HW_PAIRS = 24,
     L31_QDIM = L31_HEADS * L31_KEY, L31_VDIM = L31_HEADS * L31_VALUE, L31_LATENT = L31_HEADS * L31_KV_LORA,
     L31_DENSE_FF = 10240, L31_FF = 1280, L31_EXPERTS = 512, L31_USED = 8,
     // 4096-row chunks prefill 10-15% faster than 2048 (8K/16K, and a 130K prompt

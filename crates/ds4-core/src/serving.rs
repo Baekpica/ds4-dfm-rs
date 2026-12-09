@@ -957,7 +957,8 @@ pub fn serving_caps(family: ModelFamily, variant: Variant) -> ServingCaps {
             qualified_ctx: None,
             qualified_banks: None,
             qualified_prompt: None,
-            media_serial: false,
+            // Ling-3.2 media runs on the serial graph beside text banks.
+            media_serial: variant == Variant::Ling32FlashVq,
         },
         // Banks own their KV rows (FP8 full-layer rows, sliding rings) over
         // graph 0's scratch; partial reuse checkpoints the rings' windows.
@@ -1825,6 +1826,7 @@ impl ServingCaps {
             Variant::Glm53Flash => "glm5-next",
             Variant::Glm53FlashVq => "GLM-5.3-Flash-VQ",
             Variant::Ling31FlashVq => "ling31_vq",
+            Variant::Ling32FlashVq => "ling32_vq",
             Variant::BeamVq => "beam_vq",
             Variant::MinimaxVq => "minimax_m3_vq",
             Variant::Xing41PreviewVq => "xing41_vq",

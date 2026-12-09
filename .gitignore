@@ -246,6 +246,7 @@ tests/naive_banks
 /tests/libglm_vq_mma.so
 /tests/glm_vq_quality
 /tests/ling31_quality
+/tests/ling32_goldens
 /tests/beam_quality
 /tests/minimax_quality
 /tests/gemma4_quality

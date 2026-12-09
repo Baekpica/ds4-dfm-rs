@@ -16,8 +16,8 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use super::{
-    fail, fp8_finite, part_recipe_ok, q4_scales_finite, q8_scale_finite, Result, ALIGN,
-    FORMAT_VERSION, FP8, Q4_BYTES, Q4_K, Q8_0, Q8_BYTES, VARIANT,
+    all12, fail, fp8_finite, identity, part_recipe_ok, q4_scales_finite, q8_scale_finite, Result,
+    ALIGN, FORMAT_VERSION, FP8, Q4_BYTES, Q4_K, Q8_0, Q8_BYTES, VARIANT, VARIANT_32,
 };
 use crate::gguf::{GgufError, GgufFile};
 use crate::mapped::page_size;
@@ -31,13 +31,18 @@ enum Role {
     Trunk,
     Mtp,
     Embedding,
+    /// Ling-3.2's CLIP mmproj: listed and hashed with the release, opened by
+    /// the vision reader, never part of the language inventory.
+    Vision,
 }
 
-/// `release.json` features. MTP adds the role=mtp parts to the trunk.
+/// `release.json` features. MTP adds the role=mtp parts to the trunk;
+/// Vision names Ling-3.2's CLIP part alone (`vision_part`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Feature {
     Trunk,
     Mtp,
+    Vision,
 }
 
 fn json_bytes(path: &Path) -> Result<Vec<u8>> {
@@ -144,7 +149,10 @@ pub(super) fn is_release(root: &Path) -> bool {
     let Ok(bytes) = json_bytes(&root.join(RELEASE)) else {
         return false;
     };
-    json(&bytes).is_ok_and(|v| v.get("format").and_then(Value::as_str) == Some("ling31-vq8"))
+    json(&bytes).is_ok_and(|v| {
+        let format = v.get("format").and_then(Value::as_str).map(str::as_bytes);
+        matches!(format, Some(VARIANT) | Some(VARIANT_32))
+    })
 }
 
 pub(super) fn asset(root: &Path, name: &str) -> Result<Vec<u8>> {
@@ -174,7 +182,8 @@ fn parts(root: &Path, feature: Feature) -> Result<Vec<Part>> {
         index.get(RELEASE).ok_or(fail("unlisted release.json"))?,
     )?;
     let release = json(&bytes)?;
-    if text(&release, "format")?.as_bytes() != VARIANT
+    let recipe = text(&release, "recipe_id")?.as_bytes();
+    if Some(text(&release, "format")?.as_bytes()) != identity(recipe).map(|(_, format, _)| format)
         || number(&release, "format_version")? != u64::from(FORMAT_VERSION)
         || !part_recipe_ok(
             text(&release, "recipe_id")?.as_bytes(),
@@ -195,9 +204,8 @@ fn parts(root: &Path, feature: Feature) -> Result<Vec<Part>> {
         let role = match text(entry, "role")? {
             "trunk" => Role::Trunk,
             "mtp" => Role::Mtp,
-            "embedding" if text(&release, "recipe_id")?.as_bytes() == super::RECIPE_1019 => {
-                Role::Embedding
-            }
+            "embedding" if all12(recipe) => Role::Embedding,
+            "vision" if recipe == super::RECIPE_32 => Role::Vision,
             _ => return Err(fail("unknown part role")),
         };
         let listed = index
@@ -205,7 +213,8 @@ fn parts(root: &Path, feature: Feature) -> Result<Vec<Part>> {
             .ok_or(fail("part missing from files.json"))?;
         if !name.ends_with(".gguf")
             || !names.insert(name.to_owned())
-            || entry.get("required").and_then(Value::as_bool) != Some(role != Role::Mtp)
+            || entry.get("required").and_then(Value::as_bool)
+                != Some(!matches!(role, Role::Mtp | Role::Vision))
             || listed.get("sha256") != entry.get("sha256")
             || listed.get("bytes") != entry.get("bytes")
         {
@@ -213,7 +222,13 @@ fn parts(root: &Path, feature: Feature) -> Result<Vec<Part>> {
         }
         trunk |= role == Role::Trunk;
         mtp |= role == Role::Mtp;
-        if role != Role::Mtp || feature == Feature::Mtp {
+        // Vision selects the CLIP part alone; the language features never map it.
+        let wanted = match role {
+            Role::Vision => feature == Feature::Vision,
+            Role::Mtp => feature == Feature::Mtp,
+            Role::Trunk | Role::Embedding => feature != Feature::Vision,
+        };
+        if wanted {
             selected.push(Part {
                 name: name.to_owned(),
                 role,
@@ -226,6 +241,13 @@ fn parts(root: &Path, feature: Feature) -> Result<Vec<Part>> {
     if !trunk || (feature == Feature::Mtp && !mtp) {
         return Err(fail("missing release feature parts"));
     }
+    if feature == Feature::Vision {
+        return if selected.len() == 1 {
+            Ok(selected)
+        } else {
+            Err(fail("need exactly one vision part"))
+        };
+    }
     // Every GGUF on disk is a declared part; an unlisted one is not this model.
     for item in std::fs::read_dir(root).map_err(GgufError::Io)? {
         let name = item.map_err(GgufError::Io)?.file_name();
@@ -236,7 +258,7 @@ fn parts(root: &Path, feature: Feature) -> Result<Vec<Part>> {
             return Err(fail("unexpected GGUF part"));
         }
     }
-    if text(&release, "recipe_id")?.as_bytes() == super::RECIPE_1019 {
+    if all12(recipe) {
         if selected
             .iter()
             .filter(|p| p.role == Role::Embedding)
@@ -249,6 +271,26 @@ fn parts(root: &Path, feature: Feature) -> Result<Vec<Part>> {
         selected.sort_by_key(|p| p.role == Role::Embedding);
     }
     Ok(selected)
+}
+
+/// The release's CLIP part with its listed size and SHA-256 checked, or None
+/// for a release without one. The vision reader validates its tensors.
+pub(super) fn vision_part(root: &Path) -> Result<Option<PathBuf>> {
+    let bytes = json_bytes(&root.join(RELEASE))?;
+    if text(&json(&bytes)?, "recipe_id")?.as_bytes() != super::RECIPE_32 {
+        return Ok(None);
+    }
+    let part = parts(root, Feature::Vision)?.remove(0);
+    let path = root.join(&part.name);
+    let file = crate::mapped::MappedFile::open_ro(&path).map_err(GgufError::Io)?;
+    if number(&part.entry, "bytes")? != file.as_slice().len() as u64 {
+        return Err(fail("release file size mismatch"));
+    }
+    let digest = part_digest(&path, file.as_slice(), Scan::new(&[], &[], &[]))?;
+    check_digest(&digest, text(&part.entry, "sha256")?)?;
+    drop(file);
+    drop_cache(&path);
+    Ok(Some(path))
 }
 
 pub(super) fn first_part(root: &Path) -> Result<PathBuf> {
@@ -341,6 +383,7 @@ fn verify_part(root: &Path, part: &Part) -> Result<(PathBuf, u64, TensorInventor
         Role::Trunk => b"trunk",
         Role::Mtp => b"mtp",
         Role::Embedding => b"embedding",
+        Role::Vision => return Err(fail("vision part in the language inventory")),
     };
     if g.get_string("ling_vq.part_role") != Some(role)
         || g.get_string("ling_vq.source_revision") != Some(part.source.as_bytes())
@@ -352,7 +395,7 @@ fn verify_part(root: &Path, part: &Part) -> Result<(PathBuf, u64, TensorInventor
         return Err(fail("part role/source revision/recipe mismatch"));
     }
     let inv = super::streamed(|| TensorInventory::from_file(&path, &g))?;
-    if part.recipe.as_bytes() == super::RECIPE_1019 {
+    if all12(part.recipe.as_bytes()) {
         let embedding = inv.tensors.len() == 1 && inv.tensors[0].name == super::EMBEDDING;
         if (part.role == Role::Embedding) != embedding
             || inv.tensors.iter().any(|t| t.name == super::EMBEDDING) != embedding
@@ -372,7 +415,7 @@ fn verify_part(root: &Path, part: &Part) -> Result<(PathBuf, u64, TensorInventor
         if allocation.len() != 69
             || (4..73).any(|i| allocation.get(&i.to_string()).and_then(Value::as_u64) != Some(4096))
         {
-            return Err(fail("invalid 1019 precision allocation"));
+            return Err(fail("invalid all-12-bit precision allocation"));
         }
         for tensor in inv.tensors.iter().filter(|t| t.typ == super::CODEBOOK) {
             let layer = tensor

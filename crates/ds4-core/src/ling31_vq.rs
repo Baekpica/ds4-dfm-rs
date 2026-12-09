@@ -6,6 +6,7 @@
 //! Validate borrowed mmap spans; never expand experts or copy a part.
 
 mod layout;
+pub mod media;
 mod model;
 mod release;
 
@@ -30,6 +31,29 @@ const RECIPE_V2: &[u8] = b"ling31-vq8-mix8r13-60r12-mtp13-q4h-q8e-q4fg-v2";
 /// Activation-calibrated 1019 checkpoint, with a host-read BF16 embedding.
 const RECIPE_1019: &[u8] = b"ling31-1019-ivq8-all12-q4k-embssd-v1";
 const SOURCE_1019: &str = "dddfee4bb43519a92761fbc5cefe3f0d3ff4aded";
+/// Ling-3.2's media markers (tokenizer.json at SOURCE_32).
+pub(crate) const IMAGE_PAD: i32 = 157_157;
+pub(crate) const VIDEO_PAD: i32 = 156_909;
+pub(crate) const VISION_START: i32 = 157_158;
+pub(crate) const VISION_END: i32 = 157_159;
+pub(crate) const VIDEO_START: i32 = 157_160;
+pub(crate) const VIDEO_END: i32 = 157_161;
+pub(crate) const MEDIA_TOKENS: [(i32, &str); 6] = [
+    (IMAGE_PAD, "<|image_pad|>"),
+    (VIDEO_PAD, "<|video_pad|>"),
+    (VISION_START, "<|vision_start|>"),
+    (VISION_END, "<|vision_end|>"),
+    (VIDEO_START, "<|video_start|>"),
+    (VIDEO_END, "<|video_end|>"),
+];
+
+/// Ling-3.2-flash keeps the 1019 tensor set under its own architecture
+/// string and adds a CLIP vision part (release role `vision`).
+const ARCH_32: &[u8] = b"ling32_vq";
+const VARIANT_32: &[u8] = b"ling32-vq8";
+const SOURCE_MODEL_32: &[u8] = b"bailing_moe_v3_vl";
+const RECIPE_32: &[u8] = b"ling32-hvq8-all12-q4k-visbf16-embssd-v1";
+const SOURCE_32: &str = "e3042e5f03c61d012b1574a0956bb03b16f464fc";
 const EMBEDDING: &str = "model.word_embeddings.weight";
 const ALIGN: u64 = 128;
 const HEADER: u64 = 128;
@@ -74,9 +98,23 @@ fn recipe_types(recipe: &[u8]) -> Option<(u32, u32, u32)> {
     match recipe {
         RECIPE => Some((BF16, FP8, FP8)),
         RECIPE_V2 => Some((Q8_0, Q4_K, Q4_K)),
-        RECIPE_1019 => Some((BF16, Q4_K, Q4_K)),
+        RECIPE_1019 | RECIPE_32 => Some((BF16, Q4_K, Q4_K)),
         _ => None,
     }
+}
+
+/// GGUF architecture, release format and source model type of a recipe.
+fn identity(recipe: &[u8]) -> Option<(&'static [u8], &'static [u8], &'static [u8])> {
+    match recipe {
+        RECIPE | RECIPE_V2 | RECIPE_1019 => Some((ARCH, VARIANT, SOURCE_MODEL)),
+        RECIPE_32 => Some((ARCH_32, VARIANT_32, SOURCE_MODEL_32)),
+        _ => None,
+    }
+}
+
+/// Recipes with K4096 books in every layer and a host-read BF16 embedding part.
+pub(super) fn all12(recipe: &[u8]) -> bool {
+    matches!(recipe, RECIPE_1019 | RECIPE_32)
 }
 
 /// A release recipe and the recipes its parts may carry: the v2 trunk part
@@ -89,6 +127,7 @@ fn source_revision(recipe: &[u8]) -> Option<&'static str> {
     match recipe {
         RECIPE | RECIPE_V2 => Some("a4ccd6b45c002ddb236f9cb77d52cc427482bf19"),
         RECIPE_1019 => Some(SOURCE_1019),
+        RECIPE_32 => Some(SOURCE_32),
         _ => None,
     }
 }
@@ -141,6 +180,11 @@ pub(super) fn feature(draft: i32) -> Feature {
     } else {
         Feature::Trunk
     }
+}
+
+/// Ling-3.2's verified CLIP part; None for the text-only releases.
+pub(super) fn vision_part(root: &std::path::Path) -> Result<Option<std::path::PathBuf>> {
+    release::vision_part(root)
 }
 
 pub(super) fn part_bytes(root: &std::path::Path, feature: Feature) -> Result<u64> {
@@ -391,14 +435,14 @@ fn validate_native(g: &GgufFile, tensors: &[TensorInfo]) -> Result<()> {
 }
 
 fn part_metadata(g: &GgufFile) -> Result<()> {
-    if g.get_string("general.architecture") != Some(ARCH)
+    let Some((arch, variant, source)) = g.get_string("ling_vq.recipe_id").and_then(identity) else {
+        return Err(fail("unsupported format/version/recipe/alignment"));
+    };
+    if g.get_string("general.architecture") != Some(arch)
         || g.alignment != ALIGN
         || g.get_u32("ling_vq.format_version") != Some(FORMAT_VERSION)
-        || g.get_string("ling_vq.variant") != Some(VARIANT)
-        || g.get_string("ling_vq.source_model_type") != Some(SOURCE_MODEL)
-        || g.get_string("ling_vq.recipe_id")
-            .and_then(recipe_types)
-            .is_none()
+        || g.get_string("ling_vq.variant") != Some(variant)
+        || g.get_string("ling_vq.source_model_type") != Some(source)
         || !matches!(
             g.get_string("ling_vq.part_role"),
             Some(b"trunk") | Some(b"mtp") | Some(b"embedding")
@@ -418,8 +462,13 @@ fn part_metadata(g: &GgufFile) -> Result<()> {
 }
 
 /// Whether this part opts into the Ling validator (and out of GLM's).
+/// Ling-3.2's vision part is a plain CLIP file that the release hashes whole.
 pub(super) fn requested(g: &GgufFile) -> bool {
-    g.get_string("general.architecture") == Some(ARCH)
+    let arch = g.get_string("general.architecture");
+    if arch == Some(b"clip") {
+        return false;
+    }
+    matches!(arch, Some(ARCH) | Some(ARCH_32))
         || g.kv_entries()
             .iter()
             .any(|e| g.key_bytes(e).starts_with(b"ling_vq."))
@@ -516,7 +565,7 @@ pub(super) fn validate_part(
 fn validate_recipe(g: &GgufFile, tensors: &[TensorInfo]) -> Result<()> {
     let recipe = g.get_string("ling_vq.recipe_id").unwrap_or_default();
     if g.get_string("ling_vq.part_role") == Some(b"embedding")
-        && (recipe != RECIPE_1019 || tensors.len() != 1 || tensors[0].name != EMBEDDING)
+        && (!all12(recipe) || tensors.len() != 1 || tensors[0].name != EMBEDDING)
     {
         return Err(fail("embedding part contract"));
     }
@@ -527,7 +576,7 @@ fn validate_recipe(g: &GgufFile, tensors: &[TensorInfo]) -> Result<()> {
             .and_then(|n| n.strip_suffix(".mlp.vq_codebook"))
             .and_then(|n| n.parse::<u32>().ok())
             .ok_or(fail("codebook layer"))?;
-        let expected = if recipe == RECIPE_1019 {
+        let expected = if all12(recipe) {
             4096
         } else {
             layout::codewords(layer)
@@ -634,5 +683,23 @@ mod tests {
         assert!(!part_recipe_ok(RECIPE_1019, RECIPE_V2));
         assert!(!part_recipe_ok(RECIPE_V2, RECIPE_1019));
         assert!(!part_recipe_ok(b"ling31-unknown", b"ling31-unknown"));
+        assert!(part_recipe_ok(RECIPE_32, RECIPE_32));
+        assert!(!part_recipe_ok(RECIPE_32, RECIPE_1019));
+        assert!(!part_recipe_ok(RECIPE_1019, RECIPE_32));
+    }
+
+    // Ling-3.2 parts carry their own architecture, format and source model;
+    // a 3.1 identity under the 3.2 recipe (or the reverse) is another artifact.
+    #[test]
+    fn recipes_pin_their_identity() {
+        assert_eq!(identity(RECIPE_1019), Some((ARCH, VARIANT, SOURCE_MODEL)));
+        assert_eq!(
+            identity(RECIPE_32),
+            Some((ARCH_32, VARIANT_32, SOURCE_MODEL_32))
+        );
+        assert_eq!(identity(b"ling32-unknown"), None);
+        assert!(all12(RECIPE_32) && all12(RECIPE_1019) && !all12(RECIPE_V2));
+        assert_eq!(recipe_types(RECIPE_32), recipe_types(RECIPE_1019));
+        assert_eq!(source_revision(RECIPE_32), Some(SOURCE_32));
     }
 }

@@ -173,8 +173,22 @@ static uint64_t ling31_ckpt_trim(ds4_ling31_batch_runtime *rt, uint64_t want) {
     return freed;
 }
 
+/* Ling-3.2's serial graph (media) borrows graph 0 of the live bank runtime
+ * like a bank: the server's owner thread serializes every forward, so it
+ * adds one bank's state and rows, not a second workspace. */
+static ds4_ling31_batch_runtime *g_ling31_live;
+static struct { ds4_ling31_graph *graph; ds4_ling31_batch_runtime *owner; } g_ling31_serial;
+
 static void ling31_batch_free(ds4_ling31_batch_runtime *rt) {
     if (!rt) { return; }
+    if (rt == g_ling31_live) { g_ling31_live = NULL; }
+    // A serial graph still alive keeps the buffers it borrowed.
+    if (rt == g_ling31_serial.owner) {
+        g_ling31_serial.graph->borrowed = false;
+        rt->graph[0].borrowed = true;
+        g_ling31_serial.graph = NULL;
+        g_ling31_serial.owner = NULL;
+    }
     // Banks borrow graph 0's buffers: free them first.
     for (uint32_t b = rt->max_seq; rt->graph && b > 0; b--) { ling31_graph_free(&rt->graph[b - 1u]); }
     free(rt->graph);
@@ -221,6 +235,7 @@ static ds4_ling31_batch_runtime *ling31_batch_create(ds4_engine *e, uint32_t ctx
     rt->bank_logits = xcalloc((size_t)max_seq * DS4_N_VOCAB, sizeof(float));
     rt->bank_logits_valid = xcalloc(max_seq, sizeof(uint8_t));
     ling31_ckpt_init(rt, slots);
+    if (ling31_is_32()) { g_ling31_live = rt; }
     return rt;
 }
 
