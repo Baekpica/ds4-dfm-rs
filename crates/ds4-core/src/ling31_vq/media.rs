@@ -33,6 +33,21 @@ const VIDEO_MIN_PIXELS: f64 = 43_008.0;
 const VIDEO_TOTAL_PIXELS: f64 = 4_718_592.0;
 const VIDEO_FPS: f64 = 2.0;
 const VIDEO_MAX_FRAMES: u64 = 32;
+/// 8K UHD: one decoded RGB frame stays under 100 MB.
+#[cfg(target_os = "linux")]
+const VIDEO_SOURCE_MAX_PIXELS: u64 = 7_680 * 4_320;
+/// ffprobe and ffmpeg read MP4/MOV from stdin and open nothing else.
+#[cfg(target_os = "linux")]
+const DEMUX: [&str; 8] = [
+    "-v",
+    "error",
+    "-protocol_whitelist",
+    "fd",
+    "-f",
+    "mov",
+    "-enable_drefs",
+    "0",
+];
 const SOURCE_FPS: (f64, f64) = (1.0, 240.0);
 /// OpenCV INTER_RESIZE_COEF_BITS: 11-bit taps, 22 bits after both passes.
 const CV_COEF_BITS: u32 = 11;
@@ -274,33 +289,42 @@ fn sample(total: u64, duration: f64) -> (Vec<u64>, f64) {
     (indices, n as f64 / total as f64 * fps)
 }
 
-/// An encoded clip (any container ffmpeg reads): frames sampled, resized
-/// with OpenCV's bicubic and packed in pairs.
+/// An MP4/MOV clip: frames sampled, resized with OpenCV's bicubic and
+/// packed in pairs. The bytes stay in memory: a seekable memfd on stdin.
+#[cfg(target_os = "linux")]
 pub fn video(data: &[u8]) -> Result<Visual, String> {
-    let path = std::env::temp_dir().join(format!(
-        "ds4-ling32-{}-{}.video",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
-    std::fs::write(&path, data).map_err(|e| format!("video temp file: {e}"))?;
-    let result = video_file(&path);
-    let _ = std::fs::remove_file(&path);
-    result
+    use std::io::{Seek, Write};
+    use std::os::fd::FromRawFd;
+    let fd = unsafe { libc::memfd_create(c"ds4-ling32-video".as_ptr(), libc::MFD_CLOEXEC) };
+    if fd < 0 {
+        return Err(format!("video memfd: {}", std::io::Error::last_os_error()));
+    }
+    let mut input = unsafe { std::fs::File::from_raw_fd(fd) };
+    input
+        .write_all(data)
+        .and_then(|_| input.rewind())
+        .map_err(|e| format!("video memfd: {e}"))?;
+    video_file(input)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn video(_: &[u8]) -> Result<Visual, String> {
+    Err("Ling-3.2 video decoding requires Linux".into())
 }
 
 /// Frame count, content duration and size as torchcodec's exact scan reads
 /// them: every packet; begin = min pts, end = max(pts + duration), in ticks.
-fn probe(path: &std::path::Path) -> Result<(u64, f64, u32, u32), String> {
+#[cfg(target_os = "linux")]
+fn probe(input: std::fs::File) -> Result<(u64, f64, u32, u32), String> {
     let probe = std::process::Command::new("ffprobe")
-        .args(["-v", "error", "-select_streams", "v:0", "-of", "json"])
+        .args(DEMUX)
+        .args(["-select_streams", "v:0", "-of", "json"])
         .args([
             "-show_entries",
             "stream=width,height,time_base:packet=pts,dts,duration",
+            "fd:",
         ])
-        .arg(path)
+        .stdin(input)
         .output()
         .map_err(|e| format!("ffprobe failed to start: {e}"))?;
     if !probe.status.success() {
@@ -339,8 +363,17 @@ fn probe(path: &std::path::Path) -> Result<(u64, f64, u32, u32), String> {
     Ok((packets.len() as u64, duration, height, width))
 }
 
-fn video_file(path: &std::path::Path) -> Result<Visual, String> {
-    let (total, duration, sh, sw) = probe(path)?;
+#[cfg(target_os = "linux")]
+fn video_file(mut input: std::fs::File) -> Result<Visual, String> {
+    use std::io::Seek;
+    let (total, duration, sh, sw) = probe(input.try_clone().map_err(|e| e.to_string())?)?;
+    // The declared size bounds the decode: one frame here, one in ffmpeg.
+    if u64::from(sh) * u64::from(sw) > VIDEO_SOURCE_MAX_PIXELS {
+        return Err(format!(
+            "video frames above {VIDEO_SOURCE_MAX_PIXELS} pixels are not accepted"
+        ));
+    }
+    input.rewind().map_err(|e| e.to_string())?;
     let (indices, sampled_fps) = sample(total, duration);
     let n = indices.len();
     let max_pixels = (VIDEO_TOTAL_PIXELS / n as f64 * 2.0).max((VIDEO_MIN_PIXELS * 1.05).floor());
@@ -351,8 +384,8 @@ fn video_file(path: &std::path::Path) -> Result<Visual, String> {
         .collect::<Vec<_>>()
         .join("+");
     let mut child = std::process::Command::new("ffmpeg")
-        .args(["-v", "error", "-noautorotate", "-i"])
-        .arg(path)
+        .args(DEMUX)
+        .args(["-noautorotate", "-threads", "1", "-i", "fd:"])
         .args(["-map", "0:v:0", "-vf", &format!("select='{select}'")])
         .args([
             "-fps_mode",
@@ -363,6 +396,7 @@ fn video_file(path: &std::path::Path) -> Result<Visual, String> {
             "rgb24",
             "pipe:1",
         ])
+        .stdin(input)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .spawn()
