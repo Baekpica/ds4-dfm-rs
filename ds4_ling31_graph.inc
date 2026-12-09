@@ -44,8 +44,9 @@ typedef struct {
      * BF16 q/k/v prefill rows (DS4_LING31_QKV_BF16=0 keeps them F32), the
      * tensor-core decode/verify attention (DS4_LING31_FLASH=0: Motif's) and
      * the pipelined prefill range attention (DS4_LING31_FA_PIPE=0: Ling-3.0's,
+     * bit-identical) and SSD embedding row prefetch (DS4_LING31_EMBED_PREFETCH=0,
      * bit-identical). Latent rows are FP8 (ling31_latent_mode). */
-    bool fused, qkv_bf16, flash, pipe, router_tf32, q4_many, norm_bf16, residual_bf16;
+    bool fused, qkv_bf16, flash, pipe, router_tf32, q4_many, norm_bf16, residual_bf16, embed_prefetch;
     ds4_l31_latent latent_mode;
     uint64_t workspace_bytes, state_bytes, control_bytes, kv_bytes;
 #define L31_FIELD(field, cols, type) ds4_gpu_tensor *field;
@@ -308,6 +309,7 @@ static bool ling31_graph_alloc(ds4_ling31_graph *g, const ds4_model *m, const ds
     const char *flash = getenv("DS4_LING31_FLASH"), *pipe = getenv("DS4_LING31_FA_PIPE");
     const char *router = getenv("DS4_LING31_ROUTER_TF32"), *many = getenv("DS4_LING31_Q4_MANY");
     const char *norm16 = getenv("DS4_LING31_NORM_BF16"), *residual16 = getenv("DS4_LING31_RESIDUAL_BF16");
+    const char *prefetch = getenv("DS4_LING31_EMBED_PREFETCH");
     g->fused = !(fused && !strcmp(fused, "0"));
     g->flash = !(flash && !strcmp(flash, "0"));
     g->pipe = !(pipe && !strcmp(pipe, "0"));
@@ -316,6 +318,7 @@ static bool ling31_graph_alloc(ds4_ling31_graph *g, const ds4_model *m, const ds
     g->q4_many = !(many && !strcmp(many, "0"));
     g->norm_bf16 = !(norm16 && !strcmp(norm16, "0"));
     g->residual_bf16 = !(residual16 && !strcmp(residual16, "0"));
+    g->embed_prefetch = !(prefetch && !strcmp(prefetch, "0"));
     g->ready = true;
     if (!ling31_graph_reset(g)) { ling31_graph_free(g); return false; }
     ds4_log(stderr, DS4_LOG_TIMING,
@@ -772,7 +775,7 @@ static bool l31_embed(ds4_ling31_graph *g, const ds4_model *m, const ds4_weights
     if (g->host_embed) {
         const uint16_t *table = (const uint16_t *)(m->map + w->token_embd->abs_offset);
         // SSD rows: a cold 2,048-row chunk waited 50-220 ms on single faults.
-        ds4_prefetch_rows(table, L31_EMBD * sizeof(uint16_t), DS4_N_VOCAB, tokens, rows);
+        if (g->embed_prefetch) { ds4_prefetch_rows(table, L31_EMBD * sizeof(uint16_t), DS4_N_VOCAB, tokens, rows); }
         for (uint32_t r = 0; r < rows; r++) {
             if (tokens[r] < 0 || (uint32_t)tokens[r] >= DS4_N_VOCAB) { return false; }
             const uint16_t *row = table + (uint64_t)tokens[r] * L31_EMBD;

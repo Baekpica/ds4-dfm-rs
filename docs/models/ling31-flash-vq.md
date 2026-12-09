@@ -296,6 +296,7 @@ Past 64K the bench frontiers (32K-token steps, 16 tokens) decode at 17.56,
 | `DS4_LING31_QKV_BF16=0` | F32 q/k/v prefill rows |
 | `DS4_LING31_FLASH=0` | BF16 latent rows and Motif's FP32 decode/verify latent attention |
 | `DS4_LING31_FA_PIPE=0` | Ling-3.0's prefill range attention and a separate state merge (bit-identical) |
+| `DS4_LING31_EMBED_PREFETCH=0` | no `madvise` queue before the SSD embedding rows of a chunk (bit-identical) |
 | `DS4_LING31_FP8_Q4P=0` | BF16 restore + cuBLAS for the FP8 decay/gate projections |
 | `DS4_LING31_GAIN_DOT=0`, `DS4_LING31_DECODE_ROUTE=0` | GVQ decode expert variants |
 | `DS4_LING31_MOE_RESTORE=1`, `DS4_LING31_MOE_STATS=1` | BF16 restore + cuBLAS experts (reference); expert call counts |
