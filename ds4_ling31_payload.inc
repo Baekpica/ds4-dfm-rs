@@ -105,6 +105,10 @@ static int ling31_payload_restore(ds4_ling31_graph *g, FILE *fp, uint64_t *left,
     /* A failed or partial restore can never be reused as a committed prefix. */
     g->failed = true;
     g->position = 0;
+    /* The payload describes its own rows: spans left from a media request
+     * would make the next sync rebuild from row 0 and discard the restore. */
+    ds4_gpu_tensor_free(g->media.features);
+    memset(&g->media, 0, sizeof(g->media));
     *tokens_out = NULL;
     const uint32_t n = h[7];
     if (!g->ready || !n || n > g->ctx_cap || h[0] != DS4_SESSION_PAYLOAD_MAGIC ||
