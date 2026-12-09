@@ -152,7 +152,9 @@ __global__ void __launch_bounds__(GLMVQ_Q4P_THREADS, 1) glmvq_q4f8(const uint8_t
     __syncthreads();
 
     if (tid >= CONSUMERS) {
+#ifdef DS4_CUDA_HAVE_MXF4
         asm volatile("setmaxnreg.dec.sync.aligned.u32 %0;" :: "n"((int)GLMVQ_Q4F8_LOAD_REGS));
+#endif
         // Copy lane pl moves qs halves pl, pl + 128 (row pl / 2 + 64j, half pl & 1),
         // token chunks pl + 128i, E of token pl. It scales items pl, pl + 128:
         // item = (m tile, g, c), row 16mt + g + 8hr (hr = c >> 1), sub-block 2p + (c & 1).
@@ -228,7 +230,9 @@ __global__ void __launch_bounds__(GLMVQ_Q4P_THREADS, 1) glmvq_q4f8(const uint8_t
         return;
     }
 
+#ifdef DS4_CUDA_HAVE_MXF4
     asm volatile("setmaxnreg.inc.sync.aligned.u32 %0;" :: "n"((int)GLMVQ_Q4F8_MMA_REGS));
+#endif
     const uint32_t g = lane >> 2, c = lane & 3, wm = warp & 3, wn = warp >> 2;
     uint32_t ring_i = 0, win = 0;
     for (uint32_t tile = blockIdx.x; tile < tiles; tile += gridDim.x, win += windows) {

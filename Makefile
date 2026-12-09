@@ -2939,7 +2939,7 @@ BUILD_PROGRAMS := \
     tests/test_glm53_vision tests/test_glm53_vision_loader tests/test_glm53_vision_norm \
     tests/test_glm53_weight tests/test_glm53_width tests/test_glm_vq_bind tests/test_glm_vq_cache \
     tests/test_glm_vq_flash tests/test_glm_vq_kda tests/test_glm_vq_kv tests/test_glm_vq_mtp_mode \
-    tests/test_glm_vq_owner tests/test_glm_vq_q4 tests/test_glm_vq_q4p tests/test_glm_vq_quote \
+    tests/test_glm_vq_owner tests/test_glm_vq_q4 tests/test_glm_vq_q4p tests/test_glm_vq_q4f8 tests/test_glm_vq_quote \
     tests/test_glm_vq_res tests/test_glm_vq_sparse tests/test_glm_vq_verify \
     tests/test_inkling_attention tests/test_inkling_attn_prep tests/test_inkling_batch \
     tests/test_inkling_encoders tests/test_inkling_forward tests/test_inkling_kernels \
