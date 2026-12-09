@@ -2312,6 +2312,7 @@ impl Model {
             .transpose()?;
         let mem_policy = mem_policy::resolve(
             identified.shape.family,
+            identified.shape.variant,
             tuning.mem_floor_gb,
             tuning.mem_budget_mb,
         );

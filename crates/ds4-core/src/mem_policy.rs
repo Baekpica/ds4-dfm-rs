@@ -6,7 +6,7 @@
 use ds4_sys::ds4_host_mem_policy;
 
 use crate::mem_gov::{gov_mode_name, gov_mode_parse, GovMode};
-use crate::ModelFamily;
+use crate::{ModelFamily, Variant};
 
 const FLOOR_ENV: &str = "DS4_MEM_FLOOR_GB";
 const FIT_ENV: &str = "DS4_SESSION_GRAPH_FIT";
@@ -33,10 +33,13 @@ const STATIC_BATCH_HEADROOM_MB: u64 = 6144;
 const BURST_MB: u64 = 2048;
 /// Ling-3.1 preallocates its graphs; first requests grew 0.41-0.48 GiB.
 const LING31_BURST_MB: u64 = 640;
+/// Ling-3.2's first 1M serial request grew 0.92 GiB past its graph.
+const LING32_BURST_MB: u64 = 1024;
 
 /// `floor_gb` and `budget_mb` are the host's flags when it has them.
 pub(crate) fn resolve(
     family: ModelFamily,
+    variant: Variant,
     floor_gb: Option<u64>,
     budget_mb: Option<u64>,
 ) -> ds4_host_mem_policy {
@@ -63,8 +66,9 @@ pub(crate) fn resolve(
     } else if std::env::var_os(BATCH_DERIVED_ENV).is_some_and(|v| v == "0") {
         policy.batch_fit_headroom = STATIC_BATCH_HEADROOM_MB << MIB_SHIFT;
     } else {
-        let burst = match family {
-            ModelFamily::Ling31Vq => LING31_BURST_MB,
+        let burst = match (family, variant) {
+            (_, Variant::Ling32FlashVq) => LING32_BURST_MB,
+            (ModelFamily::Ling31Vq, _) => LING31_BURST_MB,
             _ => BURST_MB,
         };
         policy.batch_fit_derived = 1;
@@ -134,7 +138,7 @@ mod tests {
         {
             return; // An operator environment; the defaults are not observable.
         }
-        let policy = resolve(ModelFamily::Qwen4Exp, None, None);
+        let policy = resolve(ModelFamily::Qwen4Exp, Variant::Flash, None, None);
         assert_eq!(policy.floor_bytes, 4 << 30);
         assert_eq!(policy.budget_bytes, 0);
         assert_eq!(policy.session_graph_headroom, 1024 << 20);
@@ -144,11 +148,18 @@ mod tests {
             (1, 2048 << 20)
         );
         assert_eq!(policy.gov_mode, [GovMode::Enforce as u8; 5]);
-        let ling = resolve(ModelFamily::Ling31Vq, Some(2), Some(110_000));
+        let ling = resolve(
+            ModelFamily::Ling31Vq,
+            Variant::Ling31FlashVq,
+            Some(2),
+            Some(110_000),
+        );
         assert_eq!(
             (ling.floor_bytes, ling.batch_fit_burst),
             (2 << 30, 640 << 20)
         );
         assert_eq!(ling.budget_bytes, 110_000 << 20);
+        let ling32 = resolve(ModelFamily::Ling31Vq, Variant::Ling32FlashVq, None, None);
+        assert_eq!(ling32.batch_fit_burst, 1024 << 20);
     }
 }

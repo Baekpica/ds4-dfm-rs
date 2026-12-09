@@ -243,6 +243,8 @@ const FIT_BURST_MB: u64 = 2048;
 // Ling-3.1 preallocates its graphs; first requests grew it 0.41-0.48 GiB
 // (cuBLASLt and MMQ kernel images the driver loads on first use).
 const LING31_FIT_BURST_MB: u64 = 640;
+// Ling-3.2's first 1M serial request grew 0.92 GiB past its graph.
+const LING32_FIT_BURST_MB: u64 = 1024;
 const SESSION_FIT_ENV: &str = "DS4_SESSION_GRAPH_FIT";
 const SESSION_HEADROOM_ENV: &str = "DS4_SESSION_GRAPH_HEADROOM_MB";
 const SESSION_HEADROOM_MB: u64 = 1024;
@@ -3726,7 +3728,9 @@ fn quote_fit_headroom(req: &ServingRequest, caps: ServingCaps, facts: &EngineFac
         return (FIT_STATIC_MB * MIB).max(serial);
     }
     let burst =
-        env_nonnegative_mb(FIT_BURST_ENV).unwrap_or(if caps.family == ModelFamily::Ling31Vq {
+        env_nonnegative_mb(FIT_BURST_ENV).unwrap_or(if caps.variant == Variant::Ling32FlashVq {
+            LING32_FIT_BURST_MB
+        } else if caps.family == ModelFamily::Ling31Vq {
             LING31_FIT_BURST_MB
         } else {
             FIT_BURST_MB
@@ -4237,8 +4241,8 @@ mod tests {
     use crate::shape::{
         Variant, SHAPE_BEAM_VQ, SHAPE_DOTS3_NOTE_PREV, SHAPE_GLM53_FLASH, SHAPE_GLM53_VQ,
         SHAPE_INKLING_SMALL, SHAPE_K2_HORIZON_375B, SHAPE_KEXAONE_236B, SHAPE_LING30_FLASH_VL,
-        SHAPE_LING31_VQ, SHAPE_MOTIF3, SHAPE_QWEN38_FLASH_NEXT, SHAPE_SOLAR_OPEN2_250B,
-        SHAPE_STEP37_FLASH,
+        SHAPE_LING31_VQ, SHAPE_LING32_VQ, SHAPE_MOTIF3, SHAPE_QWEN38_FLASH_NEXT,
+        SHAPE_SOLAR_OPEN2_250B, SHAPE_STEP37_FLASH,
     };
     use std::io::Write;
 
