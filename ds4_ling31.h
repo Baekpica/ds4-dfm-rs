@@ -20,12 +20,16 @@ enum { DS4_L31_EXPERTS = 512, DS4_L31_USED = 8, DS4_L31_HIDDEN = 4096, DS4_L31_F
        DS4_L31_HEADS = 64, DS4_L31_LATENT = 512, DS4_L31_NOPE = 128, DS4_L31_ROPE = 64,
        DS4_L31_VALUE = 128, DS4_L31_MOE_LAYERS = 69 };
 
+typedef enum { DS4_LING_ROUTE_SERIAL, DS4_LING_ROUTE_GROUPED } ds4_ling_route;
+int ds4_gpu_l31_router(ds4_gpu_tensor *ids, ds4_gpu_tensor *weights, const ds4_gpu_tensor *logits,
+    const void *map, uint64_t size, uint64_t offset, uint32_t rows, float scale, ds4_ling_route mode);
+
 /* Routed-expert scratch for `rows` (prefill FP8 planes, decode/verify items
  * and the per-layer device routing tables). */
 uint64_t ds4_gpu_l31_moe_bytes(uint32_t rows);
 ds4_l31_moe *ds4_gpu_l31_moe_create(ds4_gvq_ctx *gvq, uint32_t rows);
 /* Dense Q4_K prefill on E4M3 MMA (Ling-3.2; DS4_LING31_Q4F8=0 keeps FP16). */
-void ds4_gpu_l31_q4f8(ds4_gvq_ctx *gvq);
+void ds4_gpu_l32_linear(ds4_gvq_ctx *gvq);
 void ds4_gpu_l31_moe_free(ds4_l31_moe *moe);
 /* `matrices` holds the layer's gate[512], up[512], down[512] GVQ indices.
  * `shared` (optional) is the shared expert's output, added after the routed

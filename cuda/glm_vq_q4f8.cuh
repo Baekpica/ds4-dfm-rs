@@ -75,7 +75,8 @@ __device__ __forceinline__ float glmvq_q4f8_quad(float4 v, float scale, uint32_t
 
 /* One CTA per token: E4M3 values, their per-sub-block sums and s / 64.
  * QUAD(i) yields values 4i..4i+3; it runs twice (the peak, then the bytes).
- * Each 64 values store as [c 4][sub-block 2][8]: value 32n + 8c + r at
+ * A k64 stage stores all tokens together, so a producer warp can fetch
+ * adjacent rows and sums. Within each token, value 32n + 8c + r lies at
  * 16c + 8n + r, so MMA lane c reads both sub-blocks in one 16-byte load. */
 template <typename QUAD>
 __device__ __forceinline__ void glmvq_q4f8_token(QUAD quad, uint8_t *xe, __half *xsum, float *xscale,
@@ -94,12 +95,14 @@ __device__ __forceinline__ void glmvq_q4f8_token(QUAD quad, uint8_t *xe, __half 
     const float scale = peak / GLMVQ_Q4F8_E4M3_MAX;
 
     // Quads 8j..8j+7 (eight neighbouring lanes) form sub-block j.
-    uint32_t *row = (uint32_t *)(xe + (uint64_t)token * cols);
+    constexpr uint32_t quads = GLMVQ_Q4P_BK / 4;
+    uint32_t *row = (uint32_t *)xe + token * quads;
     for (uint32_t i = threadIdx.x; i < cols / 4; i += GLMVQ_Q4P_PREP) {
-        const uint32_t at = (i & ~15u) | ((i >> 1) & 3u) << 2 | ((i >> 3) & 1u) << 1 | (i & 1u);
-        float sum = glmvq_q4f8_quad(quad(i), scale, row + at);
+        const uint32_t at = ((i >> 1) & 3u) << 2 | ((i >> 3) & 1u) << 1 | (i & 1u);
+        const uint64_t stage = (uint64_t)(i / quads) * gridDim.x;
+        float sum = glmvq_q4f8_quad(quad(i), scale, row + stage * quads + at);
         for (uint32_t s = 1; s < 8; s <<= 1) { sum += __shfl_xor_sync(0xffffffffu, sum, s); }
-        if (!(lane & 7)) { xsum[(uint64_t)token * (cols / 32) + i / 8] = __float2half_rn(sum); }
+        if (!(lane & 7)) { xsum[(stage + token) * 2 + (i / 8 % 2)] = __float2half_rn(sum); }
     }
     if (!threadIdx.x) { xscale[token] = scale / (1u << GLMVQ_Q4P_SHIFT); }
 }
@@ -134,7 +137,7 @@ __global__ void __launch_bounds__(GLMVQ_Q4P_THREADS, 1) glmvq_q4f8(const uint8_t
     const uint32_t tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
 
     const uint32_t m_tiles = rows / BM, n_tiles = (tokens + BN - 1) / BN, tiles = m_tiles * n_tiles;
-    const uint32_t steps = cols / GLMVQ_Q4P_BK, windows = (steps + WIN - 1) / WIN, subs = cols / 32;
+    const uint32_t steps = cols / GLMVQ_Q4P_BK, windows = (steps + WIN - 1) / WIN;
     const uint64_t row_bytes = (uint64_t)cols / GLMVQ_Q4_BLOCK * GLMVQ_Q4_BYTES;
     auto origin = [&](uint32_t t, uint32_t &m0, uint32_t &n0) {
         const uint32_t per = GLMVQ_Q4P_GROUP * m_tiles, group = t / per, local = t % per;
@@ -195,7 +198,7 @@ __global__ void __launch_bounds__(GLMVQ_Q4P_THREADS, 1) glmvq_q4f8(const uint8_t
                     const bool live = !TAIL || n0 + t < tokens;
                     const uint32_t dst = glmvq_q4p_smem(stage + GLMVQ_Q4F8_A + t * 64 + chunk * 16);
                     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::
-                        "r"(dst), "l"(live ? xe + (uint64_t)(n0 + t) * cols + kt * GLMVQ_Q4P_BK + chunk * 16 : xe),
+                        "r"(dst), "l"(live ? xe + ((uint64_t)kt * tokens + n0 + t) * GLMVQ_Q4P_BK + chunk * 16 : xe),
                         "r"(live ? 16 : 0) : "memory");
                 }
                 {
@@ -203,7 +206,7 @@ __global__ void __launch_bounds__(GLMVQ_Q4P_THREADS, 1) glmvq_q4f8(const uint8_t
                     const bool live = !TAIL || n0 + pl < tokens;
                     const uint32_t dst = glmvq_q4p_smem(ewin + buf * GLMVQ_Q4F8_E + (wp * GLMVQ_Q4F8_EROW + pl) * 4);
                     asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;" ::
-                        "r"(dst), "l"(live ? xsum + (uint64_t)(n0 + pl) * subs + 2 * kt : xsum),
+                        "r"(dst), "l"(live ? xsum + ((uint64_t)kt * tokens + n0 + pl) * 2 : xsum),
                         "r"(live ? 4 : 0) : "memory");
                 }
                 asm volatile("cp.async.mbarrier.arrive.noinc.shared.b64 [%0];" :: "r"(glmvq_q4p_smem(full + s)) : "memory");

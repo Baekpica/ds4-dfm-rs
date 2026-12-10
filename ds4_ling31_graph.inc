@@ -48,6 +48,7 @@ typedef struct {
      * bit-identical). Latent rows are FP8 (ling31_latent_mode). */
     bool fused, qkv_bf16, flash, pipe, router_tf32, q4_many, norm_bf16, residual_bf16, embed_prefetch;
     ds4_l31_latent latent_mode;
+    ds4_ling_route route_mode;
     uint64_t workspace_bytes, state_bytes, control_bytes, kv_bytes;
 #define L31_FIELD(field, cols, type) ds4_gpu_tensor *field;
     L31_ROW_BUFFERS(L31_FIELD)
@@ -256,7 +257,7 @@ static bool ling31_graph_alloc(ds4_ling31_graph *g, const ds4_model *m, const ds
     g->gvq = ds4_gpu_gvq_create_linear(w->glmvq_gpu, ling31_gvq_scratch(cap), cap);
     g->moe = g->gvq ? ds4_gpu_l31_moe_create(g->gvq, cap) : NULL;
     if (!g->gvq || !g->moe) { ling31_graph_free(g); return false; }
-    if (ling31_is_32()) { ds4_gpu_l31_q4f8(g->gvq); }
+    if (ling31_is_32()) { ds4_gpu_l32_linear(g->gvq); }
 #define L31_ALLOC(field, cols, type) do { \
         const uint64_t bytes_ = (uint64_t)cap * (cols) * sizeof(type); \
         g->field = ds4_gpu_tensor_alloc(bytes_); \
@@ -273,10 +274,17 @@ static bool ling31_graph_alloc(ds4_ling31_graph *g, const ds4_model *m, const ds
     g->latent_out = ds4_gpu_tensor_alloc((uint64_t)absorbed * L31_LATENT * sizeof(float));
     g->logits = ds4_gpu_tensor_alloc((uint64_t)DS4_N_VOCAB * sizeof(float));
     g->inv_freq = ds4_gpu_tensor_alloc(L31_ROPE / 2u * sizeof(float));
-    // Expanded MLA: one key segment of `cap` rows of BF16 K (192) and V (128)
-    // per head fits k+v; the merge operand fits f, both LSE vectors g.
-    const uint64_t k_bytes = (uint64_t)cap * L31_QDIM * sizeof(uint16_t);
-    const uint64_t v_bytes = (uint64_t)cap * L31_VDIM * sizeof(uint16_t);
+    // A key segment can fill the K/V storage left by KDA after the query projections finish.
+    uint32_t keys = cap;
+    const char *segment = getenv("DS4_LING32_MLA_SEGMENT");
+    if (ling31_is_32() && cap >= L31_MLA_EXPAND_MIN && !(segment && !strcmp(segment, "0"))) {
+        const uint64_t space = ds4_gpu_tensor_bytes(g->k);
+        const uint32_t fit = (uint32_t)(space / (L31_QDIM * sizeof(uint16_t)));
+        const uint32_t tiled = fit / L31_MLA_KEY_TILE * L31_MLA_KEY_TILE;
+        if (tiled > keys) { keys = tiled; }
+    }
+    const uint64_t k_bytes = (uint64_t)keys * L31_QDIM * sizeof(uint16_t);
+    const uint64_t v_bytes = (uint64_t)keys * L31_VDIM * sizeof(uint16_t);
     const uint64_t lse_bytes = (uint64_t)cap * L31_HEADS * sizeof(float);
     g->k_full = ds4_gpu_tensor_view(g->k, 0u, k_bytes);
     g->value = ds4_gpu_tensor_view(g->v, 0u, v_bytes);
@@ -310,6 +318,8 @@ static bool ling31_graph_alloc(ds4_ling31_graph *g, const ds4_model *m, const ds
     const char *router = getenv("DS4_LING31_ROUTER_TF32"), *many = getenv("DS4_LING31_Q4_MANY");
     const char *norm16 = getenv("DS4_LING31_NORM_BF16"), *residual16 = getenv("DS4_LING31_RESIDUAL_BF16");
     const char *prefetch = getenv("DS4_LING31_EMBED_PREFETCH");
+    const char *group = getenv("DS4_LING32_GROUP_ROUTER");
+    g->route_mode = ling31_is_32() && !(group && !strcmp(group, "0")) ? DS4_LING_ROUTE_GROUPED : DS4_LING_ROUTE_SERIAL;
     g->fused = !(fused && !strcmp(fused, "0"));
     g->flash = !(flash && !strcmp(flash, "0"));
     g->pipe = !(pipe && !strcmp(pipe, "0"));
@@ -507,16 +517,18 @@ static bool l31_range_attn(ds4_ling31_graph *g, uint32_t rows, uint32_t pos, uin
  * cache becomes per-head BF16 K (192) / V (128), the range kernel attends
  * it and segments merge through their log-sum-exp. Prefix segments end at
  * pos so every segment starts at or before the first query. */
-// FP8 segments dequantize into q_abs: 64 rows x 64 heads x 512 F32 (8 MiB)
-// hold the largest segment's BF16 latent rows (4,096 x 1 KiB).
+// Every admitted expanded segment fits both the V view and the FP8 dequant buffer.
+_Static_assert(L31_VDIM <= L31_QDIM, "V fits the expanded K row budget");
 _Static_assert((uint64_t)L31_MLA_EXPAND_MIN * L31_LATENT * sizeof(float) >=
-               (uint64_t)L31_PREFILL_MAX * L31_KV_LORA * sizeof(uint16_t), "q_abs holds an FP8 segment");
+               (uint64_t)L31_PREFILL_MAX * L31_DENSE_FF * sizeof(float) / L31_QDIM * L31_KV_LORA,
+               "q_abs holds the expanded FP8 segment");
 static bool l31_mla_expanded(ds4_ling31_graph *g, uint32_t il, uint32_t rows, uint32_t pos, float scale) {
+    const uint32_t keys = (uint32_t)(ds4_gpu_tensor_bytes(g->k_full) / (L31_QDIM * sizeof(uint16_t)));
     const uint32_t end = pos + rows;
     ds4_l31_segment segment = DS4_L31_SEGMENT_FIRST;
     for (uint32_t seg0 = 0; seg0 < end;) {
         const uint32_t limit = seg0 < pos ? pos : end;
-        const uint32_t len = limit - seg0 < g->row_cap ? limit - seg0 : g->row_cap;
+        const uint32_t len = limit - seg0 < keys ? limit - seg0 : keys;
         if (!ds4_gpu_l31_expand(g->k_full, g->value, g->latent[il], g->k_pe[il], g->k_b[il], g->v_b[il],
                 seg0, len, g->ctx_cap, g->latent_mode, g->q_abs) ||
             !l31_range_attn(g, rows, pos, len, seg0, scale, segment)) { return false; }
@@ -643,8 +655,8 @@ static bool l31_ffn(ds4_ling31_graph *g, const ds4_model *m, const ds4_weights *
         ? ds4_gpu_gvq_linear_rows_f32(g->gvq, g->router, router, g->norm, rows) != 0
         : l31_mm(g, m, g->router, l->ffn_gate_inp, g->norm, rows, g->router_tf32 ? DS4_GVQ_TF32 : DS4_GVQ_F32);
     return logits &&
-        ds4_gpu_ling3vl_router(g->selected, g->route_weights, g->router, m->map, m->size,
-            l->ffn_exp_probs_b->abs_offset, rows, DS4_EXPERT_WEIGHT_SCALE) &&
+        ds4_gpu_l31_router(g->selected, g->route_weights, g->router, m->map, m->size,
+            l->ffn_exp_probs_b->abs_offset, rows, DS4_EXPERT_WEIGHT_SCALE, g->route_mode) &&
         l31_mlp(g, m, g->attn_out, l->ffn_gate_shexp, l->ffn_up_shexp, l->ffn_down_shexp, rows,
             ling31_clamp(il, true), in_rows) &&
         ds4_gpu_l31_moe(g->moe, g->ffn_out, g->norm, in_rows, g->selected, g->route_weights, g->matrices[il],

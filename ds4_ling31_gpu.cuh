@@ -91,8 +91,11 @@ static bool l31_env_off(const char *name) {
     return value && !strcmp(value, "0");
 }
 
-extern "C" void ds4_gpu_l31_q4f8(ds4_gvq_ctx *gvq) {
+extern "C" void ds4_gpu_l32_linear(ds4_gvq_ctx *gvq) {
     if (!gvq) { return; }
+    if (gvq->q4m_stage == GLMVQ_Q4M_WHOLE_ROW && !l31_env_off("DS4_LING32_Q4_VERIFY")) {
+        gvq->q4m_stage = GLMVQ_Q4M_FIT_ROW;
+    }
 #ifdef DS4_CUDA_HAVE_MXF4
     // Without setmaxnreg (arch-specific targets only) its accumulators spill.
     gvq->q4f8 = !l31_env_off("DS4_LING31_Q4F8") && cuda_ok(glmvq_q4f8_init(), "Q4 E4M3 prefill");
@@ -759,12 +762,11 @@ extern "C" int ds4_gpu_l31_expand(ds4_gpu_tensor *k_full, ds4_gpu_tensor *value,
         &beta, k_full->ptr, CUDA_R_16BF, (int)(heads * key), (long long)key, (int)heads,
         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
     if (!cublas_ok(st, "Ling-3.1 MLA expand K")) { return 0; }
-    st = cublasGemmStridedBatchedEx(g_cublas, CUBLAS_OP_T, CUBLAS_OP_N,
-        (int)DS4_L31_VALUE, (int)rows, (int)DS4_L31_LATENT, &alpha,
-        v_b->ptr, CUDA_R_16BF, (int)DS4_L31_LATENT, (long long)DS4_L31_VALUE * DS4_L31_LATENT,
-        latent, CUDA_R_16BF, (int)DS4_L31_LATENT, 0ll,
-        &beta, value->ptr, CUDA_R_16BF, (int)(heads * DS4_L31_VALUE), (long long)DS4_L31_VALUE, (int)heads,
-        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+    // Every head reads the same latent rows; the value weights and output columns are contiguous.
+    constexpr int values = heads * DS4_L31_VALUE;
+    st = cublasGemmEx(g_cublas, CUBLAS_OP_T, CUBLAS_OP_N, values, (int)rows, (int)DS4_L31_LATENT,
+        &alpha, v_b->ptr, CUDA_R_16BF, (int)DS4_L31_LATENT, latent, CUDA_R_16BF, (int)DS4_L31_LATENT,
+        &beta, value->ptr, CUDA_R_16BF, values, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
     if (!cublas_ok(st, "Ling-3.1 MLA expand V")) { return 0; }
     const uint64_t quads = (uint64_t)rows * heads * (DS4_L31_ROPE / 4u);
     ling3vl_expand_k_pe<__nv_bfloat16><<<(unsigned)((quads + 255u) / 256u), 256, 0, ds4_current_stream()>>>(

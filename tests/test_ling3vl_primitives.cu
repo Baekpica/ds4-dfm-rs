@@ -1,5 +1,6 @@
 /* Small native gates; no model weights, owner, or inference context. */
 #include <cuda_runtime.h>
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -96,7 +97,7 @@ static void router(cudaStream_t stream) {
     float *d_w;
     CUDA(cudaMalloc(&d_ids, ROWS * LING_USED * sizeof(int)));
     CUDA(cudaMalloc(&d_w, ROWS * LING_USED * sizeof(float)));
-    ling3vl_router<<<ROWS, 256, 0, stream>>>(d_ids, d_w, d_logits, d_bias, 2.5f);
+    ling3vl_group_router<<<ROWS, 256, 0, stream>>>(d_ids, d_w, d_logits, d_bias, 2.5f);
     CUDA(cudaStreamSynchronize(stream));
 
     std::vector<int> ids(ROWS * LING_USED);
@@ -119,6 +120,29 @@ static void router(cudaStream_t stream) {
         close((float)sum, 2.5, 1e-5);
         /* The biased group has to win, and its experts come first. */
         CHECK(ids[r * LING_USED] < (int)LING_PER_GROUP);
+    }
+    // The serial path also serves the other Ling variants.
+    ling3vl_router<<<ROWS, 256, 0, stream>>>(d_ids, d_w, d_logits, d_bias, 2.5f);
+    CUDA(cudaStreamSynchronize(stream));
+    std::vector<int> serial_ids(ids.size());
+    std::vector<float> serial_w(w.size());
+    CUDA(cudaMemcpy(serial_ids.data(), d_ids, ids.size() * sizeof(int), cudaMemcpyDeviceToHost));
+    CUDA(cudaMemcpy(serial_w.data(), d_w, w.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    CHECK(serial_ids == ids && serial_w == w);
+
+    // Equal scores across groups and saturated sigmoids retain the lowest IDs.
+    std::fill(bias.begin(), bias.end(), 0.0f);
+    std::fill(logits.begin(), logits.end(), -1000.0f);
+    logits[2 * LING_EXPERTS] = NAN;
+    CUDA(cudaMemcpy(d_bias, bias.data(), bias.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CUDA(cudaMemcpy(d_logits, logits.data(), logits.size() * sizeof(float), cudaMemcpyHostToDevice));
+    ling3vl_group_router<<<ROWS, 256, 0, stream>>>(d_ids, d_w, d_logits, d_bias, 2.5f);
+    CUDA(cudaStreamSynchronize(stream));
+    CUDA(cudaMemcpy(ids.data(), d_ids, ids.size() * sizeof(int), cudaMemcpyDeviceToHost));
+    CUDA(cudaMemcpy(w.data(), d_w, w.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    for (unsigned i = 0; i < ids.size(); i++) {
+        CHECK(ids[i] == (int)(i % LING_USED));
+        CHECK(i < 2 * LING_USED ? w[i] == 0.0f : std::isnan(w[i]));
     }
     CUDA(cudaFree(d_ids));
     CUDA(cudaFree(d_w));

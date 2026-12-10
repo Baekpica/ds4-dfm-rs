@@ -232,7 +232,7 @@ static constexpr auto glmvq_q4m_kernel =
 // whole row and a warp per block, three tokens: 6,144 rows 187 -> 237 GB/s,
 // the 200,064-row head 196 -> 265. 24-block rows did not gain (207 -> 201).
 enum { GLMVQ_Q4M_ROW = 18 };
-enum glmvq_q4m_stage { GLMVQ_Q4M_STAGED, GLMVQ_Q4M_WHOLE_ROW };
+enum glmvq_q4m_stage { GLMVQ_Q4M_STAGED, GLMVQ_Q4M_WHOLE_ROW, GLMVQ_Q4M_FIT_ROW };
 using glmvq_q4m_row = glmvq_q4m_shape<GLMVQ_Q4M_TILES, GLMVQ_Q4M_ROW, GLMVQ_Q4M_ROW, GLMVQ_Q4M_STAGES>;
 static constexpr auto glmvq_q4m_row_kernel =
     glmvq_q4m<GLMVQ_Q4M_TILES, GLMVQ_Q4M_ROW, GLMVQ_Q4M_ROW, GLMVQ_Q4M_STAGES, GLMVQ_Q4M_PLAIN>;
@@ -265,13 +265,25 @@ static cudaError_t glmvq_q4m_decode(const void *weight, const float *input, floa
         glmvq_q4m_stage stage = GLMVQ_Q4M_WHOLE_ROW) {
     if (!out || !rows || !glmvq_q4m_fits(weight, input, cols, tokens)) { return cudaErrorInvalidValue; }
     const uint32_t blocks = cols / GLMVQ_Q4_BLOCK;
-    if (stage == GLMVQ_Q4M_WHOLE_ROW && blocks > GLMVQ_Q4M_CHUNK && blocks <= GLMVQ_Q4M_ROW) {
+    // Five- and six-block rows fit one stage. Each warp reduces one live block.
+    if (stage == GLMVQ_Q4M_FIT_ROW && (blocks == 5 || blocks == 6)) {
+        using five = glmvq_q4m_shape<1, 5, 5, GLMVQ_Q4M_STAGES>;
+        using six = glmvq_q4m_shape<1, 6, 6, GLMVQ_Q4M_STAGES>;
+        const auto kernel = blocks == 5 ? glmvq_q4m<1, 5, 5, GLMVQ_Q4M_STAGES>
+                                        : glmvq_q4m<1, 6, 6, GLMVQ_Q4M_STAGES>;
+        return glmvq_launch_kernel(launch, kernel, (rows + five::rows - 1) / five::rows, blocks * 32,
+            blocks == 5 ? five::stage : six::stage, stream, (const uint8_t *)weight, (const uint8_t *)nullptr,
+            input, out, cols, rows, tokens, 0.0f);
+    }
+    if (stage != GLMVQ_Q4M_STAGED && blocks > GLMVQ_Q4M_CHUNK && blocks <= GLMVQ_Q4M_ROW) {
         return glmvq_launch_kernel(launch, glmvq_q4m_row_kernel, (rows + glmvq_q4m_row::rows - 1) / glmvq_q4m_row::rows,
             glmvq_q4m_row::threads, glmvq_q4m_row::smem, stream, (const uint8_t *)weight, (const uint8_t *)nullptr,
             input, out, cols, rows, tokens, 0.0f);
     }
+    const uint32_t smem = stage == GLMVQ_Q4M_FIT_ROW && blocks == GLMVQ_Q4M_CHUNK
+        ? glmvq_q4m_prod::stage : glmvq_q4m_prod::smem;
     return glmvq_launch_kernel(launch, glmvq_q4m_kernel<GLMVQ_Q4M_PLAIN>, (rows + glmvq_q4m_prod::rows - 1) / glmvq_q4m_prod::rows,
-        glmvq_q4m_prod::threads, glmvq_q4m_prod::smem, stream, (const uint8_t *)weight, (const uint8_t *)nullptr,
+        glmvq_q4m_prod::threads, smem, stream, (const uint8_t *)weight, (const uint8_t *)nullptr,
         input, out, cols, rows, tokens, 0.0f);
 }
 

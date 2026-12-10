@@ -358,21 +358,16 @@ long-context quality.
 
 ## Ling-3.2-flash VQ
 
-Ling-3.2-flash with 12-bit hVQ routed experts on every MoE layer, a Q4_K
-body and a BF16 mmproj
-([model card](https://huggingface.co/Baekpica/Ling-3.2-flash-VQ-GGUF))
-records **1,020.8 prefill / 23.49 decode** tok/s with two embedded MTP
-drafts over 2K–64K, and **1,025.5 / 18.58** with MTP off, at
-`c7217b96`: medians of three run means in fresh `ds4-bench` processes
-per variant on one DGX Spark / GB10, 2,048-token incremental prefills and
-128 forced greedy tokens per frontier
-([record](ling32-flash-vq-spark-64k-2026-12-09/README.md)). Busy clocks read
-2,177–2,190 MHz under the 300–2,200 MHz policy. The port on the
-Ling-3.1-1019 kernels ran 887.5 / 18.89 in one process; three prefill
-changes raised that process's prefill to 1,028.8
-([rounds](../evidence/campaigns/2026-12/ling32-optimization.md)).
+The 12-bit hVQ release uses a Q4_K body and a BF16 vision projector. [Model card](https://huggingface.co/Baekpica/Ling-3.2-flash-VQ-GGUF)
 
-![Ling-3.2-flash VQ prefill and decode on one DGX Spark](ling32-flash-vq-spark-64k-2026-12-09/throughput.png)
+Two embedded MTP drafts reached **1,055.0 prefill / 24.41 decode** tok/s over
+2K–64K on one DGX Spark. MTP off reached **1,061.2 / 18.98** at
+`f2ad9eb3`. These are medians of three fresh run means per mode with
+2,048-token incremental prefills and 128 greedy tokens at each frontier.
+The December 9 measurements were 1,020.8 / 23.49 and 1,025.5 / 18.58,
+respectively. [Measurements and ranges](ling32-flash-vq-spark-64k-2026-12-10/README.md) · [Round-by-round evidence](../evidence/campaigns/2026-12/ling32-followup.md)
+
+![Ling-3.2 Flash VQ prefill and decode on one DGX Spark](ling32-flash-vq-spark-64k-2026-12-10/throughput.png)
 
 The [family page](../models/ling32-flash-vq.md#1m-context-yarn) has the 1M
 measurements.

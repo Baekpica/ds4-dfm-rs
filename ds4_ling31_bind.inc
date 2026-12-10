@@ -159,7 +159,7 @@ enum {
     L31_CONTEXT_ORIG = 262144, L31_YARN_FACTOR = 4, L31_CONTEXT = L31_CONTEXT_ORIG * L31_YARN_FACTOR,
     // Absorbed MLA below one expanded query tile (decode, verify, short appends);
     // the tensor-core absorbed kernel starts at 8 rows.
-    L31_MLA_EXPAND_MIN = 64, L31_MLA_TC_MIN = 8,
+    L31_MLA_EXPAND_MIN = 64, L31_MLA_TC_MIN = 8, L31_MLA_KEY_TILE = 64,
     // Recursive MTP drafts per verify; each costs one 276 MiB KDA journal slot.
     L31_MTP_DRAFTS = 3, L31_MTP_ROWS = L31_MTP_DRAFTS + 1,
     // Tokenizer ids; the head's last 31 of 157,184 rows are padding.

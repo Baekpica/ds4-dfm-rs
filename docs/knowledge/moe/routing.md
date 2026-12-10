@@ -21,3 +21,5 @@ Small logit changes near the top-k boundary can change expert traffic and output
 [Ling routing](../../../cuda/ling3vl_primitives.cuh) · [Routing primitive tests](../../../tests/test_ling3vl_primitives.cu) · [ERNIE assignment worklists](../../../cuda/ernie55_moe.cuh) · [Expert batching](expert-batching.md)
 
 Preserve the lower-ID tie break and original sigmoid weights. [Xing bias-corrected expert ranking](../../evidence/campaigns/2026-12/xing41-optimization.md#bias-corrected-expert-ranking)
+
+One warp can rank each group of 64 sigmoid experts independently when only its eight strongest can reach the final eight. On GB10 Ling-3.2's 68-layer router took 7.86 → 2.73 ms over 16 plain decode steps. The 4K same-owner median gained 0.85% with exact IDs, weights and end logits. [Tests and throughput](../../evidence/campaigns/2026-12/ling32-followup.md#grouped-expert-selection)

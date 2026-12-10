@@ -33,7 +33,10 @@ static double e4m3(uint8_t b) {
 }
 
 // Byte of value k in a prepared row: per 64, [c 4][sub-block 2][8].
-static size_t at(uint32_t k) { return (k & ~63u) | ((k >> 3) & 3u) << 4 | ((k >> 5) & 1u) << 3 | (k & 7u); }
+static size_t at(uint32_t k, uint32_t token, uint32_t tokens) {
+    const size_t stage = (size_t)(k / 64) * tokens + token;
+    return stage * 64 + (k / 8 % 4) * 16 + (k / 32 % 2) * 8 + k % 8;
+}
 
 template <typename T> static std::vector<uint8_t> prepared(const T *host, uint32_t tokens, uint32_t cols) {
     T *dx; void *scratch;
@@ -87,7 +90,7 @@ int main() {
             double exact = 0, real = 0;
             for (uint32_t k = 0; k < c.cols; k++) {
                 const double wk = weight(w.data() + ((size_t)r * blocks + k / GLMVQ_Q4_BLOCK) * GLMVQ_Q4_BYTES, k % GLMVQ_Q4_BLOCK);
-                exact += wk * e4m3(xe[(size_t)t * c.cols + at(k)]);
+                exact += wk * e4m3(xe[at(k, t, c.tokens)]);
                 real += wk * x[(size_t)t * c.cols + k];
             }
             exact *= (double)scale[t] * (1u << GLMVQ_Q4P_SHIFT);
