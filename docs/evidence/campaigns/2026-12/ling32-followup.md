@@ -106,3 +106,45 @@ The 2,048-row chunk control measured 0.71712
 per-token NLL differences were 0.03958 and 0.03491,
 respectively. Set `DS4_LING32_MLA_SEGMENT=0` to restore the old segment
 boundaries.
+
+## Grouped expert selection
+
+The 68 MoE layers select eight of 512 experts after masking four of eight
+groups by their two best biased sigmoid scores. The old router used eight
+threads to scan the groups, then one warp scanned all experts eight times.
+On the retained 32K/34K workload its 1,088 one-row calls took 7.86 ms in
+864.1 ms of plain decode. Each group now uses one warp to rank its
+64 experts. Only the eight strongest per group enter the final reduction.
+Integer reductions preserve the lower-ID tie break, original unbiased
+probabilities, summation order, divisor floor and nonfinite propagation.
+One row reads 4 KiB of logits and bias. At 245 GB/s the transfer floor
+is under 0.02 µs, so selection and launch time dominate this shape.
+
+Isolated one-row CUDA events gave 6.40 → 2.38 µs and 2,048 rows took
+89.1 → 18.1 µs. Nsight Compute measured 11.62 → 5.38 µs and 72 → 28
+registers per thread at width one. The updated model spent 2.73 ms in
+the same 1,088 calls out of 864.7 ms of decode. The prefill router
+group took 100.03 → 17.89 ms over the cold 32K and 2K append. Programmatic
+dependent launches overlap, so summed kernel times and wall time differ.
+
+| 4,096 prompt tokens and 128 greedy tokens | Before | After |
+|---|---|---|
+| Decode tok/s, means by weight owner | 18.845, 19.149, 19.009 | 19.170, 19.198, 19.035 |
+| Prefill tok/s, means by weight owner | 1440.001, 1442.943, 1446.915 | 1447.722, 1449.902, 1451.355 |
+| Separate stock processes, decode tok/s | 19.09 | 19.18 |
+| Separate stock processes, prefill tok/s | 1349.93 | 1352.97 |
+
+The median owner mean changed 19.009 → 19.170 tok/s
+(+0.85%). The per-owner changes were +1.72%, +0.25%, +0.14%.
+7 of 9 adjacent pairs improved. Each fresh weight
+owner ran a warm-up and six alternating fresh sessions, with the reverse
+order in the second owner. All 21 sessions agreed on the complete
+F32 frontier and final logits, 128 token IDs and 128 cycle lengths.
+Each independent stock process also agreed on the complete frontier, IDs
+and cycles. Busy owner clocks were 2,177–2,190 MHz, available
+memory stayed above 8.01 GiB and peak full PSI avg10 was 0.00%.
+
+The native fixture checks the CPU reference and serial GPU path, tied
+and saturated scores, normalization and nonfinite input. The Ling-3.2
+graph selects the grouped implementation. Set `DS4_LING32_GROUP_ROUTER=0`
+to replay the serial path.

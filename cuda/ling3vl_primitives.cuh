@@ -162,6 +162,94 @@ __global__ static void ling3vl_router(
     for (unsigned k = 0; k < LING_USED; k++) { w[k] = w[k] / sum * weight_scale; }
 }
 
+// An ordered unsigned key lets a warp select by score, then break ties by expert ID.
+__device__ __forceinline__ static uint32_t ling3vl_score_key(float score) {
+    const uint32_t bits = __float_as_uint(score);
+    if (!(bits << 1)) { return 0x80000000u; }
+    return bits & 0x80000000u ? ~bits : bits ^ 0x80000000u;
+}
+
+__device__ __forceinline__ static unsigned ling3vl_take(
+        uint32_t (&key)[2], const unsigned (&id)[2]) {
+    uint32_t best = max(key[0], key[1]);
+#if __CUDA_ARCH__ >= 800
+    best = __reduce_max_sync(0xffffffffu, best);
+#else
+    for (unsigned d = 16; d; d >>= 1) { best = max(best, __shfl_xor_sync(0xffffffffu, best, d)); }
+#endif
+    unsigned winner = min(key[0] == best ? id[0] : UINT32_MAX, key[1] == best ? id[1] : UINT32_MAX);
+#if __CUDA_ARCH__ >= 800
+    winner = __reduce_min_sync(0xffffffffu, winner);
+#else
+    for (unsigned d = 16; d; d >>= 1) { winner = min(winner, __shfl_xor_sync(0xffffffffu, winner, d)); }
+#endif
+    if (id[0] == winner) { key[0] = 0; }
+    if (id[1] == winner) { key[1] = 0; }
+    return winner;
+}
+
+// Only the eight best experts in each 64-expert group can enter the final eight.
+__global__ static void ling3vl_group_router(
+        int *ids, float *weights, const float *logits, const float *bias, float scale) {
+    __shared__ float prob[LING_EXPERTS], score[LING_EXPERTS], group_score[LING_GROUPS];
+    __shared__ unsigned winners[LING_GROUPS][LING_USED];
+    const unsigned lane = threadIdx.x % 32, group = threadIdx.x / 32;
+    const uint64_t row = blockIdx.x;
+    unsigned id[2], key[2];
+    bool bad = false;
+#pragma unroll
+    for (unsigned j = 0; j < 2; j++) {
+        const unsigned e = group * LING_PER_GROUP + lane + j * 32;
+        prob[e] = 1.0f / (1.0f + expf(-logits[row * LING_EXPERTS + e]));
+        score[e] = prob[e] + bias[e];
+        id[j] = e;
+        key[j] = ling3vl_score_key(score[e]);
+        bad |= !isfinite(score[e]);
+    }
+    if (__syncthreads_or(bad)) {
+        if (threadIdx.x < LING_USED) {
+            ids[row * LING_USED + lane] = lane;
+            weights[row * LING_USED + lane] = NAN;
+        }
+        return;
+    }
+
+    for (unsigned k = 0; k < LING_USED; k++) {
+        const unsigned e = ling3vl_take(key, id);
+        if (!lane) { winners[group][k] = e; }
+    }
+    if (!lane) { group_score[group] = score[winners[group][0]] + score[winners[group][1]]; }
+    __syncthreads();
+    if (group) { return; }
+
+    const unsigned g = lane / 4;
+    unsigned rank = 0;
+#pragma unroll
+    for (unsigned j = 0; j < LING_GROUPS; j++) {
+        rank += ling3vl_better(group_score[j], j, group_score[g], g);
+    }
+    // The serial mask picks index zero if every remaining group sum underflows.
+    const bool keep = rank < LING_GROUPS_USED && (group_score[g] != -INFINITY || !g);
+#pragma unroll
+    for (unsigned j = 0; j < 2; j++) {
+        id[j] = winners[g][(lane % 4) + j * 4];
+        key[j] = keep ? ling3vl_score_key(score[id[j]]) : 0u;
+    }
+
+    unsigned chosen[LING_USED];
+    float sum = 0.0f;
+    for (unsigned k = 0; k < LING_USED; k++) {
+        chosen[k] = ling3vl_take(key, id);
+        if (!lane) { sum += prob[chosen[k]]; }
+    }
+    if (lane) { return; }
+    sum = fmaxf(sum, 6.103515625e-5f);
+    for (unsigned k = 0; k < LING_USED; k++) {
+        ids[row * LING_USED + k] = chosen[k];
+        weights[row * LING_USED + k] = prob[chosen[k]] / sum * scale;
+    }
+}
+
 /* Interleaved-pair (NORM) rotary over one contiguous slice of each head row.
  *
  * The 32 frequency pairs are split contiguously into T, H and W sections, so

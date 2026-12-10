@@ -1,10 +1,11 @@
 /* Included by the native CUDA backend; no host or Rust ABI state escapes. */
 #include "cuda/ling3vl_primitives.cuh"
+#include "ds4_ling31.h"
 
-extern "C" int ds4_gpu_ling3vl_router(
+extern "C" int ds4_gpu_l31_router(
         ds4_gpu_tensor *ids, ds4_gpu_tensor *weights, const ds4_gpu_tensor *logits,
         const void *map, uint64_t size, uint64_t offset, uint32_t rows,
-        float weight_scale) {
+        float weight_scale, ds4_ling_route mode) {
     const uint64_t bias_bytes = LING_EXPERTS * sizeof(float);
     if (!ids || !weights || !logits || !map || !rows || rows > INT_MAX ||
         offset > size || bias_bytes > size - offset ||
@@ -15,10 +16,17 @@ extern "C" int ds4_gpu_ling3vl_router(
     const float *bias = (const float *)cuda_model_range_ptr(
         map, offset, bias_bytes, "ling3vl router bias");
     if (!bias) { return 0; }
-    ling3vl_router<<<rows, 256, 0, ds4_current_stream()>>>(
+    const auto router = mode == DS4_LING_ROUTE_GROUPED ? ling3vl_group_router : ling3vl_router;
+    router<<<rows, LING_GROUPS * 32, 0, ds4_current_stream()>>>(
         (int *)ids->ptr, (float *)weights->ptr, (const float *)logits->ptr,
         bias, weight_scale);
     return cuda_ok(cudaGetLastError(), "Ling-3.0 grouped router");
+}
+
+extern "C" int ds4_gpu_ling3vl_router(
+        ds4_gpu_tensor *ids, ds4_gpu_tensor *weights, const ds4_gpu_tensor *logits,
+        const void *map, uint64_t size, uint64_t offset, uint32_t rows, float scale) {
+    return ds4_gpu_l31_router(ids, weights, logits, map, size, offset, rows, scale, DS4_LING_ROUTE_SERIAL);
 }
 
 /* `positions` is the interleaved [t, h, w] triple per row. `head_stride` and
