@@ -20,6 +20,10 @@ The [December 9 bring-up](ling32-optimization.md) records the earlier rounds.
 | Decode | `ccd95dff` | [Expert routing](#grouped-expert-selection), 4K ordinary | +0.85% |
 | Decode | `f2ad9eb3` | [Q4_K verification](#right-sized-q4_k-verification-tiles), 4K with two MTP drafts | +1.49% |
 
+The final 2K–64K sweep at `f2ad9eb3` measured 1,061.2 / 18.98 tok/s
+with MTP off and 1,055.0 / 24.41 with two drafts, each the median of three
+fresh run means. [Graph, absolute ranges and all 192 frontier samples](../../../benchmarks/ling32-flash-vq-spark-64k-2026-12-10/README.md)
+
 Each gain compares the feature with its own retained baseline. The
 [frontier samples](../../../benchmarks/ling32-flash-vq-spark-64k-2026-12-10/round-frontiers.csv),
 [decode samples](../../../benchmarks/ling32-flash-vq-spark-64k-2026-12-10/decode-owners.csv)

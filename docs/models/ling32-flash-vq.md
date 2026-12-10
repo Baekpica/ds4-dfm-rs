@@ -141,28 +141,33 @@ counts against device memory (up to 0.41 GiB here).
 
 ## Performance
 
-At `c7217b96`: three fresh `ds4-bench` processes per mode, 2,048-token
-incremental prefill and 128 forced greedy tokens per frontier. The
-[sweep](../benchmarks/ling32-flash-vq-spark-64k-2026-12-09/README.md) keeps
-every sample and clock record.
+The December 10 sweep used three fresh benchmark processes per mode on one GB10
+at `f2ad9eb3`. Each frontier adds 2,048 prompt tokens and generates 128 greedy tokens.
+The benchmark restores the prefix before advancing to the next frontier. [All 32 frontiers and run ranges](../benchmarks/ling32-flash-vq-spark-64k-2026-12-10/README.md)
 
 | Configuration (median of three run means) | Prefill tok/s | Decode tok/s |
 |---|---:|---:|
-| MTP off, 2K–64K | 1,025.5 | 18.58 |
-| MTP off, 2K–32K | 1,153.8 | 18.73 |
-| Two embedded MTP drafts, 2K–32K | 1,147.3 | 23.93 |
-| Two embedded MTP drafts, 2K–64K | 1,020.8 | 23.49 |
+| MTP off, 2K–32K | 1,189.5 | 19.14 |
+| MTP off, 2K–64K | 1,061.2 | 18.98 |
+| Two embedded MTP drafts, 2K–32K | 1,181.6 | 24.60 |
+| Two embedded MTP drafts, 2K–64K | 1,055.0 | 24.41 |
 
-![Ling-3.2-flash VQ prefill and decode on one DGX Spark](../benchmarks/ling32-flash-vq-spark-64k-2026-12-09/throughput.png)
+![Ling-3.2 Flash VQ prefill and decode on one DGX Spark](../benchmarks/ling32-flash-vq-spark-64k-2026-12-10/throughput.png)
 
-The port started at 887.5 / 18.89 tok/s (2K–64K, one process); the
-[campaign](../evidence/campaigns/2026-12/ling32-optimization.md) has the
-three adopted Prefill changes and the rejected ones. Decode reads about
-10.64 GB per token, two thirds of it KDA projections: a 43–44 ms floor at
-the measured bandwidth against 53.5 ms. Draft acceptance on the bench
-corpus varies by frontier (20.9–27.3 tok/s).
+The December 9 sweep recorded 1,025.5 / 18.58 tok/s with MTP off and
+1,020.8 / 23.49 with two drafts. The follow-up measured each additional change
+against its own control. [Original sweep](../benchmarks/ling32-flash-vq-spark-64k-2026-12-09/README.md) · [Follow-up rounds and numerical gates](../evidence/campaigns/2026-12/ling32-followup.md)
+
+The ordinary step reads about 10.64 GB per token, including 7.13 GB of KDA
+projections. Measured streaming bandwidth of 241–246 GB/s implies a
+43–44 ms weight-read floor. [Initial kernel measurements](../evidence/campaigns/2026-12/ling32-optimization.md)
 
 ## Quality
+
+The larger MLA key segment matched all five next-token choices at 32K–40K.
+Mean / maximum frontier KL was 0.00481 / 0.01387. With three long fixed
+histories, mean target NLL changed from 0.71503 to 0.71390 nats/token and
+192 of 195 top predictions matched. [Chunk controls and generated-sequence differences](../evidence/campaigns/2026-12/ling32-followup.md#longer-mla-key-segments)
 
 - Logit goldens (`ling32_goldens`, the release converter's BF16 forward of the
   packed weights on the same ids and frames): top-20 overlap 17–19 and largest
@@ -197,3 +202,6 @@ Ling-3.1's [switches](ling31-flash-vq.md#diagnostic-switches) apply, plus:
 | Variable | Effect |
 |---|---|
 | `DS4_LING31_Q4F8=0` | FP16 q4p for Ling-3.2's dense prefill projections (arch-specific builds; others always FP16) |
+| `DS4_LING32_MLA_SEGMENT=0` | Limit an expanded MLA key segment to the query chunk size |
+| `DS4_LING32_GROUP_ROUTER=0` | Use the serial expert-group selection |
+| `DS4_LING32_Q4_VERIFY=0` | Use the original Q4_K verification tile and shared-memory allocation |

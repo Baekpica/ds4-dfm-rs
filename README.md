@@ -58,7 +58,7 @@ documented whole-model results are omitted.
 | GLM-5.3 Flash VQ R13+8 + Q4_K | 1,101.3 | 30.93 | [2K–64K sweep, MTP 2](docs/benchmarks/performance.md#glm-53-flash-vq) |
 | Sage-S2.1-Flash hVQ | 1,230.3 | 32.51 | [2K–64K incremental sweep, gated MTP 3](docs/benchmarks/performance.md#sage-s21-flash-hvq) |
 | Ling-3.1-flash VQ v2 + Q4_K/FP8 | 774.1 | 17.70 | [2K–64K sweep, plain; MTP 2 to 32K: 23.58](docs/benchmarks/performance.md#ling-31-flash-vq) |
-| Ling-3.2-flash VQ (12-bit hVQ + Q4_K) | 1,020.8 | 23.49 | [2K–64K sweep, MTP 2; plain: 1,025.5 / 18.58](docs/benchmarks/performance.md#ling-32-flash-vq) |
+| Ling-3.2-flash VQ (12-bit hVQ + Q4_K) | 1,055.0 | 24.41 | [2K–64K sweep, MTP 2, plain 1,061.2 / 18.98](docs/benchmarks/performance.md#ling-32-flash-vq) |
 | Beam-1.0 VQ (12/13-bit GVQ1 + Q4_K) | 830.4 | 15.86 | [2K–64K sweep, plain; DFlash2 on chat: 30.9](docs/benchmarks/performance.md#beam-10-vq) |
 | MiniMax-M3.1 Flash VQ (13-bit GVQ1 + R8 + Q4_K) | 1,011.0 | 22.10 | [2K–64K sweep, DSpark 3 gated, 512K session](docs/benchmarks/performance.md#minimax-m31-flash-vq) |
 | A.X-K2 VQ (9/10-bit GVQ1 + Q4_K/Q8_0) | 387.4 | 15.25 | [2K–64K sweep, plain](docs/benchmarks/performance.md#ax-k2-vq) |

@@ -8,6 +8,10 @@ for exact provenance. Historical entries retain their original scope.
 
 ## Unreleased
 
+- Optimized Ling-3.2 Flash VQ prefill, ordinary decode and two-draft decode
+  on GB10. The 2K–64K sweep measured 1,061.2 / 18.98 tok/s with MTP off and
+  1,055.0 / 24.41 with two drafts. [PR #173](https://github.com/Baekpica/ds4-dfm-rs/pull/173) · [Measurements](docs/benchmarks/ling32-flash-vq-spark-64k-2026-12-10/README.md) · [Five rounds](docs/evidence/campaigns/2026-12/ling32-followup.md).
+
 - Added Baekpica's Ling-3.2-flash VQ release (12-bit hVQ experts, Q4_K
   body, BF16 mmproj) to the Rust CUDA hosts: text, images and video at the
   native 262,144 tokens, two embedded MTP drafts, and text to 1,048,576
