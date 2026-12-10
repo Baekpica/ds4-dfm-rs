@@ -4,6 +4,7 @@
  * range kernels round Q/K/V/P to BF16, so their bound is looser than the
  * FP16 HMMA; a layout or merge bug shows up as O(1), not 1e-2. */
 #include "ds4_gpu.h"
+#include "ds4_ling31.h"
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -102,8 +103,37 @@ static void reference(std::vector<double> &out, const std::vector<float> &q,
     }
 }
 
+// A different basis column per output catches transposed heads and token strides.
+static void ling31_value_rows() {
+    constexpr int heads = DS4_L31_HEADS, width = heads * VALUE, rows = 67, offset = 3;
+    std::vector<uint16_t> weights((size_t)width * LAT, 0), lat((rows + offset) * LAT);
+    for (int col = 0; col < width; col++) {
+        weights[(size_t)col * LAT + (col * 7 + col / VALUE) % LAT] = f32_to_bf16(1.0f);
+    }
+    for (size_t i = 0; i < lat.size(); i++) { lat[i] = f32_to_bf16(pseudo(i, 6)); }
+    ds4_gpu_tensor *w = ds4_gpu_tensor_alloc(weights.size() * 2);
+    ds4_gpu_tensor *x = ds4_gpu_tensor_alloc(lat.size() * 2);
+    ds4_gpu_tensor *rope = ds4_gpu_tensor_alloc((rows + offset) * ROPE * 2);
+    ds4_gpu_tensor *key = ds4_gpu_tensor_alloc((size_t)rows * heads * KEY * 2);
+    ds4_gpu_tensor *v = ds4_gpu_tensor_alloc((size_t)rows * width * 2);
+    CHECK(w && x && rope && key && v);
+    CHECK(ds4_gpu_tensor_write(w, 0, weights.data(), weights.size() * 2));
+    CHECK(ds4_gpu_tensor_write(x, 0, lat.data(), lat.size() * 2));
+    CHECK(ds4_gpu_tensor_fill_f32(rope, 0.0f, (rows + offset) * ROPE / 2));
+    CHECK(ds4_gpu_l31_expand(key, v, x, rope, w, w, offset, rows, rows + offset, DS4_L31_LATENT_BF16, nullptr));
+    std::vector<uint16_t> output((size_t)rows * width);
+    CHECK(ds4_gpu_tensor_read(v, 0, output.data(), output.size() * 2));
+    for (int r = 0; r < rows; r++) {
+        for (int col = 0; col < width; col++) {
+            CHECK(output[(size_t)r * width + col] == lat[(r + offset) * LAT + (col * 7 + col / VALUE) % LAT]);
+        }
+    }
+    for (auto *t : {v, key, rope, x, w}) { ds4_gpu_tensor_free(t); }
+}
+
 int main(void) {
     CHECK(ds4_gpu_init());
+    ling31_value_rows();
     const size_t k_b_bytes = (size_t)HEADS * LAT * NOPE * sizeof(uint16_t);
     const size_t v_b_bytes = (size_t)HEADS * VALUE * LAT * sizeof(uint16_t);
     const size_t map_bytes = k_b_bytes + v_b_bytes;

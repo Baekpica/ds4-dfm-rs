@@ -40,3 +40,27 @@ only.
 The 2,160 GEMMs fell from 2,011.5 to 1,881.0 ms across the four profiled
 prefills. Including all 864 input packs, the pair fell from 2,130.8 to
 2,002.7 ms. Total profiled prefill fell from 6,557 to 6,470 ms.
+
+## One MLA value projection across heads
+
+At the 34K frontier, 81 batched value GEMMs occupied 66.20 ms of the
+2,013.74 ms prefill. All 64 heads consume the same BF16 latent rows.
+Their contiguous value weights and outputs admit a single 8,192 × 512
+matrix with FP32 accumulation. At 4,096 keys the 34.36 GFLOP projection
+has a 0.32 ms BF16 tensor-core floor. CUDA events gave 0.84 → 0.55 ms.
+In Nsight Compute it took 878 → 634 µs and SM throughput rose from
+36.9% to 50.9%. The 34K append's value group fell to 43.32 ms and
+prefill to 1,980.80 ms. The cold 32K value group fell from 279.15 to
+187.02 ms. The production buffer layout and allocations stay the same.
+
+| 32K cold, then four 2K appends with 16 greedy steps | Before | After |
+|---|---|---|
+| Prefill tok/s | 1049.59, 1052.40, 1054.54 | 1061.12, 1059.48, 1059.39 |
+| Plain decode tok/s | 18.33, 18.67, 18.68 | 18.74, 18.54, 18.77 |
+
+Median run-mean prefill improved 0.67%. All 15 pairs of full-vocabulary
+frontiers and their generated IDs and cycle lengths matched. The isolated
+217-, 2,048- and 4,096-key GEMMs agreed byte-for-byte. The production
+fixture checks every value at 67 rows and cache offset three with a
+different basis column per output. Two diagnostic runs, including a
+profiled control, were excluded from the six unprofiled samples.
