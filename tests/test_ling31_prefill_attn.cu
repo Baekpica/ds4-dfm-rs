@@ -74,8 +74,8 @@ static void upload(std::vector<__nv_bfloat16> &host, void **dev, size_t n, unsig
 }
 
 // Two segments (prefix, then the causal chunk) through each path.
-static void merge_case(float scale) {
-    const int rows = 200, pos = 1000, prefix = 300;
+static void merge_case(float scale, int prefix) {
+    const int rows = 200, pos = prefix + 700;
     std::vector<float> hq((size_t)rows * HEADS * QK);
     for (size_t i = 0; i < hq.size(); i++) hq[i] = pseudo(i, 7);
     std::vector<__nv_bfloat16> hk[2], hv[2];
@@ -171,6 +171,7 @@ int main() {
         cudaFree(v);
         printf("Ling-3.1 prefill attention %s: %d rows x %d keys byte-identical\n", c.name, c.rows, c.kv);
     }
-    merge_case(scale);
+    merge_case(scale, 300);
+    merge_case(scale, 6784);
     return 0;
 }

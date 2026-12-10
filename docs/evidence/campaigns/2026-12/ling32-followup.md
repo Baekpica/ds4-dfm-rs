@@ -64,3 +64,45 @@ frontiers and their generated IDs and cycle lengths matched. The isolated
 fixture checks every value at 67 rows and cache offset three with a
 different basis column per output. Two diagnostic runs, including a
 profiled control, were excluded from the six unprofiled samples.
+
+## Longer MLA key segments
+
+On the retained projection path, the 34K append spent 415.20 of
+1,980.80 ms in 81 segmented attention calls. At 2,048 queries,
+4,096 keys and 64 heads, the BF16 QK/PV floor is 3.19 ms. Nsight
+Compute measured 5.44 ms and 58.8% SM throughput. Isolated 4,096-
+and 6,784-key merges took 5.67 and 8.65 ms. Fewer segments reduce
+repeated reads of the accumulated attention output and normalization
+state. The KDA projections already reserve 40,960 bytes per query row
+for each of K and V. At the 4,096-query cap, the K view can hold 6,784
+expanded keys in whole 64-key tiles, keeping the existing allocation
+and FP8 latent-dequant scratch. A partial or causal segment retains its
+actual length. The 34K append used 54 calls and 396.90 ms of attention
+in 1,973.07 ms. Cold 32K attention fell from 3,101.47 to 3,054.64 ms.
+
+| 32K cold and four 2K appends, 16 greedy steps | Before | After |
+|---|---|---|
+| Prefill tok/s | 1059.39, 1060.59, 1061.47 | 1063.74, 1069.89, 1068.76 |
+| Appends only, tok/s | 1002.40, 1004.95, 1004.09 | 1008.90, 1014.64, 1013.89 |
+| Plain decode tok/s | 18.77, 18.64, 18.59 | 18.31, 18.74, 18.70 |
+
+The median run mean gained 0.77% including cold 32K and 0.98% across
+the four appends. Changing the key boundaries moves the online softmax
+merge order. Across the five frontiers mean / max KL was
+0.00481 / 0.01387, against 0.00360 / 0.00604
+with 2,048-row query chunks and 0.00760 / 0.02505 with 1,024-row
+chunks on the old key schedule. All five next-token choices matched.
+Greedy 16-token continuations diverged at 32K and 36K. The native
+fixture matched the reference kernel through a 6,784-key prefix and
+a 200-row causal tail.
+
+For teacher forcing we prepended the first 12K, 16K and 24K corpus
+tokens to the fixed Korean, code and math evaluation prompts. All
+195 assistant positions used identical histories. The 4,096-row
+baseline NLL was 0.71503 nats/token. Candidate NLL was
+0.71390 (-0.00113), with 192/195 top-1 agreement.
+The 2,048-row chunk control measured 0.71712
+(+0.00209), with 194/195 agreement. Mean absolute
+per-token NLL differences were 0.03958 and 0.03491,
+respectively. Set `DS4_LING32_MLA_SEGMENT=0` to restore the old segment
+boundaries.
