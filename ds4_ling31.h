@@ -29,7 +29,7 @@ int ds4_gpu_l31_router(ds4_gpu_tensor *ids, ds4_gpu_tensor *weights, const ds4_g
 uint64_t ds4_gpu_l31_moe_bytes(uint32_t rows);
 ds4_l31_moe *ds4_gpu_l31_moe_create(ds4_gvq_ctx *gvq, uint32_t rows);
 /* Dense Q4_K prefill on E4M3 MMA (Ling-3.2; DS4_LING31_Q4F8=0 keeps FP16). */
-void ds4_gpu_l31_q4f8(ds4_gvq_ctx *gvq);
+void ds4_gpu_l32_linear(ds4_gvq_ctx *gvq);
 void ds4_gpu_l31_moe_free(ds4_l31_moe *moe);
 /* `matrices` holds the layer's gate[512], up[512], down[512] GVQ indices.
  * `shared` (optional) is the shared expert's output, added after the routed

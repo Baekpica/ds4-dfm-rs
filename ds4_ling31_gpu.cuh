@@ -91,8 +91,11 @@ static bool l31_env_off(const char *name) {
     return value && !strcmp(value, "0");
 }
 
-extern "C" void ds4_gpu_l31_q4f8(ds4_gvq_ctx *gvq) {
+extern "C" void ds4_gpu_l32_linear(ds4_gvq_ctx *gvq) {
     if (!gvq) { return; }
+    if (gvq->q4m_stage == GLMVQ_Q4M_WHOLE_ROW && !l31_env_off("DS4_LING32_Q4_VERIFY")) {
+        gvq->q4m_stage = GLMVQ_Q4M_FIT_ROW;
+    }
 #ifdef DS4_CUDA_HAVE_MXF4
     // Without setmaxnreg (arch-specific targets only) its accumulators spill.
     gvq->q4f8 = !l31_env_off("DS4_LING31_Q4F8") && cuda_ok(glmvq_q4f8_init(), "Q4 E4M3 prefill");

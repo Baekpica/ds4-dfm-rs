@@ -148,3 +148,48 @@ The native fixture checks the CPU reference and serial GPU path, tied
 and saturated scores, normalization and nonfinite input. The Ling-3.2
 graph selects the grouped implementation. Set `DS4_LING32_GROUP_ROUTER=0`
 to replay the serial path.
+
+## Right-sized Q4_K verification tiles
+
+On the retained two-draft model, 39,334 Q4_K MMA calls occupied 3648.6 ms
+in 5864.8 ms of decode over the four 2K–8K frontiers. The generic
+16-warp, two-stage CTA reserves 74,752 bytes of dynamic shared memory.
+A five- or six-block row fits in a single stage and consumes one warp
+per live block. A 16-block row also needs only one stage and keeps its
+original kernel. Dot products and live block reduction order are
+preserved. The fused gate/up epilogue keeps its original schedule.
+
+At three tokens the 4,096 × 1,280 shared-down matrix reads 2.95 MB.
+Its transfer floor at 245 GB/s is 12.0 µs. With rotating weights above
+80 MiB, isolated CUDA events gave 21.43 → 17.08 µs. Nsight Compute gave
+27.62 → 21.38 µs. The five-warp CTA uses 12,800 dynamic bytes and
+admits five resident CTAs instead of one. The 12,288 × 1,536 MLA uses
+six warps and four resident CTAs, taking 51.73 → 46.03 µs. The 8,192 × 4,096 KDA stays at one
+CTA and needs 37,376 dynamic bytes, taking 88.41 → 86.60 µs. Forcing two CTAs by capping the
+register count slowed the isolated KDA projection and was discarded.
+In the matched trace all Q4 MMA calls occupied 3588.8 ms in 5757.1
+ms of two-draft decode. These sums include unchanged epilogues and
+overlapping programmatic dependent launches.
+
+| 4,096 prompt tokens and 128 greedy tokens | Before | After |
+|---|---|---|
+| Decode tok/s, means by weight owner | 21.524, 21.480, 21.413 | 21.800, 21.758, 21.813 |
+| Prefill tok/s, means by weight owner | 1436.638, 1435.444, 1438.013 | 1439.128, 1433.576, 1436.227 |
+| Separate stock processes, decode tok/s | 21.43 | 21.70 |
+| Separate stock processes, prefill tok/s | 1334.90 | 1336.67 |
+
+The median owner mean changed 21.480 → 21.800 tok/s
+(+1.49%). The per-owner changes were +1.28%, +1.29%, +1.87%.
+9 of 9 adjacent pairs improved. Each fresh weight
+owner ran a warm-up and six alternating fresh sessions, with the reverse
+order in the second owner. All 21 sessions agreed on the complete
+F32 frontier and final logits, 128 token IDs and 74 cycle lengths.
+Each independent stock process also agreed on the complete frontier, IDs
+and cycles. Busy owner clocks were 2,177–2,190 MHz, available
+memory stayed above 6.17 GiB and peak full PSI avg10 was 0.00%.
+
+The native fixture checks widths 2, 3 and 8 against the F64 reference
+and the staged path, including partial output tiles. The ordinary
+one-token direct projection and wide-prefill paths have separate
+dispatch. Set `DS4_LING32_Q4_VERIFY=0` for 16-block, two-stage dispatch.
+Only the Ling-3.2 graph selects the fitted tiles.
