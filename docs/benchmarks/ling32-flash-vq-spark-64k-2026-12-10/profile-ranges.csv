@@ -1,0 +1,37 @@
+round,mode,phase,context_tokens,target,calls,summed_target_ms,phase_wall_ms
+P1,before,prefill,2048,glmvq_q4f8,540,507.783,1789.972
+P1,before,prefill,2048,glmvq_q4f8_prep,216,29.291,1789.972
+P1,before,prefill,4096,glmvq_q4f8,540,502.225,1554.439
+P1,before,prefill,4096,glmvq_q4f8_prep,216,30.083,1554.439
+P1,before,prefill,6144,glmvq_q4f8,540,497.818,1585.133
+P1,before,prefill,6144,glmvq_q4f8_prep,216,29.815,1585.133
+P1,before,prefill,8192,glmvq_q4f8,540,503.712,1627.447
+P1,before,prefill,8192,glmvq_q4f8_prep,216,30.085,1627.447
+P1,after,prefill,2048,glmvq_q4f8,540,473.74,1772.519
+P1,after,prefill,2048,glmvq_q4f8_prep,216,30.069,1772.519
+P1,after,prefill,4096,glmvq_q4f8,540,467.479,1531.237
+P1,after,prefill,4096,glmvq_q4f8_prep,216,30.46,1531.237
+P1,after,prefill,6144,glmvq_q4f8,540,472.911,1572.118
+P1,after,prefill,6144,glmvq_q4f8_prep,216,30.601,1572.118
+P1,after,prefill,8192,glmvq_q4f8,540,466.908,1594.232
+P1,after,prefill,8192,glmvq_q4f8_prep,216,30.478,1594.232
+P2,before,prefill,32768,MLA value projection,324,279.146,25648.764
+P2,before,prefill,34816,MLA value projection,81,66.201,2013.739
+P2,after,prefill,32768,MLA value projection,324,187.024,25558.836
+P2,after,prefill,34816,MLA value projection,81,43.322,1980.8
+P3,before,prefill,32768,ling31_fattn_pipe_kernel,324,3101.47,25558.836
+P3,before,prefill,34816,ling31_fattn_pipe_kernel,81,415.197,1980.8
+P3,after,prefill,32768,ling31_fattn_pipe_kernel,261,3054.642,25493.882
+P3,after,prefill,34816,ling31_fattn_pipe_kernel,54,396.899,1973.069
+D1,before,decode,32768,expert router,544,3.989,435.021
+D1,before,decode,34816,expert router,544,3.875,429.049
+D1,after,decode,32768,expert router,544,1.388,431.992
+D1,after,decode,34816,expert router,544,1.344,432.758
+D2,before,decode,2048,glmvq_q4m,9571,882.47,1439.366
+D2,before,decode,4096,glmvq_q4m,9012,838.957,1355.964
+D2,before,decode,6144,glmvq_q4m,11180,1040.206,1625.632
+D2,before,decode,8192,glmvq_q4m,9571,886.919,1443.805
+D2,after,decode,2048,glmvq_q4m,9571,869.613,1414.094
+D2,after,decode,4096,glmvq_q4m,9012,820.878,1325.974
+D2,after,decode,6144,glmvq_q4m,11180,1026.738,1599.504
+D2,after,decode,8192,glmvq_q4m,9571,871.607,1417.491

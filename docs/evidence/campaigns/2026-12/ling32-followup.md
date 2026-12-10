@@ -6,10 +6,25 @@ at recipe `ling32-hvq8-all12-q4k-visbf16-embssd-v1`.
 All runs used one GB10, CUDA 13.5.79, driver 620.70.10 and the
 operator's 300–2200 MHz clock range. Fresh Rust benchmark processes
 ran serially on cores 5–9 and 15–19 with a 2 GiB memory reserve and
-trip threshold. Each pair used the same text, context, greedy length
-and snapshot restore. Profile and fixture times are separate from the
-unprofiled throughput samples. The [bring-up](ling32-optimization.md)
-records earlier rounds.
+trip threshold. A/B pairs used the same input and generation length.
+The stock benchmark restores its prompt snapshot between frontiers.
+The decode crossover uses a fresh session on the same weights for
+each sample. Profile times are separate from unprofiled throughput.
+The [December 9 bring-up](ling32-optimization.md) records the earlier rounds.
+
+| Phase | Commit | Measured change | Gain |
+|---|---|---|---:|
+| Prefill | `c03f7da7` | [Q4_K activation loads](#stage-contiguous-q4_k-activations), 2K–8K | +2.00% |
+| Prefill | `e5a6dcf5` | [MLA value projection](#one-mla-value-projection-across-heads), 32K–40K | +0.67% |
+| Prefill | `86f77f77` | [MLA key segments](#longer-mla-key-segments), 32K–40K | +0.77% |
+| Decode | `ccd95dff` | [Expert routing](#grouped-expert-selection), 4K ordinary | +0.85% |
+| Decode | `f2ad9eb3` | [Q4_K verification](#right-sized-q4_k-verification-tiles), 4K with two MTP drafts | +1.49% |
+
+Each gain compares the feature with its own retained baseline. The
+[frontier samples](../../../benchmarks/ling32-flash-vq-spark-64k-2026-12-10/round-frontiers.csv),
+[decode samples](../../../benchmarks/ling32-flash-vq-spark-64k-2026-12-10/decode-owners.csv)
+and [profile ranges](../../../benchmarks/ling32-flash-vq-spark-64k-2026-12-10/profile-ranges.csv)
+retain individual measurements. [Reproduction](../../../benchmarks/ling32-flash-vq-spark-64k-2026-12-10/reproduce/README.md)
 
 ## Stage-contiguous Q4_K activations
 
