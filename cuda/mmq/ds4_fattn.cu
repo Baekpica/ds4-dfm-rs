@@ -2349,7 +2349,9 @@ __device__ __forceinline__ void l31_pf_cp_wait_0() {
     asm volatile("cp.async.wait_group 0;\n" ::);
 }
 
-template <bool MERGE, bool MASKED = false, bool JOINED = false>
+enum class L31Keys { Full, Joined, Split };
+
+template <bool MERGE, bool MASKED = false, L31Keys KEYS = L31Keys::Full>
 __global__ __launch_bounds__(L31_PF_WARPS * 32, 1)
 void ling31_fattn_pipe_kernel(
         float * __restrict__ heads,
@@ -2362,7 +2364,8 @@ void ling31_fattn_pipe_kernel(
         const uint32_t n_kv,
         const uint32_t kv_pos0,
         const uint32_t n_head,
-        const float scale, const uint32_t *mask = nullptr) {
+        const float scale, const uint32_t *mask, const __nv_bfloat16 *pe) {
+    constexpr bool JOINED = KEYS == L31Keys::Joined;
     constexpr uint32_t TK = L31_PF_TK;
     constexpr uint32_t K_U4 = L3_FA_QK / 8u;
     constexpr uint32_t V_U4 = L3_FA_V / 8u;
@@ -2427,17 +2430,28 @@ void ling31_fattn_pipe_kernel(
         const uint32_t tile_len = remaining < TK ? remaining : TK;
         __nv_bfloat16 *s_k = ring + (size_t)slot * L31_PF_STAGE;
         __nv_bfloat16 *s_v = s_k + TK * L3_FA_QK_ROW;
-        for (uint32_t idx = threadIdx.x; idx < TK * K_U4; idx += THREADS) {
-            const uint32_t r = idx / K_U4;
-            const uint32_t c8 = idx - r * K_U4;
+        // Ling-3.2 stages one shared rotary row directly from the cache.
+        constexpr uint32_t width = KEYS == L31Keys::Split ? V_U4 : K_U4;
+        for (uint32_t idx = threadIdx.x; idx < TK * width; idx += THREADS) {
+            const uint32_t r = idx / width;
+            const uint32_t c8 = idx - r * width;
             const uint32_t local = (r < tile_len ? kt0 + r : kt0) - kv_pos0;
             const size_t head = (size_t)local * n_head + h;
-            const auto *src = k + head * (JOINED ? 2 * L3_FA_V : L3_FA_QK) + c8 * 8;
+            const auto *src = k + head * (JOINED ? 2 * L3_FA_V : width * 8) + c8 * 8;
             // Xing's projection emits [K_nope, V]. All heads share the row's 64 rotary coordinates.
             if constexpr (JOINED) {
                 if (c8 >= V_U4) { src = v + (size_t)local * 576 + 512 + (c8 - V_U4) * 8; }
             }
             solar_ws_cp_async_16(s_k + r * L3_FA_QK_ROW + c8 * 8, src);
+        }
+        if constexpr (KEYS == L31Keys::Split) {
+            constexpr uint32_t rotary = K_U4 - V_U4;
+            for (uint32_t idx = threadIdx.x; idx < TK * rotary; idx += THREADS) {
+                const uint32_t r = idx / rotary, c = idx % rotary;
+                const uint32_t local = (r < tile_len ? kt0 + r : kt0) - kv_pos0;
+                solar_ws_cp_async_16(s_k + r * L3_FA_QK_ROW + L3_FA_V + c * 8,
+                                     pe + (local * rotary + c) * 8);
+            }
         }
         for (uint32_t idx = threadIdx.x; idx < TK * V_U4; idx += THREADS) {
             const uint32_t r = idx / V_U4;
@@ -3596,7 +3610,7 @@ extern "C" int ds4_mmq_ling3vl_prefill_attn_hmma(
 
 extern "C" int ds4_mmq_ling31_prefill_attn_pipe(
         float *heads, float *lse, const float *q,
-        const void *k, const void *v,
+        const void *k, const void *v, const void *pe,
         int n_query, int query_pos0, int n_kv, int kv_pos0,
         int n_head, int qk_dim, int v_dim, float scale, int merge, cudaStream_t stream) {
     if (!heads || !q || !k || !v || n_query <= 0 || query_pos0 < 0 ||
@@ -3604,36 +3618,44 @@ extern "C" int ds4_mmq_ling31_prefill_attn_pipe(
         v_dim != L3_FA_V || kv_pos0 > query_pos0 || (merge && !lse)) {
         return -1;
     }
-    static int smem_ok = -1;
-    if (smem_ok < 0) {
-        smem_ok = cudaFuncSetAttribute(ling31_fattn_pipe_kernel<false>,
-            cudaFuncAttributeMaxDynamicSharedMemorySize, L31_PF_SMEM) == cudaSuccess &&
-            cudaFuncSetAttribute(ling31_fattn_pipe_kernel<true>,
-            cudaFuncAttributeMaxDynamicSharedMemorySize, L31_PF_SMEM) == cudaSuccess;
-    }
-    if (!smem_ok) return -2;
-    const dim3 grid((n_query + L31_PF_TQ - 1) / L31_PF_TQ, n_head, 1);
     auto kernel = merge ? ling31_fattn_pipe_kernel<true> : ling31_fattn_pipe_kernel<false>;
+    if (pe) {
+        kernel = merge ? ling31_fattn_pipe_kernel<true, false, L31Keys::Split>
+                       : ling31_fattn_pipe_kernel<false, false, L31Keys::Split>;
+    }
+    static const bool ready = [] {
+        for (auto fn : {ling31_fattn_pipe_kernel<false>, ling31_fattn_pipe_kernel<true>,
+                        ling31_fattn_pipe_kernel<false, false, L31Keys::Split>,
+                        ling31_fattn_pipe_kernel<true, false, L31Keys::Split>}) {
+            if (cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, L31_PF_SMEM) != cudaSuccess) {
+                return false;
+            }
+        }
+        return true;
+    }();
+    if (!ready) { return -2; }
+    const dim3 grid((n_query + L31_PF_TQ - 1) / L31_PF_TQ, n_head, 1);
     kernel<<<grid, L31_PF_WARPS * 32, L31_PF_SMEM, stream>>>(
         heads, lse, q, (const __nv_bfloat16 *)k, (const __nv_bfloat16 *)v,
         (uint32_t)n_query, (uint32_t)query_pos0, (uint32_t)n_kv, (uint32_t)kv_pos0,
-        (uint32_t)n_head, scale, nullptr);
+        (uint32_t)n_head, scale, nullptr, (const __nv_bfloat16 *)pe);
     return cudaGetLastError() == cudaSuccess ? 0 : -2;
 }
 
 extern "C" int ds4_mmq_xing_prefix_attn(float *out, const float *q, const void *joined, const void *latent,
         const uint32_t *mask, unsigned rows, unsigned pos, unsigned heads, float scale, cudaStream_t stream) {
     if (!out || !q || !joined || !latent || !rows || !heads || rows > UINT32_MAX - pos) { return -1; }
-    static const bool ready = cudaFuncSetAttribute(ling31_fattn_pipe_kernel<false, false, true>,
+    static const bool ready = cudaFuncSetAttribute(ling31_fattn_pipe_kernel<false, false, L31Keys::Joined>,
         cudaFuncAttributeMaxDynamicSharedMemorySize, L31_PF_SMEM) == cudaSuccess &&
-        cudaFuncSetAttribute(ling31_fattn_pipe_kernel<false, true, true>,
+        cudaFuncSetAttribute(ling31_fattn_pipe_kernel<false, true, L31Keys::Joined>,
         cudaFuncAttributeMaxDynamicSharedMemorySize, L31_PF_SMEM) == cudaSuccess;
     if (!ready) { return -2; }
-    auto kernel = mask ? ling31_fattn_pipe_kernel<false, true, true> : ling31_fattn_pipe_kernel<false, false, true>;
+    auto kernel = mask ? ling31_fattn_pipe_kernel<false, true, L31Keys::Joined>
+                       : ling31_fattn_pipe_kernel<false, false, L31Keys::Joined>;
     const dim3 grid((rows + L31_PF_TQ - 1) / L31_PF_TQ, heads);
     kernel<<<grid, L31_PF_WARPS * 32, L31_PF_SMEM, stream>>>(
         out, nullptr, q, (const __nv_bfloat16 *)joined, (const __nv_bfloat16 *)latent, rows, pos, pos + rows, 0,
-        heads, scale, mask);
+        heads, scale, mask, nullptr);
     return cudaGetLastError() == cudaSuccess ? 0 : -2;
 }
 

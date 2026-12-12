@@ -53,3 +53,9 @@ Ling's pipelined prefill attention merges each key segment into running heads. P
 When all heads expand the same latent rows and their value weights and outputs have contiguous head columns, use one BF16 GEMM across heads. Ling’s 64 × 128 outputs at 4,096 keys took 0.55 ms versus 0.84 ms with a zero-stride batched input. All five full-model frontiers agreed in three pairs. [Fixture and GB10 results](../../evidence/campaigns/2026-12/ling32-followup.md#one-mla-value-projection-across-heads)
 
 When expanded K/V borrow larger KDA projection buffers, size key segments from their physical capacity independently of the query chunk. On Ling-3.2 the 34K append took 54 attention calls instead of 81 without a new allocation. Four long appends gained 0.98%; compare frontier KL and fixed-history NLL against query-chunk noise because the softmax merge boundaries move. [GB10 measurements and gates](../../evidence/campaigns/2026-12/ling32-followup.md#longer-mla-key-segments)
+
+For a shared rotary row, stage it from the cache alongside compact per-head
+keys in `ling31_fattn_pipe_kernel`. Ling-3.2 removed 64 copies per row and
+gained 1.74% on 2K appends past 64K. Keep the segment offset on both
+planes. `test_ling31_prefill_attn` covers tails and merges, and all 15
+frontier comparisons matched. [GB10 evidence](../../evidence/campaigns/2026-12/ling32-long-vision.md#shared-rotary-keys)

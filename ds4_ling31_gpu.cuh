@@ -703,7 +703,7 @@ extern "C" int ds4_gpu_l31_flash(ds4_gvq_ctx *ctx, ds4_gpu_tensor *out, const ds
 }
 
 extern "C" int ds4_gpu_l31_expanded_attn(ds4_gpu_tensor *out, ds4_gpu_tensor *lse, const ds4_gpu_tensor *q,
-        const ds4_gpu_tensor *k_full, const ds4_gpu_tensor *value, uint32_t n_query,
+        const ds4_gpu_tensor *k_full, const ds4_gpu_tensor *value, const ds4_gpu_tensor *pe, uint32_t n_query,
         uint32_t query_pos0, uint32_t n_kv, uint32_t kv_pos0, float scale, ds4_l31_segment segment) {
     const uint64_t key = DS4_L31_NOPE + DS4_L31_ROPE;
     const uint64_t bf16 = sizeof(__nv_bfloat16);
@@ -711,10 +711,12 @@ extern "C" int ds4_gpu_l31_expanded_attn(ds4_gpu_tensor *out, ds4_gpu_tensor *ls
         !gvq_floats(out, (uint64_t)n_query * DS4_L31_HEADS * DS4_L31_VALUE) ||
         !gvq_floats(lse, (uint64_t)n_query * DS4_L31_HEADS) ||
         !gvq_floats(q, (uint64_t)n_query * DS4_L31_HEADS * key) ||
-        k_full->bytes < (uint64_t)n_kv * DS4_L31_HEADS * key * bf16 ||
+        k_full->bytes < (uint64_t)n_kv * DS4_L31_HEADS * (pe ? DS4_L31_NOPE : key) * bf16 ||
+        (pe && pe->bytes < ((uint64_t)kv_pos0 + n_kv) * DS4_L31_ROPE * bf16) ||
         value->bytes < (uint64_t)n_kv * DS4_L31_HEADS * DS4_L31_VALUE * bf16) { return 0; }
     return ds4_mmq_ling31_prefill_attn_pipe((float *)out->ptr, (float *)lse->ptr, (const float *)q->ptr,
-        k_full->ptr, value->ptr, (int)n_query, (int)query_pos0, (int)n_kv, (int)kv_pos0,
+        k_full->ptr, value->ptr, pe ? (const __nv_bfloat16 *)pe->ptr + (uint64_t)kv_pos0 * DS4_L31_ROPE : nullptr,
+        (int)n_query, (int)query_pos0, (int)n_kv, (int)kv_pos0,
         (int)DS4_L31_HEADS, (int)key, (int)DS4_L31_VALUE, scale, segment == DS4_L31_SEGMENT_MERGE,
         ds4_current_stream()) == 0;
 }
@@ -737,13 +739,15 @@ extern "C" int ds4_gpu_l31_expand(ds4_gpu_tensor *k_full, ds4_gpu_tensor *value,
         const ds4_gpu_tensor *latent_cache, const ds4_gpu_tensor *k_pe_cache,
         const ds4_gpu_tensor *k_b, const ds4_gpu_tensor *v_b, uint32_t slot0, uint32_t rows,
         uint32_t cap, ds4_l31_latent mode, ds4_gpu_tensor *scratch) {
-    constexpr uint32_t heads = DS4_L31_HEADS, key = DS4_L31_NOPE + DS4_L31_ROPE;
+    constexpr uint32_t heads = DS4_L31_HEADS;
+    const uint32_t key = DS4_L31_NOPE + (k_pe_cache ? DS4_L31_ROPE : 0u);
     const uint64_t end = (uint64_t)slot0 + rows, elem = sizeof(__nv_bfloat16);
     const bool fp8 = mode == DS4_L31_LATENT_FP8;
-    if (!k_full || !value || !latent_cache || !k_pe_cache || !k_b || !v_b || !rows || !g_cublas_ready ||
+    if (!k_full || !value || !latent_cache || !k_b || !v_b || !rows || !g_cublas_ready ||
         end > cap || k_full->bytes < (uint64_t)rows * heads * key * elem ||
         value->bytes < (uint64_t)rows * heads * DS4_L31_VALUE * elem ||
-        latent_cache->bytes < ds4_l31_latent_bytes(cap, mode) || k_pe_cache->bytes < end * DS4_L31_ROPE * elem ||
+        latent_cache->bytes < ds4_l31_latent_bytes(cap, mode) ||
+        (k_pe_cache && k_pe_cache->bytes < end * DS4_L31_ROPE * elem) ||
         (fp8 && (!scratch || scratch->bytes < (uint64_t)rows * DS4_L31_LATENT * elem))) {
         return 0;
     }
@@ -768,6 +772,7 @@ extern "C" int ds4_gpu_l31_expand(ds4_gpu_tensor *k_full, ds4_gpu_tensor *value,
         &alpha, v_b->ptr, CUDA_R_16BF, (int)DS4_L31_LATENT, latent, CUDA_R_16BF, (int)DS4_L31_LATENT,
         &beta, value->ptr, CUDA_R_16BF, values, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
     if (!cublas_ok(st, "Ling-3.1 MLA expand V")) { return 0; }
+    if (!k_pe_cache) { return 1; }
     const uint64_t quads = (uint64_t)rows * heads * (DS4_L31_ROPE / 4u);
     ling3vl_expand_k_pe<__nv_bfloat16><<<(unsigned)((quads + 255u) / 256u), 256, 0, ds4_current_stream()>>>(
         (__nv_bfloat16 *)k_full->ptr, (const __nv_bfloat16 *)k_pe_cache->ptr, slot0, rows, heads, key,

@@ -46,7 +46,7 @@ typedef struct {
      * the pipelined prefill range attention (DS4_LING31_FA_PIPE=0: Ling-3.0's,
      * bit-identical) and SSD embedding row prefetch (DS4_LING31_EMBED_PREFETCH=0,
      * bit-identical). Latent rows are FP8 (ling31_latent_mode). */
-    bool fused, qkv_bf16, flash, pipe, router_tf32, q4_many, norm_bf16, residual_bf16, embed_prefetch;
+    bool fused, qkv_bf16, flash, pipe, split_rope, router_tf32, q4_many, norm_bf16, residual_bf16, embed_prefetch;
     ds4_l31_latent latent_mode;
     ds4_ling_route route_mode;
     uint64_t workspace_bytes, state_bytes, control_bytes, kv_bytes;
@@ -323,6 +323,8 @@ static bool ling31_graph_alloc(ds4_ling31_graph *g, const ds4_model *m, const ds
     g->fused = !(fused && !strcmp(fused, "0"));
     g->flash = !(flash && !strcmp(flash, "0"));
     g->pipe = !(pipe && !strcmp(pipe, "0"));
+    const char *split = getenv("DS4_LING32_SHARED_ROPE");
+    g->split_rope = ling31_is_32() && g->pipe && !(split && !strcmp(split, "0"));
     g->qkv_bf16 = !(qkv && !strcmp(qkv, "0"));
     g->router_tf32 = !(router && !strcmp(router, "0"));
     g->q4_many = !(many && !strcmp(many, "0"));
@@ -500,11 +502,11 @@ static bool l31_kda(ds4_ling31_graph *g, const ds4_model *m, const ds4_layer_wei
 
 // Range attention of the rows over one expanded segment into heads/lse. The
 // pipelined kernel merges in place; Ling-3.0's writes a partial to merge.
-static bool l31_range_attn(ds4_ling31_graph *g, uint32_t rows, uint32_t pos, uint32_t len,
+static bool l31_range_attn(ds4_ling31_graph *g, const ds4_gpu_tensor *pe, uint32_t rows, uint32_t pos, uint32_t len,
         uint32_t seg0, float scale, ds4_l31_segment segment) {
     if (g->pipe) {
-        return ds4_gpu_l31_expanded_attn(g->heads, g->lse, g->q, g->k_full, g->value, rows, pos, len, seg0,
-            scale, segment);
+        return ds4_gpu_l31_expanded_attn(g->heads, g->lse, g->q, g->k_full, g->value, pe, rows, pos,
+            len, seg0, scale, segment);
     }
     const bool first = segment == DS4_L31_SEGMENT_FIRST;
     return ds4_gpu_ling3vl_expanded_attn(first ? g->heads : g->attn_tmp, first ? g->lse : g->lse_tmp,
@@ -529,9 +531,11 @@ static bool l31_mla_expanded(ds4_ling31_graph *g, uint32_t il, uint32_t rows, ui
     for (uint32_t seg0 = 0; seg0 < end;) {
         const uint32_t limit = seg0 < pos ? pos : end;
         const uint32_t len = limit - seg0 < keys ? limit - seg0 : keys;
-        if (!ds4_gpu_l31_expand(g->k_full, g->value, g->latent[il], g->k_pe[il], g->k_b[il], g->v_b[il],
-                seg0, len, g->ctx_cap, g->latent_mode, g->q_abs) ||
-            !l31_range_attn(g, rows, pos, len, seg0, scale, segment)) { return false; }
+        if (!ds4_gpu_l31_expand(g->k_full, g->value, g->latent[il], g->split_rope ? NULL : g->k_pe[il],
+                g->k_b[il], g->v_b[il], seg0, len, g->ctx_cap, g->latent_mode, g->q_abs) ||
+            !l31_range_attn(g, g->split_rope ? g->k_pe[il] : NULL, rows, pos, len, seg0, scale, segment)) {
+            return false;
+        }
         segment = DS4_L31_SEGMENT_MERGE;
         seg0 += len;
     }

@@ -74,16 +74,26 @@ static void upload(std::vector<__nv_bfloat16> &host, void **dev, size_t n, unsig
 }
 
 // Two segments (prefix, then the causal chunk) through each path.
-static void merge_case(float scale, int prefix) {
+enum class Keys { Full, Split };
+static void merge_case(float scale, int prefix, Keys layout) {
     const int rows = 200, pos = prefix + 700;
     std::vector<float> hq((size_t)rows * HEADS * QK);
     for (size_t i = 0; i < hq.size(); i++) hq[i] = pseudo(i, 7);
     std::vector<__nv_bfloat16> hk[2], hv[2];
-    void *k[2], *v[2];
+    void *k[2], *v[2], *pe[2] = {};
     const int kv[2] = {prefix, rows}, kv0[2] = {0, pos};
     for (int s = 0; s < 2; s++) {
         upload(hk[s], &k[s], (size_t)kv[s] * HEADS * QK, 8 + s);
         upload(hv[s], &v[s], (size_t)kv[s] * HEADS * VD, 10 + s);
+        if (layout == Keys::Full) { continue; }
+
+        // The reference sees the same rotary suffix repeated on every head.
+        std::vector<__nv_bfloat16> rope;
+        upload(rope, &pe[s], (size_t)kv[s] * (QK - VD), 12 + s);
+        for (int i = 0; i < kv[s] * HEADS; i++) {
+            memcpy(&hk[s][i * QK + VD], &rope[i / HEADS * (QK - VD)], (QK - VD) * 2);
+        }
+        CHECK(cudaMemcpy(k[s], hk[s].data(), hk[s].size() * 2, cudaMemcpyHostToDevice) == cudaSuccess);
     }
     float *q, *out[3], *lse[3];
     const size_t out_n = (size_t)rows * HEADS * VD, lse_n = (size_t)rows * HEADS;
@@ -99,10 +109,16 @@ static void merge_case(float scale, int prefix) {
     CHECK(ds4_mmq_ling3vl_prefill_attn_hmma(out[2], lse[2], q, k[1], v[1], rows, pos, kv[1], kv0[1],
         HEADS, QK, VD, scale, 64, 0) == 0);
     merge_states<<<dim3(rows, HEADS), VD>>>(out[0], lse[0], out[2], lse[2], rows, HEADS, VD);
+    if (layout == Keys::Split) {
+        for (int s = 0; s < 2; s++) {
+            CHECK(cudaMemcpy2D(k[s], VD * 2, hk[s].data(), QK * 2, VD * 2, kv[s] * HEADS,
+                               cudaMemcpyHostToDevice) == cudaSuccess);
+        }
+    }
     // Fused: the second segment merges into out[1] in place.
-    CHECK(ds4_mmq_ling31_prefill_attn_pipe(out[1], lse[1], q, k[0], v[0], rows, pos, kv[0], kv0[0],
+    CHECK(ds4_mmq_ling31_prefill_attn_pipe(out[1], lse[1], q, k[0], v[0], pe[0], rows, pos, kv[0], kv0[0],
         HEADS, QK, VD, scale, 0, 0) == 0);
-    CHECK(ds4_mmq_ling31_prefill_attn_pipe(out[1], lse[1], q, k[1], v[1], rows, pos, kv[1], kv0[1],
+    CHECK(ds4_mmq_ling31_prefill_attn_pipe(out[1], lse[1], q, k[1], v[1], pe[1], rows, pos, kv[1], kv0[1],
         HEADS, QK, VD, scale, 1, 0) == 0);
     CHECK(cudaDeviceSynchronize() == cudaSuccess);
     std::vector<float> ho[2], hl[2];
@@ -115,7 +131,7 @@ static void merge_case(float scale, int prefix) {
     CHECK(memcmp(ho[0].data(), ho[1].data(), out_n * 4) == 0);
     CHECK(memcmp(hl[0].data(), hl[1].data(), lse_n * 4) == 0);
     for (int i = 0; i < 3; i++) { cudaFree(out[i]); cudaFree(lse[i]); }
-    for (int s = 0; s < 2; s++) { cudaFree(k[s]); cudaFree(v[s]); }
+    for (int s = 0; s < 2; s++) { cudaFree(k[s]); cudaFree(v[s]); cudaFree(pe[s]); }
     cudaFree(q);
     printf("Ling-3.1 prefill attention in-place merge: %d rows x %d + %d keys byte-identical\n",
            rows, prefix, rows);
@@ -151,7 +167,7 @@ int main() {
         CHECK(cudaMemcpy(v, hv.data(), hv.size() * 2, cudaMemcpyHostToDevice) == cudaSuccess);
         CHECK(ds4_mmq_ling3vl_prefill_attn_hmma(out[0], lse[0], q, k, v, c.rows, c.pos, c.kv, c.kv0,
             HEADS, QK, VD, scale, 64, 0) == 0);
-        CHECK(ds4_mmq_ling31_prefill_attn_pipe(out[1], lse[1], q, k, v, c.rows, c.pos, c.kv, c.kv0,
+        CHECK(ds4_mmq_ling31_prefill_attn_pipe(out[1], lse[1], q, k, v, nullptr, c.rows, c.pos, c.kv, c.kv0,
             HEADS, QK, VD, scale, 0, 0) == 0);
         CHECK(cudaDeviceSynchronize() == cudaSuccess);
         std::vector<float> ho[2], hl[2];
@@ -171,7 +187,9 @@ int main() {
         cudaFree(v);
         printf("Ling-3.1 prefill attention %s: %d rows x %d keys byte-identical\n", c.name, c.rows, c.kv);
     }
-    merge_case(scale, 300);
-    merge_case(scale, 6784);
+    for (auto layout : {Keys::Full, Keys::Split}) {
+        merge_case(scale, 300, layout);
+        merge_case(scale, 6784, layout);
+    }
     return 0;
 }
