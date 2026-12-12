@@ -275,15 +275,22 @@ static bool ling31_graph_alloc(ds4_ling31_graph *g, const ds4_model *m, const ds
     g->logits = ds4_gpu_tensor_alloc((uint64_t)DS4_N_VOCAB * sizeof(float));
     g->inv_freq = ds4_gpu_tensor_alloc(L31_ROPE / 2u * sizeof(float));
     // A key segment can fill the K/V storage left by KDA after the query projections finish.
+    const char *pipe = getenv("DS4_LING31_FA_PIPE");
+    g->pipe = !(pipe && !strcmp(pipe, "0"));
+    const char *split = getenv("DS4_LING32_SHARED_ROPE");
+    g->split_rope = ling31_is_32() && g->pipe && !(split && !strcmp(split, "0"));
+    const char *wide = getenv("DS4_LING32_WIDE_K");
+    const uint32_t key_dim = g->split_rope ? L31_HEADS * L31_NOPE : L31_QDIM;
+    const uint32_t budget = wide && !strcmp(wide, "0") ? L31_QDIM : key_dim;
     uint32_t keys = cap;
     const char *segment = getenv("DS4_LING32_MLA_SEGMENT");
     if (ling31_is_32() && cap >= L31_MLA_EXPAND_MIN && !(segment && !strcmp(segment, "0"))) {
         const uint64_t space = ds4_gpu_tensor_bytes(g->k);
-        const uint32_t fit = (uint32_t)(space / (L31_QDIM * sizeof(uint16_t)));
+        const uint32_t fit = (uint32_t)(space / (budget * sizeof(uint16_t)));
         const uint32_t tiled = fit / L31_MLA_KEY_TILE * L31_MLA_KEY_TILE;
         if (tiled > keys) { keys = tiled; }
     }
-    const uint64_t k_bytes = (uint64_t)keys * L31_QDIM * sizeof(uint16_t);
+    const uint64_t k_bytes = (uint64_t)keys * key_dim * sizeof(uint16_t);
     const uint64_t v_bytes = (uint64_t)keys * L31_VDIM * sizeof(uint16_t);
     const uint64_t lse_bytes = (uint64_t)cap * L31_HEADS * sizeof(float);
     g->k_full = ds4_gpu_tensor_view(g->k, 0u, k_bytes);
@@ -314,7 +321,7 @@ static bool ling31_graph_alloc(ds4_ling31_graph *g, const ds4_model *m, const ds
     }
     g->workspace_bytes = ling31_workspace_bytes(cap);
     const char *fused = getenv("DS4_LING31_FUSED"), *qkv = getenv("DS4_LING31_QKV_BF16");
-    const char *flash = getenv("DS4_LING31_FLASH"), *pipe = getenv("DS4_LING31_FA_PIPE");
+    const char *flash = getenv("DS4_LING31_FLASH");
     const char *router = getenv("DS4_LING31_ROUTER_TF32"), *many = getenv("DS4_LING31_Q4_MANY");
     const char *norm16 = getenv("DS4_LING31_NORM_BF16"), *residual16 = getenv("DS4_LING31_RESIDUAL_BF16");
     const char *prefetch = getenv("DS4_LING31_EMBED_PREFETCH");
@@ -322,9 +329,6 @@ static bool ling31_graph_alloc(ds4_ling31_graph *g, const ds4_model *m, const ds
     g->route_mode = ling31_is_32() && !(group && !strcmp(group, "0")) ? DS4_LING_ROUTE_GROUPED : DS4_LING_ROUTE_SERIAL;
     g->fused = !(fused && !strcmp(fused, "0"));
     g->flash = !(flash && !strcmp(flash, "0"));
-    g->pipe = !(pipe && !strcmp(pipe, "0"));
-    const char *split = getenv("DS4_LING32_SHARED_ROPE");
-    g->split_rope = ling31_is_32() && g->pipe && !(split && !strcmp(split, "0"));
     const char *flat = getenv("DS4_LING32_FLAT_K");
     g->flat_k = g->split_rope && !(flat && !strcmp(flat, "0"));
     g->qkv_bf16 = !(qkv && !strcmp(qkv, "0"));
@@ -518,16 +522,19 @@ static bool l31_range_attn(ds4_ling31_graph *g, const ds4_gpu_tensor *pe, uint32
 }
 
 /* Expanded MLA prefill (Ling-3.0's split): each key segment of the latent
- * cache becomes per-head BF16 K (192) / V (128), the range kernel attends
+ * cache becomes per-head BF16 K (128 or 192) / V (128), the range kernel attends
  * it and segments merge through their log-sum-exp. Prefix segments end at
  * pos so every segment starts at or before the first query. */
 // Every admitted expanded segment fits both the V view and the FP8 dequant buffer.
-_Static_assert(L31_VDIM <= L31_QDIM, "V fits the expanded K row budget");
+_Static_assert(L31_NOPE == L31_VALUE, "compact K and V hold the same number of keys");
+_Static_assert(L31_KV_LORA <= L31_VDIM, "KDA f holds at least one latent per expanded V row");
 _Static_assert((uint64_t)L31_MLA_EXPAND_MIN * L31_LATENT * sizeof(float) >=
                (uint64_t)L31_PREFILL_MAX * L31_DENSE_FF * sizeof(float) / L31_QDIM * L31_KV_LORA,
-               "q_abs holds the expanded FP8 segment");
+               "q_abs holds the full-key FP8 segment");
 static bool l31_mla_expanded(ds4_ling31_graph *g, uint32_t il, uint32_t rows, uint32_t pos, float scale) {
-    const uint32_t keys = (uint32_t)(ds4_gpu_tensor_bytes(g->k_full) / (L31_QDIM * sizeof(uint16_t)));
+    const uint32_t keys = (uint32_t)(ds4_gpu_tensor_bytes(g->value) / (L31_VDIM * sizeof(uint16_t)));
+    // The pipelined merge never needs the partial output in f. A wide segment can exceed q_abs.
+    ds4_gpu_tensor *latent = g->split_rope ? g->f : g->q_abs;
     const uint32_t end = pos + rows;
     // The transpose pays for itself at 2K keys. Expanded MLA leaves latent_out idle.
     enum { FLAT_K_MIN = 2048 };
@@ -539,7 +546,7 @@ static bool l31_mla_expanded(ds4_ling31_graph *g, uint32_t il, uint32_t rows, ui
         const uint32_t limit = seg0 < pos ? pos : end;
         const uint32_t len = limit - seg0 < keys ? limit - seg0 : keys;
         if (!ds4_gpu_l31_expand(g->k_full, g->value, g->latent[il], g->split_rope ? NULL : g->k_pe[il],
-                g->k_b[il], g->v_b[il], seg0, len, g->ctx_cap, g->latent_mode, g->q_abs, flat_k) ||
+                g->k_b[il], g->v_b[il], seg0, len, g->ctx_cap, g->latent_mode, latent, flat_k) ||
             !l31_range_attn(g, g->split_rope ? g->k_pe[il] : NULL, rows, pos, len, seg0, scale, segment)) {
             return false;
         }

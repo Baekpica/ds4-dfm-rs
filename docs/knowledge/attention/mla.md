@@ -66,3 +66,10 @@ Ling-3.2 transposes the absorbed K weights once per layer into idle
 125 to 89 ms and append throughput gained 1.29%. The 15 frontiers matched.
 `test_ling3vl_mla_expand` covers offset reuse and bounds.
 [Measurements](../../evidence/campaigns/2026-12/ling32-long-vision.md#single-k-projection)
+
+With equal compact K and V widths, the V view sets the segment count.
+Borrow KDA's gate buffer for dequantization when the pipelined merge
+leaves it idle. On Ling-3.2 the 10,240-key prefix and causal tail passed
+`test_ling31_prefill_attn`. Appends gained 0.96%. Greedy sequences
+changed, with KL and fixed-history loss shifts inside the chunk controls.
+[Measurements](../../evidence/campaigns/2026-12/ling32-long-vision.md#wider-key-segments)

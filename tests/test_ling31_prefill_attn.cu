@@ -191,5 +191,6 @@ int main() {
         merge_case(scale, 300, layout);
         merge_case(scale, 6784, layout);
     }
+    merge_case(scale, 10240, Keys::Split);
     return 0;
 }

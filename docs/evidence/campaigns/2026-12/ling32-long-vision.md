@@ -52,7 +52,7 @@ All 15 frontier logits and generated sequences matched. CUDA tests
 
 ### Single K projection
 
-With compact K, expanding 64 heads by strided batches took 1,042 ms cold
+`712a4da7`. With compact K, expanding 64 heads by strided batches took 1,042 ms cold
 and 125.0 ms on append, versus 741 and 89.7 ms for V. At 6,784 × 512
 by 8,192 outputs the BF16 floor is 0.528 ms. The strided kernel took
 1.42 ms at 37.7% SM throughput, using 255 registers per thread. One GEMM
@@ -78,3 +78,53 @@ A samples remain unexplained. All processes ran at 2177–2190 MHz busy
 with ≥7.02 GiB available, no full PSI, same plans and tokens. All 15
 logits arrays and sequences matched. `test_ling3vl_mla_expand` checks
 per-head basis columns, offset segments and undersized scratch.
+
+### Wider key segments
+
+Expanded attention still took 11,705 of 56,285 ms cold and 755 of 2,375 ms
+on append. Every extra segment merges the running output and log-sum-exp.
+For 2K queries, 6,784 and 10,240 keys took 8.37 and 12.15 ms (63.3% and
+65.7% SM throughput). With synthetic operands reused across segments, the
+four prefixes took 335.44 ms in 42 calls at 6,784 keys, 328.94 ms in 35 at
+8,192, and 325.01 ms in 28 at 10,240 per layer, excluding causal tails.
+
+Size K from its compact stride, take the segment count from V's capacity,
+and dequantize into the idle KDA gate buffer. At 4,096 queries this fits
+10,240 keys without extra allocation. `DS4_LING32_WIDE_K=0` restores the
+6,784-key budget. Cold and append attention calls fell from 873 and 99
+to 630 and 72, taking 11,373 and 740 ms respectively. The native
+`test_ling31_prefill_attn` matched the reference on the wide prefix and
+a 200-row causal tail.
+
+| Metric | A | B | Change |
+|---|---|---|---:|
+| Cold | 1162.61, 1162.93, 1163.19 | 1168.57, 1170.23, 1168.89 | +0.51% |
+| Append | 846.94, 844.50, 844.72 | 848.79, 852.78, 853.27 | +0.96% |
+| Decode | 18.544, 17.584, 18.572 | 18.556, 18.560, 18.580 | +0.09% |
+
+Busy clocks 2177–2190 MHz, minimum available 7.01 GiB, no full PSI.
+Decode launch counts matched. One control ran slower despite identical
+tokens across the three control processes.
+
+Changing the online softmax merge order moves logits. The 64K baseline
+tied IDs 1355 and 2293, while the candidate favored 2293 by 0.25.
+Four of five top choices matched. Only one of five 16-token continuations
+matched completely (54/80 IDs). Each smaller-chunk control matched four
+top choices and two continuations (48 and 46 IDs). Compare KL from A
+and fixed-history negative log likelihood in nats/token.
+
+| Key budget / chunk | Mean / max KL | Assistant NLL | Corpus NLL | Top-1 agreement with A, assistant / corpus |
+|---|---:|---:|---:|---:|
+| A / 4096 | 0 / 0 | 0.71390 | 1.97218 | 195 / 128 |
+| B / 4096 | 0.01892 / 0.04804 | 0.71538 | 1.97752 | 191 / 119 |
+| A / 2048 | 0.01717 / 0.04282 | 0.70890 | 1.97756 | 191 / 125 |
+| A / 1024 | 0.02234 / 0.05380 | 0.70547 | 1.95866 | 191 / 124 |
+
+Prepend 12K, 16K and 24K corpus tokens to the Korean, code and math
+fixtures. At 195 fixed assistant positions target hits rose from 165 to
+167, tying both controls. On the next 128 actual corpus tokens after 64K,
+agreement with A dropped more than on either control, but actual target
+hits held at 71 (controls 71 and 72). Mean absolute NLL shifts were
+0.03943 and 0.07780 respectively, within the 0.04801 and 0.09525 maxima
+of the controls. These bounded results support the change despite the
+different greedy continuations.
