@@ -1,6 +1,6 @@
 # Ling-3.2 Flash VQ long prefill and media on GB10
 
-Base `2b348cc8`, [release](https://huggingface.co/Baekpica/Ling-3.2-flash-VQ-GGUF)
+December 12, 2026. Base `2b348cc8`, [release](https://huggingface.co/Baekpica/Ling-3.2-flash-VQ-GGUF)
 `ling32-hvq8-all12-q4k-visbf16-embssd-v1`, release.json SHA-256
 `e57f32d7feab56f90f5e2239672acbf4814d7496f476c113c352e3516373c973`.
 One GB10, driver 620.70.10, CUDA 13.5.79, sm_121a, cuBLAS 13.11.0.59,
@@ -129,6 +129,27 @@ hits held at 71 (controls 71 and 72). Mean absolute NLL shifts were
 of the controls. These bounded results support the change despite the
 different greedy continuations.
 
+### All three changes on the release binary
+
+At `11fcbd0d`, six fresh `ds4-bench` processes repeated the long test.
+A disabled shared rotary keys and therefore also the flat projection and
+wider key budget. B used defaults. Each row gives three run rates in tok/s.
+
+| Metric | A | B | Median change |
+|---|---|---|---:|
+| Cold 64K | 1149.99, 1148.38, 1148.24 | 1170.57, 1165.83, 1171.42 | +1.93% |
+| Four 2K appends | 820.505, 820.493, 819.268 | 852.410, 849.600, 852.315 | +3.88% |
+| Five frontiers | 886.402, 886.070, 885.062 | 916.042, 912.846, 916.136 | +3.38% |
+| Decode | 17.616, 18.680, 18.058 | 18.582, 18.048, 17.942 | −0.06% |
+
+Each pair improved both prefill rates. Decode varied in both directions.
+All logits, IDs and cycles reproduced the first control and final candidate
+respectively. Busy clocks 2177–2190 MHz, minimum available 6.93 GiB,
+no full PSI. In a separate [2K–64K sweep](../../../benchmarks/ling32-flash-vq-spark-64k-2026-12-12/README.md)
+with 128 generated tokens per frontier, prefill / decode reached
+1,089.4 / 19.06 tok/s with MTP off and 1,081.7 / 24.66 with two drafts.
+The 1M workload was outside this campaign.
+
 ## Multimodal input
 
 Rust model and session APIs, 16K context, MTP off, 16 greedy non-EOS
@@ -188,7 +209,7 @@ understanding.
 
 ### Read ahead on first media use
 
-After tensor-core attention the first 256 × 256 image still took 2,468 ms
+`11fcbd0d`. After tensor-core attention the first 256 × 256 image still took 2,468 ms
 from sync to argmax. Its tower took 1,941 ms. Three groups of cuBLAS
 kernels alone accounted for 1,580 ms. On GB10 CUDA reads the 0.85 GiB
 mapped vision GGUF through host page tables.
@@ -227,3 +248,14 @@ One further process completed a 2,048 × 2,048 still (16,384 patches,
 4,125 prompt tokens, 4.19 s to first token) and a single-frame 4,096 ×
 2,304 clip (36,864 patches, 9,251 tokens, 11.21 s). These are warmed
 boundary checks with different prompts from the original campaign.
+
+### Serving smoke
+
+On `11fcbd0d`, `ds4-server --cuda -m "$MODEL" -c 16384 --max-seqs 1 --mem-floor-gb 2 --mtp-mode off`
+returned HTTP 200 on all six local chat requests. It read the $385.00
+invoice, the original screen twice (12/7/3), the changed screen (12/7/9)
+and the two images together (3 → 9). The four-frame stream was valid
+UTF-8 through `[DONE]` but reported 3 twice, missing the transition.
+This checks the request path at 16K. No new serving limits are claimed.
+
+[Raw samples and plots](../../../benchmarks/ling32-flash-vq-spark-64k-2026-12-12/README.md) · [Reproduce the comparisons](../../../benchmarks/ling32-flash-vq-spark-64k-2026-12-12/reproduce/README.md)

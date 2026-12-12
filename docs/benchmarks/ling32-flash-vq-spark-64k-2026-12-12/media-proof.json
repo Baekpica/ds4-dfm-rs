@@ -1,0 +1,1118 @@
+{
+ "outputs": {
+  "v1-off": {
+   "warm": {
+    "files": "small.png",
+    "shapes": [
+     [
+      16,
+      16,
+      1
+     ]
+    ],
+    "prompt": 92,
+    "question": "Describe the picture.",
+    "text": "The image displays a digital interface titled **\"PROJECT ATLAS | Task dashboard\"**",
+    "tokens": [
+     678,
+     3972,
+     20555,
+     259,
+     5910,
+     6995,
+     27358,
+     5321,
+     1,
+     79274,
+     125001,
+     1221,
+     15893,
+     31612,
+     1,
+     480
+    ],
+    "ids": "01bd9c687f1ba1c15b78b84080960dccda9e28bb59b10166c4c4ce5a510c7230",
+    "first_sha": "5f1bb2190609f3c32c7dedf71ce71d6c9f95e29b0d35db94960f33e7e568b0e2",
+    "final_sha": "09a431576034958ecba6c77ad94a254dd520a35aecbf08ed4d061a1f51ae3f01"
+   },
+   "document": {
+    "files": "document.png",
+    "shapes": [
+     [
+      64,
+      96,
+      1
+     ]
+    ],
+    "prompt": 1573,
+    "question": "What is the invoice total including tax? Give just the amount.",
+    "text": "$385.00\n\nThe invoice shows:\n- Sub",
+    "tokens": [
+     3,
+     18,
+     23,
+     20,
+     13,
+     15,
+     15,
+     198,
+     198,
+     678,
+     37448,
+     4786,
+     25,
+     198,
+     12,
+     6126
+    ],
+    "ids": "7ebe0ff51417e54239ec51189e6503ed0a47ad6f20da2c159091fabd4d5fd114",
+    "first_sha": "1cdbcb1ca01569ce3d7cccd20faafd89ca5007ffd4f2c69d69b4da3f4d9d264d",
+    "final_sha": "bc882dd926ee0e02c3775e19019cf7151a2db01dd819eba2613cca240d176775"
+   },
+   "video": {
+    "files": "sequence.mp4",
+    "shapes": [
+     [
+      48,
+      64,
+      2
+     ]
+    ],
+    "prompt": 1591,
+    "question": "How does the Failed count change in this video? Give the numbers in order.",
+    "text": "The Failed count stays the same throughout the video — it shows **3** in",
+    "tokens": [
+     678,
+     49943,
+     1914,
+     25460,
+     268,
+     1853,
+     5729,
+     268,
+     3966,
+     2963,
+     403,
+     4786,
+     5321,
+     18,
+     480,
+     296
+    ],
+    "ids": "2fea08f5b9c341df5faa3b9d4fa5aaa88578e2486ff410f749e9653b0d3acbc7",
+    "first_sha": "95b324645fc8b783a06ca0a9bb1029dde4fad854430d8926fd8eb82c367f68b7",
+    "final_sha": "0f8cf95d7ff47dfe3755241a815db51b4ffe54f4f5d40985d27a5446fe786474"
+   },
+   "screen": {
+    "files": "screen.png",
+    "shapes": [
+     [
+      48,
+      64,
+      1
+     ]
+    ],
+    "prompt": 804,
+    "question": "List the Queued, Running and Failed counts in order.",
+    "text": "Queued 12, Running 7, Failed 3. (Note",
+    "tokens": [
+     11993,
+     4025,
+     220,
+     16,
+     17,
+     11,
+     32486,
+     220,
+     22,
+     11,
+     49943,
+     220,
+     18,
+     13,
+     363,
+     11276
+    ],
+    "ids": "65aa430ab5685e91da533b46807b24186ea41f4424c9932938afb297e0cec0c4",
+    "first_sha": "f206958d31054c78132500fe6d4f4b1aa3d659c1d4042132ddf2e2105a563a18",
+    "final_sha": "2e95e21845394341acfbb73276771adbdb2543b2c08eabdb0d8c8ff1cc6386fd"
+   },
+   "repeat": {
+    "files": "screen.png",
+    "shapes": [
+     [
+      48,
+      64,
+      1
+     ]
+    ],
+    "prompt": 804,
+    "question": "List the Queued, Running and Failed counts in order.",
+    "text": "Queued 12, Running 7, Failed 3. (Note",
+    "tokens": [
+     11993,
+     4025,
+     220,
+     16,
+     17,
+     11,
+     32486,
+     220,
+     22,
+     11,
+     49943,
+     220,
+     18,
+     13,
+     363,
+     11276
+    ],
+    "ids": "65aa430ab5685e91da533b46807b24186ea41f4424c9932938afb297e0cec0c4",
+    "first_sha": "f206958d31054c78132500fe6d4f4b1aa3d659c1d4042132ddf2e2105a563a18",
+    "final_sha": "2e95e21845394341acfbb73276771adbdb2543b2c08eabdb0d8c8ff1cc6386fd"
+   },
+   "changed": {
+    "files": "screen-changed.png",
+    "shapes": [
+     [
+      48,
+      64,
+      1
+     ]
+    ],
+    "prompt": 804,
+    "question": "List the Queued, Running and Failed counts in order.",
+    "text": "Queued 12, Running 7, Failed 9.\n\n",
+    "tokens": [
+     11993,
+     4025,
+     220,
+     16,
+     17,
+     11,
+     32486,
+     220,
+     22,
+     11,
+     49943,
+     220,
+     24,
+     13,
+     198,
+     198
+    ],
+    "ids": "65aa430ab5685e91da533b46807b24186ea41f4424c9932938afb297e0cec0c4",
+    "first_sha": "55f2a31ea566e05d67489f8bc5fd6ee9d901f48c252bcd1894dbd283b72953f0",
+    "final_sha": "9637f80bf81ea6c33493ef43c217766449118a3b118d4fa088c6e70bc5027f87"
+   },
+   "multi": {
+    "files": "screen.png,screen-changed.png",
+    "shapes": [
+     [
+      48,
+      64,
+      1
+     ],
+     [
+      48,
+      64,
+      1
+     ]
+    ],
+    "prompt": 1576,
+    "question": "Which count changed between the screenshots, and from what to what?",
+    "text": "The **Failed** count changed — it went from **3** in the first",
+    "tokens": [
+     678,
+     5321,
+     19527,
+     480,
+     1914,
+     6861,
+     2963,
+     403,
+     4270,
+     546,
+     5321,
+     18,
+     480,
+     296,
+     268,
+     1218
+    ],
+    "ids": "09f4c0505506c541e3f968b5731f8ce6a04c04014ebbb78570cd48a5263d48bc",
+    "first_sha": "f06fdeee20feec9908e811d88260de8888f4896e78d4d0c0206749d1515edfb7",
+    "final_sha": "921c1115a7cd7d90d2723f182c725d410e7cad69188becab67e7603d5e3f385b"
+   }
+  },
+  "v1-on": {
+   "warm": {
+    "files": "small.png",
+    "shapes": [
+     [
+      16,
+      16,
+      1
+     ]
+    ],
+    "prompt": 92,
+    "question": "Describe the picture.",
+    "text": "The image displays a digital interface titled **\"PROJECT ATLAS | Task dashboard\"**",
+    "tokens": [
+     678,
+     3972,
+     20555,
+     259,
+     5910,
+     6995,
+     27358,
+     5321,
+     1,
+     79274,
+     125001,
+     1221,
+     15893,
+     31612,
+     1,
+     480
+    ],
+    "ids": "01bd9c687f1ba1c15b78b84080960dccda9e28bb59b10166c4c4ce5a510c7230",
+    "first_sha": "a521879ec9e1bbe776901b828e950affab77c09f59f2215dfd5f4894242dcb4c",
+    "final_sha": "fdc6ef548c95da6590edac4ad15a48f85a248c7d893c2c81286d3e2065f5f76f"
+   },
+   "document": {
+    "files": "document.png",
+    "shapes": [
+     [
+      64,
+      96,
+      1
+     ]
+    ],
+    "prompt": 1573,
+    "question": "What is the invoice total including tax? Give just the amount.",
+    "text": "$385.00  \n\n(Explanation: The invoice lists",
+    "tokens": [
+     3,
+     18,
+     23,
+     20,
+     13,
+     15,
+     15,
+     256,
+     198,
+     198,
+     7,
+     79651,
+     25,
+     468,
+     37448,
+     14224
+    ],
+    "ids": "7ebe0ff51417e54239ec51189e6503ed0a47ad6f20da2c159091fabd4d5fd114",
+    "first_sha": "e9f82a09290759b5cd8d8ac421c377c57bd4c0dff414dd10ac6f02adc3eee204",
+    "final_sha": "069b40ee11bc179635fc4daf320eabc513e3ec5c1ab2bfdfa034120130eb04b4"
+   },
+   "video": {
+    "files": "sequence.mp4",
+    "shapes": [
+     [
+      48,
+      64,
+      2
+     ]
+    ],
+    "prompt": 1591,
+    "question": "How does the Failed count change in this video? Give the numbers in order.",
+    "text": "The Failed count stays the same throughout the video — it shows **3** in",
+    "tokens": [
+     678,
+     49943,
+     1914,
+     25460,
+     268,
+     1853,
+     5729,
+     268,
+     3966,
+     2963,
+     403,
+     4786,
+     5321,
+     18,
+     480,
+     296
+    ],
+    "ids": "2fea08f5b9c341df5faa3b9d4fa5aaa88578e2486ff410f749e9653b0d3acbc7",
+    "first_sha": "bdc5b9b0512ef17e609a62720cc85ffa6ff9e1ed319ebfb7384259e0a28dce3b",
+    "final_sha": "8af8ca46960c2d4c2486de17b54d950f10828a2b07486dfe087d6345326b8668"
+   },
+   "screen": {
+    "files": "screen.png",
+    "shapes": [
+     [
+      48,
+      64,
+      1
+     ]
+    ],
+    "prompt": 804,
+    "question": "List the Queued, Running and Failed counts in order.",
+    "text": "Queued 12, Running 7, Failed 3.\n\n",
+    "tokens": [
+     11993,
+     4025,
+     220,
+     16,
+     17,
+     11,
+     32486,
+     220,
+     22,
+     11,
+     49943,
+     220,
+     18,
+     13,
+     198,
+     198
+    ],
+    "ids": "65aa430ab5685e91da533b46807b24186ea41f4424c9932938afb297e0cec0c4",
+    "first_sha": "4bb886cfdf19916c6f0a426cd27b4429ebb57aad5edf0d01c2eedf6193065eae",
+    "final_sha": "17c579df1018b2bdc2b115a489b780833e572d8d006bf0bc810b892bad6f39a5"
+   },
+   "repeat": {
+    "files": "screen.png",
+    "shapes": [
+     [
+      48,
+      64,
+      1
+     ]
+    ],
+    "prompt": 804,
+    "question": "List the Queued, Running and Failed counts in order.",
+    "text": "Queued 12, Running 7, Failed 3.\n\n",
+    "tokens": [
+     11993,
+     4025,
+     220,
+     16,
+     17,
+     11,
+     32486,
+     220,
+     22,
+     11,
+     49943,
+     220,
+     18,
+     13,
+     198,
+     198
+    ],
+    "ids": "65aa430ab5685e91da533b46807b24186ea41f4424c9932938afb297e0cec0c4",
+    "first_sha": "4bb886cfdf19916c6f0a426cd27b4429ebb57aad5edf0d01c2eedf6193065eae",
+    "final_sha": "17c579df1018b2bdc2b115a489b780833e572d8d006bf0bc810b892bad6f39a5"
+   },
+   "changed": {
+    "files": "screen-changed.png",
+    "shapes": [
+     [
+      48,
+      64,
+      1
+     ]
+    ],
+    "prompt": 804,
+    "question": "List the Queued, Running and Failed counts in order.",
+    "text": "Queued 12, Running 7, Failed 9.\n\n",
+    "tokens": [
+     11993,
+     4025,
+     220,
+     16,
+     17,
+     11,
+     32486,
+     220,
+     22,
+     11,
+     49943,
+     220,
+     24,
+     13,
+     198,
+     198
+    ],
+    "ids": "65aa430ab5685e91da533b46807b24186ea41f4424c9932938afb297e0cec0c4",
+    "first_sha": "8a0ea3d4adee1fd0fc49eca50332a1eea96dc1e255754b6fa53a473aa2340e47",
+    "final_sha": "475b0218b55fbfd9e73cf870cfae307edcf1e5a513a887cb12346049fda418c1"
+   },
+   "multi": {
+    "files": "screen.png,screen-changed.png",
+    "shapes": [
+     [
+      48,
+      64,
+      1
+     ],
+     [
+      48,
+      64,
+      1
+     ]
+    ],
+    "prompt": 1576,
+    "question": "Which count changed between the screenshots, and from what to what?",
+    "text": "The **Failed** count changed — it went from **3** in the first",
+    "tokens": [
+     678,
+     5321,
+     19527,
+     480,
+     1914,
+     6861,
+     2963,
+     403,
+     4270,
+     546,
+     5321,
+     18,
+     480,
+     296,
+     268,
+     1218
+    ],
+    "ids": "09f4c0505506c541e3f968b5731f8ce6a04c04014ebbb78570cd48a5263d48bc",
+    "first_sha": "9be0e8aa5c81b9cb45c9bcad2a4ed9507087ba330038f36993ca5193c47c58fb",
+    "final_sha": "87525c327688e04ef489b1cc073b42a2c1968fa19d5483fe5d32269a1ba2a3af"
+   }
+  },
+  "v2-off": {
+   "warm": {
+    "files": "small.png",
+    "shapes": [
+     [
+      16,
+      16,
+      1
+     ]
+    ],
+    "prompt": 92,
+    "question": "Describe the picture.",
+    "text": "The image displays a digital interface titled **\"PROJECT ATLAS | Task dashboard\"**",
+    "tokens": [
+     678,
+     3972,
+     20555,
+     259,
+     5910,
+     6995,
+     27358,
+     5321,
+     1,
+     79274,
+     125001,
+     1221,
+     15893,
+     31612,
+     1,
+     480
+    ],
+    "ids": "01bd9c687f1ba1c15b78b84080960dccda9e28bb59b10166c4c4ce5a510c7230",
+    "first_sha": "a521879ec9e1bbe776901b828e950affab77c09f59f2215dfd5f4894242dcb4c",
+    "final_sha": "fdc6ef548c95da6590edac4ad15a48f85a248c7d893c2c81286d3e2065f5f76f"
+   },
+   "document": {
+    "files": "document.png",
+    "shapes": [
+     [
+      64,
+      96,
+      1
+     ]
+    ],
+    "prompt": 1573,
+    "question": "What is the invoice total including tax? Give just the amount.",
+    "text": "$385.00  \n\n(Explanation: The invoice lists",
+    "tokens": [
+     3,
+     18,
+     23,
+     20,
+     13,
+     15,
+     15,
+     256,
+     198,
+     198,
+     7,
+     79651,
+     25,
+     468,
+     37448,
+     14224
+    ],
+    "ids": "7ebe0ff51417e54239ec51189e6503ed0a47ad6f20da2c159091fabd4d5fd114",
+    "first_sha": "e9f82a09290759b5cd8d8ac421c377c57bd4c0dff414dd10ac6f02adc3eee204",
+    "final_sha": "069b40ee11bc179635fc4daf320eabc513e3ec5c1ab2bfdfa034120130eb04b4"
+   },
+   "video": {
+    "files": "sequence.mp4",
+    "shapes": [
+     [
+      48,
+      64,
+      2
+     ]
+    ],
+    "prompt": 1591,
+    "question": "How does the Failed count change in this video? Give the numbers in order.",
+    "text": "The Failed count stays the same throughout the video — it shows **3** in",
+    "tokens": [
+     678,
+     49943,
+     1914,
+     25460,
+     268,
+     1853,
+     5729,
+     268,
+     3966,
+     2963,
+     403,
+     4786,
+     5321,
+     18,
+     480,
+     296
+    ],
+    "ids": "2fea08f5b9c341df5faa3b9d4fa5aaa88578e2486ff410f749e9653b0d3acbc7",
+    "first_sha": "bdc5b9b0512ef17e609a62720cc85ffa6ff9e1ed319ebfb7384259e0a28dce3b",
+    "final_sha": "8af8ca46960c2d4c2486de17b54d950f10828a2b07486dfe087d6345326b8668"
+   },
+   "screen": {
+    "files": "screen.png",
+    "shapes": [
+     [
+      48,
+      64,
+      1
+     ]
+    ],
+    "prompt": 804,
+    "question": "List the Queued, Running and Failed counts in order.",
+    "text": "Queued 12, Running 7, Failed 3.\n\n",
+    "tokens": [
+     11993,
+     4025,
+     220,
+     16,
+     17,
+     11,
+     32486,
+     220,
+     22,
+     11,
+     49943,
+     220,
+     18,
+     13,
+     198,
+     198
+    ],
+    "ids": "65aa430ab5685e91da533b46807b24186ea41f4424c9932938afb297e0cec0c4",
+    "first_sha": "4bb886cfdf19916c6f0a426cd27b4429ebb57aad5edf0d01c2eedf6193065eae",
+    "final_sha": "17c579df1018b2bdc2b115a489b780833e572d8d006bf0bc810b892bad6f39a5"
+   },
+   "repeat": {
+    "files": "screen.png",
+    "shapes": [
+     [
+      48,
+      64,
+      1
+     ]
+    ],
+    "prompt": 804,
+    "question": "List the Queued, Running and Failed counts in order.",
+    "text": "Queued 12, Running 7, Failed 3.\n\n",
+    "tokens": [
+     11993,
+     4025,
+     220,
+     16,
+     17,
+     11,
+     32486,
+     220,
+     22,
+     11,
+     49943,
+     220,
+     18,
+     13,
+     198,
+     198
+    ],
+    "ids": "65aa430ab5685e91da533b46807b24186ea41f4424c9932938afb297e0cec0c4",
+    "first_sha": "4bb886cfdf19916c6f0a426cd27b4429ebb57aad5edf0d01c2eedf6193065eae",
+    "final_sha": "17c579df1018b2bdc2b115a489b780833e572d8d006bf0bc810b892bad6f39a5"
+   },
+   "changed": {
+    "files": "screen-changed.png",
+    "shapes": [
+     [
+      48,
+      64,
+      1
+     ]
+    ],
+    "prompt": 804,
+    "question": "List the Queued, Running and Failed counts in order.",
+    "text": "Queued 12, Running 7, Failed 9.\n\n",
+    "tokens": [
+     11993,
+     4025,
+     220,
+     16,
+     17,
+     11,
+     32486,
+     220,
+     22,
+     11,
+     49943,
+     220,
+     24,
+     13,
+     198,
+     198
+    ],
+    "ids": "65aa430ab5685e91da533b46807b24186ea41f4424c9932938afb297e0cec0c4",
+    "first_sha": "8a0ea3d4adee1fd0fc49eca50332a1eea96dc1e255754b6fa53a473aa2340e47",
+    "final_sha": "475b0218b55fbfd9e73cf870cfae307edcf1e5a513a887cb12346049fda418c1"
+   },
+   "multi": {
+    "files": "screen.png,screen-changed.png",
+    "shapes": [
+     [
+      48,
+      64,
+      1
+     ],
+     [
+      48,
+      64,
+      1
+     ]
+    ],
+    "prompt": 1576,
+    "question": "Which count changed between the screenshots, and from what to what?",
+    "text": "The **Failed** count changed — it went from **3** in the first",
+    "tokens": [
+     678,
+     5321,
+     19527,
+     480,
+     1914,
+     6861,
+     2963,
+     403,
+     4270,
+     546,
+     5321,
+     18,
+     480,
+     296,
+     268,
+     1218
+    ],
+    "ids": "09f4c0505506c541e3f968b5731f8ce6a04c04014ebbb78570cd48a5263d48bc",
+    "first_sha": "9be0e8aa5c81b9cb45c9bcad2a4ed9507087ba330038f36993ca5193c47c58fb",
+    "final_sha": "87525c327688e04ef489b1cc073b42a2c1968fa19d5483fe5d32269a1ba2a3af"
+   }
+  },
+  "v2-on": {
+   "warm": {
+    "files": "small.png",
+    "shapes": [
+     [
+      16,
+      16,
+      1
+     ]
+    ],
+    "prompt": 92,
+    "question": "Describe the picture.",
+    "text": "The image displays a digital interface titled **\"PROJECT ATLAS | Task dashboard\"**",
+    "tokens": [
+     678,
+     3972,
+     20555,
+     259,
+     5910,
+     6995,
+     27358,
+     5321,
+     1,
+     79274,
+     125001,
+     1221,
+     15893,
+     31612,
+     1,
+     480
+    ],
+    "ids": "01bd9c687f1ba1c15b78b84080960dccda9e28bb59b10166c4c4ce5a510c7230",
+    "first_sha": "a521879ec9e1bbe776901b828e950affab77c09f59f2215dfd5f4894242dcb4c",
+    "final_sha": "fdc6ef548c95da6590edac4ad15a48f85a248c7d893c2c81286d3e2065f5f76f"
+   },
+   "document": {
+    "files": "document.png",
+    "shapes": [
+     [
+      64,
+      96,
+      1
+     ]
+    ],
+    "prompt": 1573,
+    "question": "What is the invoice total including tax? Give just the amount.",
+    "text": "$385.00  \n\n(Explanation: The invoice lists",
+    "tokens": [
+     3,
+     18,
+     23,
+     20,
+     13,
+     15,
+     15,
+     256,
+     198,
+     198,
+     7,
+     79651,
+     25,
+     468,
+     37448,
+     14224
+    ],
+    "ids": "7ebe0ff51417e54239ec51189e6503ed0a47ad6f20da2c159091fabd4d5fd114",
+    "first_sha": "e9f82a09290759b5cd8d8ac421c377c57bd4c0dff414dd10ac6f02adc3eee204",
+    "final_sha": "069b40ee11bc179635fc4daf320eabc513e3ec5c1ab2bfdfa034120130eb04b4"
+   },
+   "video": {
+    "files": "sequence.mp4",
+    "shapes": [
+     [
+      48,
+      64,
+      2
+     ]
+    ],
+    "prompt": 1591,
+    "question": "How does the Failed count change in this video? Give the numbers in order.",
+    "text": "The Failed count stays the same throughout the video — it shows **3** in",
+    "tokens": [
+     678,
+     49943,
+     1914,
+     25460,
+     268,
+     1853,
+     5729,
+     268,
+     3966,
+     2963,
+     403,
+     4786,
+     5321,
+     18,
+     480,
+     296
+    ],
+    "ids": "2fea08f5b9c341df5faa3b9d4fa5aaa88578e2486ff410f749e9653b0d3acbc7",
+    "first_sha": "bdc5b9b0512ef17e609a62720cc85ffa6ff9e1ed319ebfb7384259e0a28dce3b",
+    "final_sha": "8af8ca46960c2d4c2486de17b54d950f10828a2b07486dfe087d6345326b8668"
+   },
+   "screen": {
+    "files": "screen.png",
+    "shapes": [
+     [
+      48,
+      64,
+      1
+     ]
+    ],
+    "prompt": 804,
+    "question": "List the Queued, Running and Failed counts in order.",
+    "text": "Queued 12, Running 7, Failed 3.\n\n",
+    "tokens": [
+     11993,
+     4025,
+     220,
+     16,
+     17,
+     11,
+     32486,
+     220,
+     22,
+     11,
+     49943,
+     220,
+     18,
+     13,
+     198,
+     198
+    ],
+    "ids": "65aa430ab5685e91da533b46807b24186ea41f4424c9932938afb297e0cec0c4",
+    "first_sha": "4bb886cfdf19916c6f0a426cd27b4429ebb57aad5edf0d01c2eedf6193065eae",
+    "final_sha": "17c579df1018b2bdc2b115a489b780833e572d8d006bf0bc810b892bad6f39a5"
+   },
+   "repeat": {
+    "files": "screen.png",
+    "shapes": [
+     [
+      48,
+      64,
+      1
+     ]
+    ],
+    "prompt": 804,
+    "question": "List the Queued, Running and Failed counts in order.",
+    "text": "Queued 12, Running 7, Failed 3.\n\n",
+    "tokens": [
+     11993,
+     4025,
+     220,
+     16,
+     17,
+     11,
+     32486,
+     220,
+     22,
+     11,
+     49943,
+     220,
+     18,
+     13,
+     198,
+     198
+    ],
+    "ids": "65aa430ab5685e91da533b46807b24186ea41f4424c9932938afb297e0cec0c4",
+    "first_sha": "4bb886cfdf19916c6f0a426cd27b4429ebb57aad5edf0d01c2eedf6193065eae",
+    "final_sha": "17c579df1018b2bdc2b115a489b780833e572d8d006bf0bc810b892bad6f39a5"
+   },
+   "changed": {
+    "files": "screen-changed.png",
+    "shapes": [
+     [
+      48,
+      64,
+      1
+     ]
+    ],
+    "prompt": 804,
+    "question": "List the Queued, Running and Failed counts in order.",
+    "text": "Queued 12, Running 7, Failed 9.\n\n",
+    "tokens": [
+     11993,
+     4025,
+     220,
+     16,
+     17,
+     11,
+     32486,
+     220,
+     22,
+     11,
+     49943,
+     220,
+     24,
+     13,
+     198,
+     198
+    ],
+    "ids": "65aa430ab5685e91da533b46807b24186ea41f4424c9932938afb297e0cec0c4",
+    "first_sha": "8a0ea3d4adee1fd0fc49eca50332a1eea96dc1e255754b6fa53a473aa2340e47",
+    "final_sha": "475b0218b55fbfd9e73cf870cfae307edcf1e5a513a887cb12346049fda418c1"
+   },
+   "multi": {
+    "files": "screen.png,screen-changed.png",
+    "shapes": [
+     [
+      48,
+      64,
+      1
+     ],
+     [
+      48,
+      64,
+      1
+     ]
+    ],
+    "prompt": 1576,
+    "question": "Which count changed between the screenshots, and from what to what?",
+    "text": "The **Failed** count changed — it went from **3** in the first",
+    "tokens": [
+     678,
+     5321,
+     19527,
+     480,
+     1914,
+     6861,
+     2963,
+     403,
+     4270,
+     546,
+     5321,
+     18,
+     480,
+     296,
+     268,
+     1218
+    ],
+    "ids": "09f4c0505506c541e3f968b5731f8ce6a04c04014ebbb78570cd48a5263d48bc",
+    "first_sha": "9be0e8aa5c81b9cb45c9bcad2a4ed9507087ba330038f36993ca5193c47c58fb",
+    "final_sha": "87525c327688e04ef489b1cc073b42a2c1968fa19d5483fe5d32269a1ba2a3af"
+   }
+  }
+ },
+ "runs": {
+  "v1-a-off": {
+   "min_gib": 8.017498016357422,
+   "max_psi": 0.0,
+   "mhz": [
+    2177.0,
+    2190.0
+   ],
+   "id": "7c2005b9ed5143c9a4eadf0e1028eab5b548124c9aae54c66c4b0d8352522226",
+   "flags": [
+    "DS4_LING32_VIT_FLASH=0"
+   ]
+  },
+  "v1-b-off": {
+   "min_gib": 8.064746856689453,
+   "max_psi": 0.0,
+   "mhz": [
+    2177.0,
+    2190.0
+   ],
+   "id": "7c2005b9ed5143c9a4eadf0e1028eab5b548124c9aae54c66c4b0d8352522226",
+   "flags": [
+    "DS4_LING32_VIT_FLASH=0"
+   ]
+  },
+  "v1-c-off": {
+   "min_gib": 8.028995513916016,
+   "max_psi": 0.0,
+   "mhz": [
+    2177.0,
+    2190.0
+   ],
+   "id": "7c2005b9ed5143c9a4eadf0e1028eab5b548124c9aae54c66c4b0d8352522226",
+   "flags": [
+    "DS4_LING32_VIT_FLASH=0"
+   ]
+  },
+  "v1-a-on": {
+   "min_gib": 8.054622650146484,
+   "max_psi": 0.0,
+   "mhz": [
+    2177.0,
+    2190.0
+   ],
+   "id": "7c2005b9ed5143c9a4eadf0e1028eab5b548124c9aae54c66c4b0d8352522226",
+   "flags": []
+  },
+  "v1-b-on": {
+   "min_gib": 8.054801940917969,
+   "max_psi": 0.0,
+   "mhz": [
+    2177.0,
+    2190.0
+   ],
+   "id": "7c2005b9ed5143c9a4eadf0e1028eab5b548124c9aae54c66c4b0d8352522226",
+   "flags": []
+  },
+  "v1-c-on": {
+   "min_gib": 8.056350708007812,
+   "max_psi": 0.0,
+   "mhz": [
+    2177.0,
+    2190.0
+   ],
+   "id": "7c2005b9ed5143c9a4eadf0e1028eab5b548124c9aae54c66c4b0d8352522226",
+   "flags": []
+  },
+  "v2-a-off": {
+   "min_gib": 8.025936126708984,
+   "max_psi": 0.0,
+   "mhz": [
+    2177.0,
+    2190.0
+   ],
+   "id": "63f0ad3f001da94eaf5e24177c294a6c4aaceb430814846906f1cba44fa74d18",
+   "flags": [
+    "DS4_LING32_VIT_PREFETCH=0"
+   ]
+  },
+  "v2-b-off": {
+   "min_gib": 8.110790252685547,
+   "max_psi": 0.0,
+   "mhz": [
+    2177.0,
+    2190.0
+   ],
+   "id": "63f0ad3f001da94eaf5e24177c294a6c4aaceb430814846906f1cba44fa74d18",
+   "flags": [
+    "DS4_LING32_VIT_PREFETCH=0"
+   ]
+  },
+  "v2-c-off": {
+   "min_gib": 8.022514343261719,
+   "max_psi": 0.0,
+   "mhz": [
+    2177.0,
+    2190.0
+   ],
+   "id": "63f0ad3f001da94eaf5e24177c294a6c4aaceb430814846906f1cba44fa74d18",
+   "flags": [
+    "DS4_LING32_VIT_PREFETCH=0"
+   ]
+  },
+  "v2-a-on": {
+   "min_gib": 8.050209045410156,
+   "max_psi": 0.0,
+   "mhz": [
+    2177.0,
+    2190.0
+   ],
+   "id": "63f0ad3f001da94eaf5e24177c294a6c4aaceb430814846906f1cba44fa74d18",
+   "flags": []
+  },
+  "v2-b-on": {
+   "min_gib": 8.008186340332031,
+   "max_psi": 0.0,
+   "mhz": [
+    2177.0,
+    2190.0
+   ],
+   "id": "63f0ad3f001da94eaf5e24177c294a6c4aaceb430814846906f1cba44fa74d18",
+   "flags": []
+  },
+  "v2-c-on": {
+   "min_gib": 8.092327117919922,
+   "max_psi": 0.0,
+   "mhz": [
+    2177.0,
+    2190.0
+   ],
+   "id": "63f0ad3f001da94eaf5e24177c294a6c4aaceb430814846906f1cba44fa74d18",
+   "flags": []
+  }
+ }
+}

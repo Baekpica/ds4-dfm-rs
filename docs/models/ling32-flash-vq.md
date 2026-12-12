@@ -98,6 +98,8 @@ not even one bank fits beside that, so the default boot serves text and
 media on one serial graph. The boot quote plans banks before the model
 opens; the native fit, which also counts the CUDA runtime, refuses them,
 and the server prints the serial plan it runs.
+The table retains the initial serving measurements with F32 vision
+attention. See [Performance](#performance) for the current GB10 timings.
 
 | Command (plus `-m` and the release directory) | What runs | Measured |
 |---|---|---|
@@ -141,18 +143,28 @@ counts against device memory (up to 0.41 GiB here).
 
 ## Performance
 
-The December 10 sweep used three fresh benchmark processes per mode on one GB10
-at `f2ad9eb3`. Each frontier adds 2,048 prompt tokens and generates 128 greedy tokens.
-The benchmark restores the prefix before advancing to the next frontier. [All 32 frontiers and run ranges](../benchmarks/ling32-flash-vq-spark-64k-2026-12-10/README.md)
+The December 12 sweep used three fresh processes per mode on GB10 at
+`11fcbd0d`. Each frontier appends 2,048 prompt tokens, generates 128
+greedy tokens and restores the prefix. [All 32 frontiers and run ranges](../benchmarks/ling32-flash-vq-spark-64k-2026-12-12/README.md)
 
 | Configuration (median of three run means) | Prefill tok/s | Decode tok/s |
 |---|---:|---:|
-| MTP off, 2K–32K | 1,189.5 | 19.14 |
-| MTP off, 2K–64K | 1,061.2 | 18.98 |
-| Two embedded MTP drafts, 2K–32K | 1,181.6 | 24.60 |
-| Two embedded MTP drafts, 2K–64K | 1,055.0 | 24.41 |
+| MTP off, 2K–32K | 1,211.1 | 19.22 |
+| MTP off, 2K–64K | 1,089.4 | 19.06 |
+| Two embedded MTP drafts, 2K–32K | 1,202.2 | 24.55 |
+| Two embedded MTP drafts, 2K–64K | 1,081.7 | 24.66 |
 
-![Ling-3.2 Flash VQ prefill and decode on one DGX Spark](../benchmarks/ling32-flash-vq-spark-64k-2026-12-10/throughput.png)
+![Ling-3.2 Flash VQ prefill and decode on one DGX Spark](../benchmarks/ling32-flash-vq-spark-64k-2026-12-12/throughput.png)
+
+From an empty session, 64K prefill rose from 1,148.4 to 1,170.6 tok/s.
+Four 2K appends through 72K rose from 820.5 to 852.3 tok/s. Both compare
+the same binary with all three MLA changes disabled and enabled, MTP off.
+
+On a 16K session, BF16 vision attention cut time to first token from
+3.675 to 1.600 s for a warm invoice and 2.758 to 1.719 s for a warm
+four-frame clip. On first use, reading the vision weights ahead cut a
+256 × 256 image from 2.499 to 1.285 s with a cold page cache. Storage
+and cache state affect this result. [Measurements and limits](../evidence/campaigns/2026-12/ling32-long-vision.md)
 
 The December 9 sweep recorded 1,025.5 / 18.58 tok/s with MTP off and
 1,020.8 / 23.49 with two drafts. The follow-up measured each additional change
@@ -164,15 +176,24 @@ projections. Measured streaming bandwidth of 241–246 GB/s implies a
 
 ## Quality
 
-The larger MLA key segment matched all five next-token choices at 32K–40K.
+With 10,240-key segments at 64K–72K, four of five first choices matched
+the previous path. The control tied at 64K. Four 16-token continuations
+changed. Mean KL was 0.01892 against chunk controls of 0.01717 and 0.02234.
+NLL rose by 0.00148 nats/token on 195 assistant targets and 0.00535 on
+128 corpus targets. Vision attention preserved all 68 teacher-forced
+top choices. Both paths missed the 3 → 9 → 3 video transition.
+[Fixed histories and controls](../evidence/campaigns/2026-12/ling32-long-vision.md#wider-key-segments)
+
+The December 10 MLA change matched all five next-token choices at 32K–40K.
 Mean / maximum frontier KL was 0.00481 / 0.01387. With three long fixed
 histories, mean target NLL changed from 0.71503 to 0.71390 nats/token and
 192 of 195 top predictions matched. [Chunk controls and generated-sequence differences](../evidence/campaigns/2026-12/ling32-followup.md#longer-mla-key-segments)
 
 - Logit goldens (`ling32_goldens`, the release converter's BF16 forward of the
-  packed weights on the same ids and frames): top-20 overlap 17–19 and largest
-  gap on those ids 1.25–1.3125 logits for the text, image and video cases;
-  the engine's own FP8-to-BF16 latent switch moves the text case by up to 2.7.
+  packed weights on the same ids and frames): [top-20 overlaps](../benchmarks/ling32-flash-vq-spark-64k-2026-12-12/goldens.json)
+  of 17, 18 and 16 and largest gaps of 1.25, 1.4375 and 1.50 logits
+  for the text, image and video cases respectively on December 12.
+  The engine's own FP8-to-BF16 latent switch moves the text case by up to 2.7.
 - Prefill arithmetic is judged against chunk-size noise: 2K–32K frontier KL
   of 1,024- and 512-row chunks against 2,048 rows, 0.0081 and 0.0093 mean
   (top-1 14/16 each).
