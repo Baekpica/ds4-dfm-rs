@@ -418,6 +418,17 @@ static bool ling3vl_vision_mlp(ds4_ling3vl_vision *v, const ds4_model *m,
     return true;
 }
 
+static bool ling3vl_vit_attn(ds4_ling3vl_vision *v, uint32_t rows) {
+#ifndef __APPLE__
+    // Only Ling-3.2 allocates frame pairs. The projector and output buffers are idle here.
+    if (v->second) {
+        return ds4_gpu_l32_vit_attn(v->norm, v->qkv, v->projected, v->layer_out, v->seg_start, v->seg_end, rows);
+    }
+#endif
+    return ds4_gpu_qwen4exp_vision_attention_tensor(v->norm, v->qkv, v->seg_start, v->seg_end, rows,
+                                                  L3V_VIT_HEADS, L3V_VIT_HEAD);
+}
+
 static bool ling3vl_vision_forward(ds4_ling3vl_vision *v, const ds4_model *m,
                                    const ds4_ling3vl_vision_weights *w,
                                    uint32_t patches) {
@@ -451,9 +462,7 @@ static bool ling3vl_vision_forward(ds4_ling3vl_vision *v, const ds4_model *m,
             ds4_gpu_qwen4exp_vision_qkv_rope_tensor(
                 v->qkv, m->map, m->size, l->qkv_b, v->height, v->width, p,
                 L3V_VIT_HEADS, L3V_VIT_HEAD, L3V_VIT_ROPE_BASE) &&
-            ds4_gpu_qwen4exp_vision_attention_tensor(
-                v->norm, v->qkv, v->seg_start, v->seg_end, p, L3V_VIT_HEADS,
-                L3V_VIT_HEAD) &&
+            ling3vl_vit_attn(v, p) &&
             ds4_gpu_matmul_bf16_tensor(v->layer_out, m->map, m->size, l->out_w,
                                        L3V_VIT_HIDDEN, L3V_VIT_HIDDEN, v->norm, p) &&
             ds4_gpu_qwen4exp_vision_bias_residual_tensor(

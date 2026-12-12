@@ -81,7 +81,7 @@ per-head basis columns, offset segments and undersized scratch.
 
 ### Wider key segments
 
-Expanded attention still took 11,705 of 56,285 ms cold and 755 of 2,375 ms
+`bd954b0d`. Expanded attention still took 11,705 of 56,285 ms cold and 755 of 2,375 ms
 on append. Every extra segment merges the running output and log-sum-exp.
 For 2K queries, 6,784 and 10,240 keys took 8.37 and 12.15 ms (63.3% and
 65.7% SM throughput). With synthetic operands reused across segments, the
@@ -128,3 +128,60 @@ hits held at 71 (controls 71 and 72). Mean absolute NLL shifts were
 0.03943 and 0.07780 respectively, within the 0.04801 and 0.09525 maxima
 of the controls. These bounded results support the change despite the
 different greedy continuations.
+
+## Multimodal input
+
+Rust model and session APIs, 16K context, MTP off, 16 greedy non-EOS
+steps. TTFT measures in-memory file bytes through image or video
+processing, prompt rendering, tower, trunk and first argmax. It excludes
+process startup, weight loading at open, network and file reads by the
+client. The first small image includes lazy allocation and demand paging.
+Each request encodes all media and prefills from zero. The six warm
+requests use a document, a four-frame video, a screen twice, a changed
+screen and both screens together. The screen and changed screen have
+identical prompt IDs and distinct logits. The repeat matched the original.
+
+### Tensor-core vision attention
+
+The F32 tile spent 2,175 of 3,680 ms on a 6,144-patch invoice and 1,099 of
+2,570 ms on two 3,072-patch video pairs. One isolated call took 80.41 and
+20.21 ms at 95% load/store utilization. At 107.8 TFLOP/s, the BF16
+floors for QK and PV together are 1.61 and 0.40 ms.
+
+Reuse the 16-head Inkling tile with a ninth eight-column group and
+zero the unused half of the last Q fragment. On GB10 a Ling-3.2 frame
+pair packs post-RoPE Q and KV as BF16 into idle projector and layer
+output buffers. Accumulation and online softmax stay F32, with BF16
+probabilities and output. No new allocation or quadratic score matrix.
+`DS4_LING32_VIT_FLASH=0` restores F32 attention. The isolated tile took
+3.17 and 0.85 ms. Per request, attention including packing took 104.4 ms
+for the invoice and 60.3 ms for video.
+
+| Metric | A | B | Change |
+|---|---|---|---:|
+| Six warm TTFTs, s | 13.340, 13.294, 13.322 | 7.612, 7.612, 7.606 | −42.86% |
+| Sync through argmax, s | 13.140, 13.089, 13.122 | 7.408, 7.392, 7.407 | −43.55% |
+| Decode, 96 tokens, tok/s | 18.133, 18.982, 19.150 | 18.812, 19.165, 18.830 | −0.80% |
+| First small TTFT, s | 1.996, 2.092, 2.324 | 2.868, 2.867, 2.302 | variable |
+
+All warm TTFT pairs improved. Cold TTFT worsened twice, then reversed in
+the third and in the teacher run (3.14 to 2.57 s). First-use weight reads
+dominated. The new attention and pack took 0.55 ms of the 1,941 ms cold
+tower. Neither ran in decode. Busy clocks 2177–2190 MHz, minimum available
+8.02 GiB, no full PSI.
+
+`test_inkling2_vit_attn` passed F64 checks at both widths, including
+partial tiles, offsets and output guards. `ling32_goldens` matched all
+three pixel grids and four prompt layouts. Text, photo and video shared
+17, 18 and 16 of the converter's top 20 tokens (max gaps 1.25, 1.4375,
+1.50). The five unique warm prompts kept their first choices. Mean / max
+frontier KL was 0.00117 / 0.00545, versus 0.00162 / 0.00531 and 0.00925 /
+0.04258 for F32 attention with 512- and 256-row chunks. Across 68 fixed
+answer tokens, all top choices matched with 58 target hits. NLL changed
+from 0.86853 by +0.01367 nats/token (controls −0.02773 and −0.01229).
+Mean absolute change was 0.09097 (controls 0.09212 and 0.10500).
+
+Greedy continuations differed on the document and original screen.
+Both paths read the $385 total and the changed count of 9. Both missed
+the 3 → 9 → 3 video transition. The timing set does not establish video
+understanding.

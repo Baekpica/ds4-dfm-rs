@@ -17,6 +17,22 @@
 #include "cuda/l31_swiglu.cuh"
 #include "cuda/l31_latent.cuh"
 #include "cuda/l31_flash.cuh"
+#include "cuda/inkling2_vit_attn.cuh"
+
+extern "C" int ds4_gpu_l32_vit_attn(ds4_gpu_tensor *out, const ds4_gpu_tensor *qkv, ds4_gpu_tensor *q,
+        ds4_gpu_tensor *kv, const ds4_gpu_tensor *start, const ds4_gpu_tensor *end, uint32_t rows) {
+    const char *flash = getenv("DS4_LING32_VIT_FLASH");
+    if (!g_cuda_sm121 || (flash && !strcmp(flash, "0"))) {
+        return ds4_gpu_qwen4exp_vision_attention_tensor(out, qkv, start, end, rows, INK2_FA_HEADS, L32_VIT_HEAD);
+    }
+    const uint64_t count = (uint64_t)rows * L32_VIT_WIDTH;
+    if (!rows || count > UINT32_MAX / 3 || !gvq_floats(out, count) || !gvq_floats(qkv, 3 * count) ||
+        !q || q->bytes < count * sizeof(__nv_bfloat16) || !kv || kv->bytes < 2 * count * sizeof(__nv_bfloat16)) {
+        return 0;
+    }
+    return cuda_ok(l32_vit_flash((float *)out->ptr, (const float *)qkv->ptr, (__nv_bfloat16 *)q->ptr,
+        (__nv_bfloat16 *)kv->ptr, rows, 0, rows, ds4_current_stream()), "Ling-3.2 vision attention");
+}
 
 enum { L31_EXPERTS = DS4_L31_EXPERTS, L31_USED = DS4_L31_USED, L31_HIDDEN = DS4_L31_HIDDEN,
        L31_FFN = DS4_L31_FFN, L31_TABLE = 3 * L31_EXPERTS, L31_LAYERS = DS4_L31_MOE_LAYERS,
