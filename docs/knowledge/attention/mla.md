@@ -59,3 +59,10 @@ keys in `ling31_fattn_pipe_kernel`. Ling-3.2 removed 64 copies per row and
 gained 1.74% on 2K appends past 64K. Keep the segment offset on both
 planes. `test_ling31_prefill_attn` covers tails and merges, and all 15
 frontier comparisons matched. [GB10 evidence](../../evidence/campaigns/2026-12/ling32-long-vision.md#shared-rotary-keys)
+
+When split K and V have the same width, reuse V's single GEMM for K.
+Ling-3.2 transposes the absorbed K weights once per layer into idle
+`latent_out` for ≥2K keys. Charging the transpose, append K fell from
+125 to 89 ms and append throughput gained 1.29%. The 15 frontiers matched.
+`test_ling3vl_mla_expand` covers offset reuse and bounds.
+[Measurements](../../evidence/campaigns/2026-12/ling32-long-vision.md#single-k-projection)

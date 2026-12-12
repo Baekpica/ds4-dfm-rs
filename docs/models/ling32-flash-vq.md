@@ -204,5 +204,6 @@ Ling-3.1's [switches](ling31-flash-vq.md#diagnostic-switches) apply, plus:
 | `DS4_LING31_Q4F8=0` | FP16 q4p for Ling-3.2's dense prefill projections (arch-specific builds; others always FP16) |
 | `DS4_LING32_MLA_SEGMENT=0` | Limit an expanded MLA key segment to the query chunk size |
 | `DS4_LING32_SHARED_ROPE=0` | Replicate rotary keys per head in [expanded prefill](../evidence/campaigns/2026-12/ling32-long-vision.md#shared-rotary-keys) |
+| `DS4_LING32_FLAT_K=0` | Use strided batches for [K expansion](../evidence/campaigns/2026-12/ling32-long-vision.md#single-k-projection) |
 | `DS4_LING32_GROUP_ROUTER=0` | Use the serial expert-group selection |
 | `DS4_LING32_Q4_VERIFY=0` | Use the original Q4_K verification tile and shared-memory allocation |

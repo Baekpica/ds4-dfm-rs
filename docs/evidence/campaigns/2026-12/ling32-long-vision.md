@@ -23,7 +23,7 @@ four and five rates per run respectively, in tok/s. Profiles stop at
 
 ### Shared rotary keys
 
-The 64K prefill took 56,921 ms, including 11,814 ms for expanded attention
+`72aee57c`. The 64K prefill took 56,921 ms, including 11,814 ms for expanded attention
 and 203 ms duplicating each 64-element rotary row across 64 heads.
 The first append spent 769 and 24.7 ms of 2,446 ms there. A 2,048 × 6,784
 prefix merge took 8.50 ms against a 5.28 ms BF16 floor at 107.8 TFLOP/s.
@@ -49,3 +49,32 @@ Busy clocks 2177–2190 MHz, minimum available 7.0 GiB, no full PSI.
 All 15 frontier logits and generated sequences matched. CUDA tests
 `test_ling31_prefill_attn`, `test_ling3vl_mla_expand` and
 `test_xing41_cuda` passed, including the joined-key path.
+
+### Single K projection
+
+With compact K, expanding 64 heads by strided batches took 1,042 ms cold
+and 125.0 ms on append, versus 741 and 89.7 ms for V. At 6,784 × 512
+by 8,192 outputs the BF16 floor is 0.528 ms. The strided kernel took
+1.42 ms at 37.7% SM throughput, using 255 registers per thread. One GEMM
+over the same latent rows took 1.02 ms at 53.4% with 222 registers.
+
+Transpose K weights once per layer per query chunk into the idle 8 MiB
+absorbed output buffer. Reuse them across segments. With transpose
+charged on every segment, isolated CUDA event medians went from 1.37 to
+1.06 ms at 6,784 keys and 0.420 to 0.347 ms at 2,048. At 1,024 they rose
+from 0.215 to 0.222 ms. Keep strided batches below 2,048 total keys,
+with full keys or with `DS4_LING32_FLAT_K=0`. K projection including
+transpose now took 735.7 ms cold and 89.2 ms on append.
+
+| Metric | A | B | Change |
+|---|---|---|---:|
+| Cold | 1160.27, 1155.37, 1158.98 | 1160.46, 1162.99, 1162.31 | +0.29% |
+| Append | 836.41, 833.72, 833.72 | 843.13, 850.01, 844.47 | +1.29% |
+| Decode | 17.694, 17.604, 18.414 | 18.608, 18.644, 18.586 | +5.17% |
+
+No decode gain attributed. Its launch counts were unchanged and the
+eight-step profile moved the other way (433 to 440 ms cold). The low
+A samples remain unexplained. All processes ran at 2177–2190 MHz busy
+with ≥7.02 GiB available, no full PSI, same plans and tokens. All 15
+logits arrays and sequences matched. `test_ling3vl_mla_expand` checks
+per-head basis columns, offset segments and undersized scratch.

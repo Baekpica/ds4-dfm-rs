@@ -81,11 +81,12 @@ int ds4_gpu_l31_expanded_attn(ds4_gpu_tensor *out, ds4_gpu_tensor *lse, const ds
     uint32_t query_pos0, uint32_t n_kv, uint32_t kv_pos0, float scale, ds4_l31_segment segment);
 /* Expanded-MLA prefill operand for latent rows [slot0, slot0 + rows); FP8
  * rows are first converted to BF16 in `scratch` (rows x 1 KiB).
- * For split K, pass the rotary cache to attention instead of expansion. */
+ * For split K, pass the rotary cache to attention instead of expansion.
+ * Optional flat_k holds the transpose from slot zero through the last segment. */
 int ds4_gpu_l31_expand(ds4_gpu_tensor *k_full, ds4_gpu_tensor *value,
     const ds4_gpu_tensor *latent_cache, const ds4_gpu_tensor *k_pe_cache,
     const ds4_gpu_tensor *k_b, const ds4_gpu_tensor *v_b, uint32_t slot0, uint32_t rows,
-    uint32_t cap, ds4_l31_latent mode, ds4_gpu_tensor *scratch);
+    uint32_t cap, ds4_l31_latent mode, ds4_gpu_tensor *scratch, ds4_gpu_tensor *flat_k);
 /* RMS norm of each 576-wide kv_a row's first 512 values (F32 weight copy). */
 int ds4_gpu_l31_latent_norm(ds4_gpu_tensor *out, const ds4_gpu_tensor *in,
     const ds4_gpu_tensor *weight, uint32_t rows, float eps);

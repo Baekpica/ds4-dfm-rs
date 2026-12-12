@@ -46,7 +46,7 @@ typedef struct {
      * the pipelined prefill range attention (DS4_LING31_FA_PIPE=0: Ling-3.0's,
      * bit-identical) and SSD embedding row prefetch (DS4_LING31_EMBED_PREFETCH=0,
      * bit-identical). Latent rows are FP8 (ling31_latent_mode). */
-    bool fused, qkv_bf16, flash, pipe, split_rope, router_tf32, q4_many, norm_bf16, residual_bf16, embed_prefetch;
+    bool fused, qkv_bf16, flash, pipe, split_rope, flat_k, router_tf32, q4_many, norm_bf16, residual_bf16, embed_prefetch;
     ds4_l31_latent latent_mode;
     ds4_ling_route route_mode;
     uint64_t workspace_bytes, state_bytes, control_bytes, kv_bytes;
@@ -325,6 +325,8 @@ static bool ling31_graph_alloc(ds4_ling31_graph *g, const ds4_model *m, const ds
     g->pipe = !(pipe && !strcmp(pipe, "0"));
     const char *split = getenv("DS4_LING32_SHARED_ROPE");
     g->split_rope = ling31_is_32() && g->pipe && !(split && !strcmp(split, "0"));
+    const char *flat = getenv("DS4_LING32_FLAT_K");
+    g->flat_k = g->split_rope && !(flat && !strcmp(flat, "0"));
     g->qkv_bf16 = !(qkv && !strcmp(qkv, "0"));
     g->router_tf32 = !(router && !strcmp(router, "0"));
     g->q4_many = !(many && !strcmp(many, "0"));
@@ -527,12 +529,17 @@ _Static_assert((uint64_t)L31_MLA_EXPAND_MIN * L31_LATENT * sizeof(float) >=
 static bool l31_mla_expanded(ds4_ling31_graph *g, uint32_t il, uint32_t rows, uint32_t pos, float scale) {
     const uint32_t keys = (uint32_t)(ds4_gpu_tensor_bytes(g->k_full) / (L31_QDIM * sizeof(uint16_t)));
     const uint32_t end = pos + rows;
+    // The transpose pays for itself at 2K keys. Expanded MLA leaves latent_out idle.
+    enum { FLAT_K_MIN = 2048 };
+    _Static_assert(L31_MLA_EXPAND_MIN * sizeof(float) >= L31_NOPE * sizeof(uint16_t),
+                   "latent_out holds the K transpose");
+    ds4_gpu_tensor *flat_k = g->flat_k && end >= FLAT_K_MIN ? g->latent_out : NULL;
     ds4_l31_segment segment = DS4_L31_SEGMENT_FIRST;
     for (uint32_t seg0 = 0; seg0 < end;) {
         const uint32_t limit = seg0 < pos ? pos : end;
         const uint32_t len = limit - seg0 < keys ? limit - seg0 : keys;
         if (!ds4_gpu_l31_expand(g->k_full, g->value, g->latent[il], g->split_rope ? NULL : g->k_pe[il],
-                g->k_b[il], g->v_b[il], seg0, len, g->ctx_cap, g->latent_mode, g->q_abs) ||
+                g->k_b[il], g->v_b[il], seg0, len, g->ctx_cap, g->latent_mode, g->q_abs, flat_k) ||
             !l31_range_attn(g, g->split_rope ? g->k_pe[il] : NULL, rows, pos, len, seg0, scale, segment)) {
             return false;
         }
