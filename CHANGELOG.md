@@ -8,6 +8,12 @@ for exact provenance. Historical entries retain their original scope.
 
 ## Unreleased
 
+- Baekpica improved Ling-3.2 Flash VQ on GB10. Cold 64K prefill rose
+  1.93% and subsequent 2K appends rose 3.88%. Total time to first token
+  fell 42.9% across six warm media requests. With a cold page cache,
+  read-ahead cut first-image latency by 48.6%.
+  [PR #174](https://github.com/Baekpica/ds4-dfm-rs/pull/174) · [Measurements](docs/benchmarks/ling32-flash-vq-spark-64k-2026-12-12/README.md) · [Five rounds and limits](docs/evidence/campaigns/2026-12/ling32-long-vision.md).
+
 - Optimized Ling-3.2 Flash VQ prefill, ordinary decode and two-draft decode
   on GB10. The 2K–64K sweep measured 1,061.2 / 18.98 tok/s with MTP off and
   1,055.0 / 24.41 with two drafts. [PR #173](https://github.com/Baekpica/ds4-dfm-rs/pull/173) · [Measurements](docs/benchmarks/ling32-flash-vq-spark-64k-2026-12-10/README.md) · [Five rounds](docs/evidence/campaigns/2026-12/ling32-followup.md).
