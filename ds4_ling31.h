@@ -24,6 +24,13 @@ typedef enum { DS4_LING_ROUTE_SERIAL, DS4_LING_ROUTE_GROUPED } ds4_ling_route;
 int ds4_gpu_l31_router(ds4_gpu_tensor *ids, ds4_gpu_tensor *weights, const ds4_gpu_tensor *logits,
     const void *map, uint64_t size, uint64_t offset, uint32_t rows, float scale, ds4_ling_route mode);
 
+/* Best-effort read-ahead for the directly mapped vision sidecar. */
+void ds4_gpu_l32_prefetch(const void *map, uint64_t bytes);
+
+/* A Ling-3.2 frame pair is one unmasked vision segment. */
+int ds4_gpu_l32_vit_attn(ds4_gpu_tensor *out, const ds4_gpu_tensor *qkv, ds4_gpu_tensor *q,
+    ds4_gpu_tensor *kv, const ds4_gpu_tensor *start, const ds4_gpu_tensor *end, uint32_t rows);
+
 /* Routed-expert scratch for `rows` (prefill FP8 planes, decode/verify items
  * and the per-layer device routing tables). */
 uint64_t ds4_gpu_l31_moe_bytes(uint32_t rows);
@@ -77,14 +84,16 @@ int ds4_gpu_l31_value(ds4_gpu_tensor *out, const ds4_gpu_tensor *latent,
  * their LSE; a merged one folds into them in place. */
 typedef enum { DS4_L31_SEGMENT_FIRST, DS4_L31_SEGMENT_MERGE } ds4_l31_segment;
 int ds4_gpu_l31_expanded_attn(ds4_gpu_tensor *out, ds4_gpu_tensor *lse, const ds4_gpu_tensor *q,
-    const ds4_gpu_tensor *k_full, const ds4_gpu_tensor *value, uint32_t n_query,
+    const ds4_gpu_tensor *k_full, const ds4_gpu_tensor *value, const ds4_gpu_tensor *pe, uint32_t n_query,
     uint32_t query_pos0, uint32_t n_kv, uint32_t kv_pos0, float scale, ds4_l31_segment segment);
 /* Expanded-MLA prefill operand for latent rows [slot0, slot0 + rows); FP8
- * rows are first converted to BF16 in `scratch` (rows x 1 KiB). */
+ * rows are first converted to BF16 in `scratch` (rows x 1 KiB).
+ * For split K, pass the rotary cache to attention instead of expansion.
+ * Optional flat_k holds the transpose from slot zero through the last segment. */
 int ds4_gpu_l31_expand(ds4_gpu_tensor *k_full, ds4_gpu_tensor *value,
     const ds4_gpu_tensor *latent_cache, const ds4_gpu_tensor *k_pe_cache,
     const ds4_gpu_tensor *k_b, const ds4_gpu_tensor *v_b, uint32_t slot0, uint32_t rows,
-    uint32_t cap, ds4_l31_latent mode, ds4_gpu_tensor *scratch);
+    uint32_t cap, ds4_l31_latent mode, ds4_gpu_tensor *scratch, ds4_gpu_tensor *flat_k);
 /* RMS norm of each 576-wide kv_a row's first 512 values (F32 weight copy). */
 int ds4_gpu_l31_latent_norm(ds4_gpu_tensor *out, const ds4_gpu_tensor *in,
     const ds4_gpu_tensor *weight, uint32_t rows, float eps);

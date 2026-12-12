@@ -120,7 +120,7 @@ static void ling31_value_rows() {
     CHECK(ds4_gpu_tensor_write(w, 0, weights.data(), weights.size() * 2));
     CHECK(ds4_gpu_tensor_write(x, 0, lat.data(), lat.size() * 2));
     CHECK(ds4_gpu_tensor_fill_f32(rope, 0.0f, (rows + offset) * ROPE / 2));
-    CHECK(ds4_gpu_l31_expand(key, v, x, rope, w, w, offset, rows, rows + offset, DS4_L31_LATENT_BF16, nullptr));
+    CHECK(ds4_gpu_l31_expand(key, v, x, rope, w, w, offset, rows, rows + offset, DS4_L31_LATENT_BF16, nullptr, nullptr));
     std::vector<uint16_t> output((size_t)rows * width);
     CHECK(ds4_gpu_tensor_read(v, 0, output.data(), output.size() * 2));
     for (int r = 0; r < rows; r++) {
@@ -128,7 +128,26 @@ static void ling31_value_rows() {
             CHECK(output[(size_t)r * width + col] == lat[(r + offset) * LAT + (col * 7 + col / VALUE) % LAT]);
         }
     }
-    for (auto *t : {v, key, rope, x, w}) { ds4_gpu_tensor_free(t); }
+    // K uses the same basis as V, stored transposed for absorbed attention.
+    ds4_gpu_tensor *wk = ds4_gpu_tensor_alloc(weights.size() * 2);
+    ds4_gpu_tensor *flat = ds4_gpu_tensor_alloc(weights.size() * 2);
+    std::fill(weights.begin(), weights.end(), 0);
+    for (int col = 0; col < width; col++) {
+        int h = col / NOPE, j = (col * 7 + h) % LAT;
+        weights[(h * LAT + j) * NOPE + col % NOPE] = f32_to_bf16(1.0f);
+    }
+    CHECK(wk && flat && ds4_gpu_tensor_write(wk, 0, weights.data(), weights.size() * 2));
+    auto expand = [&](int start, int count, ds4_gpu_tensor *scratch) {
+        return ds4_gpu_l31_expand(key, v, x, nullptr, wk, w, start, count, rows + offset,
+                                  DS4_L31_LATENT_BF16, nullptr, scratch);
+    };
+    CHECK(!expand(0, offset, rope));
+    CHECK(expand(0, offset, flat));
+    CHECK(expand(offset, rows, flat));
+    std::vector<uint16_t> keys(output.size());
+    CHECK(ds4_gpu_tensor_read(key, 0, keys.data(), keys.size() * 2));
+    CHECK(keys == output);
+    for (auto *t : {v, key, rope, x, w, wk, flat}) { ds4_gpu_tensor_free(t); }
 }
 
 int main(void) {

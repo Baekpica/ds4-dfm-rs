@@ -21,3 +21,17 @@ Compare processor output geometry and positions, projected rows, logits and task
 [Qwen attention tests](../../../tests/test_qwen_vision_attention.c) · [MiMo media kernels](../../../cuda/mimo2_media.cuh) · [MiMo window test](../../../tests/mimo2_vision_window.cu) · [Model-free and HTTP evidence](../../benchmarks/mimo2-media-2026-09-26/README.md)
 
 Ling-3.2 feeds a video's two frames of each pair to the two Conv3D halves as one attention segment and doubles a still. Its largest pair (2,304 × 4,096 pixels, 36,864 patches) runs the ViT MLP in 4,096-patch chunks, the tower's scratch is sized per request and freed before the prefill, and media runs on the serial graph beside text banks. A second full-context bank and the tower do not fit beside a 1M bank, so boots above the native context serve text only. [Ling-3.2 contract](../../models/ling32-flash-vq.md#media) · [Tower](../../../ds4_ling3vl_vision.inc)
+
+A Ling-3.2 frame pair is one dense 16 × 72 segment. The GB10 path packs
+BF16 planes in idle tower buffers and extends the 64-wide Inkling flash
+tile by eight columns. Zero the unused Q half before the final MMA.
+The six warm TTFTs fell 42.86%. `test_inkling2_vit_attn` covers both
+widths against F64. Converter goldens passed and the 68 fixed-history
+top choices matched. [Trace, chunk controls and video miss](../../evidence/campaigns/2026-12/ling32-long-vision.md#tensor-core-vision-attention)
+
+On a coherent GB10 mapping, GPU page faults in a cold tower can dominate
+its first GEMMs. Ling-3.2 issues 128 KiB WILLNEED hints once at first
+media use. The first small TTFT fell 48.58%. One whole-file hint missed
+most pages. Recheck the window for other storage and keep pages
+reclaimable. Endpoint logits matched on all 21 pairs including repeats
+and changed pixels. [SSD control and gates](../../evidence/campaigns/2026-12/ling32-long-vision.md#read-ahead-on-first-media-use)

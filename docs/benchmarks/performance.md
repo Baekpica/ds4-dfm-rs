@@ -360,17 +360,19 @@ long-context quality.
 
 The 12-bit hVQ release uses a Q4_K body and a BF16 vision projector. [Model card](https://huggingface.co/Baekpica/Ling-3.2-flash-VQ-GGUF)
 
-Two embedded MTP drafts reached **1,055.0 prefill / 24.41 decode** tok/s over
-2K–64K on one DGX Spark. MTP off reached **1,061.2 / 18.98** at
-`f2ad9eb3`. These are medians of three fresh run means per mode with
+Two embedded MTP drafts reached **1,081.7 prefill / 24.66 decode** tok/s over
+2K–64K on one DGX Spark. MTP off reached **1,089.4 / 19.06** at
+`11fcbd0d`. These are medians of three fresh run means per mode with
 2,048-token incremental prefills and 128 greedy tokens at each frontier.
-The December 9 measurements were 1,020.8 / 23.49 and 1,025.5 / 18.58,
-respectively. [Measurements and ranges](ling32-flash-vq-spark-64k-2026-12-10/README.md) · [Round-by-round evidence](../evidence/campaigns/2026-12/ling32-followup.md)
+[Measurements and ranges](ling32-flash-vq-spark-64k-2026-12-12/README.md) · [Previous sweep](ling32-flash-vq-spark-64k-2026-12-10/README.md)
 
-![Ling-3.2 Flash VQ prefill and decode on one DGX Spark](ling32-flash-vq-spark-64k-2026-12-10/throughput.png)
+![Ling-3.2 Flash VQ prefill and decode on one DGX Spark](ling32-flash-vq-spark-64k-2026-12-12/throughput.png)
 
-The [family page](../models/ling32-flash-vq.md#1m-context-yarn) has the 1M
-measurements.
+In separate paired tests, the three MLA changes raised cold 64K prefill
+by 1.93% and subsequent 2K appends by 3.88%. Vision attention cut total
+time to first token over six warm requests by 42.9%. Reading weights ahead
+reduced first-image latency by 48.6% with a cold page cache.
+[Round measurements and quality limits](../evidence/campaigns/2026-12/ling32-long-vision.md) · [Earlier 1M runs](../models/ling32-flash-vq.md#1m-context-yarn)
 
 ## Beam-1.0 VQ
 

@@ -17,6 +17,37 @@
 #include "cuda/l31_swiglu.cuh"
 #include "cuda/l31_latent.cuh"
 #include "cuda/l31_flash.cuh"
+#include "cuda/inkling2_vit_attn.cuh"
+
+extern "C" void ds4_gpu_l32_prefetch(const void *map, uint64_t bytes) {
+#if defined(__linux__) && defined(MADV_WILLNEED)
+    if (!g_cuda_sm121 || !map) { return; }
+    // One WILLNEED for the entire mapping only queues the first readahead window.
+    constexpr size_t window = 128u * 1024u;
+    auto *p = (uint8_t *)map;
+    while (bytes) {
+        const size_t n = bytes < window ? (size_t)bytes : window;
+        if (madvise(p, n, MADV_WILLNEED) != 0) { break; }
+        bytes -= n;
+        p += n;
+    }
+#endif
+}
+
+extern "C" int ds4_gpu_l32_vit_attn(ds4_gpu_tensor *out, const ds4_gpu_tensor *qkv, ds4_gpu_tensor *q,
+        ds4_gpu_tensor *kv, const ds4_gpu_tensor *start, const ds4_gpu_tensor *end, uint32_t rows) {
+    const char *flash = getenv("DS4_LING32_VIT_FLASH");
+    if (!g_cuda_sm121 || (flash && !strcmp(flash, "0"))) {
+        return ds4_gpu_qwen4exp_vision_attention_tensor(out, qkv, start, end, rows, INK2_FA_HEADS, L32_VIT_HEAD);
+    }
+    const uint64_t count = (uint64_t)rows * L32_VIT_WIDTH;
+    if (!rows || count > UINT32_MAX / 3 || !gvq_floats(out, count) || !gvq_floats(qkv, 3 * count) ||
+        !q || q->bytes < count * sizeof(__nv_bfloat16) || !kv || kv->bytes < 2 * count * sizeof(__nv_bfloat16)) {
+        return 0;
+    }
+    return cuda_ok(l32_vit_flash((float *)out->ptr, (const float *)qkv->ptr, (__nv_bfloat16 *)q->ptr,
+        (__nv_bfloat16 *)kv->ptr, rows, 0, rows, ds4_current_stream()), "Ling-3.2 vision attention");
+}
 
 enum { L31_EXPERTS = DS4_L31_EXPERTS, L31_USED = DS4_L31_USED, L31_HIDDEN = DS4_L31_HIDDEN,
        L31_FFN = DS4_L31_FFN, L31_TABLE = 3 * L31_EXPERTS, L31_LAYERS = DS4_L31_MOE_LAYERS,
@@ -703,7 +734,7 @@ extern "C" int ds4_gpu_l31_flash(ds4_gvq_ctx *ctx, ds4_gpu_tensor *out, const ds
 }
 
 extern "C" int ds4_gpu_l31_expanded_attn(ds4_gpu_tensor *out, ds4_gpu_tensor *lse, const ds4_gpu_tensor *q,
-        const ds4_gpu_tensor *k_full, const ds4_gpu_tensor *value, uint32_t n_query,
+        const ds4_gpu_tensor *k_full, const ds4_gpu_tensor *value, const ds4_gpu_tensor *pe, uint32_t n_query,
         uint32_t query_pos0, uint32_t n_kv, uint32_t kv_pos0, float scale, ds4_l31_segment segment) {
     const uint64_t key = DS4_L31_NOPE + DS4_L31_ROPE;
     const uint64_t bf16 = sizeof(__nv_bfloat16);
@@ -711,10 +742,12 @@ extern "C" int ds4_gpu_l31_expanded_attn(ds4_gpu_tensor *out, ds4_gpu_tensor *ls
         !gvq_floats(out, (uint64_t)n_query * DS4_L31_HEADS * DS4_L31_VALUE) ||
         !gvq_floats(lse, (uint64_t)n_query * DS4_L31_HEADS) ||
         !gvq_floats(q, (uint64_t)n_query * DS4_L31_HEADS * key) ||
-        k_full->bytes < (uint64_t)n_kv * DS4_L31_HEADS * key * bf16 ||
+        k_full->bytes < (uint64_t)n_kv * DS4_L31_HEADS * (pe ? DS4_L31_NOPE : key) * bf16 ||
+        (pe && pe->bytes < ((uint64_t)kv_pos0 + n_kv) * DS4_L31_ROPE * bf16) ||
         value->bytes < (uint64_t)n_kv * DS4_L31_HEADS * DS4_L31_VALUE * bf16) { return 0; }
     return ds4_mmq_ling31_prefill_attn_pipe((float *)out->ptr, (float *)lse->ptr, (const float *)q->ptr,
-        k_full->ptr, value->ptr, (int)n_query, (int)query_pos0, (int)n_kv, (int)kv_pos0,
+        k_full->ptr, value->ptr, pe ? (const __nv_bfloat16 *)pe->ptr + (uint64_t)kv_pos0 * DS4_L31_ROPE : nullptr,
+        (int)n_query, (int)query_pos0, (int)n_kv, (int)kv_pos0,
         (int)DS4_L31_HEADS, (int)key, (int)DS4_L31_VALUE, scale, segment == DS4_L31_SEGMENT_MERGE,
         ds4_current_stream()) == 0;
 }
@@ -731,19 +764,40 @@ extern "C" int ds4_gpu_l31_value(ds4_gpu_tensor *out, const ds4_gpu_tensor *late
     return cuda_ok(cudaGetLastError(), "Ling-3.1 MLA value projection");
 }
 
+// Decode needs [head, latent, nope]. Transpose once per layer for all prefix segments.
+__global__ void l31_flat_k(__nv_bfloat16 *dst, const __nv_bfloat16 *src) {
+    constexpr unsigned tile = 32, width = DS4_L31_NOPE, depth = DS4_L31_LATENT;
+    static_assert(width % tile == 0 && depth % tile == 0);
+    __shared__ __nv_bfloat16 block[tile][tile + 1];
+    const unsigned head = blockIdx.z * depth * width;
+    const unsigned col = blockIdx.x * tile, row = blockIdx.y * tile;
+    const unsigned x = threadIdx.x, y = threadIdx.y;
+    for (unsigned i = y; i < tile; i += blockDim.y) {
+        block[i][x] = src[head + (row + i) * width + col + x];
+    }
+    __syncthreads();
+    for (unsigned i = y; i < tile; i += blockDim.y) {
+        dst[head + (col + i) * depth + row + x] = block[x][i];
+    }
+}
+
 /* Per-head K = [latent . k_b[h] | k_pe] and V = latent . v_b[h]^T as BF16
  * rows [rows][heads][dim] (ds4_gpu_ling3vl_expand_kv with device weights). */
 extern "C" int ds4_gpu_l31_expand(ds4_gpu_tensor *k_full, ds4_gpu_tensor *value,
         const ds4_gpu_tensor *latent_cache, const ds4_gpu_tensor *k_pe_cache,
         const ds4_gpu_tensor *k_b, const ds4_gpu_tensor *v_b, uint32_t slot0, uint32_t rows,
-        uint32_t cap, ds4_l31_latent mode, ds4_gpu_tensor *scratch) {
-    constexpr uint32_t heads = DS4_L31_HEADS, key = DS4_L31_NOPE + DS4_L31_ROPE;
+        uint32_t cap, ds4_l31_latent mode, ds4_gpu_tensor *scratch, ds4_gpu_tensor *flat_k) {
+    constexpr uint32_t heads = DS4_L31_HEADS;
+    const uint32_t key = DS4_L31_NOPE + (k_pe_cache ? DS4_L31_ROPE : 0u);
     const uint64_t end = (uint64_t)slot0 + rows, elem = sizeof(__nv_bfloat16);
     const bool fp8 = mode == DS4_L31_LATENT_FP8;
-    if (!k_full || !value || !latent_cache || !k_pe_cache || !k_b || !v_b || !rows || !g_cublas_ready ||
+    const uint64_t weight = (uint64_t)heads * DS4_L31_NOPE * DS4_L31_LATENT * elem;
+    if (!k_full || !value || !latent_cache || !k_b || !v_b || !rows || !g_cublas_ready ||
+        k_b->bytes < weight || v_b->bytes < weight || (flat_k && (k_pe_cache || flat_k->bytes < weight)) ||
         end > cap || k_full->bytes < (uint64_t)rows * heads * key * elem ||
         value->bytes < (uint64_t)rows * heads * DS4_L31_VALUE * elem ||
-        latent_cache->bytes < ds4_l31_latent_bytes(cap, mode) || k_pe_cache->bytes < end * DS4_L31_ROPE * elem ||
+        latent_cache->bytes < ds4_l31_latent_bytes(cap, mode) ||
+        (k_pe_cache && k_pe_cache->bytes < end * DS4_L31_ROPE * elem) ||
         (fp8 && (!scratch || scratch->bytes < (uint64_t)rows * DS4_L31_LATENT * elem))) {
         return 0;
     }
@@ -755,19 +809,34 @@ extern "C" int ds4_gpu_l31_expand(ds4_gpu_tensor *k_full, ds4_gpu_tensor *value,
         latent = (const __nv_bfloat16 *)scratch->ptr;
     }
     const float alpha = 1.0f, beta = 0.0f;
-    cublasStatus_t st = cublasGemmStridedBatchedEx(g_cublas, CUBLAS_OP_N, CUBLAS_OP_N,
-        (int)DS4_L31_NOPE, (int)rows, (int)DS4_L31_LATENT, &alpha,
-        k_b->ptr, CUDA_R_16BF, (int)DS4_L31_NOPE, (long long)DS4_L31_LATENT * DS4_L31_NOPE,
-        latent, CUDA_R_16BF, (int)DS4_L31_LATENT, 0ll,
-        &beta, k_full->ptr, CUDA_R_16BF, (int)(heads * key), (long long)key, (int)heads,
-        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+    // Contiguous head weights can share one GEMM over the same latent rows.
+    auto project = [&](ds4_gpu_tensor *out, const ds4_gpu_tensor *w) {
+        constexpr int width = heads * DS4_L31_VALUE;
+        static_assert(DS4_L31_NOPE == DS4_L31_VALUE);
+        return cublasGemmEx(g_cublas, CUBLAS_OP_T, CUBLAS_OP_N, width, (int)rows, (int)DS4_L31_LATENT,
+            &alpha, w->ptr, CUDA_R_16BF, (int)DS4_L31_LATENT, latent, CUDA_R_16BF, (int)DS4_L31_LATENT,
+            &beta, out->ptr, CUDA_R_16BF, width, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+    };
+    cublasStatus_t st;
+    if (flat_k) {
+        if (slot0 == 0) {
+            const dim3 grid(DS4_L31_NOPE / 32, DS4_L31_LATENT / 32, heads);
+            l31_flat_k<<<grid, dim3(32, 8), 0, ds4_current_stream()>>>(
+                (__nv_bfloat16 *)flat_k->ptr, (const __nv_bfloat16 *)k_b->ptr);
+            if (!cuda_ok(cudaGetLastError(), "Ling-3.2 transpose K")) { return 0; }
+        }
+        st = project(k_full, flat_k);
+    } else {
+        st = cublasGemmStridedBatchedEx(g_cublas, CUBLAS_OP_N, CUBLAS_OP_N,
+            (int)DS4_L31_NOPE, (int)rows, (int)DS4_L31_LATENT, &alpha,
+            k_b->ptr, CUDA_R_16BF, (int)DS4_L31_NOPE, (long long)DS4_L31_LATENT * DS4_L31_NOPE,
+            latent, CUDA_R_16BF, (int)DS4_L31_LATENT, 0ll,
+            &beta, k_full->ptr, CUDA_R_16BF, (int)(heads * key), (long long)key, (int)heads,
+            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+    }
     if (!cublas_ok(st, "Ling-3.1 MLA expand K")) { return 0; }
-    // Every head reads the same latent rows; the value weights and output columns are contiguous.
-    constexpr int values = heads * DS4_L31_VALUE;
-    st = cublasGemmEx(g_cublas, CUBLAS_OP_T, CUBLAS_OP_N, values, (int)rows, (int)DS4_L31_LATENT,
-        &alpha, v_b->ptr, CUDA_R_16BF, (int)DS4_L31_LATENT, latent, CUDA_R_16BF, (int)DS4_L31_LATENT,
-        &beta, value->ptr, CUDA_R_16BF, values, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
-    if (!cublas_ok(st, "Ling-3.1 MLA expand V")) { return 0; }
+    if (!cublas_ok(project(value, v_b), "Ling-3.1 MLA expand V")) { return 0; }
+    if (!k_pe_cache) { return 1; }
     const uint64_t quads = (uint64_t)rows * heads * (DS4_L31_ROPE / 4u);
     ling3vl_expand_k_pe<__nv_bfloat16><<<(unsigned)((quads + 255u) / 256u), 256, 0, ds4_current_stream()>>>(
         (__nv_bfloat16 *)k_full->ptr, (const __nv_bfloat16 *)k_pe_cache->ptr, slot0, rows, heads, key,
