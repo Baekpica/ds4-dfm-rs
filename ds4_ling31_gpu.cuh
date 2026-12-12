@@ -19,6 +19,21 @@
 #include "cuda/l31_flash.cuh"
 #include "cuda/inkling2_vit_attn.cuh"
 
+extern "C" void ds4_gpu_l32_prefetch(const void *map, uint64_t bytes) {
+#if defined(__linux__) && defined(MADV_WILLNEED)
+    if (!g_cuda_sm121 || !map) { return; }
+    // One WILLNEED for the entire mapping only queues the first readahead window.
+    constexpr size_t window = 128u * 1024u;
+    auto *p = (uint8_t *)map;
+    while (bytes) {
+        const size_t n = bytes < window ? (size_t)bytes : window;
+        if (madvise(p, n, MADV_WILLNEED) != 0) { break; }
+        bytes -= n;
+        p += n;
+    }
+#endif
+}
+
 extern "C" int ds4_gpu_l32_vit_attn(ds4_gpu_tensor *out, const ds4_gpu_tensor *qkv, ds4_gpu_tensor *q,
         ds4_gpu_tensor *kv, const ds4_gpu_tensor *start, const ds4_gpu_tensor *end, uint32_t rows) {
     const char *flash = getenv("DS4_LING32_VIT_FLASH");

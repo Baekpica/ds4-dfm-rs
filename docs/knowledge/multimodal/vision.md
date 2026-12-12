@@ -28,3 +28,10 @@ tile by eight columns. Zero the unused Q half before the final MMA.
 The six warm TTFTs fell 42.86%. `test_inkling2_vit_attn` covers both
 widths against F64. Converter goldens passed and the 68 fixed-history
 top choices matched. [Trace, chunk controls and video miss](../../evidence/campaigns/2026-12/ling32-long-vision.md#tensor-core-vision-attention)
+
+On a coherent GB10 mapping, GPU page faults in a cold tower can dominate
+its first GEMMs. Ling-3.2 issues 128 KiB WILLNEED hints once at first
+media use. The first small TTFT fell 48.58%. One whole-file hint missed
+most pages. Recheck the window for other storage and keep pages
+reclaimable. Endpoint logits matched on all 21 pairs including repeats
+and changed pixels. [SSD control and gates](../../evidence/campaigns/2026-12/ling32-long-vision.md#read-ahead-on-first-media-use)

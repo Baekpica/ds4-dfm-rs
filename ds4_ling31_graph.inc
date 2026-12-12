@@ -46,6 +46,7 @@ typedef struct {
      * the pipelined prefill range attention (DS4_LING31_FA_PIPE=0: Ling-3.0's,
      * bit-identical) and SSD embedding row prefetch (DS4_LING31_EMBED_PREFETCH=0,
      * bit-identical). Latent rows are FP8 (ling31_latent_mode). */
+    bool vision_prefetch; // Pending until the first media request.
     bool fused, qkv_bf16, flash, pipe, split_rope, flat_k, router_tf32, q4_many, norm_bf16, residual_bf16, embed_prefetch;
     ds4_l31_latent latent_mode;
     ds4_ling_route route_mode;
@@ -336,6 +337,8 @@ static bool ling31_graph_alloc(ds4_ling31_graph *g, const ds4_model *m, const ds
     g->q4_many = !(many && !strcmp(many, "0"));
     g->norm_bf16 = !(norm16 && !strcmp(norm16, "0"));
     g->residual_bf16 = !(residual16 && !strcmp(residual16, "0"));
+    const char *vision = getenv("DS4_LING32_VIT_PREFETCH");
+    g->vision_prefetch = ling31_is_32() && !(vision && !strcmp(vision, "0"));
     g->embed_prefetch = !(prefetch && !strcmp(prefetch, "0"));
     g->ready = true;
     if (!ling31_graph_reset(g)) { ling31_graph_free(g); return false; }

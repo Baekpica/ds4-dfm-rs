@@ -24,6 +24,9 @@ typedef enum { DS4_LING_ROUTE_SERIAL, DS4_LING_ROUTE_GROUPED } ds4_ling_route;
 int ds4_gpu_l31_router(ds4_gpu_tensor *ids, ds4_gpu_tensor *weights, const ds4_gpu_tensor *logits,
     const void *map, uint64_t size, uint64_t offset, uint32_t rows, float scale, ds4_ling_route mode);
 
+/* Best-effort read-ahead for the directly mapped vision sidecar. */
+void ds4_gpu_l32_prefetch(const void *map, uint64_t bytes);
+
 /* A Ling-3.2 frame pair is one unmasked vision segment. */
 int ds4_gpu_l32_vit_attn(ds4_gpu_tensor *out, const ds4_gpu_tensor *qkv, ds4_gpu_tensor *q,
     ds4_gpu_tensor *kv, const ds4_gpu_tensor *start, const ds4_gpu_tensor *end, uint32_t rows);

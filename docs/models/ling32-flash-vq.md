@@ -207,5 +207,6 @@ Ling-3.1's [switches](ling31-flash-vq.md#diagnostic-switches) apply, plus:
 | `DS4_LING32_FLAT_K=0` | Use strided batches for [K expansion](../evidence/campaigns/2026-12/ling32-long-vision.md#single-k-projection) |
 | `DS4_LING32_WIDE_K=0` | Keep the [full-key segment budget](../evidence/campaigns/2026-12/ling32-long-vision.md#wider-key-segments) with compact keys |
 | `DS4_LING32_VIT_FLASH=0` | Restore F32 [vision attention](../evidence/campaigns/2026-12/ling32-long-vision.md#tensor-core-vision-attention) on GB10 |
+| `DS4_LING32_VIT_PREFETCH=0` | Disable [first-use vision read-ahead](../evidence/campaigns/2026-12/ling32-long-vision.md#read-ahead-on-first-media-use) on Linux GB10 |
 | `DS4_LING32_GROUP_ROUTER=0` | Use the serial expert-group selection |
 | `DS4_LING32_Q4_VERIFY=0` | Use the original Q4_K verification tile and shared-memory allocation |

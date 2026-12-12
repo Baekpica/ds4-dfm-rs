@@ -144,6 +144,10 @@ static bool ling32_media_check(const ds4_tokens *prompt, const ds4_ling32_span *
  * the largest span and released before the prefill it feeds. */
 static bool ling32_media_encode(ds4_session *s, const ds4_ling32_span *spans, ds4_l32_media *media) {
     ds4_engine *e = s->engine;
+    if (s->ling31_graph.vision_prefetch) {
+        ds4_gpu_l32_prefetch(e->vision_model.map, e->vision_model.size);
+        s->ling31_graph.vision_prefetch = false;
+    }
     uint32_t most = 0u;
     for (uint32_t i = 0; i < media->count; i++) {
         const uint32_t patches = spans[i].grid_h * spans[i].grid_w;

@@ -143,7 +143,7 @@ identical prompt IDs and distinct logits. The repeat matched the original.
 
 ### Tensor-core vision attention
 
-The F32 tile spent 2,175 of 3,680 ms on a 6,144-patch invoice and 1,099 of
+`90691b37`. The F32 tile spent 2,175 of 3,680 ms on a 6,144-patch invoice and 1,099 of
 2,570 ms on two 3,072-patch video pairs. One isolated call took 80.41 and
 20.21 ms at 95% load/store utilization. At 107.8 TFLOP/s, the BF16
 floors for QK and PV together are 1.61 and 0.40 ms.
@@ -185,3 +185,45 @@ Greedy continuations differed on the document and original screen.
 Both paths read the $385 total and the changed count of 9. Both missed
 the 3 → 9 → 3 video transition. The timing set does not establish video
 understanding.
+
+### Read ahead on first media use
+
+After tensor-core attention the first 256 × 256 image still took 2,468 ms
+from sync to argmax. Its tower took 1,941 ms. Three groups of cuBLAS
+kernels alone accounted for 1,580 ms. On GB10 CUDA reads the 0.85 GiB
+mapped vision GGUF through host page tables.
+
+An isolated read of this file used 108 sequential GPU scans, replacing
+the projections with coalesced loads. The cold sequential floor is about
+145 ms at 6.3 GB/s from NVMe, or 3.7 ms resident at 245 GB/s. Starting
+with zero resident pages, on-demand scans took 1.85–1.94 s, versus 5.55 ms
+on repeat. One whole-map WILLNEED hint cost 2.30–2.44 s including the
+scan. POPULATE_READ took 0.93–0.99 s. With 512 KiB hints, only 111,426 of
+222,850 pages were resident before the GPU read. Using the host's 128 KiB
+readahead window covered all pages and took 485–508 ms including hints.
+
+Issue bounded WILLNEED hints once per graph at the first validated
+Ling-3.2 media encode on Linux GB10. This avoids the measured 4.9 ms
+repeat hint cost. Pages remain reclaimable. Errors leave ordinary
+demand paging in place. Text-only requests never touch the sidecar
+through this path. Set `DS4_LING32_VIT_PREFETCH=0` to disable it.
+In model the cold tower fell to 724 ms and sync including hints to
+1,243 ms. These cold times depend on SSD and page residency.
+
+| Metric | A | B | Change |
+|---|---|---|---:|
+| First small TTFT, s | 2.601, 2.499, 2.067 | 1.248, 1.285, 1.329 | −48.58% |
+| Six warm TTFTs, s | 7.600, 7.626, 7.610 | 7.631, 7.604, 7.620 | +0.13% |
+| Warm sync through argmax, s | 7.398, 7.423, 7.408 | 7.421, 7.408, 7.407 | flat |
+| Decode, 96 tokens, tok/s | 18.431, 19.161, 18.478 | 19.128, 18.117, 19.270 | +3.52% |
+
+All three cold pairs improved. Warm and decode changes were mixed.
+Busy clocks 2177–2190 MHz, minimum available 8.01 GiB, no full PSI.
+Both endpoint F32 vectors, IDs and tokens matched for all 21 request
+pairs. Converter golden results were unchanged. The media regression
+also checks a same-pixel replay and different pixels at identical IDs.
+
+One further process completed a 2,048 × 2,048 still (16,384 patches,
+4,125 prompt tokens, 4.19 s to first token) and a single-frame 4,096 ×
+2,304 clip (36,864 patches, 9,251 tokens, 11.21 s). These are warmed
+boundary checks with different prompts from the original campaign.
