@@ -798,9 +798,9 @@ extern "C" int ds4_mmq_q8_0_quantize_ref(
  * the producer's sticky scratch may hold stale bytes).  Requires the
  * padded row width to equal K so the producer's block addressing
  * (ib = kseg*N + row) matches the quantizer's exactly. */
-extern "C" int ds4_mmq_q8_0_dense_preq(
+static int mmq_q8_preq(
         const void * W, const void * Y_q8_mmq, size_t y_bytes, float * out,
-        int M, int N, int K, cudaStream_t stream) {
+        int M, int N, int K, cudaStream_t stream, ds4_mmq_epilogue epilogue) {
     const char *tag = "ds4_mmq_q8_0_dense_preq";
     if (!W || !Y_q8_mmq || !out) {
         fprintf(stderr, "%s: null pointer\n", tag);
@@ -861,6 +861,8 @@ extern "C" int ds4_mmq_q8_0_dense_preq(
         /*stride_sample_x=*/0, /*stride_sample_y=*/s12, /*stride_sample_dst=*/0,
         /*use_stream_k=*/use_stream_k,
         /*ncols_max=*/(int64_t)N,
+        /*x_soa=*/nullptr, /*soa_blocks=*/0,
+        /*bf16_dst=*/epilogue == DS4_MMQ_BF16,
     };
     mul_mat_q_case<GGML_TYPE_Q8_0>(*ctx, args, stream);
     cudaError_t err = cudaGetLastError();
@@ -868,8 +870,22 @@ extern "C" int ds4_mmq_q8_0_dense_preq(
         fprintf(stderr, "%s: mul_mat_q_case launch failed: %s\n", tag, cudaGetErrorString(err));
         return -3;
     }
-    ds4_mmq_sanitize_f32(out, (uint64_t)M * (uint64_t)N, stream);
+    if (epilogue == DS4_MMQ_F32) {
+        ds4_mmq_sanitize_f32(out, (uint64_t)M * (uint64_t)N, stream);
+    }
     return 0;
+}
+
+extern "C" int ds4_mmq_q8_0_dense_preq(
+        const void * W, const void * Y_q8_mmq, size_t y_bytes, float * out,
+        int M, int N, int K, cudaStream_t stream) {
+    return mmq_q8_preq(W, Y_q8_mmq, y_bytes, out, M, N, K, stream, DS4_MMQ_F32);
+}
+
+extern "C" int ds4_mmq_q8_0_bf16_preq(
+        const void * W, const void * Y_q8_mmq, size_t y_bytes, float * out,
+        int M, int N, int K, cudaStream_t stream) {
+    return mmq_q8_preq(W, Y_q8_mmq, y_bytes, out, M, N, K, stream, DS4_MMQ_BF16);
 }
 
 extern "C" int ds4_mmq_q8_0_dense_pair(

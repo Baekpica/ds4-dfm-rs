@@ -37,6 +37,40 @@ __global__ void __launch_bounds__(GLMVQ_FA_THREADS, 1) ernie_hca_flash(
     l31_fa_tile<false>(out, partial, stats, nullptr, q, raw, nullptr, nullptr, rows, per, .04419417382415922f);
 }
 
+// After the window fills, four tiles wrap at most once. The rest
+// read complete compressor blocks in order, with padding only at the end.
+struct ernie_hca_span : ernie_hca_rows {
+    uint32_t start;
+
+    static constexpr uint32_t window = 128;
+    static constexpr uint32_t min_pos = 32768;  // Short spans gain little from the specialized copy.
+    static_assert(window % GLMVQ_FA_KEYS == 0);
+
+    __device__ void stage(uint8_t *dst, const __nv_bfloat16 *raw, uint32_t tile, uint32_t slots) const {
+        constexpr uint32_t keys = GLMVQ_FA_KEYS / (GLMVQ_FA_THREADS / 32);
+        const uint32_t first = (threadIdx.x / 32) * keys;
+        #pragma unroll
+        for (uint32_t i = 0; i < keys; i++) {
+            const uint32_t slot = tile * GLMVQ_FA_KEYS + first + i;
+            const uint32_t k = start + slot;
+            const auto *src = tile < window / GLMVQ_FA_KEYS
+                ? raw + (k >= ring ? k - ring : k) * GLMVQ_FA_LATENT
+                : compressed + (min(slot, slots - 1) - window) * GLMVQ_FA_LATENT;
+            #pragma unroll
+            for (uint32_t c = threadIdx.x % 32; c < GLMVQ_FA_ROW / 16; c += 32) {
+                glmvq_fa_copy(dst + glmvq_fa_swz(first + i, c), src + c * 8, slot < slots ? 16 : 0);
+            }
+        }
+    }
+};
+
+__global__ void __launch_bounds__(GLMVQ_FA_THREADS, 1) ernie_hca_prefill(
+        __nv_bfloat16 *out, const __nv_bfloat16 *q, const __nv_bfloat16 *raw, ernie_hca_rows rows) {
+    const ernie_hca_span keys{rows, (rows.pos0 + blockIdx.x + 1 - ernie_hca_span::window) % rows.ring};
+    l31_fa_tile<false, true>(out, nullptr, nullptr, nullptr, q, raw, nullptr, nullptr,
+                             keys, UINT32_MAX, .04419417382415922f);
+}
+
 // Both attention paths keep each split's output, max and sum in the expert
 // intermediate. A single split writes the output directly and needs no scratch.
 static inline uint32_t ernie_flash_splits(uint32_t slots, uint32_t rows, uint32_t cap, uint32_t *per) {

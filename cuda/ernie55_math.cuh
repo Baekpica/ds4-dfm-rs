@@ -239,6 +239,37 @@ template <bool ROUND> __global__ void ernie_apply_gate(float *x, const float *ga
         x[i] = glmvq_round((ROUND ? glmvq_round(x[i]) : x[i]) * glmvq_sigmoid(gate[i]));
     }
 }
+// Emit MMQ's D4 operand directly. Each warp packs 128 consecutive values
+// in four groups of 32, with the same two BF16 boundaries as ernie_apply_gate.
+struct alignas(16) ernie_d4 {
+    float scales[4];
+    char4 codes[32];
+};
+static_assert(sizeof(ernie_d4) == 144, "MMQ Q8_1 D4 layout");
+
+template <bool ROUND>
+__global__ void ernie_gate_q8(ernie_d4 *out, const float *x, const float *gate) {
+    const int col = blockIdx.y * blockDim.x + threadIdx.x;
+    const int i = blockIdx.x * (gridDim.y * blockDim.x) + col;
+    const float4 a = ((const float4 *)x)[i], b = ((const float4 *)gate)[i];
+    auto gated = [](float v, float g) {
+        return glmvq_round((ROUND ? glmvq_round(v) : v) * glmvq_sigmoid(g));
+    };
+    const float4 v = make_float4(gated(a.x, b.x), gated(a.y, b.y), gated(a.z, b.z), gated(a.w, b.w));
+    float peak = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+#pragma unroll
+    for (int offset = 4; offset; offset >>= 1) {
+        peak = fmaxf(peak, __shfl_xor_sync(0xffffffffu, peak, offset));
+    }
+    const float inverse = 127.f / peak;
+    ernie_d4 &block = out[(col / 32) * gridDim.x + blockIdx.x];
+    block.codes[col % 32] = make_char4(roundf(v.x * inverse), roundf(v.y * inverse),
+                                      roundf(v.z * inverse), roundf(v.w * inverse));
+    if (!(col % 8)) {
+        block.scales[col % 32 / 8] = 1.f / inverse;
+    }
+}
+
 __global__ void ernie_vha_matrix(float *m, const ernie_bf *u, const ernie_bf *v) {
     int i = blockIdx.x, j = threadIdx.x;
     float x = i == j ? 1.f : 0.f;
@@ -247,13 +278,12 @@ __global__ void ernie_vha_matrix(float *m, const ernie_bf *u, const ernie_bf *v)
     }
     m[i * 64 + j] = x;
 }
-__global__ void ernie_router(int *ids, float *probs, const float *a, const float *b, const float *bias,
-                             const float *scale) {
-    int e = threadIdx.x, t = blockIdx.x;
-    __shared__ float peak[16], sum, scores[10];
-    __shared__ int selected[10], winner[16];
-    float score = glmvq_sigmoid(a[t * 512 + e]) + glmvq_sigmoid(b[t * 512 + e]);
-    float rank = score + bias[e];
+// One lane per expert. Preserve the original comparison path on older
+// devices and for rows without a finite ordering.
+__device__ __forceinline__ void ernie_pick(int *selected, float *scores, float score, float rank) {
+    const int e = threadIdx.x;
+    __shared__ float peak[16];
+    __shared__ int winner[16];
     for (int k = 0; k < 10; k++) {
         float v = rank;
         int id = e;
@@ -285,6 +315,57 @@ __global__ void ernie_router(int *ids, float *probs, const float *a, const float
             rank = -INFINITY;
         }
         __syncthreads();
+    }
+}
+
+#if __CUDA_ARCH__ >= 800
+__device__ __forceinline__ void ernie_pick_warp(int *selected, float *scores, float score, float rank) {
+    constexpr unsigned warps = ERNIE_EXPERTS / 32;
+    __shared__ unsigned peak[warps];
+    const unsigned e = threadIdx.x, lane = e % 32, warp = e / 32;
+
+    // Map finite floats to unsigned order, merging signed zeros. Zero
+    // itself sorts below every live key and retires the winning expert.
+    const unsigned u = __float_as_uint(rank);
+    unsigned key = u & 0x80000000u ? ~u : u ^ 0x80000000u;
+    if (!(u << 1)) { key = 0x80000000u; }
+    #pragma unroll
+    for (int k = 0; k < ERNIE_USED; k++) {
+        const unsigned local = __reduce_max_sync(0xffffffffu, key);
+        const unsigned low = __ffs(__ballot_sync(0xffffffffu, key == local)) - 1;
+        if (!lane) { peak[warp] = local; }
+        __syncthreads();
+
+        // Every warp chooses the same first warp, then its lowest
+        // winning lane writes the unbiased score for normalization.
+        const unsigned candidate = lane < warps ? peak[lane] : 0;
+        const unsigned top = __reduce_max_sync(0xffffffffu, candidate);
+        const unsigned first = __ffs(__ballot_sync(0xffffffffu, candidate == top)) - 1;
+        if (warp == first && lane == low) {
+            selected[k] = e;
+            scores[k] = score;
+            key = 0;
+        }
+        __syncthreads();
+    }
+}
+#endif
+
+template <bool REDUX = false>
+__global__ void ernie_router(int *ids, float *probs, const float *a, const float *b, const float *bias,
+                             const float *scale) {
+    int e = threadIdx.x, t = blockIdx.x;
+    __shared__ float sum, scores[ERNIE_USED];
+    __shared__ int selected[ERNIE_USED];
+    float score = glmvq_sigmoid(a[t * 512 + e]) + glmvq_sigmoid(b[t * 512 + e]);
+    float rank = score + bias[e];
+#if __CUDA_ARCH__ >= 800
+    if (REDUX && !__syncthreads_or(!isfinite(rank))) {
+        ernie_pick_warp(selected, scores, score, rank);
+    } else
+#endif
+    {
+        ernie_pick(selected, scores, score, rank);
     }
     if (!e) {
         sum = 0.f;
@@ -494,6 +575,34 @@ __global__ void ernie_reduce(float *out, const float *down, const float *weight)
     }
     out[t * 2048 + d] = glmvq_round(sum);
 }
+// Keep eight channels per lane across the latent RMS. Round the expert
+// sum before squaring and preserve the two-pass kernel's reduction order.
+static constexpr unsigned ERNIE_LAT_THREADS = 256;
+__global__ void ernie_latent_norm(float *out, const ernie_bf *weight, const float *down, const float *probs) {
+    constexpr unsigned width = 2048, items = width / ERNIE_LAT_THREADS;
+    const unsigned row = blockIdx.x;
+    float v[items], w[items], ss = 0.f;
+    #pragma unroll
+    for (unsigned j = 0; j < items; j++) {
+        const unsigned d = j * ERNIE_LAT_THREADS + threadIdx.x;
+        w[j] = float(weight[d]);
+        float sum = 0.f;
+        #pragma unroll
+        for (unsigned i = 0; i < ERNIE_USED; i++) {
+            const unsigned pair = row * ERNIE_USED + i;
+            sum = fmaf(probs[pair], down[pair * width + d], sum);
+        }
+        v[j] = glmvq_round(sum);
+        ss = fmaf(v[j], v[j], ss);
+    }
+
+    const float gain = rsqrtf(ernie_sum(ss) / width + 1e-6f);
+    #pragma unroll
+    for (unsigned j = 0; j < items; j++) {
+        out[row * width + j * ERNIE_LAT_THREADS + threadIdx.x] = glmvq_round(v[j] * gain * w[j]);
+    }
+}
+
 __global__ void ernie_add(float *out, const float *shared, int count) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < count) {

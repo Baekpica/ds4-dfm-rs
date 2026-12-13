@@ -1,0 +1,15 @@
+ERNIE 5.5 Flash Preview hVQ R13+8 on one DGX Spark
+Engine source 6dd4b8e3d113a6d4aea0d90f2ff2f208d80c0e09
+make -j6 CUDA_ARCH=sm_121 ds4-bench-perf
+Benchmark SHA256 a221be35ff52dcd4f41e940c393b2ed871a6e76a31e70238f15af25b4040fcf7
+Baekpica/ERNIE-5.5-Flash-Preview-VQ-GGUF at ea01bb256530b6f78395cbc9cf825d1a1b5a18ac
+Release manifest SHA256 fdd0677983509765036d4e585a72c6e638307b49f0c68271f2f1c9ab1b39a958
+Prompt SHA256 7098e9cd4bfa511f4737f7a583cb668781f370477361386a62246b5712ddfb2b, twelve copies of tests/long_context_story_prompt.txt with one extra LF after each copy.
+GB10, 48 SMs, driver 620.70.10, CUDA 13.5.79, sm_121a.
+Linux boot ID bd9b2e59-46c4-4905-a6c3-c20c5a63d080, nvidia-clocks.service applied 300–2,200 MHz.
+535 samples at >=70% utilization, 2177–2190 MHz.
+One fresh process, one bank, cold page cache, native allocation, 2,048-row chunks, two DSpark proposals, 64 greedy tokens per frontier.
+First prefix cold. Each later prefill restores the preceding prompt and extends it. Decode includes the first step.
+Generation cycles in frontier order 33, 40, 36, 43, 35, 36, 36, 33.
+Guard reserve/trip 2 GiB, full PSI limit 40%, minimum available 7.76 GiB, maximum full PSI 0.00%, exit 0.
+python3 tools/host_memory_guard.py --max-gib 128 --high-gib 128 --reserve-gib 2 --trip-gib 2 --psi-full-limit 40 --timeout 3000 --log "$log" -- taskset -c 5-9,15-19 ./ds4-bench-perf --cuda -m "$model" --dump-frontier-logits-dir "$dump" --prompt-file story.txt --ctx-alloc 1048576 --ctx-start 2048 --ctx-max 262144 --gen-tokens 64 --csv "$csv" --step-mul 2 --mtp-draft 2

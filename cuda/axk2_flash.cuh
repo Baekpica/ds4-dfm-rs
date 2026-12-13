@@ -10,7 +10,7 @@
  * selected[row][i], skipped when it lies above the row's position (a row
  * that sees fewer than 2,048 keys selects every one of them plus masked
  * fillers). Sparse tiles gather each selected row's exponent. */
-enum class ax_fa_keys { serial, cooperative, staged, ernie, xing, xing_bf16 };
+enum class ax_fa_keys { serial, cooperative, staged, ernie, xing, xing_bf16, ernie_full };
 
 struct ernie_fa_cache {
     const uint8_t *rows;
@@ -18,6 +18,9 @@ struct ernie_fa_cache {
 };
 static constexpr uint32_t ERNIE_FA_SMEM = L31_FA_SMEM + 2 * GLMVQ_FA_KEYS * 4 * sizeof(float);
 static_assert(ERNIE_FA_SMEM <= 101376);
+static constexpr uint32_t ERNIE_FA_WINDOW = 128;
+static constexpr uint32_t ERNIE_FA_FULL = ERNIE_FA_WINDOW + DS4_AXK2_TOPK;
+static_assert(ERNIE_FA_WINDOW % GLMVQ_FA_KEYS == 0 && ERNIE_FA_FULL % GLMVQ_FA_KEYS == 0);
 
 struct __align__(8) ax_fa_key { uint32_t index; int32_t exponent; };
 static_assert(DS4_AXK2_TOPK * sizeof(ax_fa_key) <=
@@ -48,7 +51,9 @@ __global__ void xing_expand_latent(uint8_t *out, const uint8_t *packed) {
 template <typename T, ax_fa_keys KEYS = ax_fa_keys::serial, typename QAbs = float>
 __global__ void __launch_bounds__(GLMVQ_FA_THREADS, 1) ax_fa_kernel(
         T *out, float *partial, float *stats, const float *q, const QAbs *q_abs,
-        std::conditional_t<KEYS == ax_fa_keys::ernie || KEYS == ax_fa_keys::xing || KEYS == ax_fa_keys::xing_bf16, ernie_fa_cache, const void *> latent,
+        std::conditional_t<KEYS == ax_fa_keys::ernie || KEYS == ax_fa_keys::ernie_full ||
+                           KEYS == ax_fa_keys::xing || KEYS == ax_fa_keys::xing_bf16,
+                           ernie_fa_cache, const void *> latent,
         const int8_t *exps, const __nv_bfloat16 *k_pe, const void *selected,
         uint32_t pos0, uint32_t tiles_per_split, float scale) {
     extern __shared__ __align__(16) uint8_t fa_shared[];
@@ -64,7 +69,9 @@ __global__ void __launch_bounds__(GLMVQ_FA_THREADS, 1) ax_fa_kernel(
     const uint32_t tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5;
     const uint32_t g = lane >> 2, q4 = lane & 3u, group = warp & 3u, half = warp >> 2;
     const uint32_t row = blockIdx.x, split = blockIdx.y;
-    constexpr bool ernie = KEYS == ax_fa_keys::ernie;
+    // Unsplit ERNIE prefill past the dense prefix has no padding or masked keys.
+    constexpr bool full = KEYS == ax_fa_keys::ernie_full;
+    constexpr bool ernie = KEYS == ax_fa_keys::ernie || full;
     constexpr bool expanded = KEYS == ax_fa_keys::xing_bf16;
     constexpr bool xing = KEYS == ax_fa_keys::xing || expanded, scaled = ernie || xing;
     constexpr unsigned heads_per_row = xing ? 128 : GLMVQ_FA_HEADS;
@@ -75,8 +82,8 @@ __global__ void __launch_bounds__(GLMVQ_FA_THREADS, 1) ax_fa_kernel(
                                  : xing ? min(position + 1, (uint32_t)DS4_AXK2_TOPK)
                                  : (selected ? (uint32_t)DS4_AXK2_TOPK : position + 1);
     const uint32_t total = (slots + GLMVQ_FA_KEYS - 1) / GLMVQ_FA_KEYS;
-    const uint32_t first = split * tiles_per_split;
-    const uint32_t last = min(total, first + tiles_per_split);
+    const uint32_t first = full ? 0 : split * tiles_per_split;
+    const uint32_t last = full ? ERNIE_FA_FULL / GLMVQ_FA_KEYS : min(total, first + tiles_per_split);
     const uint32_t head0 = group * 16;
     const uint32_t *sel = selected ? (const uint32_t *)selected + (uint64_t)row * DS4_AXK2_TOPK : nullptr;
 
@@ -101,9 +108,17 @@ __global__ void __launch_bounds__(GLMVQ_FA_THREADS, 1) ax_fa_kernel(
     // Expanded Xing rows ring the selected ids of later tiles through the
     // unused scale slots: copied two tiles ahead, they are in shared memory by
     // the copy that needs them, where a global load there stalled every warp.
-    uint32_t *ring = (uint32_t *)kexp;
+    // Full ERNIE rows instead reuse the two unused mask buffers. Prefetch
+    // one tile ahead, only after the recent window. The tile's wait and
+    // block barrier cover the next ID read and the previous buffer's reuse.
+    constexpr unsigned window_tiles = ERNIE_FA_WINDOW / GLMVQ_FA_KEYS;
+    uint32_t *ring = full ? kidx : (uint32_t *)kexp;
     const bool ringed = expanded && position >= DS4_AXK2_TOPK;
     auto ring_copy = [&](uint32_t tile) {
+        if (full && tile >= window_tiles && tile < last && warp == 0 && lane < GLMVQ_FA_KEYS / 4) {
+            glmvq_fa_copy(ring + (tile % 2) * GLMVQ_FA_KEYS + 4 * lane,
+                          sel + (tile - window_tiles) * GLMVQ_FA_KEYS + 4 * lane, 16);
+        }
         if (ringed && warp == 0 && lane < GLMVQ_FA_KEYS / 4 && tile < last) {
             glmvq_fa_copy(ring + (tile % 3) * GLMVQ_FA_KEYS + 4 * lane, sel + tile * GLMVQ_FA_KEYS + 4 * lane, 16);
         }
@@ -121,7 +136,10 @@ __global__ void __launch_bounds__(GLMVQ_FA_THREADS, 1) ax_fa_kernel(
             const uint32_t key_slot = warp * per_warp + lane;
             const uint32_t slot = tile * GLMVQ_FA_KEYS + key_slot;
             if (lane < per_warp) {
-                if constexpr (ernie) {
+                if constexpr (full) {
+                    my_key = slot < ERNIE_FA_WINDOW ? position + 1 - ERNIE_FA_WINDOW + slot
+                                                   : ring[buf * GLMVQ_FA_KEYS + key_slot];
+                } else if constexpr (ernie) {
                     if (slot < recent) { my_key = older + slot; }
                     else if (slot < slots) { my_key = older <= DS4_AXK2_TOPK ? slot - recent : sel[slot - recent]; }
                 } else if constexpr (xing) {
@@ -140,7 +158,7 @@ __global__ void __launch_bounds__(GLMVQ_FA_THREADS, 1) ax_fa_kernel(
                     if (slot < slots) { my_key = sel ? sel[slot] : slot; }
                     if (my_key > position) { my_key = GLMVQ_FA_NONE; }
                 }
-                kidx[buf * GLMVQ_FA_KEYS + key_slot] = my_key;
+                if constexpr (!full) { kidx[buf * GLMVQ_FA_KEYS + key_slot] = my_key; }
                 if constexpr (KEYS == ax_fa_keys::cooperative) {
                     if (sel) { kexp[buf * GLMVQ_FA_KEYS + key_slot] = my_key == GLMVQ_FA_NONE ? 0 : exps[my_key]; }
                 }
@@ -161,8 +179,8 @@ __global__ void __launch_bounds__(GLMVQ_FA_THREADS, 1) ax_fa_kernel(
                     if (sel) { kexp[buf * GLMVQ_FA_KEYS + key_slot] = key == GLMVQ_FA_NONE ? 0 : exps[key]; }
                 }
             }
-            const uint32_t bytes = key == GLMVQ_FA_NONE ? 0 : 16;
-            const uint64_t at = key == GLMVQ_FA_NONE ? 0 : key;
+            const uint32_t bytes = !full && key == GLMVQ_FA_NONE ? 0 : 16;
+            const uint64_t at = !full && key == GLMVQ_FA_NONE ? 0 : key;
             if constexpr (expanded) {
                 const uint8_t *kv = latent.rows + at * (GLMVQ_FA_ROW + L31_FA_PE_ROW);
                 uint8_t *target = tiles + buf * GLMVQ_FA_TILE;
@@ -179,7 +197,12 @@ __global__ void __launch_bounds__(GLMVQ_FA_THREADS, 1) ax_fa_kernel(
                 if (lane < L31_FA_PE_ROW / 16) {
                     glmvq_fa_copy(pe + l31_fa_pe_swz(key_slot, lane), kv + 528 + lane * 16, bytes);
                 }
-                if (lane < 4) {
+                if constexpr (full) {
+                    // The four scales form one aligned copy beside the codes.
+                    if (!lane) {
+                        glmvq_fa_copy(kexp + (buf * GLMVQ_FA_KEYS + key_slot) * 16, kv + 512, 16);
+                    }
+                } else if (lane < 4) {
                     ((float *)kexp)[(buf * GLMVQ_FA_KEYS + key_slot) * 4 + lane] =
                         bytes ? ((const float *)(kv + 512))[lane] : 1.0f;
                 }
@@ -192,7 +215,7 @@ __global__ void __launch_bounds__(GLMVQ_FA_THREADS, 1) ax_fa_kernel(
                 }
             }
         }
-        ring_copy(tile + 2);
+        ring_copy(tile + (full ? 1 : 2));
         // Dense tiles copy their 32 row exponents at once (the cache starts
         // zeroed, so rows past the live keys hold finite exponents).
         if (!scaled && !sel && tid < GLMVQ_FA_KEYS / 16) {
@@ -203,7 +226,7 @@ __global__ void __launch_bounds__(GLMVQ_FA_THREADS, 1) ax_fa_kernel(
     float o[32][4] = {};
     float m[2] = {-INFINITY, -INFINITY}, l[2] = {0.0f, 0.0f};
     if constexpr (ernie) {
-        if (split == 0) {
+        if (full || split == 0) {
             m[0] = float(latent.sinks[head0 + g]) * 1.4426950408889634f;
             m[1] = float(latent.sinks[head0 + g + 8]) * 1.4426950408889634f;
             l[0] = l[1] = 1.0f;
@@ -211,7 +234,7 @@ __global__ void __launch_bounds__(GLMVQ_FA_THREADS, 1) ax_fa_kernel(
     }
     const float log2_scale = scale * 1.4426950408889634f;
     if (first < last) { issue(first, 0); }
-    ring_copy(first + 1);
+    if (!full) { ring_copy(first + 1); }
     asm volatile("cp.async.commit_group;" ::: "memory");
     for (uint32_t tile = first; tile < last; tile++) {
         const uint32_t buf = (tile - first) & 1u;
@@ -290,7 +313,7 @@ __global__ void __launch_bounds__(GLMVQ_FA_THREADS, 1) ax_fa_kernel(
         for (uint32_t j = 0; j < 4; j++) {
             #pragma unroll
             for (uint32_t e = 0; e < 2; e++) {
-                const bool valid = ids[j * 8 + 2 * q4 + e] != GLMVQ_FA_NONE;
+                const bool valid = full || ids[j * 8 + 2 * q4 + e] != GLMVQ_FA_NONE;
                 s[j][e] = valid ? s[j][e] * log2_scale : -INFINITY;
                 s[j][e + 2] = valid ? s[j][e + 2] * log2_scale : -INFINITY;
                 peak[0] = fmaxf(peak[0], s[j][e]);
@@ -348,7 +371,7 @@ __global__ void __launch_bounds__(GLMVQ_FA_THREADS, 1) ax_fa_kernel(
     }
 
     const uint32_t heads[2] = {head0 + g, head0 + g + 8};
-    if (partial) {
+    if (!full && partial) {
         const uint64_t base = ((uint64_t)row * gridDim.y + split) * heads_per_row + head_base;
         #pragma unroll
         for (uint32_t h = 0; h < 2; h++) {

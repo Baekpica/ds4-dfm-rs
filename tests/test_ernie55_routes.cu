@@ -53,6 +53,10 @@ static void check_decode_experts() {
     auto *ids = managed<int>(ERNIE_DEC_ROWS * ERNIE_USED);
     auto *latent = managed<float>(ERNIE_DEC_ROWS * width), *mid = managed<float>(count), *mid2 = managed<float>(count);
     auto *down = managed<float>(count), *down2 = managed<float>(count);
+    auto *norm = managed<ernie_bf>(width);
+    auto *probs = managed<float>(ERNIE_DEC_ROWS * ERNIE_USED);
+    for (unsigned i = 0; i < width; i++) { norm[i] = __float2bfloat16(0.5f + (i % 13) / 16.f); }
+    for (unsigned p = 0; p < ERNIE_DEC_ROWS * ERNIE_USED; p++) { probs[p] = (p % 11 + 1) / 64.f; }
     for (unsigned i = 0; i < ERNIE_DEC_BOOKS; i++) { ((uint8_t *)book)[i] = 0x28 + i % 19; }
     for (unsigned e = 0; e < 3; e++) {
         uint8_t *matrix = weights + e * bytes;
@@ -88,7 +92,16 @@ static void check_decode_experts() {
         assert(cudaDeviceSynchronize() == cudaSuccess);
         assert(std::equal(mid, mid + pairs * width, mid2));
         assert(std::equal(down, down + pairs * width, down2));
+
+        // Both intermediate buffers are free once the down projection finishes.
+        ernie_reduce<<<dim3(rows, 8), 256>>>(mid, down, probs);
+        ernie_norm<<<rows, 256>>>(mid, norm, width, width);
+        ernie_latent_norm<<<rows, ERNIE_LAT_THREADS>>>(mid2, norm, down2, probs);
+        assert(cudaDeviceSynchronize() == cudaSuccess);
+        assert(std::equal(mid, mid + rows * width, mid2));
     }
+    assert(cudaFree(norm) == cudaSuccess);
+    assert(cudaFree(probs) == cudaSuccess);
 }
 
 template<unsigned experts_n, unsigned used, unsigned hidden, unsigned ffn>
@@ -164,7 +177,40 @@ static void check_routes() {
     check_verify_tiles(experts, mock, ids);
 }
 
+static void check_router() {
+    constexpr int rows = 8, count = rows * ERNIE_USED;
+    auto *a = managed<float>(rows * ERNIE_EXPERTS), *b = managed<float>(rows * ERNIE_EXPERTS);
+    auto *bias = managed<float>(ERNIE_EXPERTS), *scale = managed<float>(ERNIE_EXPERTS);
+    auto *ids = managed<int>(2 * count);
+    auto *probs = managed<float>(2 * count);
+    for (int e = 0; e < ERNIE_EXPERTS; e++) {
+        scale[e] = 1.f + (e % 7) / 8.f;
+        for (int t = 0; t < rows; t++) {
+            const int i = t * ERNIE_EXPERTS + e;
+            a[i] = t ? ((i * 17) % 31 - 15) / 8.f : 0.f;
+            b[i] = t ? ((i * 23) % 19 - 9) / 4.f : 0.f;
+        }
+    }
+    // Ties across all warps, negative ranks, and biased selection.
+    for (int pass = 0; pass < 3; pass++) {
+        for (int e = 0; e < ERNIE_EXPERTS; e++) {
+            bias[e] = pass == 0 ? -1.f : pass == 1 ? -3.f : (e % 33 - 15) / 16.f;
+        }
+        ernie_router<false><<<rows, ERNIE_EXPERTS>>>(ids, probs, a, b, bias, scale);
+        ernie_router<true><<<rows, ERNIE_EXPERTS>>>(ids + count, probs + count, a, b, bias, scale);
+        assert(cudaDeviceSynchronize() == cudaSuccess);
+        assert(std::equal(ids, ids + count, ids + count));
+        assert(std::equal(probs, probs + count, probs + count));
+        if (!pass) {
+            for (int k = 0; k < ERNIE_USED; k++) { assert(ids[count + k] == k); }
+        }
+    }
+    for (auto *p : {a, b, bias, scale, probs}) { assert(cudaFree(p) == cudaSuccess); }
+    assert(cudaFree(ids) == cudaSuccess);
+}
+
 int main() {
+    check_router();
     check_routes<ERNIE_EXPERTS, ERNIE_USED, 2048, 2048>();
     check_routes<256, 8, 4096, 2048>();
     check_decode_experts();

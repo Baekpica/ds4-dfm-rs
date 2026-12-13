@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 template <class T> static T *managed(size_t count) {
     T *p;
@@ -91,6 +92,17 @@ static void check_dsa(uint32_t pos, uint32_t row_cap = ERNIE_PREFILL) {
         norm += double(want[i]) * want[i];
     }
     assert(norm > 0 && error < norm * 2.5e-5);
+    if (pos >= ERNIE_FA_FULL) {
+        // All 68 tiles are live. Compare every latent after multiple ID-buffer wraps.
+        auto *full = managed<float>(rows * 32768);
+        assert(cudaFuncSetAttribute(ax_fa_kernel<float, ax_fa_keys::ernie_full>,
+                                    cudaFuncAttributeMaxDynamicSharedMemorySize, ERNIE_FA_SMEM) == cudaSuccess);
+        ax_fa_kernel<float, ax_fa_keys::ernie_full><<<rows, GLMVQ_FA_THREADS, ERNIE_FA_SMEM>>>(
+            full, nullptr, nullptr, pe, q, ernie_fa_cache{kv, sinks}, nullptr, nullptr, selected, pos, UINT32_MAX, .0625f);
+        assert(cudaDeviceSynchronize() == cudaSuccess);
+        assert(!memcmp(got, full, rows * 32768 * sizeof(float)));
+        cudaFree(full);
+    }
     // Decode-width splits and their combine against the scalar rows.
     uint32_t per;
     const uint32_t splits = ernie_fa_splits(pos, rows, row_cap, &per);
@@ -123,9 +135,9 @@ static void check_hca(uint32_t pos, uint32_t row_cap = ERNIE_PREFILL) {
     for (uint32_t i = 0; i < count; i++) {
         q[i] = float(__float2bfloat16(value(i * 3)));
         if (i < ring * width) { raw[i] = __float2bfloat16(value(i * 11)); }
-        if (i < (blocks + 1) * width) { compressed[i] = __float2bfloat16(value(i * 17)); }
         if (i < heads) { sinks[i] = i % 2 ? 8.f : -8.f; }
     }
+    for (size_t i = 0; i < (blocks + 1) * width; i++) { compressed[i] = __float2bfloat16(value(i * 17)); }
     ernie_attention<ERNIE_HCA><<<dim3(heads, rows), 256>>>(
         want, q, nullptr, sinks, (const uint8_t *)raw, compressed, nullptr, nullptr, pos, rows, ring);
     auto *packed = managed<ernie_bf>(count);
@@ -155,6 +167,17 @@ static void check_hca(uint32_t pos, uint32_t row_cap = ERNIE_PREFILL) {
         assert(__bfloat162float(packed[i]) == got[i]);
     }
     assert(norm > 0 && error < norm * 1e-4);
+    if (pos >= ernie_hca_span::min_pos) {
+        assert(cudaFuncSetAttribute(ernie_hca_prefill, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                    ERNIE_HCA_SMEM) == cudaSuccess);
+        assert(cudaMemset(packed, 0xff, count * sizeof(ernie_bf)) == cudaSuccess);
+        ernie_hca_prefill<<<rows, GLMVQ_FA_THREADS, ERNIE_HCA_SMEM>>>(
+            packed, q16, raw, {pos, ring, compressed, sinks});
+        assert(cudaDeviceSynchronize() == cudaSuccess);
+        for (size_t i = 0; i < count; i++) { assert(__bfloat162float(packed[i]) == got16[i]); }
+    }
+    assert(cudaFree(q16) == cudaSuccess);
+    assert(cudaFree(got16) == cudaSuccess);
     // Decode-width splits and their combine against the scalar rows.
     uint32_t per;
     const uint32_t splits = ernie_hca_splits(pos, rows, row_cap, &per);
@@ -207,12 +230,14 @@ int main() {
     assert(ernie_mid_score_room(2048, ernie_score_elems(ERNIE_CTX, 2048)) == 2048ull * ERNIE_MID_FLOATS);
     check_dsa(0);
     check_dsa(2174);
+    check_dsa(ERNIE_FA_FULL);
     check_dsa(2281);
     check_dsa(2281, 17); // two splits per row fit
     check_hca(0);
     check_hca(125);
     check_hca(131);
     check_hca(1278);
+    check_hca(ernie_hca_span::min_pos);
     check_hca(131067);
     check_hca(131067, 50); // six splits per row fit
     std::puts("ERNIE HCA ring and compressor boundaries agree");

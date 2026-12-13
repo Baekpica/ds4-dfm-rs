@@ -269,6 +269,11 @@ int ds4_mmq_q8_0_dense_preq(
     int           K,
     cudaStream_t  stream);
 
+// Same D4 operand and tail slack, with finite BF16 rounding in write-back.
+int ds4_mmq_q8_0_bf16_preq(
+    const void * W, const void * Y_q8_mmq, size_t y_bytes, float * out,
+    int M, int N, int K, cudaStream_t stream);
+
 // p5a verify instrument: reference quantize (dense_impl parameters) into a
 // caller buffer, for byte-diffing producer emits.
 int ds4_mmq_q8_0_quantize_ref(

@@ -10,7 +10,7 @@ struct ernie_gpu_layer {
     ERNIE55_LAYER_WEIGHTS(ERNIE_PTR)
     const ernie_expert *expert;
     float *vha;
-    bool tensor_experts, grouped_q8, mla_flash, index_mma, hca_flash, verify_grid, mla_proj, hca_vha,
+    bool tensor_experts, grouped_q8, mla_flash, mla_full, index_mma, hca_flash, hca_span, verify_grid, mla_proj, hca_vha,
         decode_experts, mla_split, score_stride, hca_split, index_fp8, score_mid, topk_wide, qup_bf16;
 };
 struct ernie_device_model {
@@ -32,10 +32,11 @@ static bool g_ernie_hc_dots = true, g_ernie_hc_prefetch = true;
 // cuBLAS projections of s.input, the shared-expert add inside ernie_hc_post,
 // eight prefill rows per staged mapping slice and BF16 HCA queries.
 static bool g_ernie_hidden_bf16 = true, g_ernie_mix_pack = true, g_ernie_post_add = true, g_ernie_hc_rows = true,
-            g_ernie_query_bf16 = true;
+            g_ernie_query_bf16 = true, g_ernie_gate_q8 = true;
 // Decode and verify paths; each DS4_ERNIE55_* switch at 0 restores its predecessor.
 static bool g_ernie_bf_gemv = true, g_ernie_norm_fuse = true, g_ernie_group_rows = true, g_ernie_mla_rows = true,
-            g_ernie_x_vectors = true, g_ernie_markov_rows = true;
+            g_ernie_x_vectors = true, g_ernie_markov_rows = true, g_ernie_router_warp = true;
+static bool g_ernie_latent_norm = true;
 static bool g_ernie_q8_pdl = true, g_ernie_q8_rows = true, g_ernie_expert_prefetch = true;
 
 // Row `row` of the four mHC streams in their storage type.
@@ -112,6 +113,9 @@ extern "C" ernie_device_model *ds4_gpu_ernie55_bind(const void *map, uint64_t si
     g_ernie_post_add = on("DS4_ERNIE55_POST_ADD");
     g_ernie_hc_rows = on("DS4_ERNIE55_HC_ROWS");
     g_ernie_query_bf16 = on("DS4_ERNIE55_QUERY_BF16");
+    g_ernie_gate_q8 = on("DS4_ERNIE55_GATE_Q8");
+    g_ernie_latent_norm = on("DS4_ERNIE55_LATENT_NORM");
+    g_ernie_router_warp = on("DS4_ERNIE55_ROUTER_WARP");
     g_ernie_bf_gemv = on("DS4_ERNIE55_BF_GEMV");
     g_ernie_norm_fuse = on("DS4_ERNIE55_NORM_FUSE");
     g_ernie_group_rows = on("DS4_ERNIE55_GROUP_ROWS");
@@ -134,6 +138,9 @@ extern "C" ernie_device_model *ds4_gpu_ernie55_bind(const void *map, uint64_t si
     const bool mla_flash = (!flash || strcmp(flash, "0")) &&
         cudaFuncSetAttribute(ax_fa_kernel<float, ax_fa_keys::ernie>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                              ERNIE_FA_SMEM) == cudaSuccess;
+    const bool mla_full = mla_flash && on("DS4_ERNIE55_MLA_FULL") &&
+        cudaFuncSetAttribute(ax_fa_kernel<float, ax_fa_keys::ernie_full>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                             ERNIE_FA_SMEM) == cudaSuccess;
     const bool index_mma = g_cuda_sm_count > 0 && (!index || strcmp(index, "0")) &&
         cudaFuncSetAttribute(ax_score_kernel<4, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                              ax_score_smem<4>()) == cudaSuccess;
@@ -147,6 +154,9 @@ extern "C" ernie_device_model *ds4_gpu_ernie55_bind(const void *map, uint64_t si
         cudaFuncSetAttribute(ernie_hca_flash<float, ernie_bf>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                              ERNIE_HCA_SMEM) == cudaSuccess &&
         cudaFuncSetAttribute(ernie_hca_flash<ernie_bf, ernie_bf>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                             ERNIE_HCA_SMEM) == cudaSuccess;
+    const bool hca_span = hca_flash && on("DS4_ERNIE55_HCA_SPAN") &&
+        cudaFuncSetAttribute(ernie_hca_prefill, cudaFuncAttributeMaxDynamicSharedMemorySize,
                              ERNIE_HCA_SMEM) == cudaSuccess;
     const bool hca_vha = !vha || strcmp(vha, "0");
     const bool qup_bf16 = on("DS4_ERNIE55_QUP_BF16");
@@ -170,6 +180,7 @@ extern "C" ernie_device_model *ds4_gpu_ernie55_bind(const void *map, uint64_t si
         l.verify_grid = verify_grid;
         l.mla_proj = !proj || strcmp(proj, "0");
         l.mla_flash = mla_flash;
+        l.mla_full = mla_full;
         l.mla_split = mla_flash && (!split || strcmp(split, "0"));
         l.index_mma = index_mma;
         l.score_stride = !stride || strcmp(stride, "0");
@@ -177,6 +188,7 @@ extern "C" ernie_device_model *ds4_gpu_ernie55_bind(const void *map, uint64_t si
         l.score_mid = g_cuda_sm121 && g_cuda_sm_count == 48 && (!mid || strcmp(mid, "0"));
         l.topk_wide = !wide || strcmp(wide, "0");
         l.hca_flash = hca_flash;
+        l.hca_span = hca_span;
         l.hca_split = hca_flash && (!hca_rows || strcmp(hca_rows, "0"));
         l.hca_vha = hca_vha;
         l.qup_bf16 = qup_bf16;
@@ -418,6 +430,24 @@ static bool ernie_qup_bf16(ernie_work &s, const ernie_gpu_layer &l, int n) {
                                   CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
                      "ERNIE q_up BF16 GEMM");
 }
+// HCA gates an F32 grouped product after rounding. DSA gates the raw head mix.
+template <bool HCA>
+static bool ernie_gated_output(ernie_work &s, const ernie_gpu_layer &l, int n) {
+    constexpr int width = HCA ? 8192 : 16384;
+    float *x = HCA ? s.grouped : s.mixed;
+    auto stream = ds4_current_stream();
+    if (g_ernie_gate_q8 && n > ERNIE_DEC_ROWS) {
+        // Attention has released mid. Even a short append leaves room for
+        // the MMQ tail beyond the last complete D4 block.
+        const size_t bytes = size_t(n) * ERNIE_MID_FLOATS * sizeof(float);
+        ernie_gate_q8<HCA><<<dim3(n, width / 512), 128, 0, stream>>>((ernie_d4 *)s.mid, x, s.gate);
+        return cuda_ok(cudaGetLastError(), "ERNIE gate Q8") &&
+               !ds4_mmq_q8_0_bf16_preq(l.wo, s.mid, bytes, s.branch, 4096, n, width, stream);
+    }
+    ernie_apply_gate<HCA><<<n * width / 256, 256, 0, stream>>>(x, s.gate, n * width);
+    return ernie_q8(s.branch, l.wo, x, 4096, n, width);
+}
+
 static bool ernie_hca(ds4_ernie55_graph *g, ernie_work &s, const ernie_gpu_layer &l, int layer, int pos, int n,
                       bool draft) {
     auto stream = ds4_current_stream();
@@ -491,7 +521,10 @@ static bool ernie_hca(ds4_ernie55_graph *g, ernie_work &s, const ernie_gpu_layer
         if (flash) {
             const ernie_hca_rows rows{uint32_t(pos), uint32_t(ring), comp, (const float *)l.sink};
             const auto *q16 = (const ernie_bf *)s.query;
-            if (fused && query_bf16) {
+            if (fused && query_bf16 && l.hca_span && rows.pos0 >= ernie_hca_span::min_pos) {
+                ernie_hca_prefill<<<n, GLMVQ_FA_THREADS, ERNIE_HCA_SMEM, stream>>>(
+                    (ernie_bf *)s.attended, q16, (const ernie_bf *)raw, rows);
+            } else if (fused && query_bf16) {
                 ernie_hca_flash<<<n, GLMVQ_FA_THREADS, ERNIE_HCA_SMEM, stream>>>(
                     (ernie_bf *)s.attended, q16, (const ernie_bf *)raw, rows);
             } else if (query_bf16) {
@@ -532,8 +565,7 @@ static bool ernie_hca(ds4_ernie55_graph *g, ernie_work &s, const ernie_gpu_layer
     if (!ernie_group_output(s, l, n, g->row_cap, fused)) {
         return false;
     }
-    ernie_apply_gate<true><<<32 * n, 256, 0, stream>>>(s.grouped, s.gate, n * 8192);
-    return ernie_q8(s.branch, l.wo, s.grouped, 4096, n, 8192);
+    return ernie_gated_output<true>(s, l, n);
 }
 static bool ernie_dsa(ds4_ernie55_graph *g, ernie_work &s, const ernie_gpu_layer &l, int layer, int pos,
                       int n) {
@@ -628,7 +660,12 @@ static bool ernie_dsa(ds4_ernie55_graph *g, ernie_work &s, const ernie_gpu_layer
             ernie_absorb<<<dim3(64, n, 4), 128, 0, stream>>>(s.mixed, s.query, q8);
         }
     }
-    if (l.mla_flash && n >= 32) {
+    if (l.mla_full && n >= 32 && pos >= int(ERNIE_FA_FULL)) {
+        const ernie_fa_cache cache{latent, (const ernie_bf *)l.mla_sink};
+        ax_fa_kernel<float, ax_fa_keys::ernie_full><<<n, GLMVQ_FA_THREADS, ERNIE_FA_SMEM, stream>>>(
+            s.attended, nullptr, nullptr, s.query, s.mixed, cache, nullptr, nullptr, s.selected,
+            pos, UINT32_MAX, .0625f);
+    } else if (l.mla_flash && n >= 32) {
         const ernie_fa_cache cache{latent, (const ernie_bf *)l.mla_sink};
         ax_fa_kernel<float, ax_fa_keys::ernie><<<n, GLMVQ_FA_THREADS, ERNIE_FA_SMEM, stream>>>(
             s.attended, nullptr, nullptr, s.query, s.mixed, cache, nullptr, nullptr, s.selected,
@@ -667,8 +704,7 @@ static bool ernie_dsa(ds4_ernie55_graph *g, ernie_work &s, const ernie_gpu_layer
     if (!ernie_vha(s.mixed, s.query, l.vha, 256, n, false)) {
         return false;
     }
-    ernie_apply_gate<false><<<64 * n, 256, 0, stream>>>(s.mixed, s.gate, n * 16384);
-    return ernie_q8(s.branch, l.wo, s.mixed, 4096, n, 16384);
+    return ernie_gated_output<false>(s, l, n);
 }
 static bool ernie_moe_tensor(ernie_work &s, const ernie_gpu_layer &l, int n, cudaStream_t stream) {
     const int pairs = n * ERNIE_USED, capacity = ERNIE_EXPERTS + pairs / MW_BT;
@@ -715,9 +751,11 @@ static bool ernie_ffn(ernie_work &s, const ernie_gpu_layer &l, int n, bool dense
         !ernie_bf_linear(s.router1, l.router1, s.input, ernie_mixed_bf16(s), s, 512, n, 4096, false)) {
         return false;
     }
-    ernie_router<<<n, 512, 0, stream>>>((int *)s.ids, s.probs, s.router0, s.router1, (const float *)l.bias,
-                                        (const float *)l.scale);
-    if (l.tensor_experts && n >= 32) {
+    const auto route = g_ernie_router_warp ? ernie_router<true> : ernie_router<false>;
+    route<<<n, ERNIE_EXPERTS, 0, stream>>>((int *)s.ids, s.probs, s.router0, s.router1, (const float *)l.bias,
+                                          (const float *)l.scale);
+    const bool tensor = l.tensor_experts && n >= 32;
+    if (tensor) {
         if (!ernie_moe_tensor(s, l, n, stream)) {
             return false;
         }
@@ -732,16 +770,24 @@ static bool ernie_ffn(ernie_work &s, const ernie_gpu_layer &l, int n, bool dense
             l.expert, (const int *)s.ids, s.latent, s.mid, (const uint4 *)l.book, (const uint4 *)l.book8, n, ahead);
         ernie_decode_down<<<grid, ERNIE_DEC_WARPS * 32, ERNIE_DEC_DOWN_SMEM, stream>>>(
             l.expert, (const int *)s.ids, s.mid, s.down, (const uint4 *)l.book, (const uint4 *)l.book8, n, ahead);
-        ernie_reduce<<<dim3(n, 8), 256, 0, stream>>>(s.latent, s.down, s.probs);
     } else {
         dim3 grid(ernie_expert_tiles(n, l.verify_grid), n * ERNIE_USED);
         ernie_experts<false><<<grid, 256, 71680, stream>>>(l.expert, (const int *)s.ids, s.latent, s.mid,
                                                            (const uint4 *)l.book, (const uint4 *)l.book8);
         ernie_experts<true><<<grid, 256, 71680, stream>>>(l.expert, (const int *)s.ids, s.mid, s.down,
                                                           (const uint4 *)l.book, (const uint4 *)l.book8);
-        ernie_reduce<<<dim3(n, 8), 256, 0, stream>>>(s.latent, s.down, s.probs);
     }
-    ernie_norm<<<n, 256, 0, stream>>>(s.latent, (const ernie_bf *)l.lat_norm, 2048, 2048);
+
+    const auto *norm = (const ernie_bf *)l.lat_norm;
+    if (g_ernie_latent_norm && n <= ERNIE_DEC_ROWS) {
+        ernie_latent_norm<<<n, ERNIE_LAT_THREADS, 0, stream>>>(s.latent, norm, s.down, s.probs);
+    } else {
+        // The tensor path already reduced its pairs in the gather.
+        if (!tensor) {
+            ernie_reduce<<<dim3(n, 8), 256, 0, stream>>>(s.latent, s.down, s.probs);
+        }
+        ernie_norm<<<n, 256, 0, stream>>>(s.latent, norm, 2048, 2048);
+    }
     if (!ernie_q8(s.branch, l.fc2, s.latent, 4096, n, 2048)) {
         return false;
     }

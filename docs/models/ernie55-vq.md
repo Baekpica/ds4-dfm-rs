@@ -26,6 +26,8 @@ The Preview release supplies a segmented Python encoder. The Rust renderer follo
 
 The chat API renders roles, thinking and tools using that protocol. A literal control marker inside user text passes through the ordinary BPE. The server returns reasoning in `reasoning_content` and a parsed function request in `tool_calls`. Clients send a tool result back as a `tool` message with the call ID. Scalar JSON Schema types and type arrays distinguish verbatim strings from JSON arguments. Ambiguous values and malformed envelopes remain visible as text. Clients validate further schema constraints before executing a function.
 
+With a 1M allocation on GB10, extending a 128K story to 256K ran at 987.16 prefill and 18.90 plain decode tok/s. Two DSpark proposals measured 981.24 prefill and 24.89 decode tok/s. These are single incremental runs with 64 greedy outputs at each length. [2K–256K results and scope](../evidence/campaigns/2026-12/ernie55-long-context.md#matched-long-context-sweep)
+
 For a cold 2K prefix and 128 greedy output tokens, use the story fixture from the draft comparison.
 
 ```sh
@@ -74,6 +76,7 @@ At 1,048,576 tokens the one-bank DSpark plan quotes 99.624 GiB of shared weights
 | `DS4_ERNIE55_SCORE_MID` | At 32K or more candidates, GB10 FP8 prefill tiles scoring and top-k for L2 reuse and uses the idle expert buffer when the tile exceeds the dedicated buffer. `0` uses the dedicated buffer at its full tile width. |
 | `DS4_ERNIE55_TOPK_WIDE` | Splits each selection row across up to 48 CTAs for 1–8 rows and at least 49,152 candidates. `0` selects one CTA per row. |
 | `DS4_ERNIE55_HCA_FLASH` | Enables tiled attention over the raw window and compressed history for at least 32 rows. `0` selects scalar attention. |
+| `DS4_ERNIE55_HCA_SPAN` | From position 32,768, tiled HCA prefill with BF16 queries and output reads the window and compressor rows as two spans. `0` keeps per-key indexing. |
 | `DS4_ERNIE55_HCA_SPLIT` | Uses tiled HCA attention for narrow rows when the window and compressed history supply at least six splits. Shorter histories use scalar attention. `0` selects scalar attention for rows below 32. |
 | `DS4_ERNIE55_HCA_VHA` | Prefill rows mix the 64 HCA heads in FP32, after the inverse rotary step, straight into the grouped projection's BF16 input. `0` restores the TF32 BLAS mix. |
 | `DS4_ERNIE55_MLA_PROJ` | Batches sparse-layer key and value projections when the existing expert scratch can hold their decoded weights and at least 32 query rows are present. `0` uses scalar projection. |
@@ -86,17 +89,21 @@ At 1,048,576 tokens the one-bank DSpark plan quotes 99.624 GiB of shared weights
 | `DS4_ERNIE55_POST_ADD` | The mHC post adds the shared expert's output as it reads the routed branch. `0` restores the separate add. |
 | `DS4_ERNIE55_HC_ROWS` | Prefill mixes above 256 rows give each dot warp eight rows of one staged mapping slice. `0` stages the slice for every eight rows. |
 | `DS4_ERNIE55_QUP_BF16` | Chunks of at least 1,024 rows run q_up as one BF16 GEMM over Q8 weights decoded into the idle expert buffer, then one head norm and RoPE pass. `0` keeps MMQ. |
+| `DS4_ERNIE55_GATE_Q8` | Above eight rows the HCA and DSA output gates write Q8_1 blocks directly for MMQ. `0` restores separate gating and quantization. |
 | `DS4_ERNIE55_QUERY_BF16` | The tiled HCA attention reads the BF16 queries of that pass. `0` stores F32 queries. |
 | `DS4_ERNIE55_EMBED_PREFETCH` | Asks the kernel to read each multi-row gather's embedding rows and the next chunk's ahead (`MADV_WILLNEED`). `0` faults them in on use. |
+| `DS4_ERNIE55_LATENT_NORM` | One through eight rows reduce the ten expert projections and normalize the rounded latent in one pass. `0` restores separate kernels. |
+| `DS4_ERNIE55_ROUTER_WARP` | On SM80 and later, 16 warps select the top ten by biased score and then lowest expert ID. Nonfinite ranks and `0` use the original comparisons. |
 | `DS4_ERNIE55_BF_GEMV` | One to four rows run the BF16 router, compressor and index projections as one pass over the F32 input. `0` restores a pack and cuBLAS. |
 | `DS4_ERNIE55_NORM_FUSE` | One launch normalizes both HCA latents and rotates kv; the query head norm and RoPE share another. `0` restores five launches. |
 | `DS4_ERNIE55_Q8_PDL` | Decode and verify Q8_0 GEMVs launch with programmatic dependence and prefetch their first weight blocks before waiting. `0` launches them plainly. |
 | `DS4_ERNIE55_Q8_ROWS` | At two to four rows each Q8_0 GEMV CTA computes one weight row instead of two; sums are bit-identical. `0` restores the pair. |
 | `DS4_ERNIE55_GROUP_ROWS` | Decode and verify grouped HCA projections stage each 4,352-byte weight row with 16-byte copies; sums are bit-identical. `0` restores byte loads. |
 | `DS4_ERNIE55_X_VECTORS` | The staged grouped projection reads each token's quantized inputs in 16-byte loads. `0` reads 4-byte words. |
+| `DS4_ERNIE55_MLA_FULL` | From position 2,176, unsplit DSA batches of at least 32 rows stage selected IDs ahead of the key copies. `0` keeps the masked tile. |
 | `DS4_ERNIE55_MLA_ROWS` | Decode and verify MLA key absorption and value expansion stage each weight slice once for every row; sums are bit-identical. `0` restores the per-row kernels. |
 | `DS4_ERNIE55_MARKOV_ROWS` | DSpark's Markov head stages eight vocabulary rows per CTA with 16-byte copies; logits are bit-identical. `0` restores byte loads. |
 | `DS4_ERNIE55_EXPERT_PREFETCH` | At two and three decode rows each expert task asks L2 for the next task's rows; values are unchanged. `0` keeps the previous kernels at every width. |
 | `DS4_ERNIE55_EMBED_RESIDENT` | Keeps a 1.65 GB host copy of the input embedding, made after the CUDA weight binding. `0` reads each row from the mapped part. |
 
-The reports cover the cold and incremental workloads, draft depths, and numerical comparisons. [Prefill, decode and DSpark rounds](../evidence/campaigns/2026-11/ernie55-optimization-2026-11-30-r3.md) · [Long-context measurements](../evidence/campaigns/2026-11/ernie55-optimization-2026-11-30-r2.md) · [Initial GB10 measurements](../evidence/campaigns/2026-11/ernie55-optimization-2026-11-30.md)
+The reports cover the cold and incremental workloads, draft depths, and numerical comparisons. [Long-context CUDA measurements](../evidence/campaigns/2026-12/ernie55-long-context.md) · [Prefill, decode and DSpark rounds](../evidence/campaigns/2026-11/ernie55-optimization-2026-11-30-r3.md) · [Long-context measurements](../evidence/campaigns/2026-11/ernie55-optimization-2026-11-30-r2.md) · [Initial GB10 measurements](../evidence/campaigns/2026-11/ernie55-optimization-2026-11-30.md)

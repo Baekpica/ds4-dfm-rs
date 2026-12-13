@@ -3,6 +3,7 @@
 #include "cuda/glm_vq_decode.cuh"
 #include "cuda/ernie55_math.cuh"
 #include "cuda/ernie55_attn.cuh"
+#include "cuda/mmq/quantize.cuh"
 #include <cassert>
 #include <cmath>
 #include <cstdio>
@@ -15,6 +16,26 @@ template <class T> static T *managed(size_t count) {
         std::abort();
     }
     return p;
+}
+
+// Compare every scale and signed code, including zero groups and short appends.
+template <bool ROUND> static void check_gate_q8(int n, int k) {
+    const size_t count = size_t(n) * k, bytes = count / 128 * sizeof(ernie_d4);
+    auto *x = managed<float>(count), *gate = managed<float>(count);
+    auto *want = managed<ernie_d4>(count / 128), *got = managed<ernie_d4>(count / 128);
+    for (size_t i = 0; i < count; i++) {
+        x[i] = i / 32 % 29 ? float(int(i * 179 % 4099) - 2049) / 713.f : 0.f;
+        gate[i] = float(int(i * 47 % 511) - 255) / 32.f;
+    }
+    ernie_gate_q8<ROUND><<<dim3(n, k / 512), 128>>>(got, x, gate);
+    ernie_apply_gate<ROUND><<<count / 256, 256>>>(x, gate, count);
+    quantize_mmq_q8_1_cuda(x, nullptr, want, GGML_TYPE_Q8_0, k, k, 0, 0, k, n, 1, 1, nullptr);
+    assert(cudaDeviceSynchronize() == cudaSuccess);
+    assert(!memcmp(want, got, bytes));
+    cudaFree(got);
+    cudaFree(want);
+    cudaFree(gate);
+    cudaFree(x);
 }
 
 // The two-launch mHC mix against the FP32 BLAS projection and the three
@@ -376,6 +397,10 @@ int main() {
     check_hc_mix<4>(handle);
     check_hc_rows();
     check_qnorm_rope();
+    for (int n : {9, 2048}) {
+        check_gate_q8<true>(n, 8192);
+        check_gate_q8<false>(n, 16384);
+    }
     check_group_rows();
     check_mla_rows();
     check_markov();

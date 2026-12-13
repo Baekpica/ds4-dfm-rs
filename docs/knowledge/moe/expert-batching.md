@@ -14,6 +14,14 @@ On ERNIE's 2,048-token fixture, routed projections accounted for 19.06 of 27.86 
 
 For Xing’s 256 experts, eight assignments, hidden size 4,096 and expert width 2,048, the same worklist lifted 256-token prefill from 15.83 to 109.43 tok/s. Its SwiGLU has no clamp. A zero clamp erased the entire routed branch. Validate the combined output norm with real weights and compare held-out NLL against a same-host arithmetic control. [Xing comparison](../../evidence/campaigns/2026-12/xing41-gb10.md#routed-r138-prefill)
 
+For one through eight rows, ERNIE reduces ten expert projections
+and normalizes the 2,048-channel latent in one CTA per row. Keep
+the BF16 round before the sum of squares. Wide tensor batches already
+reduce during gather. `ernie_latent_norm` raised GB10 plain decode
+0.41% at 64K and 0.36% at 68K. `test_ernie55_routes` checks all
+eight widths against the separate operations.
+[Expert latent measurements](../../evidence/campaigns/2026-12/ernie55-long-context.md#reduce-and-normalize-the-expert-latent)
+
 ## Numerical constraints and performance bound
 
 The 1.739 GB of ERNIE selected codes and gains per one-row decode step have a 7.4 ms streaming floor at 235 GB/s. The persistent layout reached 195 GB/s with unchanged frontier logits and greedy IDs. The prefill MMA path changes arithmetic. Use real route traces, branch-specific gates and held-out NLL to distinguish those two changes. [Initial held-out comparison](../../evidence/campaigns/2026-11/ernie55-optimization-2026-11-30.md)

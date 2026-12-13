@@ -12,6 +12,21 @@ Stage both raw and compressed rows in shared memory for reuse across heads. Run 
 
 After expert batching, the grouped projection raised 2K cold prefill from 206.49–207.37 to 418.82–419.97 tok/s across two fresh processes per arm. In a later round (`92f8d2e0`), tiling both row sets cut the 512-query attention replay at 65,024 past tokens from 12.42 to 1.22 ms. Cold 8K prefill rose from 477.02 to 517.58 tok/s. At a 135,168-token frontier, split HCA decode raised throughput from 17.53 to 18.20. The retained policy restricts this dispatch to sufficiently long rows. Later rounds ran q_up for chunks of at least 1,024 rows as one BF16 GEMM over Q8 weights decoded into idle expert scratch, with one head-norm and RoPE pass storing BF16 queries (cold 8K +2.9%, then +3.0% when the tile read them as BF16). Decode fused both latent norms with the kv RoPE (+0.5%) and staged the grouped projection's 4,352-byte rows with 16-byte copies (228 → 250 GB/s, +1.1%; 16-byte input reads added 0.3% at three verify rows). A 16-warp decode key walk below the split cutoff gained nothing at 2K. [Prefill, decode and DSpark rounds](../../evidence/campaigns/2026-11/ernie55-optimization-2026-11-30-r3.md) · [Grouped projection and window replay](../../evidence/campaigns/2026-11/ernie55-optimization-2026-11-30.md) · [Split cutoff and frontier tests](../../evidence/campaigns/2026-11/ernie55-optimization-2026-11-30-r2.md)
 
+Above eight rows ERNIE feeds the sigmoid-gated attention output directly
+to the Q8_0 projection as MMQ D4 blocks. Keep the HCA input round and
+the unrounded DSA head mix distinct. `ernie_gate_q8` saved an F32
+store and load per element. The combined change raised 32K cold prefill
+1.35% on GB10. `test_ernie55_group` compared every scale and code.
+[Gate measurements](../../evidence/campaigns/2026-12/ernie55-long-context.md#gate-and-quantize-the-attention-output)
+
+When the window fills whole tiles and the compressed prefix has no holes,
+wrap the window start once and mask only the tail. ERNIE uses this for
+BF16 prefill from position 32,768. On GB10, median append throughput
+after 128K rose 0.60%. `test_ernie55_attention` compares the rounded
+output across ring wraps and compressor boundaries. Leave sparse and
+split tiles on their own indexing paths.
+[HCA span measurements](../../evidence/campaigns/2026-12/ernie55-long-context.md#read-hca-as-two-spans)
+
 ## Numerical constraints and performance bound
 
 The scalar prefill replay hit L2 on 99.3% of requests yet issued 686 million global-load sectors. Estimate traffic at the cache level supplying the kernel. The BF16 probability/value tile with FP32 normalization showed relative RMS 0.0021–0.0043 on synthetic rows. The later fused inverse-RoPE and head-mix kernel exceeded its reference mean absolute NLL change at 32K and 64K even though mean NLL improved. Carry that measured cost when considering it for another family.
