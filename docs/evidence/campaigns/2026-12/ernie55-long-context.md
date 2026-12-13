@@ -214,3 +214,61 @@ change.
 The next 68K trace measured 4.12 µs per router call, 2.77 ms for
 16 tokens. Cold 64K routing fell from 174.6 to 65.0 ms. Both dumps
 matched the pre-change trace.
+
+## Reduce and normalize the expert latent
+
+After `1b43d8ef`, the 68K trace spent 818.4 ms on 16 steps, 98.91%
+on device. Reducing ten 2,048-channel expert outputs took 1.14 ms
+and the following 672 RMS normalizations took 4.46 ms. Together
+they cost 0.68% of decode. Even counting two latent reads and an
+intermediate write, about 119 KB per layer would take 0.50 µs at
+peak bandwidth. These narrow rows took 8.33 µs.
+
+An isolated one-row replay reduced synthetic BF16-valued down
+projections with ten probabilities, then applied BF16 norm weights.
+NCU saw 23.9 of 31.46 cycles per issued instruction waiting on
+L1TEX data in the norm. The runtime-width loop serialized loads
+and read the intermediate twice. With eight channels per lane,
+the median unprofiled time for both kernels dropped from 5.12
+to 3.35 µs. Fusing the same layout with the expert sum took
+3.02 µs against 5.09 µs in that pair. The prototype used 40
+registers per thread without spills. Inputs were warm and timings
+include launch overhead.
+
+`ernie_latent_norm` applies to one through eight rows. Keep each
+expert sum in order, round before squaring, sum squares in the
+original 256-thread order and round the weighted output. No new
+scratch. Wide prefill keeps its separate norm after the gather.
+`tests/test_ernie55_routes` compared every output with separate
+reduction and norm on the fixture's expert projections for all
+eight widths.
+
+For `DS4_ERNIE55_LATENT_NORM` (binary SHA-256
+`a221be35ff52dcd4f41e940c393b2ed871a6e76a31e70238f15af25b4040fcf7`),
+use the same 64K and 68K frontiers with 256 generated tokens each.
+
+| Workload | Off | On | Median change |
+|---|---|---|---:|
+| Cold prefill | 1,210.40, 1,211.00, 1,213.47 | 1,220.62, 1,217.70, 1,218.84 | +0.65% |
+| Decode after cold | 19.68, 19.64, 19.63 | 19.72, 19.71, 19.73 | +0.41% |
+| Append | 1,176.58, 1,174.00, 1,177.28 | 1,181.67, 1,181.60, 1,181.15 | +0.43% |
+| Decode after append | 19.67, 19.64, 19.63 | 19.71, 19.70, 19.73 | +0.36% |
+
+All six processes matched both frontier dumps including 256 IDs.
+The on and off decode ranges separated. The full prefill chunks
+never run this specialization. Their sub-percent variation remains
+unattributed and gets no credit.
+
+In the final 68K trace, the fused kernel took 2.64 ms for the same
+672 calls (3.93 µs each). Decode used 42 fewer launches per step.
+All six traced binaries matched both frontier dumps.
+
+## Run stability
+
+Across the 30 unprofiled processes the guard exited cleanly, the
+lowest sampled available memory was 14.47 GiB and peak full PSI
+avg10 was zero. Of 4,547 samples at ≥70% GPU use the SM clock
+range was 2,177–2,190 MHz (2,184–2,190 outside the 128K round).
+Temperatures reached 78.57 °C. NVML reported the software power cap
+in 136 busy samples across both arms, and the reliability policy
+in the rest. Neither thermal slowdown bit appeared in those samples.

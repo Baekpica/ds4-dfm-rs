@@ -36,6 +36,7 @@ static bool g_ernie_hidden_bf16 = true, g_ernie_mix_pack = true, g_ernie_post_ad
 // Decode and verify paths; each DS4_ERNIE55_* switch at 0 restores its predecessor.
 static bool g_ernie_bf_gemv = true, g_ernie_norm_fuse = true, g_ernie_group_rows = true, g_ernie_mla_rows = true,
             g_ernie_x_vectors = true, g_ernie_markov_rows = true, g_ernie_router_warp = true;
+static bool g_ernie_latent_norm = true;
 static bool g_ernie_q8_pdl = true, g_ernie_q8_rows = true, g_ernie_expert_prefetch = true;
 
 // Row `row` of the four mHC streams in their storage type.
@@ -113,6 +114,7 @@ extern "C" ernie_device_model *ds4_gpu_ernie55_bind(const void *map, uint64_t si
     g_ernie_hc_rows = on("DS4_ERNIE55_HC_ROWS");
     g_ernie_query_bf16 = on("DS4_ERNIE55_QUERY_BF16");
     g_ernie_gate_q8 = on("DS4_ERNIE55_GATE_Q8");
+    g_ernie_latent_norm = on("DS4_ERNIE55_LATENT_NORM");
     g_ernie_router_warp = on("DS4_ERNIE55_ROUTER_WARP");
     g_ernie_bf_gemv = on("DS4_ERNIE55_BF_GEMV");
     g_ernie_norm_fuse = on("DS4_ERNIE55_NORM_FUSE");
@@ -752,7 +754,8 @@ static bool ernie_ffn(ernie_work &s, const ernie_gpu_layer &l, int n, bool dense
     const auto route = g_ernie_router_warp ? ernie_router<true> : ernie_router<false>;
     route<<<n, ERNIE_EXPERTS, 0, stream>>>((int *)s.ids, s.probs, s.router0, s.router1, (const float *)l.bias,
                                           (const float *)l.scale);
-    if (l.tensor_experts && n >= 32) {
+    const bool tensor = l.tensor_experts && n >= 32;
+    if (tensor) {
         if (!ernie_moe_tensor(s, l, n, stream)) {
             return false;
         }
@@ -767,16 +770,24 @@ static bool ernie_ffn(ernie_work &s, const ernie_gpu_layer &l, int n, bool dense
             l.expert, (const int *)s.ids, s.latent, s.mid, (const uint4 *)l.book, (const uint4 *)l.book8, n, ahead);
         ernie_decode_down<<<grid, ERNIE_DEC_WARPS * 32, ERNIE_DEC_DOWN_SMEM, stream>>>(
             l.expert, (const int *)s.ids, s.mid, s.down, (const uint4 *)l.book, (const uint4 *)l.book8, n, ahead);
-        ernie_reduce<<<dim3(n, 8), 256, 0, stream>>>(s.latent, s.down, s.probs);
     } else {
         dim3 grid(ernie_expert_tiles(n, l.verify_grid), n * ERNIE_USED);
         ernie_experts<false><<<grid, 256, 71680, stream>>>(l.expert, (const int *)s.ids, s.latent, s.mid,
                                                            (const uint4 *)l.book, (const uint4 *)l.book8);
         ernie_experts<true><<<grid, 256, 71680, stream>>>(l.expert, (const int *)s.ids, s.mid, s.down,
                                                           (const uint4 *)l.book, (const uint4 *)l.book8);
-        ernie_reduce<<<dim3(n, 8), 256, 0, stream>>>(s.latent, s.down, s.probs);
     }
-    ernie_norm<<<n, 256, 0, stream>>>(s.latent, (const ernie_bf *)l.lat_norm, 2048, 2048);
+
+    const auto *norm = (const ernie_bf *)l.lat_norm;
+    if (g_ernie_latent_norm && n <= ERNIE_DEC_ROWS) {
+        ernie_latent_norm<<<n, ERNIE_LAT_THREADS, 0, stream>>>(s.latent, norm, s.down, s.probs);
+    } else {
+        // The tensor path already reduced its pairs in the gather.
+        if (!tensor) {
+            ernie_reduce<<<dim3(n, 8), 256, 0, stream>>>(s.latent, s.down, s.probs);
+        }
+        ernie_norm<<<n, 256, 0, stream>>>(s.latent, norm, 2048, 2048);
+    }
     if (!ernie_q8(s.branch, l.fc2, s.latent, 4096, n, 2048)) {
         return false;
     }

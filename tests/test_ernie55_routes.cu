@@ -53,6 +53,10 @@ static void check_decode_experts() {
     auto *ids = managed<int>(ERNIE_DEC_ROWS * ERNIE_USED);
     auto *latent = managed<float>(ERNIE_DEC_ROWS * width), *mid = managed<float>(count), *mid2 = managed<float>(count);
     auto *down = managed<float>(count), *down2 = managed<float>(count);
+    auto *norm = managed<ernie_bf>(width);
+    auto *probs = managed<float>(ERNIE_DEC_ROWS * ERNIE_USED);
+    for (unsigned i = 0; i < width; i++) { norm[i] = __float2bfloat16(0.5f + (i % 13) / 16.f); }
+    for (unsigned p = 0; p < ERNIE_DEC_ROWS * ERNIE_USED; p++) { probs[p] = (p % 11 + 1) / 64.f; }
     for (unsigned i = 0; i < ERNIE_DEC_BOOKS; i++) { ((uint8_t *)book)[i] = 0x28 + i % 19; }
     for (unsigned e = 0; e < 3; e++) {
         uint8_t *matrix = weights + e * bytes;
@@ -88,7 +92,16 @@ static void check_decode_experts() {
         assert(cudaDeviceSynchronize() == cudaSuccess);
         assert(std::equal(mid, mid + pairs * width, mid2));
         assert(std::equal(down, down + pairs * width, down2));
+
+        // Both intermediate buffers are free once the down projection finishes.
+        ernie_reduce<<<dim3(rows, 8), 256>>>(mid, down, probs);
+        ernie_norm<<<rows, 256>>>(mid, norm, width, width);
+        ernie_latent_norm<<<rows, ERNIE_LAT_THREADS>>>(mid2, norm, down2, probs);
+        assert(cudaDeviceSynchronize() == cudaSuccess);
+        assert(std::equal(mid, mid + rows * width, mid2));
     }
+    assert(cudaFree(norm) == cudaSuccess);
+    assert(cudaFree(probs) == cudaSuccess);
 }
 
 template<unsigned experts_n, unsigned used, unsigned hidden, unsigned ffn>

@@ -575,6 +575,34 @@ __global__ void ernie_reduce(float *out, const float *down, const float *weight)
     }
     out[t * 2048 + d] = glmvq_round(sum);
 }
+// Keep eight channels per lane across the latent RMS. Round the expert
+// sum before squaring and preserve the two-pass kernel's reduction order.
+static constexpr unsigned ERNIE_LAT_THREADS = 256;
+__global__ void ernie_latent_norm(float *out, const ernie_bf *weight, const float *down, const float *probs) {
+    constexpr unsigned width = 2048, items = width / ERNIE_LAT_THREADS;
+    const unsigned row = blockIdx.x;
+    float v[items], w[items], ss = 0.f;
+    #pragma unroll
+    for (unsigned j = 0; j < items; j++) {
+        const unsigned d = j * ERNIE_LAT_THREADS + threadIdx.x;
+        w[j] = float(weight[d]);
+        float sum = 0.f;
+        #pragma unroll
+        for (unsigned i = 0; i < ERNIE_USED; i++) {
+            const unsigned pair = row * ERNIE_USED + i;
+            sum = fmaf(probs[pair], down[pair * width + d], sum);
+        }
+        v[j] = glmvq_round(sum);
+        ss = fmaf(v[j], v[j], ss);
+    }
+
+    const float gain = rsqrtf(ernie_sum(ss) / width + 1e-6f);
+    #pragma unroll
+    for (unsigned j = 0; j < items; j++) {
+        out[row * width + j * ERNIE_LAT_THREADS + threadIdx.x] = glmvq_round(v[j] * gain * w[j]);
+    }
+}
+
 __global__ void ernie_add(float *out, const float *shared, int count) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < count) {
