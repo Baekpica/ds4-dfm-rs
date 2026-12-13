@@ -80,3 +80,43 @@ matched all dumped logits and IDs. The decode path was unchanged.
 At 64K the fused kernel took 1,059 ms cold and 66.2 ms on append.
 The other activation quantizers still ran. Both profiled frontiers
 matched the baseline dumps.
+
+## Stage selected IDs in full sparse attention
+
+With gate packing enabled, DSA attention took 3.27 s of the 55.14 s cold
+prefill and 210 ms of the 3.57 s append (17.51 ms per layer per chunk).
+QK and PV alone require about 584 GFLOP for 2,048 queries, 64 heads,
+2,176 keys and 512 latent columns, or 5.42 ms at peak before rotary work.
+
+The isolated replay kept the 656-byte FP8 latent, four scales, rotary
+coordinates and sinks. It used synthetic values and strided selections
+rotating through a 64K prefix. Locality therefore differs from the story.
+NCU measured 18.47 ms, 31% tensor throughput, 255 registers per thread and
+21.2 million local load requests. Each warp fetched four IDs before
+starting its dependent copies and read each row's scales synchronously.
+
+When a chunk begins at or beyond 2,176 and has at least 32 queries,
+`ax_fa_keys::ernie_full` always processes four recent tiles then 64
+selected tiles. Reuse the two mask buffers to prefetch IDs one tile
+ahead. Copy the four aligned scales with the row. The existing wait
+and block barrier cover both. No new scratch or change to persistent KV,
+selector, normalization, split decode or earlier rows.
+
+In CUDA event timings, specializing the complete tiles and copying
+scales asynchronously took 15.49–16.20 ms. Including ID prefetch took
+12.88–14.29 ms against 18.80–19.49 ms in the same replay. A 128K
+dispersed synthetic walk took 15.69–16.80 vs 20.12–21.15 ms.
+All F32 latent outputs matched. `tests/test_ernie55_attention` covers
+the dense transition, the first eligible position, ring wraps and sinks.
+All six `DS4_ERNIE55_MLA_FULL` processes matched the frontier dumps
+(binary SHA-256 `e839b4ad0d50c930c4b13517b6f8ae616ab773ea1a676c4b05815fc792cd4ff4`).
+
+| Workload | Off | On | Median change |
+|---|---|---|---:|
+| Cold prefill | 1,192.90, 1,202.23, 1,194.08 | 1,220.83, 1,215.81, 1,221.95 | +2.24% |
+| Decode after cold | 19.61, 19.65, 19.63 | 19.63, 19.60, 19.57 | -0.15% |
+| Append | 1,197.15, 1,204.54, 1,195.57 | 1,227.21, 1,225.56, 1,226.83 | +2.48% |
+| Decode after append | 19.73, 19.72, 19.70 | 19.72, 19.71, 19.68 | -0.05% |
+
+DSA attention in the next trace took 2.23 s cold and 138 ms on append.
+Both the 64K and 68K dumps matched. The decode dispatch did not change.

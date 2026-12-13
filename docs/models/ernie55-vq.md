@@ -95,6 +95,7 @@ At 1,048,576 tokens the one-bank DSpark plan quotes 99.624 GiB of shared weights
 | `DS4_ERNIE55_Q8_ROWS` | At two to four rows each Q8_0 GEMV CTA computes one weight row instead of two; sums are bit-identical. `0` restores the pair. |
 | `DS4_ERNIE55_GROUP_ROWS` | Decode and verify grouped HCA projections stage each 4,352-byte weight row with 16-byte copies; sums are bit-identical. `0` restores byte loads. |
 | `DS4_ERNIE55_X_VECTORS` | The staged grouped projection reads each token's quantized inputs in 16-byte loads. `0` reads 4-byte words. |
+| `DS4_ERNIE55_MLA_FULL` | From position 2,176, unsplit DSA batches of at least 32 rows stage selected IDs ahead of the key copies. `0` keeps the masked tile. |
 | `DS4_ERNIE55_MLA_ROWS` | Decode and verify MLA key absorption and value expansion stage each weight slice once for every row; sums are bit-identical. `0` restores the per-row kernels. |
 | `DS4_ERNIE55_MARKOV_ROWS` | DSpark's Markov head stages eight vocabulary rows per CTA with 16-byte copies; logits are bit-identical. `0` restores byte loads. |
 | `DS4_ERNIE55_EXPERT_PREFETCH` | At two and three decode rows each expert task asks L2 for the next task's rows; values are unchanged. `0` keeps the previous kernels at every width. |

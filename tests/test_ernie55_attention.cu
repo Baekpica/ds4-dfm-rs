@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 template <class T> static T *managed(size_t count) {
     T *p;
@@ -91,6 +92,17 @@ static void check_dsa(uint32_t pos, uint32_t row_cap = ERNIE_PREFILL) {
         norm += double(want[i]) * want[i];
     }
     assert(norm > 0 && error < norm * 2.5e-5);
+    if (pos >= ERNIE_FA_FULL) {
+        // All 68 tiles are live. Compare every latent after multiple ID-buffer wraps.
+        auto *full = managed<float>(rows * 32768);
+        assert(cudaFuncSetAttribute(ax_fa_kernel<float, ax_fa_keys::ernie_full>,
+                                    cudaFuncAttributeMaxDynamicSharedMemorySize, ERNIE_FA_SMEM) == cudaSuccess);
+        ax_fa_kernel<float, ax_fa_keys::ernie_full><<<rows, GLMVQ_FA_THREADS, ERNIE_FA_SMEM>>>(
+            full, nullptr, nullptr, pe, q, ernie_fa_cache{kv, sinks}, nullptr, nullptr, selected, pos, UINT32_MAX, .0625f);
+        assert(cudaDeviceSynchronize() == cudaSuccess);
+        assert(!memcmp(got, full, rows * 32768 * sizeof(float)));
+        cudaFree(full);
+    }
     // Decode-width splits and their combine against the scalar rows.
     uint32_t per;
     const uint32_t splits = ernie_fa_splits(pos, rows, row_cap, &per);
@@ -207,6 +219,7 @@ int main() {
     assert(ernie_mid_score_room(2048, ernie_score_elems(ERNIE_CTX, 2048)) == 2048ull * ERNIE_MID_FLOATS);
     check_dsa(0);
     check_dsa(2174);
+    check_dsa(ERNIE_FA_FULL);
     check_dsa(2281);
     check_dsa(2281, 17); // two splits per row fit
     check_hca(0);

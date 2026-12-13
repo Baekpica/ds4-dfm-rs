@@ -10,7 +10,7 @@ struct ernie_gpu_layer {
     ERNIE55_LAYER_WEIGHTS(ERNIE_PTR)
     const ernie_expert *expert;
     float *vha;
-    bool tensor_experts, grouped_q8, mla_flash, index_mma, hca_flash, verify_grid, mla_proj, hca_vha,
+    bool tensor_experts, grouped_q8, mla_flash, mla_full, index_mma, hca_flash, verify_grid, mla_proj, hca_vha,
         decode_experts, mla_split, score_stride, hca_split, index_fp8, score_mid, topk_wide, qup_bf16;
 };
 struct ernie_device_model {
@@ -135,6 +135,9 @@ extern "C" ernie_device_model *ds4_gpu_ernie55_bind(const void *map, uint64_t si
     const bool mla_flash = (!flash || strcmp(flash, "0")) &&
         cudaFuncSetAttribute(ax_fa_kernel<float, ax_fa_keys::ernie>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                              ERNIE_FA_SMEM) == cudaSuccess;
+    const bool mla_full = mla_flash && on("DS4_ERNIE55_MLA_FULL") &&
+        cudaFuncSetAttribute(ax_fa_kernel<float, ax_fa_keys::ernie_full>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                             ERNIE_FA_SMEM) == cudaSuccess;
     const bool index_mma = g_cuda_sm_count > 0 && (!index || strcmp(index, "0")) &&
         cudaFuncSetAttribute(ax_score_kernel<4, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                              ax_score_smem<4>()) == cudaSuccess;
@@ -171,6 +174,7 @@ extern "C" ernie_device_model *ds4_gpu_ernie55_bind(const void *map, uint64_t si
         l.verify_grid = verify_grid;
         l.mla_proj = !proj || strcmp(proj, "0");
         l.mla_flash = mla_flash;
+        l.mla_full = mla_full;
         l.mla_split = mla_flash && (!split || strcmp(split, "0"));
         l.index_mma = index_mma;
         l.score_stride = !stride || strcmp(stride, "0");
@@ -646,7 +650,12 @@ static bool ernie_dsa(ds4_ernie55_graph *g, ernie_work &s, const ernie_gpu_layer
             ernie_absorb<<<dim3(64, n, 4), 128, 0, stream>>>(s.mixed, s.query, q8);
         }
     }
-    if (l.mla_flash && n >= 32) {
+    if (l.mla_full && n >= 32 && pos >= int(ERNIE_FA_FULL)) {
+        const ernie_fa_cache cache{latent, (const ernie_bf *)l.mla_sink};
+        ax_fa_kernel<float, ax_fa_keys::ernie_full><<<n, GLMVQ_FA_THREADS, ERNIE_FA_SMEM, stream>>>(
+            s.attended, nullptr, nullptr, s.query, s.mixed, cache, nullptr, nullptr, s.selected,
+            pos, UINT32_MAX, .0625f);
+    } else if (l.mla_flash && n >= 32) {
         const ernie_fa_cache cache{latent, (const ernie_bf *)l.mla_sink};
         ax_fa_kernel<float, ax_fa_keys::ernie><<<n, GLMVQ_FA_THREADS, ERNIE_FA_SMEM, stream>>>(
             s.attended, nullptr, nullptr, s.query, s.mixed, cache, nullptr, nullptr, s.selected,

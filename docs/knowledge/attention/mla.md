@@ -23,6 +23,13 @@ store and load per element. The combined change raised 32K cold prefill
 1.35% on GB10. `test_ernie55_group` compared every scale and code.
 [Gate measurements](../../evidence/campaigns/2026-12/ernie55-long-context.md#gate-and-quantize-the-attention-output)
 
+Once every ERNIE query sees 128 recent and 2,048 selected keys, the
+unsplit tile needs no mask. `ax_fa_keys::ernie_full` uses that space
+for the next tile’s IDs and copies each row’s four scales asynchronously.
+At 32K, prefill rose 2.24%. The attention fixture checks the first
+eligible position and exact F32 outputs. A chunk crossing the transition
+still needs the mask. [GB10 profile and timing](../../evidence/campaigns/2026-12/ernie55-long-context.md#stage-selected-ids-in-full-sparse-attention)
+
 ## Numerical constraints and performance bound
 
 The layer's two 512-row projections require 15.03 GFLOP, about 0.14 ms at GB10's 108 BF16 TFLOP/s before packing and dispatch. BF16 rounding of the value input moved replay RMS by 0.00148 relative. Check paired NLL and top-1 on long prefixes when rounding Q or probabilities or changing the merge order. Preserve the rotary slice exactly through cache layout conversions.
