@@ -8,6 +8,12 @@ for exact provenance. Historical entries retain their original scope.
 
 ## Unreleased
 
+- Baekpica sped up ERNIE 5.5 Flash Preview hVQ on GB10. With two DSpark
+  proposals, extending a 128K prompt to 256K rose from 947.85 to 981.24
+  tok/s and decode rose from 24.68 to 24.89 tok/s. The two revisions
+  matched all saved frontier logits and token IDs in both modes.
+  [PR #175](https://github.com/Baekpica/ds4-dfm-rs/pull/175) · [Measurements](docs/evidence/campaigns/2026-12/ernie55-long-context.md#matched-long-context-sweep).
+
 - Baekpica improved Ling-3.2 Flash VQ on GB10. Cold 64K prefill rose
   1.93% and subsequent 2K appends rose 3.88%. Total time to first token
   fell 42.9% across six warm media requests. With a cold page cache,
