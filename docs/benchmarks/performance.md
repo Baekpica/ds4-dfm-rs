@@ -61,6 +61,20 @@ The published [Qwen3.8 Flash Next Base FP8-PLE measurements](../models/qwen38-pl
 
 ## ERNIE 5.5 Flash Preview hVQ
 
+On one GB10, `6dd4b8e3` processed the last 128K of a 256K story at
+**987.16 tok/s** with **18.90 tok/s** plain decode. With two DSpark
+proposals the rates were **981.24** and **24.89 tok/s**. The matched
+`9f605a5e` runs measured 955.30 and 18.79 plain, 947.85 and 24.68
+with DSpark. Each process started cold at 2K and doubled the saved
+prefix through 256K, with 64 greedy tokens per step and a 1M allocation.
+[Five changes, raw comparisons and conditions](../evidence/campaigns/2026-12/ernie55-long-context.md#matched-long-context-sweep)
+· [Plain CSV](../../speed-bench/gb10_spark_ernie55_hvq_6dd4b8e3_plain_256k.csv)
+· [DSpark CSV](../../speed-bench/gb10_spark_ernie55_hvq_6dd4b8e3_dspark2_256k.csv)
+
+![ERNIE hVQ through 256K on GB10](../../speed-bench/gb10_spark_ernie55_hvq_6dd4b8e3_256k.png)
+
+### Earlier 2K–64K measurements
+
 On one GB10, the target averaged **1,173.73 prefill and 19.92 plain decode tok/s** at six frontiers from 2K through 64K. The first 2,048 tokens were cold. Each later step reused the preceding story prefix and generated 32 greedy tokens. The time-weighted prefill rate was 1,176.39 tok/s. At 64K the 32K append ran at 1,165.43 tok/s and decode at 19.62 tok/s. [Raw CSV](../../speed-bench/gb10_spark_ernie55_hvq_02d451e4.csv) · [Run conditions](../../speed-bench/gb10_spark_ernie55_hvq_02d451e4.meta.txt)
 
 ![ERNIE 5.5 hVQ incremental prefill and plain decode on GB10](../../speed-bench/gb10_spark_ernie55_hvq_02d451e4_ts.svg)

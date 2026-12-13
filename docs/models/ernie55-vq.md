@@ -26,6 +26,8 @@ The Preview release supplies a segmented Python encoder. The Rust renderer follo
 
 The chat API renders roles, thinking and tools using that protocol. A literal control marker inside user text passes through the ordinary BPE. The server returns reasoning in `reasoning_content` and a parsed function request in `tool_calls`. Clients send a tool result back as a `tool` message with the call ID. Scalar JSON Schema types and type arrays distinguish verbatim strings from JSON arguments. Ambiguous values and malformed envelopes remain visible as text. Clients validate further schema constraints before executing a function.
 
+With a 1M allocation on GB10, extending a 128K story to 256K ran at 987.16 prefill and 18.90 plain decode tok/s. Two DSpark proposals measured 981.24 prefill and 24.89 decode tok/s. These are single incremental runs with 64 greedy outputs at each length. [2K–256K results and scope](../evidence/campaigns/2026-12/ernie55-long-context.md#matched-long-context-sweep)
+
 For a cold 2K prefix and 128 greedy output tokens, use the story fixture from the draft comparison.
 
 ```sh
