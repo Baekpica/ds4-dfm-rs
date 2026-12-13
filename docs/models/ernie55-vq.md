@@ -74,6 +74,7 @@ At 1,048,576 tokens the one-bank DSpark plan quotes 99.624 GiB of shared weights
 | `DS4_ERNIE55_SCORE_MID` | At 32K or more candidates, GB10 FP8 prefill tiles scoring and top-k for L2 reuse and uses the idle expert buffer when the tile exceeds the dedicated buffer. `0` uses the dedicated buffer at its full tile width. |
 | `DS4_ERNIE55_TOPK_WIDE` | Splits each selection row across up to 48 CTAs for 1–8 rows and at least 49,152 candidates. `0` selects one CTA per row. |
 | `DS4_ERNIE55_HCA_FLASH` | Enables tiled attention over the raw window and compressed history for at least 32 rows. `0` selects scalar attention. |
+| `DS4_ERNIE55_HCA_SPAN` | From position 32,768, tiled HCA prefill with BF16 queries and output reads the window and compressor rows as two spans. `0` keeps per-key indexing. |
 | `DS4_ERNIE55_HCA_SPLIT` | Uses tiled HCA attention for narrow rows when the window and compressed history supply at least six splits. Shorter histories use scalar attention. `0` selects scalar attention for rows below 32. |
 | `DS4_ERNIE55_HCA_VHA` | Prefill rows mix the 64 HCA heads in FP32, after the inverse rotary step, straight into the grouped projection's BF16 input. `0` restores the TF32 BLAS mix. |
 | `DS4_ERNIE55_MLA_PROJ` | Batches sparse-layer key and value projections when the existing expert scratch can hold their decoded weights and at least 32 query rows are present. `0` uses scalar projection. |

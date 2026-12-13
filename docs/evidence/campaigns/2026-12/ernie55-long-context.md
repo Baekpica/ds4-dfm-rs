@@ -120,3 +120,53 @@ All six `DS4_ERNIE55_MLA_FULL` processes matched the frontier dumps
 
 DSA attention in the next trace took 2.23 s cold and 138 ms on append.
 Both the 64K and 68K dumps matched. The decode dispatch did not change.
+
+## Read HCA as two spans
+
+At `c21b3267`, the 37 HCA layers spent 2,586 ms in tiled attention
+on the 64K prompt. The append took 3,481 ms, including 230 ms (6.60%)
+for 74 HCA tiles of 2,048 queries. With about 648 keys per query,
+QK and PV require 174 GFLOP per layer and chunk, about 1.61 ms at peak.
+
+The BF16 replay used synthetic queries, a raw ring and the compressor
+rows at 65,536 past tokens with zero sinks. NCU with a 2,176-row ring
+measured 3.12 ms, 53.6% tensor utilization, 90.3% L2 hits and 16.5%
+occupancy at 255 registers per thread. The tile computed ring offsets
+and passed arbitrary key IDs through shared memory even though only
+the tail can be masked.
+
+`ernie_hca_prefill` wraps the start once per query. The first four tiles
+read the raw window. Remaining tiles walk the contiguous BF16 history,
+clamp padded addresses and zero-fill padding. The softmax checks the
+valid length directly. Same scratch, key order, sinks, arithmetic and KV.
+The specialization needs BF16 queries and output, at least 32 rows and
+a starting position of 32,768 or later. Split decode is unchanged.
+
+In unprofiled CUDA events with the production 2,175-row ring, median
+times for five batches of eight calls changed from 2.203 to 2.176 ms
+at 32K, 3.075 to 2.896 ms at 64K, 4.965 to 4.667 ms at 128K and
+8.837 to 8.287 ms at 256K. All output bytes matched.
+`tests/test_ernie55_attention` checks wraps, sinks, tail padding and
+the compressor boundary against the original tile and scalar reference.
+
+For `DS4_ERNIE55_HCA_SPAN` (binary SHA-256
+`f16c06c8fb1cb74fecd09f14af248cd9b256ea9743aa56282d929100c7df5161`),
+repeat the story twelve times. Start at 131,072 and append 32,768
+to reach 163,840. Generate 32 tokens at each frontier.
+The six frontier files per process (logits, IDs and step
+counts at two positions) matched across all six processes.
+
+| Workload | Off | On | Median change |
+|---|---|---|---:|
+| Cold prefill | 1,167.77, 1,166.02, 1,162.50 | 1,170.09, 1,170.22, 1,171.60 | +0.36% |
+| Decode after cold | 19.08, 19.06, 19.07 | 19.12, 19.06, 19.03 | -0.05% |
+| Append | 1,052.34, 1,051.93, 1,048.14 | 1,058.28, 1,058.26, 1,059.34 | +0.60% |
+| Decode after append | 18.99, 19.03, 19.05 | 19.01, 19.00, 18.94 | -0.16% |
+
+The cold and append ranges separated in all three pairs. The two
+decode median shifts stayed within 0.03 tok/s, with a 0.11 tok/s
+drop on the last append. Narrow rows never enter the new tile.
+
+On the next trace, HCA took 2,550 ms across the 64K prompt including
+the original kernel below 32K. The 4K append took 222.4 ms in the new
+tile against 229.7 ms previously. Both frontier dumps matched.

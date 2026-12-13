@@ -19,6 +19,14 @@ store and load per element. The combined change raised 32K cold prefill
 1.35% on GB10. `test_ernie55_group` compared every scale and code.
 [Gate measurements](../../evidence/campaigns/2026-12/ernie55-long-context.md#gate-and-quantize-the-attention-output)
 
+When the window fills whole tiles and the compressed prefix has no holes,
+wrap the window start once and mask only the tail. ERNIE uses this for
+BF16 prefill from position 32,768. On GB10, median append throughput
+after 128K rose 0.60%. `test_ernie55_attention` compares the rounded
+output across ring wraps and compressor boundaries. Leave sparse and
+split tiles on their own indexing paths.
+[HCA span measurements](../../evidence/campaigns/2026-12/ernie55-long-context.md#read-hca-as-two-spans)
+
 ## Numerical constraints and performance bound
 
 The scalar prefill replay hit L2 on 99.3% of requests yet issued 686 million global-load sectors. Estimate traffic at the cache level supplying the kernel. The BF16 probability/value tile with FP32 normalization showed relative RMS 0.0021–0.0043 on synthetic rows. The later fused inverse-RoPE and head-mix kernel exceeded its reference mean absolute NLL change at 32K and 64K even though mean NLL improved. Carry that measured cost when considering it for another family.

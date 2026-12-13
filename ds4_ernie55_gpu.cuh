@@ -10,7 +10,7 @@ struct ernie_gpu_layer {
     ERNIE55_LAYER_WEIGHTS(ERNIE_PTR)
     const ernie_expert *expert;
     float *vha;
-    bool tensor_experts, grouped_q8, mla_flash, mla_full, index_mma, hca_flash, verify_grid, mla_proj, hca_vha,
+    bool tensor_experts, grouped_q8, mla_flash, mla_full, index_mma, hca_flash, hca_span, verify_grid, mla_proj, hca_vha,
         decode_experts, mla_split, score_stride, hca_split, index_fp8, score_mid, topk_wide, qup_bf16;
 };
 struct ernie_device_model {
@@ -152,6 +152,9 @@ extern "C" ernie_device_model *ds4_gpu_ernie55_bind(const void *map, uint64_t si
                              ERNIE_HCA_SMEM) == cudaSuccess &&
         cudaFuncSetAttribute(ernie_hca_flash<ernie_bf, ernie_bf>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                              ERNIE_HCA_SMEM) == cudaSuccess;
+    const bool hca_span = hca_flash && on("DS4_ERNIE55_HCA_SPAN") &&
+        cudaFuncSetAttribute(ernie_hca_prefill, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                             ERNIE_HCA_SMEM) == cudaSuccess;
     const bool hca_vha = !vha || strcmp(vha, "0");
     const bool qup_bf16 = on("DS4_ERNIE55_QUP_BF16");
     const char *dec = getenv("DS4_ERNIE55_DECODE_EXPERTS");
@@ -182,6 +185,7 @@ extern "C" ernie_device_model *ds4_gpu_ernie55_bind(const void *map, uint64_t si
         l.score_mid = g_cuda_sm121 && g_cuda_sm_count == 48 && (!mid || strcmp(mid, "0"));
         l.topk_wide = !wide || strcmp(wide, "0");
         l.hca_flash = hca_flash;
+        l.hca_span = hca_span;
         l.hca_split = hca_flash && (!hca_rows || strcmp(hca_rows, "0"));
         l.hca_vha = hca_vha;
         l.qup_bf16 = qup_bf16;
@@ -514,7 +518,10 @@ static bool ernie_hca(ds4_ernie55_graph *g, ernie_work &s, const ernie_gpu_layer
         if (flash) {
             const ernie_hca_rows rows{uint32_t(pos), uint32_t(ring), comp, (const float *)l.sink};
             const auto *q16 = (const ernie_bf *)s.query;
-            if (fused && query_bf16) {
+            if (fused && query_bf16 && l.hca_span && rows.pos0 >= ernie_hca_span::min_pos) {
+                ernie_hca_prefill<<<n, GLMVQ_FA_THREADS, ERNIE_HCA_SMEM, stream>>>(
+                    (ernie_bf *)s.attended, q16, (const ernie_bf *)raw, rows);
+            } else if (fused && query_bf16) {
                 ernie_hca_flash<<<n, GLMVQ_FA_THREADS, ERNIE_HCA_SMEM, stream>>>(
                     (ernie_bf *)s.attended, q16, (const ernie_bf *)raw, rows);
             } else if (query_bf16) {

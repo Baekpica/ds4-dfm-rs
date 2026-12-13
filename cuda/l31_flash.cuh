@@ -50,7 +50,7 @@ struct l31_fa_dense {
 // between dense Ling history and Hy4's sliding or IndexPool-selected rows.
 // OUT = __nv_bfloat16 stores the rounded rows a BF16 consumer converts anyway;
 // QA = __nv_bfloat16 reads q_abs rounded by its producer, as the tile would.
-template <bool FP8, class Keys, typename OUT, typename QA>
+template <bool FP8, bool PREFIX = false, class Keys, typename OUT, typename QA>
 __device__ __forceinline__ void l31_fa_tile(
         OUT *out, float *partial, float *stats, const float *q, const QA *q_abs,
         const void *latent, const int8_t *exps, const __nv_bfloat16 *k_pe, Keys keys,
@@ -102,6 +102,10 @@ __device__ __forceinline__ void l31_fa_tile(
     // lanes 0-7 (eight 16-byte chunks each).
     auto issue = [&](uint32_t tile, uint32_t buf) {
         uint8_t *dst = FP8 ? stages + buf * L31_FA8_STAGE : tiles + buf * GLMVQ_FA_TILE;
+        if constexpr (PREFIX) {
+            keys.stage(dst, (const __nv_bfloat16 *)latent, tile, slots);
+            return;
+        }
         uint8_t *pe = pe_tiles + buf * L31_FA_PE_TILE;
         #pragma unroll
         for (uint32_t i = 0; i < GLMVQ_FA_KEYS / warps; i++) {
@@ -238,7 +242,9 @@ __device__ __forceinline__ void l31_fa_tile(
         for (uint32_t j = 0; j < 4; j++) {
             #pragma unroll
             for (uint32_t e = 0; e < 2; e++) {
-                const bool valid = ids[j * 8 + 2 * q4 + e] != GLMVQ_FA_NONE;
+                // Dense prefixes have only tail padding. Skip the shared ID round trip.
+                const uint32_t index = j * 8 + 2 * q4 + e;
+                const bool valid = PREFIX ? tile * GLMVQ_FA_KEYS + index < slots : ids[index] != GLMVQ_FA_NONE;
                 s[j][e] = valid ? s[j][e] * log2_scale : -INFINITY;
                 s[j][e + 2] = valid ? s[j][e + 2] * log2_scale : -INFINITY;
                 peak[0] = fmaxf(peak[0], s[j][e]);
