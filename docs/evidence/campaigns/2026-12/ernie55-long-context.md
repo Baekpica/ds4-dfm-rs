@@ -170,3 +170,47 @@ drop on the last append. Narrow rows never enter the new tile.
 On the next trace, HCA took 2,550 ms across the 64K prompt including
 the original kernel below 32K. The 4K append took 222.4 ms in the new
 tile against 229.7 ms previously. Both frontier dumps matched.
+
+## Parallel top ten for the dual router
+
+After `150eac2c`, the 68K trace spent 824.8 ms on 16 decode steps,
+98.89% on device. Choosing ten experts in each of 42 layers took
+5.49 ms (0.67%, 8.17 µs per call). Two arrays of 512 F32 logits,
+the bias, ten scales, IDs and probabilities total under 7 KB, or
+less than 0.03 µs at peak bandwidth. One thread scanned 16 warp
+maxima per selection. The other 15 warps waited at the barrier.
+
+NCU on one 512-thread CTA with warm synthetic logits found 0.25
+eligible warps per scheduler and 10.5 of 20.05 cycles per instruction
+waiting at a block barrier. Keep all 16 warps. Reduce finite FP32
+ranks as order-preserving unsigned keys with a single key
+for both signs of zero. Two ballots choose the lowest warp and lane
+on ties. The winning lane stores the original unbiased score. The sum,
+normalization order and per-expert scales stay unchanged. Nonfinite
+ranks and pre-SM80 builds retain the original comparison path.
+
+Unprofiled CUDA events for the selection prototype gave medians
+of 7.27 → 3.20 µs for one row and 128.59 → 44.91 µs at 2,048.
+The integrated kernel also checks for nonfinite ranks.
+`tests/test_ernie55_routes` compared all IDs and weights on tied
+zero ranks, negative ranks and biased selections.
+
+For `DS4_ERNIE55_ROUTER_WARP` (binary SHA-256
+`b114aaa8c64a7300880aa92a0ab41fba7dfee3f56339c9f4772e754a994ed1c2`),
+start at 65,536 and append 4,096. Generate 256 tokens per frontier.
+
+| Workload | Off | On | Median change |
+|---|---|---|---:|
+| Cold prefill | 1,213.69, 1,214.67, 1,211.85 | 1,215.47, 1,215.84, 1,216.61 | +0.18% |
+| Decode after cold | 19.58, 19.59, 19.58 | 19.67, 19.64, 19.66 | +0.41% |
+| Append | 1,178.93, 1,175.59, 1,175.88 | 1,181.65, 1,179.36, 1,178.44 | +0.30% |
+| Decode after append | 19.56, 19.57, 19.58 | 19.65, 19.64, 19.65 | +0.41% |
+
+The slowest on run beat the fastest off run at both decode frontiers.
+All six processes produced identical logits, IDs and cycle counts. The
+same selection also runs at prefill width. Count this as one decode
+change.
+
+The next 68K trace measured 4.12 µs per router call, 2.77 ms for
+16 tokens. Cold 64K routing fell from 174.6 to 65.0 ms. Both dumps
+matched the pre-change trace.

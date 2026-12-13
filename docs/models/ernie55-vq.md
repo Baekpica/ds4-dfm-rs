@@ -90,6 +90,7 @@ At 1,048,576 tokens the one-bank DSpark plan quotes 99.624 GiB of shared weights
 | `DS4_ERNIE55_GATE_Q8` | Above eight rows the HCA and DSA output gates write Q8_1 blocks directly for MMQ. `0` restores separate gating and quantization. |
 | `DS4_ERNIE55_QUERY_BF16` | The tiled HCA attention reads the BF16 queries of that pass. `0` stores F32 queries. |
 | `DS4_ERNIE55_EMBED_PREFETCH` | Asks the kernel to read each multi-row gather's embedding rows and the next chunk's ahead (`MADV_WILLNEED`). `0` faults them in on use. |
+| `DS4_ERNIE55_ROUTER_WARP` | On SM80 and later, 16 warps select the top ten by biased score and then lowest expert ID. Nonfinite ranks and `0` use the original comparisons. |
 | `DS4_ERNIE55_BF_GEMV` | One to four rows run the BF16 router, compressor and index projections as one pass over the F32 input. `0` restores a pack and cuBLAS. |
 | `DS4_ERNIE55_NORM_FUSE` | One launch normalizes both HCA latents and rotates kv; the query head norm and RoPE share another. `0` restores five launches. |
 | `DS4_ERNIE55_Q8_PDL` | Decode and verify Q8_0 GEMVs launch with programmatic dependence and prefetch their first weight blocks before waiting. `0` launches them plainly. |

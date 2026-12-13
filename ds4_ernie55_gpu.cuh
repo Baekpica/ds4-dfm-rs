@@ -35,7 +35,7 @@ static bool g_ernie_hidden_bf16 = true, g_ernie_mix_pack = true, g_ernie_post_ad
             g_ernie_query_bf16 = true, g_ernie_gate_q8 = true;
 // Decode and verify paths; each DS4_ERNIE55_* switch at 0 restores its predecessor.
 static bool g_ernie_bf_gemv = true, g_ernie_norm_fuse = true, g_ernie_group_rows = true, g_ernie_mla_rows = true,
-            g_ernie_x_vectors = true, g_ernie_markov_rows = true;
+            g_ernie_x_vectors = true, g_ernie_markov_rows = true, g_ernie_router_warp = true;
 static bool g_ernie_q8_pdl = true, g_ernie_q8_rows = true, g_ernie_expert_prefetch = true;
 
 // Row `row` of the four mHC streams in their storage type.
@@ -113,6 +113,7 @@ extern "C" ernie_device_model *ds4_gpu_ernie55_bind(const void *map, uint64_t si
     g_ernie_hc_rows = on("DS4_ERNIE55_HC_ROWS");
     g_ernie_query_bf16 = on("DS4_ERNIE55_QUERY_BF16");
     g_ernie_gate_q8 = on("DS4_ERNIE55_GATE_Q8");
+    g_ernie_router_warp = on("DS4_ERNIE55_ROUTER_WARP");
     g_ernie_bf_gemv = on("DS4_ERNIE55_BF_GEMV");
     g_ernie_norm_fuse = on("DS4_ERNIE55_NORM_FUSE");
     g_ernie_group_rows = on("DS4_ERNIE55_GROUP_ROWS");
@@ -748,8 +749,9 @@ static bool ernie_ffn(ernie_work &s, const ernie_gpu_layer &l, int n, bool dense
         !ernie_bf_linear(s.router1, l.router1, s.input, ernie_mixed_bf16(s), s, 512, n, 4096, false)) {
         return false;
     }
-    ernie_router<<<n, 512, 0, stream>>>((int *)s.ids, s.probs, s.router0, s.router1, (const float *)l.bias,
-                                        (const float *)l.scale);
+    const auto route = g_ernie_router_warp ? ernie_router<true> : ernie_router<false>;
+    route<<<n, ERNIE_EXPERTS, 0, stream>>>((int *)s.ids, s.probs, s.router0, s.router1, (const float *)l.bias,
+                                          (const float *)l.scale);
     if (l.tensor_experts && n >= 32) {
         if (!ernie_moe_tensor(s, l, n, stream)) {
             return false;

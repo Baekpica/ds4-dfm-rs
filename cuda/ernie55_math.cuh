@@ -278,13 +278,12 @@ __global__ void ernie_vha_matrix(float *m, const ernie_bf *u, const ernie_bf *v)
     }
     m[i * 64 + j] = x;
 }
-__global__ void ernie_router(int *ids, float *probs, const float *a, const float *b, const float *bias,
-                             const float *scale) {
-    int e = threadIdx.x, t = blockIdx.x;
-    __shared__ float peak[16], sum, scores[10];
-    __shared__ int selected[10], winner[16];
-    float score = glmvq_sigmoid(a[t * 512 + e]) + glmvq_sigmoid(b[t * 512 + e]);
-    float rank = score + bias[e];
+// One lane per expert. Preserve the original comparison path on older
+// devices and for rows without a finite ordering.
+__device__ __forceinline__ void ernie_pick(int *selected, float *scores, float score, float rank) {
+    const int e = threadIdx.x;
+    __shared__ float peak[16];
+    __shared__ int winner[16];
     for (int k = 0; k < 10; k++) {
         float v = rank;
         int id = e;
@@ -316,6 +315,57 @@ __global__ void ernie_router(int *ids, float *probs, const float *a, const float
             rank = -INFINITY;
         }
         __syncthreads();
+    }
+}
+
+#if __CUDA_ARCH__ >= 800
+__device__ __forceinline__ void ernie_pick_warp(int *selected, float *scores, float score, float rank) {
+    constexpr unsigned warps = ERNIE_EXPERTS / 32;
+    __shared__ unsigned peak[warps];
+    const unsigned e = threadIdx.x, lane = e % 32, warp = e / 32;
+
+    // Map finite floats to unsigned order, merging signed zeros. Zero
+    // itself sorts below every live key and retires the winning expert.
+    const unsigned u = __float_as_uint(rank);
+    unsigned key = u & 0x80000000u ? ~u : u ^ 0x80000000u;
+    if (!(u << 1)) { key = 0x80000000u; }
+    #pragma unroll
+    for (int k = 0; k < ERNIE_USED; k++) {
+        const unsigned local = __reduce_max_sync(0xffffffffu, key);
+        const unsigned low = __ffs(__ballot_sync(0xffffffffu, key == local)) - 1;
+        if (!lane) { peak[warp] = local; }
+        __syncthreads();
+
+        // Every warp chooses the same first warp, then its lowest
+        // winning lane writes the unbiased score for normalization.
+        const unsigned candidate = lane < warps ? peak[lane] : 0;
+        const unsigned top = __reduce_max_sync(0xffffffffu, candidate);
+        const unsigned first = __ffs(__ballot_sync(0xffffffffu, candidate == top)) - 1;
+        if (warp == first && lane == low) {
+            selected[k] = e;
+            scores[k] = score;
+            key = 0;
+        }
+        __syncthreads();
+    }
+}
+#endif
+
+template <bool REDUX = false>
+__global__ void ernie_router(int *ids, float *probs, const float *a, const float *b, const float *bias,
+                             const float *scale) {
+    int e = threadIdx.x, t = blockIdx.x;
+    __shared__ float sum, scores[ERNIE_USED];
+    __shared__ int selected[ERNIE_USED];
+    float score = glmvq_sigmoid(a[t * 512 + e]) + glmvq_sigmoid(b[t * 512 + e]);
+    float rank = score + bias[e];
+#if __CUDA_ARCH__ >= 800
+    if (REDUX && !__syncthreads_or(!isfinite(rank))) {
+        ernie_pick_warp(selected, scores, score, rank);
+    } else
+#endif
+    {
+        ernie_pick(selected, scores, score, rank);
     }
     if (!e) {
         sum = 0.f;

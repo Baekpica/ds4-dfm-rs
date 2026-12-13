@@ -164,7 +164,40 @@ static void check_routes() {
     check_verify_tiles(experts, mock, ids);
 }
 
+static void check_router() {
+    constexpr int rows = 8, count = rows * ERNIE_USED;
+    auto *a = managed<float>(rows * ERNIE_EXPERTS), *b = managed<float>(rows * ERNIE_EXPERTS);
+    auto *bias = managed<float>(ERNIE_EXPERTS), *scale = managed<float>(ERNIE_EXPERTS);
+    auto *ids = managed<int>(2 * count);
+    auto *probs = managed<float>(2 * count);
+    for (int e = 0; e < ERNIE_EXPERTS; e++) {
+        scale[e] = 1.f + (e % 7) / 8.f;
+        for (int t = 0; t < rows; t++) {
+            const int i = t * ERNIE_EXPERTS + e;
+            a[i] = t ? ((i * 17) % 31 - 15) / 8.f : 0.f;
+            b[i] = t ? ((i * 23) % 19 - 9) / 4.f : 0.f;
+        }
+    }
+    // Ties across all warps, negative ranks, and biased selection.
+    for (int pass = 0; pass < 3; pass++) {
+        for (int e = 0; e < ERNIE_EXPERTS; e++) {
+            bias[e] = pass == 0 ? -1.f : pass == 1 ? -3.f : (e % 33 - 15) / 16.f;
+        }
+        ernie_router<false><<<rows, ERNIE_EXPERTS>>>(ids, probs, a, b, bias, scale);
+        ernie_router<true><<<rows, ERNIE_EXPERTS>>>(ids + count, probs + count, a, b, bias, scale);
+        assert(cudaDeviceSynchronize() == cudaSuccess);
+        assert(std::equal(ids, ids + count, ids + count));
+        assert(std::equal(probs, probs + count, probs + count));
+        if (!pass) {
+            for (int k = 0; k < ERNIE_USED; k++) { assert(ids[count + k] == k); }
+        }
+    }
+    for (auto *p : {a, b, bias, scale, probs}) { assert(cudaFree(p) == cudaSuccess); }
+    assert(cudaFree(ids) == cudaSuccess);
+}
+
 int main() {
+    check_router();
     check_routes<ERNIE_EXPERTS, ERNIE_USED, 2048, 2048>();
     check_routes<256, 8, 4096, 2048>();
     check_decode_experts();
