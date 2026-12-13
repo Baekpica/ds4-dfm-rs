@@ -239,6 +239,37 @@ template <bool ROUND> __global__ void ernie_apply_gate(float *x, const float *ga
         x[i] = glmvq_round((ROUND ? glmvq_round(x[i]) : x[i]) * glmvq_sigmoid(gate[i]));
     }
 }
+// Emit MMQ's D4 operand directly. Each warp packs 128 consecutive values
+// in four groups of 32, with the same two BF16 boundaries as ernie_apply_gate.
+struct alignas(16) ernie_d4 {
+    float scales[4];
+    char4 codes[32];
+};
+static_assert(sizeof(ernie_d4) == 144, "MMQ Q8_1 D4 layout");
+
+template <bool ROUND>
+__global__ void ernie_gate_q8(ernie_d4 *out, const float *x, const float *gate) {
+    const int col = blockIdx.y * blockDim.x + threadIdx.x;
+    const int i = blockIdx.x * (gridDim.y * blockDim.x) + col;
+    const float4 a = ((const float4 *)x)[i], b = ((const float4 *)gate)[i];
+    auto gated = [](float v, float g) {
+        return glmvq_round((ROUND ? glmvq_round(v) : v) * glmvq_sigmoid(g));
+    };
+    const float4 v = make_float4(gated(a.x, b.x), gated(a.y, b.y), gated(a.z, b.z), gated(a.w, b.w));
+    float peak = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+#pragma unroll
+    for (int offset = 4; offset; offset >>= 1) {
+        peak = fmaxf(peak, __shfl_xor_sync(0xffffffffu, peak, offset));
+    }
+    const float inverse = 127.f / peak;
+    ernie_d4 &block = out[(col / 32) * gridDim.x + blockIdx.x];
+    block.codes[col % 32] = make_char4(roundf(v.x * inverse), roundf(v.y * inverse),
+                                      roundf(v.z * inverse), roundf(v.w * inverse));
+    if (!(col % 8)) {
+        block.scales[col % 32 / 8] = 1.f / inverse;
+    }
+}
+
 __global__ void ernie_vha_matrix(float *m, const ernie_bf *u, const ernie_bf *v) {
     int i = blockIdx.x, j = threadIdx.x;
     float x = i == j ? 1.f : 0.f;

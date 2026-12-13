@@ -2279,8 +2279,8 @@ tools/gb10_peaks: tools/gb10_peaks.cu
 tests/test_minimax_mma8w: tests/test_minimax_mma8w.cu cuda/minimax_mma8w.cuh cuda/beam_mma8w.cuh cuda/glm_vq_mma8.cuh cuda/glm_vq_mma.cuh cuda/glm_vq_linear.cuh cuda/glm_vq_ops.cuh cuda/glm_vq.cuh
 	$(NVCC) $(NVCCFLAGS) -std=c++17 -I. -o $@ $< -lcublas
 
-tests/test_ernie55_group: tests/test_ernie55_group.cu ds4_ernie55.h cuda/ernie55_attn.cuh cuda/ernie55_math.cuh cuda/glm_vq_decode.cuh cuda/glm_vq_ops.cuh cuda/glm_vq.cuh
-	$(NVCC) $(NVCCFLAGS) -std=c++17 -I. -o $@ $< -lcublas
+tests/test_ernie55_group: tests/test_ernie55_group.cu ds4_ernie55.h cuda/ernie55_attn.cuh cuda/ernie55_math.cuh cuda/glm_vq_decode.cuh cuda/glm_vq_ops.cuh cuda/glm_vq.cuh cuda/mmq/quantize.cuh cuda/mmq/quantize.o
+	$(NVCC) $(NVCCFLAGS) -std=c++17 -I. -o $@ $< cuda/mmq/quantize.o -lcublas
 
 tests/test_ernie55_attention: tests/test_ernie55_attention.cu ds4_ernie55.h cuda/ernie55_hca.cuh cuda/axk2_index.cuh cuda/axk2_flash.cuh cuda/l31_flash.cuh cuda/l31_latent.cuh cuda/glm_vq_flash.cuh ds4_axk2.h cuda/ernie55_attn.cuh cuda/ernie55_math.cuh cuda/glm_vq_decode.cuh cuda/glm_vq_ops.cuh cuda/glm_vq.cuh
 	$(NVCC) $(NVCCFLAGS) -std=c++17 -I. -o $@ $< -lcublas

@@ -86,6 +86,7 @@ At 1,048,576 tokens the one-bank DSpark plan quotes 99.624 GiB of shared weights
 | `DS4_ERNIE55_POST_ADD` | The mHC post adds the shared expert's output as it reads the routed branch. `0` restores the separate add. |
 | `DS4_ERNIE55_HC_ROWS` | Prefill mixes above 256 rows give each dot warp eight rows of one staged mapping slice. `0` stages the slice for every eight rows. |
 | `DS4_ERNIE55_QUP_BF16` | Chunks of at least 1,024 rows run q_up as one BF16 GEMM over Q8 weights decoded into the idle expert buffer, then one head norm and RoPE pass. `0` keeps MMQ. |
+| `DS4_ERNIE55_GATE_Q8` | Above eight rows the HCA and DSA output gates write Q8_1 blocks directly for MMQ. `0` restores separate gating and quantization. |
 | `DS4_ERNIE55_QUERY_BF16` | The tiled HCA attention reads the BF16 queries of that pass. `0` stores F32 queries. |
 | `DS4_ERNIE55_EMBED_PREFETCH` | Asks the kernel to read each multi-row gather's embedding rows and the next chunk's ahead (`MADV_WILLNEED`). `0` faults them in on use. |
 | `DS4_ERNIE55_BF_GEMV` | One to four rows run the BF16 router, compressor and index projections as one pass over the F32 input. `0` restores a pack and cuBLAS. |
@@ -99,4 +100,4 @@ At 1,048,576 tokens the one-bank DSpark plan quotes 99.624 GiB of shared weights
 | `DS4_ERNIE55_EXPERT_PREFETCH` | At two and three decode rows each expert task asks L2 for the next task's rows; values are unchanged. `0` keeps the previous kernels at every width. |
 | `DS4_ERNIE55_EMBED_RESIDENT` | Keeps a 1.65 GB host copy of the input embedding, made after the CUDA weight binding. `0` reads each row from the mapped part. |
 
-The reports cover the cold and incremental workloads, draft depths, and numerical comparisons. [Prefill, decode and DSpark rounds](../evidence/campaigns/2026-11/ernie55-optimization-2026-11-30-r3.md) · [Long-context measurements](../evidence/campaigns/2026-11/ernie55-optimization-2026-11-30-r2.md) · [Initial GB10 measurements](../evidence/campaigns/2026-11/ernie55-optimization-2026-11-30.md)
+The reports cover the cold and incremental workloads, draft depths, and numerical comparisons. [Long-context CUDA measurements](../evidence/campaigns/2026-12/ernie55-long-context.md) · [Prefill, decode and DSpark rounds](../evidence/campaigns/2026-11/ernie55-optimization-2026-11-30-r3.md) · [Long-context measurements](../evidence/campaigns/2026-11/ernie55-optimization-2026-11-30-r2.md) · [Initial GB10 measurements](../evidence/campaigns/2026-11/ernie55-optimization-2026-11-30.md)

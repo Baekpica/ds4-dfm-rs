@@ -16,6 +16,13 @@ Xing has 128 heads, 512 latent channels with four independent scales, and 64 rot
 
 For a stack with the same YaRN parameters, cache the 32 phase pairs per position across attention heads, index heads and layers. Give shifted predictor positions a separate table. Xing’s 512-row replay preserved every rotated element and removed 1.45 ms from the repeated query rotation. [YaRN replay and full prefill](../../evidence/campaigns/2026-12/xing41-gb10.md#reusing-yarn-phases)
 
+Above eight rows ERNIE feeds the sigmoid-gated attention output directly
+to the Q8_0 projection as MMQ D4 blocks. Keep the HCA input round and
+the unrounded DSA head mix distinct. `ernie_gate_q8` saved an F32
+store and load per element. The combined change raised 32K cold prefill
+1.35% on GB10. `test_ernie55_group` compared every scale and code.
+[Gate measurements](../../evidence/campaigns/2026-12/ernie55-long-context.md#gate-and-quantize-the-attention-output)
+
 ## Numerical constraints and performance bound
 
 The layer's two 512-row projections require 15.03 GFLOP, about 0.14 ms at GB10's 108 BF16 TFLOP/s before packing and dispatch. BF16 rounding of the value input moved replay RMS by 0.00148 relative. Check paired NLL and top-1 on long prefixes when rounding Q or probabilities or changing the merge order. Preserve the rotary slice exactly through cache layout conversions.

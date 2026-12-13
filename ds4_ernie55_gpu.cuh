@@ -32,7 +32,7 @@ static bool g_ernie_hc_dots = true, g_ernie_hc_prefetch = true;
 // cuBLAS projections of s.input, the shared-expert add inside ernie_hc_post,
 // eight prefill rows per staged mapping slice and BF16 HCA queries.
 static bool g_ernie_hidden_bf16 = true, g_ernie_mix_pack = true, g_ernie_post_add = true, g_ernie_hc_rows = true,
-            g_ernie_query_bf16 = true;
+            g_ernie_query_bf16 = true, g_ernie_gate_q8 = true;
 // Decode and verify paths; each DS4_ERNIE55_* switch at 0 restores its predecessor.
 static bool g_ernie_bf_gemv = true, g_ernie_norm_fuse = true, g_ernie_group_rows = true, g_ernie_mla_rows = true,
             g_ernie_x_vectors = true, g_ernie_markov_rows = true;
@@ -112,6 +112,7 @@ extern "C" ernie_device_model *ds4_gpu_ernie55_bind(const void *map, uint64_t si
     g_ernie_post_add = on("DS4_ERNIE55_POST_ADD");
     g_ernie_hc_rows = on("DS4_ERNIE55_HC_ROWS");
     g_ernie_query_bf16 = on("DS4_ERNIE55_QUERY_BF16");
+    g_ernie_gate_q8 = on("DS4_ERNIE55_GATE_Q8");
     g_ernie_bf_gemv = on("DS4_ERNIE55_BF_GEMV");
     g_ernie_norm_fuse = on("DS4_ERNIE55_NORM_FUSE");
     g_ernie_group_rows = on("DS4_ERNIE55_GROUP_ROWS");
@@ -418,6 +419,24 @@ static bool ernie_qup_bf16(ernie_work &s, const ernie_gpu_layer &l, int n) {
                                   CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
                      "ERNIE q_up BF16 GEMM");
 }
+// HCA gates an F32 grouped product after rounding. DSA gates the raw head mix.
+template <bool HCA>
+static bool ernie_gated_output(ernie_work &s, const ernie_gpu_layer &l, int n) {
+    constexpr int width = HCA ? 8192 : 16384;
+    float *x = HCA ? s.grouped : s.mixed;
+    auto stream = ds4_current_stream();
+    if (g_ernie_gate_q8 && n > ERNIE_DEC_ROWS) {
+        // Attention has released mid. Even a short append leaves room for
+        // the MMQ tail beyond the last complete D4 block.
+        const size_t bytes = size_t(n) * ERNIE_MID_FLOATS * sizeof(float);
+        ernie_gate_q8<HCA><<<dim3(n, width / 512), 128, 0, stream>>>((ernie_d4 *)s.mid, x, s.gate);
+        return cuda_ok(cudaGetLastError(), "ERNIE gate Q8") &&
+               !ds4_mmq_q8_0_bf16_preq(l.wo, s.mid, bytes, s.branch, 4096, n, width, stream);
+    }
+    ernie_apply_gate<HCA><<<n * width / 256, 256, 0, stream>>>(x, s.gate, n * width);
+    return ernie_q8(s.branch, l.wo, x, 4096, n, width);
+}
+
 static bool ernie_hca(ds4_ernie55_graph *g, ernie_work &s, const ernie_gpu_layer &l, int layer, int pos, int n,
                       bool draft) {
     auto stream = ds4_current_stream();
@@ -532,8 +551,7 @@ static bool ernie_hca(ds4_ernie55_graph *g, ernie_work &s, const ernie_gpu_layer
     if (!ernie_group_output(s, l, n, g->row_cap, fused)) {
         return false;
     }
-    ernie_apply_gate<true><<<32 * n, 256, 0, stream>>>(s.grouped, s.gate, n * 8192);
-    return ernie_q8(s.branch, l.wo, s.grouped, 4096, n, 8192);
+    return ernie_gated_output<true>(s, l, n);
 }
 static bool ernie_dsa(ds4_ernie55_graph *g, ernie_work &s, const ernie_gpu_layer &l, int layer, int pos,
                       int n) {
@@ -667,8 +685,7 @@ static bool ernie_dsa(ds4_ernie55_graph *g, ernie_work &s, const ernie_gpu_layer
     if (!ernie_vha(s.mixed, s.query, l.vha, 256, n, false)) {
         return false;
     }
-    ernie_apply_gate<false><<<64 * n, 256, 0, stream>>>(s.mixed, s.gate, n * 16384);
-    return ernie_q8(s.branch, l.wo, s.mixed, 4096, n, 16384);
+    return ernie_gated_output<false>(s, l, n);
 }
 static bool ernie_moe_tensor(ernie_work &s, const ernie_gpu_layer &l, int n, cudaStream_t stream) {
     const int pairs = n * ERNIE_USED, capacity = ERNIE_EXPERTS + pairs / MW_BT;
