@@ -69,6 +69,7 @@ and [model contracts](../models/README.md) for the artifact and serving defaults
 - [Qwen image input specification and gates](experiments/qwen38-image-input-spec.md)
 
 - [Evaluation: DeepSeek-V4.1-Flash-1017 hVQ](experiments/deepseek41-hvq-evaluation-2026-11-11.md)
+- [DeepSeek-V4.1-Flash-1214 hVQ on DGX Spark](experiments/deepseek41-1214-spark-2026-12-15.md)
 - [What the qwen38 serving path teaches the ds41 route](experiments/ds41-qwen38-serve-lessons.md)
 - [GLM VQ prefill chunk assessment](experiments/glm53-vq-chunks-2026-10-16.md)
 - [GLM VQ direct expert decode](experiments/glm53-vq-decode-2026-10-16.md)

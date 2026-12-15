@@ -105,6 +105,27 @@ with a 2 GiB reserve and `--psi-full-limit 0`: stalls are recorded, while
 the available-memory floor and cgroup limits remain enforced. The model's
 `--mem-budget-mb` does not configure that external host reserve.
 
+### The 1214 release
+
+[Baekpica/DeepSeek-V4.1-Flash-1214-VQ-GGUF](https://huggingface.co/Baekpica/DeepSeek-V4.1-Flash-1214-VQ-GGUF)
+(`bf762e52`) converts DeepSeek's 1214 checkpoint (`1589ebaa`) with the 1017
+hVQ recipe: the same base name, size and 40 parts, assembled SHA-256
+`31d30879…bc82`, and no zchain sidecar. Three files keep the 1017 names and
+sizes but not their contents:
+
+| file | 1214 SHA-256 |
+| --- | --- |
+| `deepseek-engram/model-00047-of-00048.safetensors` | `d2f2b00b…c7bf` |
+| `deepseek-engram/model-00048-of-00048.safetensors` | `56f2a0e3…9ead` |
+| `DeepSeek-V4.1-Flash.vision.gguf` | `3fa0ebad…0a70` |
+
+`--engram-dir` keeps the file names, so another release's shards load without
+error and change the model: serve each release from its own directory. Prompt
+token ids follow the release's `tokenize_prompt`
+([O-07](ds41-dsml-reference-matrix.md)). The
+[2026-12-15 record](../evidence/experiments/deepseek41-1214-spark-2026-12-15.md)
+covers the Spark checks.
+
 ## The model: shape and tensor contract
 
 `SHAPE_V41_FLASH` (`crates/ds4-core/src/shape.rs:581-636`) is the shape this
