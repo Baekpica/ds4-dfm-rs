@@ -222,6 +222,14 @@ pub trait DecodeIo {
     }
     fn tokenize_text(&self, text: &str) -> Result<Vec<i32>, GenerateError>;
     fn tokenize_rendered_chat(&self, text: &[u8]) -> Result<Vec<i32>, GenerateError>;
+    /// `tokenize_rendered_chat` with the caller spans kept ordinary.
+    fn tokenize_chat_spans(
+        &self,
+        text: &[u8],
+        _spans: &[ds4_core::LiteralSpan],
+    ) -> Result<Vec<i32>, GenerateError> {
+        self.tokenize_rendered_chat(text)
+    }
     fn tokenizes_control_literals(&self) -> bool {
         true
     }
@@ -1844,7 +1852,7 @@ fn retry_chat(
         &retry,
         || engine.render_request(&retry),
         |text| engine.tokenize_text(text),
-        |bytes| engine.tokenize_rendered_chat(bytes),
+        |bytes, spans| engine.tokenize_chat_spans(bytes, spans),
     )?;
     let media =
         if syntax_for_model_id(engine.model_id()) == ModelSyntax::MinimaxVq && !vision.is_empty() {
@@ -2809,7 +2817,7 @@ pub(crate) fn prepare_serial_prompt(
             &parsed,
             || engine.render_request(&parsed),
             |s| engine.tokenize_text(s),
-            |b| engine.tokenize_rendered_chat(b),
+            |b, spans| engine.tokenize_chat_spans(b, spans),
         )?
     };
     let MediaPrompt {
@@ -4938,6 +4946,20 @@ impl DecodeIo for NativeDecode<'_> {
             .map_err(|_| GenerateError::Engine("prompt not utf8".into()))?;
         self.model
             .tokenize_rendered_chat(s)
+            .map(|b| b.as_slice().to_vec())
+            .map_err(|e| GenerateError::Engine(e.to_string()))
+    }
+
+    fn tokenize_chat_spans(
+        &self,
+        text: &[u8],
+        spans: &[ds4_core::LiteralSpan],
+    ) -> Result<Vec<i32>, GenerateError> {
+        if let Some(v) = self.vocab {
+            return Ok(v.encode_chat_spans(text, spans));
+        }
+        self.model
+            .tokenize_chat_spans(text, spans)
             .map(|b| b.as_slice().to_vec())
             .map_err(|e| GenerateError::Engine(e.to_string()))
     }

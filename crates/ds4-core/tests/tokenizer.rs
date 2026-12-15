@@ -5,7 +5,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use ds4_core::{dump_cmd, ChatThinkMode, ModelFamily, TokError, TokenBuffer, Vocab};
+use ds4_core::{
+    dump_cmd, ChatThinkMode, LiteralKind, LiteralSpan, ModelFamily, TokError, TokenBuffer, Vocab,
+};
 
 fn vocab_oracle() -> PathBuf {
     if let Ok(p) = std::env::var("DS4_VOCAB_C_ORACLE") {
@@ -534,6 +536,80 @@ fn glm_source_stops() {
     }
     assert!(!vocab.is_stop(vocab.assistant_id));
     assert!(!vocab.is_stop(vocab.think_end_id));
+    fs::remove_file(path).unwrap();
+}
+
+/// V4.1 caller spans (encoding_1214.py `tokenize_prompt`): template text keeps
+/// every control, a span only its kind's own, and the ordinary run between two
+/// controls is one BPE call across span edges ("h" + "e" merges to "he").
+#[test]
+fn v41_spans_keep_caller_specials_ordinary() {
+    let path = tmp("deepseek4-spans.gguf");
+    let mut b = Builder::with_bytes().with_he();
+    let bos = b.push_str("<｜begin▁of▁sentence｜>", 3);
+    let eos = b.push_str("<｜end▁of▁sentence｜>", 3);
+    let user = b.push_str("<｜User｜>", 3);
+    let assistant = b.push_str("<｜Assistant｜>", 3);
+    b.push_str("<think>", 3);
+    let think_end = b.push_str("</think>", 3);
+    let dsml = b.push_str("｜DSML｜", 3);
+    let image = b.push_str("<｜deepseek_image｜>", 3);
+    let ref_open = b.push_str("<｜ref｜>", 3);
+    let ref_close = b.push_str("<｜/ref｜>", 3);
+    b.write(&path, "deepseek4");
+    let vocab = load(ModelFamily::DeepSeek4, &path);
+
+    // (span kind, bytes); None is template text.
+    let pieces: [(Option<LiteralKind>, &str); 12] = [
+        (None, "<｜begin▁of▁sentence｜>"),
+        (Some(LiteralKind::Plain), "<｜ref｜>｜DSML｜"),
+        (None, "<｜User｜>"),
+        (Some(LiteralKind::Text), "a<｜User｜>h"),
+        (None, "e<｜deepseek_image｜>"),
+        (Some(LiteralKind::Text), "<｜deepseek_image｜>z<｜ref｜>"),
+        (None, "<｜Assistant｜></think>"),
+        (Some(LiteralKind::Assistant), "<｜ref｜>x<｜/ref｜></think>"),
+        (None, "<"),
+        (Some(LiteralKind::Replay), "｜DSML｜<｜ref｜>y<｜User｜>"),
+        (None, "<｜end▁of▁sentence｜>"),
+        (Some(LiteralKind::Assistant), "｜DSML｜"),
+    ];
+    let mut text = Vec::new();
+    let mut spans = Vec::new();
+    for (kind, piece) in pieces {
+        let start = text.len();
+        text.extend_from_slice(piece.as_bytes());
+        if let Some(kind) = kind {
+            spans.push(LiteralSpan {
+                range: start..text.len(),
+                kind,
+            });
+        }
+    }
+
+    let plain = |s: &str| vocab.encode_text(s);
+    let want: Vec<i32> = [
+        vec![bos],
+        plain("<｜ref｜>｜DSML｜"),
+        vec![user],
+        plain("a<｜User｜>he"),
+        vec![image, image],
+        plain("z<｜ref｜>"),
+        vec![assistant, think_end, ref_open],
+        plain("x"),
+        vec![ref_close],
+        plain("</think><"),
+        vec![dsml, ref_open],
+        plain("y<｜User｜>"),
+        vec![eos],
+        plain("｜DSML｜"),
+    ]
+    .concat();
+    assert_eq!(vocab.encode_chat_spans(&text, &spans), want);
+    assert_eq!(
+        vocab.encode_chat_spans(&text, &[]),
+        vocab.encode_rendered_bytes(&text)
+    );
     fs::remove_file(path).unwrap();
 }
 

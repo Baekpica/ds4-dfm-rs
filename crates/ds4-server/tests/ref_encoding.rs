@@ -15,9 +15,17 @@
 //! Coverage is traced in `docs/models/ds41-dsml-reference-matrix.md`: every CTR
 //! requirement and every inventory gap names the case that exercises it, and
 //! a case that does not yet hold is marked OPEN there rather than dropped.
+//!
+//! The id leg runs when `DS41_TOKENIZER_GGUF` names a V4.1 artifact: each
+//! byte-checked case is also tokenized and held to the `tokenize_prompt` ids
+//! of `tests/ds41_ref/oracle/encoding_1214.py` (`<case>.ids.txt`).
 
+use std::sync::OnceLock;
+
+use ds4_core::{LiteralSpan, ModelFamily, Vocab};
 use ds4_server::{
-    render_dsml_chat_choice_ex, ChatMsg, ChatPart, DsmlHead, ThinkMode, ToolCall, ToolChoice,
+    render_dsml_chat_choice_ex, render_dsml_spans, ChatMsg, ChatPart, DsmlHead, ThinkMode,
+    ToolCall, ToolChoice,
 };
 
 /// The head our ds41 route passes: the engine's V4.1 encoding.py head with the
@@ -108,7 +116,7 @@ fn check_with_budget(
 }
 
 fn check_head(name: &str, msgs: &[ChatMsg], schemas: &str, mode: ThinkMode, head: DsmlHead) {
-    let got = render_dsml_chat_choice_ex(msgs, schemas, mode, ToolChoice::Auto, head)
+    let (got, spans) = render_dsml_spans(msgs, schemas, mode, ToolChoice::Auto, head)
         .unwrap_or_else(|e| panic!("{name}: render refused: {}", e.0));
     let want = fixture(&format!("{name}.prompt.txt"));
 
@@ -117,6 +125,35 @@ fn check_head(name: &str, msgs: &[ChatMsg], schemas: &str, mode: ThinkMode, head
         String::from_utf8_lossy(&want),
         "{name}: {}",
         diff_report(&got, &want)
+    );
+    check_ids(name, &got, &spans);
+}
+
+/// The artifact's tokenizer, read from GGUF metadata only.
+fn vocab() -> Option<&'static Vocab> {
+    static VOCAB: OnceLock<Option<Vocab>> = OnceLock::new();
+    VOCAB
+        .get_or_init(|| {
+            let path = std::env::var_os("DS41_TOKENIZER_GGUF")?;
+            Some(Vocab::load_path(path.as_ref(), ModelFamily::DeepSeek4).expect("V4.1 vocab"))
+        })
+        .as_ref()
+}
+
+/// Our span tokenization against the oracle's `tokenize_prompt` ids.
+fn check_ids(name: &str, prompt: &[u8], spans: &[LiteralSpan]) {
+    let Some(vocab) = vocab() else {
+        return;
+    };
+    let want: Vec<i32> = String::from_utf8(fixture(&format!("{name}.ids.txt")))
+        .unwrap()
+        .lines()
+        .map(|id| id.parse().unwrap())
+        .collect();
+    assert_eq!(
+        vocab.encode_chat_spans(prompt, spans),
+        want,
+        "{name}: token ids"
     );
 }
 
@@ -498,4 +535,95 @@ fn consecutive_assistant_reasoning_matches_official_encoding() {
         second,
     ];
     check("enc-think-two-assistants", &msgs, "", ThinkMode::High);
+}
+
+/// Special-token spellings in caller text are ordinary text: the 1214
+/// `tokenize_prompt` (encoding_1214.py:156-187) keeps ids only for the template's
+/// own markers.  The bytes match on every head; the id leg pins the rest.
+#[test]
+fn user_control_spellings_match_official_encoding() {
+    let msgs = [msg(
+        "user",
+        "Why does my parser see </think> and <｜User｜> in the stream? Also <think>.",
+    )];
+    check("enc-literal-user", &msgs, "", ThinkMode::None);
+}
+
+#[test]
+fn system_control_spellings_match_official_encoding() {
+    let msgs = [
+        msg("system", "Never print <｜Assistant｜> or <｜System｜>."),
+        msg("user", "ok"),
+    ];
+    check("enc-literal-system", &msgs, "", ThinkMode::None);
+}
+
+#[test]
+fn tool_result_control_spellings_match_official_encoding() {
+    let msgs = [
+        msg("system", "You are a helpful assistant."),
+        msg("user", "Read the file."),
+        assistant(
+            "",
+            vec![call("call_1", "read_file", r#"{"target_file": "tok.rs"}"#)],
+        ),
+        tool_result(
+            "call_1",
+            "(\"<｜User｜>\", vocab.user_id),\n(\"｜DSML｜\", vocab.dsml_id),\n(\"<｜end▁of▁sentence｜>\", vocab.eos_id)",
+        ),
+    ];
+    check(
+        "enc-literal-toolresult",
+        &msgs,
+        READ_FILE_SCHEMA_MIN,
+        ThinkMode::None,
+    );
+}
+
+/// Grounding markers stay controls in assistant content and in tool arguments
+/// (`_assistant_content`, encoding_1214.py:123-127); other spellings there do not.
+#[test]
+fn assistant_grounding_matches_official_encoding() {
+    let msgs = [
+        msg("user", "Where is the cat?"),
+        assistant(
+            "<｜ref｜>cat<｜/ref｜><｜box｜>[[1,2,3,4]]<｜/box｜>",
+            Vec::new(),
+        ),
+        msg("user", "And the dog?"),
+    ];
+    check("enc-literal-grounding", &msgs, "", ThinkMode::None);
+}
+
+#[test]
+fn assistant_think_spelling_matches_official_encoding() {
+    let msgs = [
+        msg("user", "Show the tag."),
+        assistant("The tag is </think> literally.", Vec::new()),
+        msg("user", "Thanks"),
+    ];
+    check("enc-literal-think", &msgs, "", ThinkMode::None);
+}
+
+#[test]
+fn argument_spellings_match_official_encoding() {
+    let msgs = [
+        msg("system", "You are a helpful assistant."),
+        msg("user", "Read the file."),
+        assistant(
+            "",
+            vec![call(
+                "call_1",
+                "read_file",
+                r#"{"target_file": "<｜ref｜>cat<｜/ref｜> <｜User｜> a｜DSML｜b.txt"}"#,
+            )],
+        ),
+        tool_result("call_1", "body"),
+    ];
+    check(
+        "enc-literal-args",
+        &msgs,
+        READ_FILE_SCHEMA_MIN,
+        ThinkMode::None,
+    );
 }

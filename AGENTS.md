@@ -76,7 +76,10 @@ the port is fixed.
 The DSML carriage (prompt bytes and the completion shape) has its own
 reference: the official V4.1 encoding at `tests/ds41_ref/oracle/encoding.py`,
 vendored byte-identical from `deepseek-ai/DeepSeek-V4.1-Flash` (MIT) and
-pinned by sha256 in `tests/ds41_ref/ref_drive.py`. Every carriage deviation
+pinned by sha256 in `tests/ds41_ref/ref_drive.py`. Token ids follow the 1214
+release's `tokenize_prompt` (`encoding_1214.py`, pinned beside it): a
+special-token spelling in caller text stays ordinary text, except grounding
+markers in assistant text. Every carriage deviation
 from it is named and measured; the record is
 [the DSML coverage matrix](docs/models/ds41-dsml-reference-matrix.md) and [function map](docs/models/ds41-dsml-function-map.md).
 

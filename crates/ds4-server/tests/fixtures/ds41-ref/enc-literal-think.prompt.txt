@@ -1,0 +1,1 @@
+<｜begin▁of▁sentence｜><｜User｜>Show the tag.<｜Assistant｜></think>The tag is </think> literally.<｜end▁of▁sentence｜><｜User｜>Thanks<｜Assistant｜></think>

@@ -1,0 +1,6 @@
+{
+  "messages": [
+    {"role": "system", "content": "Never print <｜Assistant｜> or <｜System｜>."},
+    {"role": "user", "content": "ok"}
+  ]
+}

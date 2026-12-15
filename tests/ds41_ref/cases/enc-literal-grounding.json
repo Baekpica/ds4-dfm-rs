@@ -1,0 +1,7 @@
+{
+  "messages": [
+    {"role": "user", "content": "Where is the cat?"},
+    {"role": "assistant", "content": "<｜ref｜>cat<｜/ref｜><｜box｜>[[1,2,3,4]]<｜/box｜>"},
+    {"role": "user", "content": "And the dog?"}
+  ]
+}

@@ -8,7 +8,10 @@
 # file hash is printed on every run, and ref_drive.py refuses a revision
 # other than the pinned one.
 #
-# Usage: bash tests/ds41_ref/regen_fixtures.sh
+# With DS41_TOKENIZER_JSON naming the model's tokenizer.json (and a python3
+# that has `tokenizers`), each encode case also gets the oracle's token ids.
+#
+# Usage: [DS41_TOKENIZER_JSON=tokenizer.json] bash tests/ds41_ref/regen_fixtures.sh
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -33,6 +36,9 @@ for case in "$here"/cases/*.json; do
     fi
     python3 "$here/ref_drive.py" "$driver" "$case" "$mode" > "$out/$name.prompt.txt"
     printf 'encode %-24s mode=%-8s %s bytes\n' "$name" "$mode" "$(wc -c < "$out/$name.prompt.txt")"
+    if [ -n "${DS41_TOKENIZER_JSON:-}" ]; then
+        python3 "$here/ref_drive.py" ids "$case" "$mode" "$DS41_TOKENIZER_JSON" > "$out/$name.ids.txt"
+    fi
 done
 
 # Decode cases: the completion bytes are inputs, the oracle's parse of them is

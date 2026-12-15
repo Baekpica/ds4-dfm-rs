@@ -775,11 +775,11 @@ impl Vocab {
                 self.latent_start_id = -1;
                 self.latent_pad_id = -1;
                 self.latent_end_id = -1;
-                self.dsml_id = self.lookup("｜DSML｜")?;
+                self.dsml_id = self.lookup(DSML_TEXT)?;
                 // The image placeholder is optional (core_bpe.c:337): the V4
                 // tokenizer has no <｜deepseek_image｜>, the V4.1 one does
                 // (deepseek4.image_token_id, 129264).
-                self.image_id = self.lookup_opt("<｜deepseek_image｜>");
+                self.image_id = self.lookup_opt(IMAGE_TEXT);
             }
         }
         Ok(())
@@ -884,6 +884,15 @@ impl Vocab {
     pub fn encode_rendered_bytes(&self, text: &[u8]) -> Vec<i32> {
         let mut out = Vec::new();
         tokenize_rendered_chat(self, text, &mut out);
+        out
+    }
+
+    /// A rendered chat prompt whose caller spans keep special-token spellings
+    /// ordinary (encoding_1214.py `tokenize_prompt`).  `spans` are sorted
+    /// and disjoint; none is `encode_rendered_bytes`.
+    pub fn encode_chat_spans(&self, text: &[u8], spans: &[LiteralSpan]) -> Vec<i32> {
+        let mut out = Vec::new();
+        tokenize_chat_spans(self, text, spans, &mut out);
         out
     }
 
@@ -3069,8 +3078,8 @@ fn special_token_at(vocab: &Vocab, p: &[u8]) -> Option<(i32, usize)> {
         (b"<|tool_arg:start|>", vocab.arg_key_start_id),
         (b"<|tool_arg:value|>", vocab.arg_value_start_id),
         (b"<|tool_arg:end|>", vocab.arg_value_end_id),
-        ("｜DSML｜".as_bytes(), vocab.dsml_id),
-        ("<｜deepseek_image｜>".as_bytes(), vocab.image_id),
+        (DSML_TEXT.as_bytes(), vocab.dsml_id),
+        (IMAGE_TEXT.as_bytes(), vocab.image_id),
     ];
     for (text, token) in specials {
         if *token < 0 {
@@ -3083,11 +3092,103 @@ fn special_token_at(vocab: &Vocab, p: &[u8]) -> Option<(i32, usize)> {
     None
 }
 
+/// DeepSeek's DSML marker and the V4.1 image placeholder.
+const DSML_TEXT: &str = "｜DSML｜";
+const IMAGE_TEXT: &str = "<｜deepseek_image｜>";
+
+/// The eight grounding markers the 1214 encoding keeps as control tokens inside
+/// assistant content, reasoning and tool arguments (encoding_1214.py
+/// `_GROUNDING_TOKENS`, `_assistant_content`).
+const V41_GROUNDING: [&str; 8] = [
+    "<｜/polygon｜>",
+    "<｜polygon｜>",
+    "<｜/point｜>",
+    "<｜point｜>",
+    "<｜/box｜>",
+    "<｜box｜>",
+    "<｜/ref｜>",
+    "<｜ref｜>",
+];
+
+/// Caller text inside a rendered DeepSeek V4.1 chat prompt.  The 1214 encoding
+/// tokenizes only the template's control tokens as controls (`tokenize_prompt`,
+/// encoding_1214.py:156-187): a special-token spelling the caller wrote is ordinary
+/// text, except the controls its kind admits.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiteralSpan {
+    pub range: std::ops::Range<usize>,
+    pub kind: LiteralKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LiteralKind {
+    /// System, user and tool-result text: only the image placeholder, which the
+    /// server writes per image part (a caller's own is refused, R-19).
+    Text,
+    /// Assistant reasoning, content, and tool-call keys and values: the
+    /// grounding markers.
+    Assistant,
+    /// A replayed tool-call block (the exact sampled DSML bytes): the DSML
+    /// token and the grounding markers anywhere in it, since raw bytes do not
+    /// separate structure from values (docs/models/ds41-dsml-reference-matrix.md
+    /// O-07).
+    Replay,
+    /// Tool schemas and tool names: no control.
+    Plain,
+}
+
+/// The control a caller span admits at `p`, which ends where the span ends.
+fn literal_control_at(
+    vocab: &Vocab,
+    grounding: &[(&'static [u8], i32)],
+    p: &[u8],
+    kind: LiteralKind,
+) -> Option<(i32, usize)> {
+    let own = match kind {
+        LiteralKind::Text => Some((IMAGE_TEXT.as_bytes(), vocab.image_id)),
+        LiteralKind::Replay => Some((DSML_TEXT.as_bytes(), vocab.dsml_id)),
+        LiteralKind::Assistant | LiteralKind::Plain => None,
+    };
+    let marks = if matches!(kind, LiteralKind::Assistant | LiteralKind::Replay) {
+        grounding
+    } else {
+        &[]
+    };
+    own.into_iter()
+        .chain(marks.iter().copied())
+        .find(|&(text, id)| id >= 0 && p.starts_with(text))
+        .map(|(text, id)| (id, text.len()))
+}
+
 fn tokenize_rendered_chat(vocab: &Vocab, s: &[u8], out: &mut Vec<i32>) {
+    tokenize_chat_spans(vocab, s, &[], out);
+}
+
+/// Rendered chat: controls between caller spans, ordinary text inside them
+/// except each kind's own controls.  No spans is the whole-prompt scan every
+/// family used before the 1214 encoding.  The ordinary run between two controls
+/// is one BPE call across span edges, as `tokenize_prompt` encodes it.
+fn tokenize_chat_spans(vocab: &Vocab, s: &[u8], spans: &[LiteralSpan], out: &mut Vec<i32>) {
+    let grounding: Vec<(&'static [u8], i32)> = if spans.is_empty() {
+        Vec::new()
+    } else {
+        V41_GROUNDING
+            .iter()
+            .map(|t| (t.as_bytes(), vocab.lookup_opt(t)))
+            .collect()
+    };
+    let mut spans = spans.iter().peekable();
     let mut span = 0usize;
     let mut i = 0usize;
     while i < s.len() {
-        if let Some((token, n)) = special_token_at(vocab, &s[i..]) {
+        while spans.next_if(|l| l.range.end <= i).is_some() {}
+        let found = match spans.peek() {
+            Some(l) if l.range.start <= i => {
+                literal_control_at(vocab, &grounding, &s[i..l.range.end], l.kind)
+            }
+            next => special_token_at(vocab, &s[i..next.map_or(s.len(), |l| l.range.start)]),
+        };
+        if let Some((token, n)) = found {
             if i > span {
                 bpe_tokenize_text(vocab, &s[span..i], out);
             }

@@ -68,6 +68,7 @@ had been written against older files and carried a uniform 40-line offset on
 | `encode_messages` (810) | the public entry: merge, sort, image pass, then the text render | `crates/ds4-server/src/render.rs:1484` behind the chat route | all encode cases | pass on the cases measured |
 | `load_cases` (847) | the harness entry: a case-level `tools` key moves into `messages[0]`, a bare message list is wrapped | `tests/ds41_ref/ref_drive.py:68` | every encode case | harness |
 | `encode_case` (872) | the harness entry: encode one case and return its images, case `thinking_mode` winning over the command line | `tests/ds41_ref/ref_drive.py:70` | every encode case; `:83` for the media driver | harness |
+| `tokenize_prompt` (`encoding_1214.py`, 156) | token ids: template controls keep their ids, caller text is ordinary except grounding markers in assistant content and arguments and the server's image placeholders | `crates/ds4-server/src/render.rs:1570` `render_dsml_spans` records the caller spans, `crates/ds4-core/src/tok.rs:3167` `tokenize_chat_spans` honours them, `crates/ds4-server/src/chat_input.rs:33` `v41_prompt` routes every ds41 chat request | 23 encode cases on the id leg, six of them `enc-literal-*` | pass with `DS41_TOKENIZER_GGUF` (2026-12-15); replayed raw calls are the named deviation (matrix O-07) |
 
 ## 2. Decode side — completion to assistant message
 
