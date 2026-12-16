@@ -128,6 +128,13 @@ Later campaigns carry their own toolchain and clock records.
   loads stalled in direct compaction (2,700 stalls; PSI full 42% at 13.7 GiB
   available, where the guard stopped the first, then 35%), and the third
   loaded at PSI 0.
+- **Finish downloads before a model launch.** A 31 MB/s `hf download`
+  writing beside a 106 GiB ds41 load kept the page cache churning: the load
+  peaked at PSI full 26.6%, and the first 2,048-row prefill's workspace
+  growth reached 47.7% within 8 s, where the guard stopped it
+  ([1214 record](../evidence/experiments/deepseek41-1214-spark-2026-12-15.md#serving)).
+  Without a download the same model served a 66K prefill at PSI 0
+  ([1017 record](../evidence/experiments/deepseek41-hvq-evaluation-2026-11-11.md#serving)).
 - **Probe a decode access pattern's read-only ceiling.** 240-byte rows per
   warp capped a read-only probe at 191 GB/s; the expert down kernel ran
   within 10% of it, so no prefetch variant could win.

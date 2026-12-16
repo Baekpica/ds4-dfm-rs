@@ -24,7 +24,7 @@ so a later edit of the reference cannot move the oracle silently; see
 
 | Path | What it is |
 | --- | --- |
-| `ref_drive.py` | the driver: `encode CASE.json MODE` prints the prompt bytes, `parse COMPLETION.txt MODE` prints the parsed message as JSON.  Refuses a moved oracle |
+| `ref_drive.py` | the driver: `encode CASE.json MODE` prints the prompt bytes, `parse COMPLETION.txt MODE` prints the parsed message as JSON, `ids CASE.json MODE TOKENIZER.json` prints the 1214 `tokenize_prompt` ids.  Refuses a moved oracle |
 | `cases/*.json` | encode cases in the oracle's own case format (messages plus a case-level `tools`) |
 | `decode/*.txt` | completion bytes, built by `mk_decode_input.py` from the oracle's own templates so each one is canonical by construction |
 | `mk_decode_input.py` | authors `decode/*.txt` and has the oracle parse each; aborts if the oracle rejects its own output |
@@ -34,7 +34,10 @@ so a later edit of the reference cannot move the oracle silently; see
 
 ```bash
 bash tests/ds41_ref/regen_fixtures.sh          # only when the oracle or a case changes
+                                               # (DS41_TOKENIZER_JSON=tokenizer.json adds ids)
 cargo test -p ds4-server --test ref_encoding   # encode side
+DS41_TOKENIZER_GGUF=<V4.1 base>.gguf \
+  cargo test -p ds4-server --test ref_encoding # encode side plus token ids
 cargo test -p ds4-server --test ref_decode     # decode side
 ```
 

@@ -13,6 +13,7 @@ use crate::tools::{
     DSML_TOOL_CALLS_END, DSML_TOOL_CALLS_END_SPACED, DSML_TOOL_CALLS_START,
     DSML_TOOL_CALLS_START_SPACED,
 };
+use ds4_core::{LiteralKind, LiteralSpan};
 
 pub(crate) mod inkling;
 
@@ -415,7 +416,12 @@ fn pyjson_write_str(s: &str, out: &mut String) {
 /// generation (4294136) writes raw string values, serializes non-string
 /// parameters the way Python's json.dumps does (json_pyfmt_raw_value), and
 /// ends with the closing tag -- the newline joins belong to the caller.
-fn append_dsml_arg(out: &mut Vec<u8>, spaced: bool, arg: &crate::json::JsonArg) {
+fn append_dsml_arg(
+    out: &mut Vec<u8>,
+    spans: &mut Vec<LiteralSpan>,
+    spaced: bool,
+    arg: &crate::json::JsonArg,
+) {
     let (param_start, param_end): (&[u8], &[u8]) = if spaced {
         (
             DSML_PARAM_START_SPACED.as_bytes(),
@@ -424,25 +430,31 @@ fn append_dsml_arg(out: &mut Vec<u8>, spaced: bool, arg: &crate::json::JsonArg) 
     } else {
         (DSML_PARAM_START.as_bytes(), DSML_PARAM_END.as_bytes())
     };
+    // Keys and values are assistant content (encoding_1214.py:686-688).
     out.extend_from_slice(param_start);
     put(out, " name=\"");
-    append_dsml_attr_escaped(out, &arg.key);
+    put_literal(out, spans, LiteralKind::Assistant, |b| {
+        append_dsml_attr_escaped(b, &arg.key)
+    });
     put(out, "\" string=\"");
     put(out, if arg.is_string { "true" } else { "false" });
     put(out, "\">");
-    if arg.is_string {
-        append_dsml_parameter_text(out, param_end, &arg.value);
-    } else if spaced {
-        let py = pyjson_raw_value(&arg.value).unwrap_or_else(|| arg.value.clone());
-        append_dsml_json_literal(out, param_end, &py);
-    } else {
-        append_dsml_json_literal(out, param_end, &arg.value);
-    }
+    put_literal(out, spans, LiteralKind::Assistant, |b| {
+        if arg.is_string {
+            append_dsml_parameter_text(b, param_end, &arg.value);
+        } else if spaced {
+            let py = pyjson_raw_value(&arg.value).unwrap_or_else(|| arg.value.clone());
+            append_dsml_json_literal(b, param_end, &py);
+        } else {
+            append_dsml_json_literal(b, param_end, &arg.value);
+        }
+    });
     out.extend_from_slice(param_end);
 }
 
 fn append_dsml_arguments_from_json(
     out: &mut Vec<u8>,
+    spans: &mut Vec<LiteralSpan>,
     json: &str,
     order: Option<&ToolSchemaOrder>,
     spaced: bool,
@@ -453,7 +465,7 @@ fn append_dsml_arguments_from_json(
     if let Some(order) = order {
         for prop in &order.prop {
             if let Some(idx) = json_args_find_unused(&args, prop) {
-                append_dsml_arg(out, spaced, &args[idx]);
+                append_dsml_arg(out, spans, spaced, &args[idx]);
                 args[idx].used = true;
             }
         }
@@ -473,25 +485,25 @@ fn append_dsml_arguments_from_json(
             out.push(b'\n');
         }
         first = true;
-        append_dsml_arg(out, spaced, arg);
+        append_dsml_arg(out, spans, spaced, arg);
     }
     args.len() as i32
 }
 
+/// Returns where the schemas sit: caller text inside the template.
 fn append_dsml_tools_prompt_text(
     out: &mut Vec<u8>,
     tool_schemas: &str,
     tool_required: bool,
     spaced: bool,
-) {
+) -> std::ops::Range<usize> {
     if tool_schemas.is_empty() {
-        return;
+        return out.len()..out.len();
     }
     // The engine's dispatch (server_knowledge.c append_tools_prompt_text,
     // 4294136): the official spaced generation takes its own template.
     if spaced {
-        append_dsml_tools_prompt_spaced(out, tool_schemas, tool_required);
-        return;
+        return append_dsml_tools_prompt_spaced(out, tool_schemas, tool_required);
     }
     put(
         out,
@@ -515,7 +527,9 @@ If thinking_mode is enabled (triggered by <think>), you MUST output your complet
 Otherwise, output directly after </think> with tool calls or final response.\n\n\
 ### Available Tool Schemas\n\n",
     );
+    let start = out.len();
     put(out, tool_schemas);
+    let schemas = start..out.len();
     put(
         out,
         "\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls. \
@@ -530,6 +544,7 @@ Do not end the turn with only reasoning or a final answer. \
 After any reasoning, emit a valid <｜DSML｜tool_calls> block.",
         );
     }
+    schemas
 }
 
 /// The engine's append_dsml_tool_calls_text (server_dsml_render.c:180-207):
@@ -541,7 +556,11 @@ After any reasoning, emit a valid <｜DSML｜tool_calls> block.",
 /// difference from the old template is training-distribution: "user's
 /// question", "specified as is", no entity-escape note, the schema in
 /// json.dumps shape, a single trailing "\n".
-fn append_dsml_tools_prompt_spaced(out: &mut Vec<u8>, tool_schemas: &str, tool_required: bool) {
+fn append_dsml_tools_prompt_spaced(
+    out: &mut Vec<u8>,
+    tool_schemas: &str,
+    tool_required: bool,
+) -> std::ops::Range<usize> {
     put(
         out,
         "## Tools\n\n\
@@ -564,6 +583,7 @@ Otherwise, output directly after </think> with tool calls or final response.\n\n
     );
     // tool_schemas is one client JSON value per line; each is reformatted
     // to the json.dumps shape (server_knowledge.c append_tools_prompt_spaced).
+    let start = out.len();
     let mut p = Json::new(tool_schemas);
     let mut first = true;
     loop {
@@ -587,6 +607,7 @@ Otherwise, output directly after </think> with tool calls or final response.\n\n
             break;
         }
     }
+    let schemas = start..out.len();
     put(
         out,
         "\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n",
@@ -599,14 +620,20 @@ Do not end the turn with only reasoning or a final answer. \
 After any reasoning, emit a valid <｜DSML｜ calls> block.",
         );
     }
+    schemas
 }
 
-fn append_dsml_tool_calls_text(out: &mut Vec<u8>, m: &ChatMsg, spaced: bool) {
+fn append_dsml_tool_calls_text(
+    out: &mut Vec<u8>,
+    spans: &mut Vec<LiteralSpan>,
+    m: &ChatMsg,
+    spaced: bool,
+) {
     if m.calls.is_empty() {
         return;
     }
     if !m.raw_dsml.is_empty() {
-        put(out, &m.raw_dsml);
+        put_literal(out, spans, LiteralKind::Replay, |b| put(b, &m.raw_dsml));
         return;
     }
     let (calls_start, calls_end, invoke_start, invoke_end, param_start, param_end): (
@@ -644,9 +671,11 @@ fn append_dsml_tool_calls_text(out: &mut Vec<u8>, m: &ChatMsg, spaced: bool) {
         }
         out.extend_from_slice(invoke_start);
         put(out, " name=\"");
-        append_dsml_attr_escaped(out, &tc.name);
+        put_literal(out, spans, LiteralKind::Plain, |b| {
+            append_dsml_attr_escaped(b, &tc.name)
+        });
         put(out, "\">\n");
-        let mut n = append_dsml_arguments_from_json(out, &tc.arguments, None, spaced);
+        let mut n = append_dsml_arguments_from_json(out, spans, &tc.arguments, None, spaced);
         if n < 0 && spaced {
             // A stringified `arguments` value still renders its parameters on
             // the V4.1 head: the oracle decodes the field up to twice before
@@ -655,13 +684,15 @@ fn append_dsml_tool_calls_text(out: &mut Vec<u8>, m: &ChatMsg, spaced: bool) {
             // parameter below instead, which the V4 head keeps; enc-args-double
             // pins the difference.
             if let Some(inner) = json_string_contents(&tc.arguments) {
-                n = append_dsml_arguments_from_json(out, &inner, None, spaced);
+                n = append_dsml_arguments_from_json(out, spans, &inner, None, spaced);
             }
         }
         if n < 0 {
             out.extend_from_slice(param_start);
             put(out, " name=\"arguments\" string=\"true\">");
-            append_dsml_parameter_text(out, param_end, &tc.arguments);
+            put_literal(out, spans, LiteralKind::Assistant, |b| {
+                append_dsml_parameter_text(b, param_end, &tc.arguments)
+            });
             out.extend_from_slice(param_end);
             n = 1;
         }
@@ -1516,6 +1547,33 @@ pub fn render_dsml_chat_choice_ex(
     tool_choice: ToolChoice,
     head: DsmlHead,
 ) -> Result<Vec<u8>, RenderError> {
+    render_dsml_spans(msgs, tool_schemas, think_mode, tool_choice, head).map(|(out, _)| out)
+}
+
+/// Writes caller text and records where it sits, so the V4.1 tokenizer keeps
+/// its special-token spellings ordinary (encoding_1214.py `tokenize_prompt`).
+fn put_literal(
+    out: &mut Vec<u8>,
+    spans: &mut Vec<LiteralSpan>,
+    kind: LiteralKind,
+    write: impl FnOnce(&mut Vec<u8>),
+) {
+    let start = out.len();
+    write(out);
+    spans.push(LiteralSpan {
+        range: start..out.len(),
+        kind,
+    });
+}
+
+/// The DSML prompt and its caller spans, in prompt order.
+pub fn render_dsml_spans(
+    msgs: &[ChatMsg],
+    tool_schemas: &str,
+    think_mode: ThinkMode,
+    tool_choice: ToolChoice,
+    head: DsmlHead,
+) -> Result<(Vec<u8>, Vec<LiteralSpan>), RenderError> {
     let think = think_mode_enabled(think_mode);
     let tool_context = chat_history_uses_tool_context(msgs, tool_schemas);
     // The spaced generation (the official encoding.py, 4294136): tool
@@ -1531,13 +1589,18 @@ pub fn render_dsml_chat_choice_ex(
     );
     let mut last_user_idx = -1i32;
     let mut system = Vec::new();
+    let mut system_spans = Vec::new();
     if !tool_schemas.is_empty() && !spaced {
-        append_dsml_tools_prompt_text(
+        let range = append_dsml_tools_prompt_text(
             &mut system,
             tool_schemas,
             tool_choice == ToolChoice::Required,
             spaced,
         );
+        system_spans.push(LiteralSpan {
+            range,
+            kind: LiteralKind::Plain,
+        });
     }
     for (i, m) in msgs.iter().enumerate() {
         if !role_is_system(&m.role) {
@@ -1553,18 +1616,24 @@ pub fn render_dsml_chat_choice_ex(
         if !system.is_empty() {
             put(&mut system, "\n\n");
         }
-        put(&mut system, &m.content);
+        put_literal(&mut system, &mut system_spans, LiteralKind::Text, |b| {
+            put(b, &m.content)
+        });
     }
     if !tool_schemas.is_empty() && spaced {
         if !system.is_empty() {
             put(&mut system, "\n\n");
         }
-        append_dsml_tools_prompt_text(
+        let range = append_dsml_tools_prompt_text(
             &mut system,
             tool_schemas,
             tool_choice == ToolChoice::Required,
             spaced,
         );
+        system_spans.push(LiteralSpan {
+            range,
+            kind: LiteralKind::Plain,
+        });
     }
     // A mid-conversation system message counts as user-like for the assistant
     // header that follows it (encoding.py:562-582 find_last_user_index).
@@ -1589,7 +1658,15 @@ pub fn render_dsml_chat_choice_ex(
         }
     }
     put(&mut out, &effort);
+    let base = out.len();
     out.extend_from_slice(&system);
+    let mut spans: Vec<LiteralSpan> = system_spans
+        .into_iter()
+        .map(|s| LiteralSpan {
+            range: s.range.start + base..s.range.end + base,
+            kind: s.kind,
+        })
+        .collect();
 
     let mut pending_assistant = false;
     let mut pending_tool_result = false;
@@ -1606,7 +1683,9 @@ pub fn render_dsml_chat_choice_ex(
             // follows it (encoding.py:621-627, :733-739).
             if spaced && i > 0 {
                 put(&mut out, DSML_SYSTEM_TOKEN);
-                put(&mut out, &m.content);
+                put_literal(&mut out, &mut spans, LiteralKind::Text, |b| {
+                    put(b, &m.content)
+                });
                 pending_assistant = true;
                 pending_merge = false;
             }
@@ -1620,7 +1699,9 @@ pub fn render_dsml_chat_choice_ex(
                     DSML_USER
                 },
             );
-            append_dsml_user_content(&mut out, m, head);
+            put_literal(&mut out, &mut spans, LiteralKind::Text, |b| {
+                append_dsml_user_content(b, m, head)
+            });
             pending_assistant = true;
             pending_merge = true;
             pending_tool_result = false;
@@ -1645,7 +1726,9 @@ pub fn render_dsml_chat_choice_ex(
                     put(&mut out, "\n\n");
                 }
                 put(&mut out, "<tool_result>");
-                append_tool_result_text(&mut out, msgs[k].content.as_bytes());
+                put_literal(&mut out, &mut spans, LiteralKind::Text, |b| {
+                    append_tool_result_text(b, msgs[k].content.as_bytes())
+                });
                 put(&mut out, "</tool_result>");
             }
             pending_assistant = true;
@@ -1675,11 +1758,15 @@ pub fn render_dsml_chat_choice_ex(
                 false
             };
             if keep_reasoning && (wrote_header || matches!(head, DsmlHead::V41 { .. })) {
-                put(&mut out, &m.reasoning);
+                put_literal(&mut out, &mut spans, LiteralKind::Assistant, |b| {
+                    put(b, &m.reasoning)
+                });
                 put(&mut out, DSML_THINK_END);
             }
-            put(&mut out, &m.content);
-            append_dsml_tool_calls_text(&mut out, m, spaced);
+            put_literal(&mut out, &mut spans, LiteralKind::Assistant, |b| {
+                put(b, &m.content)
+            });
+            append_dsml_tool_calls_text(&mut out, &mut spans, m, spaced);
             put(&mut out, DSML_EOS);
             pending_assistant = false;
             pending_merge = false;
@@ -1691,7 +1778,7 @@ pub fn render_dsml_chat_choice_ex(
         put(&mut out, DSML_ASSISTANT);
         put(&mut out, if think { "<think>" } else { "</think>" });
     }
-    Ok(out)
+    Ok((out, spans))
 }
 
 /// The visible assistant tail a Responses client can replay (C
@@ -1730,7 +1817,7 @@ pub fn responses_visible_assistant_suffix(
     };
     match syntax {
         ModelSyntax::Glm53 => append_glm_tool_calls_text(&mut out, &m, orders),
-        _ => append_dsml_tool_calls_text(&mut out, &m, spaced),
+        _ => append_dsml_tool_calls_text(&mut out, &mut Vec::new(), &m, spaced),
     }
     if syntax != ModelSyntax::Glm53 {
         out.extend_from_slice(DSML_EOS.as_bytes());
@@ -2699,7 +2786,7 @@ pub fn render_live_tool_tail(
                         }
                     }
                     put(&mut out, &m.content);
-                    append_dsml_tool_calls_text(&mut out, m, false);
+                    append_dsml_tool_calls_text(&mut out, &mut Vec::new(), m, false);
                     put(&mut out, DSML_EOS);
                     pending_assistant = false;
                     pending_tool_result = false;

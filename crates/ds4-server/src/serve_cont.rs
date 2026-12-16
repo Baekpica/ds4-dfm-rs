@@ -1538,6 +1538,10 @@ pub trait ContExec {
         0
     }
     fn encode_chat(&self, rendered: &[u8]) -> Vec<i32>;
+    /// `encode_chat` with the caller spans kept ordinary.
+    fn encode_chat_spans(&self, rendered: &[u8], _spans: &[ds4_core::LiteralSpan]) -> Vec<i32> {
+        self.encode_chat(rendered)
+    }
     fn encode_text(&self, text: &str) -> Vec<i32>;
     fn prepare_tokens(
         &self,
@@ -1659,7 +1663,7 @@ pub fn cont_prompt_tokens(
         parsed,
         || exec.render_request(parsed),
         |s| Ok(exec.encode_text(s)),
-        |b| Ok(exec.encode_chat(b)),
+        |b, spans| Ok(exec.encode_chat_spans(b, spans)),
     )?;
     let tokens = exec.prepare_tokens(parsed, &prompt, tokens)?;
     Ok((prompt, tokens))
@@ -2501,7 +2505,7 @@ mod native {
                 parsed,
                 || self.render_request(parsed),
                 |s| Ok(self.vocab.encode_text(s)),
-                |b| Ok(self.vocab.encode_rendered_bytes(b)),
+                |b, spans| Ok(self.vocab.encode_chat_spans(b, spans)),
             )
         }
 
@@ -3819,6 +3823,10 @@ mod native {
 
         fn encode_chat(&self, rendered: &[u8]) -> Vec<i32> {
             self.host.vocab.encode_rendered_bytes(rendered)
+        }
+
+        fn encode_chat_spans(&self, rendered: &[u8], spans: &[ds4_core::LiteralSpan]) -> Vec<i32> {
+            self.host.vocab.encode_chat_spans(rendered, spans)
         }
 
         fn encode_text(&self, text: &str) -> Vec<i32> {

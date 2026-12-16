@@ -2,7 +2,7 @@
 //! structured messages and tool values; model Jinja owns input grammar.
 
 use ds4_core::chat_template::{ChatOptions, Template};
-use ds4_core::{ChatThinkMode, Variant};
+use ds4_core::{ChatThinkMode, LiteralSpan, Variant};
 use serde_json::{json, Value};
 
 use crate::generate::GenerateError;
@@ -26,6 +26,23 @@ fn ernie_prompt(parsed: &ParsedRequest) -> Result<ds4_core::ernie_chat::Prompt, 
         parsed.parallel_tool_calls,
     )
     .map_err(input_error)
+}
+
+/// The V4.1 DSML prompt and its caller spans.  The renderer is the family's
+/// input grammar (no chat template ships), and its tokenizer owns <｜System｜>.
+fn v41_prompt(parsed: &ParsedRequest) -> Result<(Vec<u8>, Vec<LiteralSpan>), GenerateError> {
+    let head = crate::render::dsml_head(
+        Variant::DeepSeek41Flash as i32,
+        crate::render::DSML_SYSTEM_TOKEN,
+    )
+    .with_effort(parsed.effort.head_budget());
+    Ok(crate::render::render_dsml_spans(
+        &parsed.messages,
+        &parsed.tool_schemas,
+        parsed.think_mode,
+        parsed.tool_choice,
+        head,
+    )?)
 }
 
 pub(crate) fn render_model(
@@ -153,12 +170,17 @@ pub(crate) fn encode_request(
     parsed: &ParsedRequest,
     render: impl FnOnce() -> Result<Vec<u8>, GenerateError>,
     mut ordinary: impl FnMut(&str) -> Result<Vec<i32>, GenerateError>,
-    rendered: impl FnOnce(&[u8]) -> Result<Vec<i32>, GenerateError>,
+    rendered: impl FnOnce(&[u8], &[LiteralSpan]) -> Result<Vec<i32>, GenerateError>,
 ) -> Result<(Vec<u8>, Vec<i32>), GenerateError> {
     if model_id == Variant::Ernie55FlashPreviewVq as i32 && parsed.kind == ReqKind::Chat {
         let p = ernie_prompt(parsed)?;
         let ids = p.encode(ordinary)?;
         return Ok((p.text.into_bytes(), ids));
+    }
+    if model_id == Variant::DeepSeek41Flash as i32 && parsed.kind == ReqKind::Chat {
+        let (prompt, spans) = v41_prompt(parsed)?;
+        let ids = rendered(&prompt, &spans)?;
+        return Ok((prompt, ids));
     }
     let prompt = render()?;
     let ids = if parsed.kind == ReqKind::Completion {
@@ -168,7 +190,7 @@ pub(crate) fn encode_request(
         }
         ids
     } else {
-        rendered(&prompt)?
+        rendered(&prompt, &[])?
     };
     Ok((prompt, ids))
 }

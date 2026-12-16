@@ -8,6 +8,11 @@ for exact provenance. Historical entries retain their original scope.
 
 ## Unreleased
 
+- Added DeepSeek V4.1 Flash 1214 hVQ to the ds41 family. ds41 prompt token
+  ids now follow the 1214 release's `tokenize_prompt`: a special-token
+  spelling in caller text stays ordinary text.
+  [PR #176](https://github.com/Baekpica/ds4-dfm-rs/pull/176) · [Spark checks](docs/evidence/experiments/deepseek41-1214-spark-2026-12-15.md).
+
 - Baekpica sped up ERNIE 5.5 Flash Preview hVQ on GB10. With two DSpark
   proposals, extending a 128K prompt to 256K rose from 947.85 to 981.24
   tok/s and decode rose from 24.68 to 24.89 tok/s. The two revisions

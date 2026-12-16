@@ -183,7 +183,9 @@ pub use tensors::{
     dump_sibling_script, model_split_sibling_path, tensor_nbytes, tensor_type_name, TensorError,
     TensorInfo, TensorInventory,
 };
-pub use tok::{dump_cmd, dump_vocab_apply_tapes, ChatThinkMode, TokError, Vocab};
+pub use tok::{
+    dump_cmd, dump_vocab_apply_tapes, ChatThinkMode, LiteralKind, LiteralSpan, TokError, Vocab,
+};
 pub use v41::{
     V41Wire, V41WireError, MTP_MAX_EXPERTS, MTP_MAX_TOWERS, V41_MAX_COMPRESS_RATIO, V41_MAX_ENGRAM,
 };
@@ -2831,6 +2833,12 @@ impl Model {
     pub fn tokenize_rendered_chat(&self, text: &str) -> Result<TokenBuffer> {
         Ok(TokenBuffer::from_tokens(
             self.vocab.encode_rendered_chat(text),
+        ))
+    }
+
+    pub fn tokenize_chat_spans(&self, text: &[u8], spans: &[LiteralSpan]) -> Result<TokenBuffer> {
+        Ok(TokenBuffer::from_tokens(
+            self.vocab.encode_chat_spans(text, spans),
         ))
     }
 

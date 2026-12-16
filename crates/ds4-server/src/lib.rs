@@ -111,6 +111,7 @@ pub use parse::{
     parse_responses_request, ChatMsg, ChatPart, ImageMime, ParseEnv, ParsedRequest, RequestImage,
     ToolCall, ToolChoice, ToolSchemaOrder,
 };
+pub use render::render_dsml_spans;
 pub use render::{
     append_tool_result_text, render_chat, render_chat_choice, render_dots3_chat, render_dsml_chat,
     render_dsml_chat_choice, render_dsml_chat_choice_ex, render_exaone_chat, render_live_tool_tail,

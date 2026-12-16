@@ -1,0 +1,7 @@
+{
+  "messages": [
+    {"role": "user", "content": "Show the tag."},
+    {"role": "assistant", "content": "The tag is </think> literally."},
+    {"role": "user", "content": "Thanks"}
+  ]
+}

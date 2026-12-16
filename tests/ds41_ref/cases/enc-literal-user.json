@@ -1,0 +1,5 @@
+{
+  "messages": [
+    {"role": "user", "content": "Why does my parser see </think> and <｜User｜> in the stream? Also <think>."}
+  ]
+}

@@ -21,6 +21,22 @@ publishes a new revision, re-read it, re-pin the constant in
 `ref_drive.py`, and regenerate the fixtures with `regen_fixtures.sh` in the
 same act, so the diff shows both the new reference and its consequences.
 
+## The 1214 token reference
+
+`encoding_1214.py` is the same encoding as released with
+DeepSeek-V4.1-Flash-1214.  It renders the oracle's bytes on every case
+(`ref_drive.py ids` asserts it) and adds `tokenize_prompt`: template control
+tokens keep their ids, while special-token spellings in user, system and tool
+text are ordinary text.  It is the reference for token ids only; prompt bytes
+and line citations stay with `encoding.py`.
+
+| Field | Value |
+| --- | --- |
+| Source | `deepseek-ai/DeepSeek-V4.1-Flash-1214` on Hugging Face, `encoding/encoding.py` at revision `1589ebaad349c28fa53ee02584ff0b48c1728522` (byte-identical, checked 2026-12-15) |
+| License | MIT, the same `LICENSE` bytes as above |
+| sha256 | `bd194ea0bb5f65f0ceb16d9c7264edcc78e7abfee39b3722d943813626c5487f`, pinned as `REF_1214_SHA256` |
+| Lines | 1126 |
+
 The C implementation that once served as a second reference is not vendored
 and is no longer consulted: where the two disagreed the disagreement is
 recorded in `docs/models/ds41-dsml-reference-matrix.md` part D, and the oracle is

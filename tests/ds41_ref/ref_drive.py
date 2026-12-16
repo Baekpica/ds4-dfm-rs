@@ -13,6 +13,13 @@ what the oracle produced and not what we believe it produces:
     ref_drive.py encode CASE.json MODE        -> the prompt bytes on stdout
     ref_drive.py parse  COMPLETION.txt MODE   -> the parsed message as JSON
 
+The token ids come from `oracle/encoding_1214.py`, the 1214 release of the
+same encoding, which adds `tokenize_prompt` (template controls keep their ids,
+caller text stays ordinary).  Its prompt must equal the oracle's byte for
+byte; the ids run over the model's tokenizer.json and need `tokenizers`:
+
+    ref_drive.py ids CASE.json MODE TOKENIZER.json -> one id per line
+
 A third subcommand drives a case that carries images, which the two above
 refuse by construction (their `assert not images` is what keeps the text-only
 legs honest):
@@ -44,20 +51,22 @@ import sys
 
 REF = pathlib.Path(__file__).resolve().parent / "oracle" / "encoding.py"
 ORACLE_SHA256 = "13231c592e958fb39e2af6001dae69d90e7a36b265702b9b390236fb387599e2"
+REF_1214 = REF.with_name("encoding_1214.py")
+REF_1214_SHA256 = "bd194ea0bb5f65f0ceb16d9c7264edcc78e7abfee39b3722d943813626c5487f"
 
 MODES = ("chat", "thinking")
 
 
-def load_ref() -> object:
-    """Import the vendored oracle, refusing any revision but the pinned one."""
-    digest = hashlib.sha256(REF.read_bytes()).hexdigest()
-    if digest != ORACLE_SHA256:
+def load_ref(path: pathlib.Path = REF, pinned: str = ORACLE_SHA256) -> object:
+    """Import a vendored reference, refusing any revision but the pinned one."""
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    if digest != pinned:
         raise SystemExit(
-            f"oracle hash moved: {REF} is {digest}, pinned {ORACLE_SHA256}\n"
+            f"oracle hash moved: {path} is {digest}, pinned {pinned}\n"
             "re-read the reference, re-pin this constant and regenerate the "
             "fixtures it produced before trusting a verdict"
         )
-    spec = importlib.util.spec_from_file_location("encoding_dsv41_ref", REF)
+    spec = importlib.util.spec_from_file_location(path.stem + "_ref", path)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
@@ -86,6 +95,24 @@ def encode_media(ref: object, case_path: str, mode: str) -> str:
     return prompt
 
 
+def ids(ref: object, case_path: str, mode: str, tokenizer_path: str) -> str:
+    """The oracle's token ids for one case, text or media."""
+    from tokenizers import Tokenizer
+
+    class Fast:
+        """The slice of a fast tokenizer that tokenize_prompt reads."""
+
+        backend_tokenizer = Tokenizer.from_file(tokenizer_path)
+
+    cases = ref.load_cases(case_path)
+    assert len(cases) == 1, f"{case_path} holds {len(cases)} cases; pass one at a time"
+    want, _ = ref.encode_case(cases[0], thinking_mode=mode)
+    new = load_ref(REF_1214, REF_1214_SHA256)
+    prompt, _ = new.encode_case(new.load_cases(case_path)[0], thinking_mode=mode)
+    assert str(prompt) == want, f"{case_path}: encoding_1214.py renders other bytes"
+    return "".join(f"{i}\n" for i in new.tokenize_prompt(prompt, Fast()))
+
+
 def parse(ref: object, completion_path: str, mode: str) -> str:
     """Parse a completion with the oracle's own parser."""
     text = pathlib.Path(completion_path).read_text()
@@ -94,8 +121,9 @@ def parse(ref: object, completion_path: str, mode: str) -> str:
 
 
 def main() -> None:
-    if len(sys.argv) != 4 or sys.argv[1] not in ("encode", "encode-media", "parse"):
-        raise SystemExit(__doc__.strip().splitlines()[0] + "\nusage: ref_drive.py {encode|encode-media|parse} FILE MODE")
+    argc = 5 if sys.argv[1:2] == ["ids"] else 4
+    if len(sys.argv) != argc or sys.argv[1] not in ("encode", "encode-media", "parse", "ids"):
+        raise SystemExit(__doc__.strip().splitlines()[0] + "\nusage: ref_drive.py {encode|encode-media|parse} FILE MODE | ids FILE MODE TOKENIZER.json")
     what, path, mode = sys.argv[1], sys.argv[2], sys.argv[3]
     if mode not in MODES:
         raise SystemExit(f"mode must be one of {MODES}, got {mode!r}")
@@ -105,6 +133,8 @@ def main() -> None:
         out = encode(ref, path, mode)
     elif what == "encode-media":
         out = encode_media(ref, path, mode)
+    elif what == "ids":
+        out = ids(ref, path, mode, sys.argv[4])
     else:
         out = parse(ref, path, mode)
     sys.stdout.write(out)
