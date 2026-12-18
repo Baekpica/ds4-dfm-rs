@@ -101,6 +101,7 @@ extern "C" bool ds4_gpu_nemo_draft(nemo_gpu_graph *g, const nemo_gpu_weights *w,
         add_rows<<<nemo_blocks(H), 256, 0, st>>>(res, update, H);
         mtp_rms<<<1, 256, 0, st>>>(x, xb, res, (const bf *)l.fn);
         if (!nemo_route(r, l, x, xb) || !nemo_moe(r, l)) { return false; }
+        add_rows<<<nemo_blocks(H), 256, 0, st>>>(update, x, H);
         add_rows<<<nemo_blocks(H), 256, 0, st>>>(res, update, H);
         mtp_rms<<<1, 256, 0, st>>>(x, nullptr, res, w->mn);
         if (!nemo_lin1(r, w->output, (float *)g->logits->ptr, NEMO_VOCAB, NEMO_Q4_K, x, H) ||

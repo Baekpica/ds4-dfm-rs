@@ -8,7 +8,9 @@
  * an odd number of plane words per unit; GLM-5.3: 4096 / 2048 / 288 / 8).
  * DS4_MW_CLAMP=gate checks GLM's and MiMo's SwiGLU form instead of MiniMax's.
  * Gate rows, up scales, E4M3 down inputs (un-permuted) and down rows must
- * agree bit for bit; each kernel's time and MMA rate are printed.
+ * agree bit for bit; each kernel's time and MMA rate are printed. The gate
+ * with a fused activation (a one-matrix expert such as NemoChonk's) is
+ * checked against a second pass over its BF16 rows.
  * DS4_MW_ITERS=N repeats the timed launches (default 5); DS4_MW_ONLY=gate|
  * up|down|old runs one kernel once (for ncu). Exit status 0 = every check passed. */
 #include "cuda/glm_vq_linear.cuh"
@@ -85,6 +87,34 @@ static matrix_set make_set() {
         s.gain[p] = (__half *)dev(gain.size() * sizeof(__half), gain.data());
     }
     return s;
+}
+
+// A one-matrix expert's activation for mw_kernel's ACT epilogue.
+struct test_act {
+    static __device__ __forceinline__ float apply(float x) {
+        const float r = fmaxf(x, 0.0f);
+        return r * r;
+    }
+};
+
+// The ACT epilogue's two-pass reference: BF16 gate rows to E4M3 rows in down's k order.
+__global__ void test_act_quant(uint8_t *mid8, float *scales, const __nv_bfloat16 *gate, uint32_t rows, uint32_t pairs) {
+    const uint32_t blocks = rows / GLMVQ_MMA8_K, lane = threadIdx.x & 31;
+    const uint64_t warp = ((uint64_t)blockIdx.x * blockDim.x + threadIdx.x) / 32, pair = warp / blocks;
+    if (pair >= pairs) { return; }
+    const uint32_t c = (uint32_t)(warp % blocks) * GLMVQ_MMA8_K + lane * 4;
+    float v[4], peak = 0.0f;
+    for (uint32_t i = 0; i < 4; i++) {
+        v[i] = test_act::apply(__bfloat162float(gate[pair * rows + c + i]));
+        peak = fmaxf(peak, fabsf(v[i]));
+    }
+    for (uint32_t s = 16; s; s >>= 1) { peak = fmaxf(peak, __shfl_xor_sync(0xffffffffu, peak, s)); }
+    const float scale = peak / GLMVQ_E4M3_MAX, inv = peak > 0.0f ? 1.0f / scale : 0.0f;
+    for (uint32_t i = 0; i < 4; i += 2) {
+        *(uint16_t *)(mid8 + pair * rows + beam_w_perm(c + i)) = (uint16_t)__nv_cvt_float2_to_fp8x2(
+            make_float2(v[i] * inv, v[i + 1] * inv), __NV_SATFINITE, __NV_E4M3);
+    }
+    if (!lane) { scales[warp] = scale; }
 }
 
 static float elapsed(cudaEvent_t a, cudaEvent_t b) { float ms = 0; CK(cudaEventElapsedTime(&ms, a, b)); return ms; }
@@ -213,6 +243,30 @@ static int run_case(const std::vector<matrix_set> &sets, const uint8_t *book, co
         fail |= d != 0;
     }
     same16("down rows (BF16)", down_o, down_w, (uint64_t)pairs * H);
+
+    // A one-matrix expert: the gate's ACT epilogue against a second pass over its BF16 rows.
+    const uint64_t blocks_f = (uint64_t)pairs * (F / GLMVQ_MMA8_K);
+    auto *mid_a = (uint8_t *)dev((uint64_t)pairs * F), *mid_r = (uint8_t *)dev((uint64_t)pairs * F);
+    auto *ms_a = (float *)dev(blocks_f * 4), *ms_r = (float *)dev(blocks_f * 4);
+    CK(cudaFuncSetAttribute(mw_kernel<GLMVQ_MMA_GATE, RES, uint32_t, test_act>,
+                            cudaFuncAttributeMaxDynamicSharedMemorySize, mw_act_bytes<RES>()));
+    auto act_two = [&] {
+        ws_gate();
+        test_act_quant<<<(uint32_t)((blocks_f * 32 + 255) / 256), 256>>>(mid_r, ms_r, gate_w, F, pairs);
+    };
+    auto act_one = [&] {
+        mw_kernel<GLMVQ_MMA_GATE, RES, uint32_t, test_act><<<std::min(nws * (F / MW_BM), (uint32_t)sms), MW_THREADS,
+            mw_act_bytes<RES>()>>>(ws_d, nws, book, res_book, x8w, xsw, token_d, nullptr, nullptr, F, H, mid_a, ms_a);
+    };
+    act_two(); act_one();
+    CK(cudaDeviceSynchronize());
+    {
+        const auto a = down<uint8_t>(mid_a, (uint64_t)pairs * F), b = down<uint8_t>(mid_r, (uint64_t)pairs * F);
+        const auto sa = down<uint32_t>(ms_a, blocks_f), sb = down<uint32_t>(ms_r, blocks_f);
+        const bool same = a == b && sa == sb;
+        printf("  %-34s %s\n", "fused activation rows and scales", same ? "ok" : "FAIL");
+        fail |= !same;
+    }
     // MMA work: 2 * pairs * rows * cols per projection, twice on residual layers.
     const double flops = 2.0 * pairs * (double)F * H * (RES ? 2 : 1);
     cudaEvent_t a, b;
@@ -230,6 +284,8 @@ static int run_case(const std::vector<matrix_set> &sets, const uint8_t *book, co
     const float og = timed("old gate", old_gate), ou = timed("old up", old_up), od = timed("old down", old_down);
     const float wg = timed("ws gate", ws_gate), wu = timed("ws up", ws_up), wd = timed("ws down", ws_down);
     printf("  sum old %.3f ms, ws %.3f ms (%.2fx)\n", og + ou + od, wg + wu + wd, (og + ou + od) / (wg + wu + wd));
+    timed("act 2-pass", act_two);
+    timed("act fused", act_one);
     return fail;
 }
 

@@ -15,8 +15,11 @@ __device__ __forceinline__ uint4 fa_expand(uint2 v, float scale) {
                       fa_decode(v.y, scale), fa_decode(v.y >> 16, scale));
 }
 
+// RING: rows below `oldest` left the ring for `cold`, indexed by position.
+template <bool RING>
 __global__ void __launch_bounds__(128, 2)
-flash(float *partial, const uint8_t *pool, const uint32_t *chosen, const bf *q, unsigned splits) {
+flash(float *partial, const uint8_t *pool, const uint32_t *chosen, const bf *q, unsigned splits, const uint8_t *cold,
+      unsigned hot, unsigned oldest) {
     __shared__ __align__(16) uint8_t kv[GLMVQ_FA_TILE];
     __shared__ float4 dots[4][4][32];
     const unsigned lane = threadIdx.x & 31, warp = threadIdx.x / 32;
@@ -40,7 +43,9 @@ flash(float *partial, const uint8_t *pool, const uint32_t *chosen, const bf *q, 
     for (unsigned tile = 0; tile < span; tile += 32) {
         #pragma unroll 4
         for (unsigned j = warp; j < 32; j += 4) {
-            const uint8_t *src = pool + (size_t)ids[tile + j] * KV_ROW;
+            const unsigned id = ids[tile + j];
+            const uint8_t *src = pool + (size_t)id * KV_ROW;
+            if constexpr (RING) { src = id < oldest ? cold + (size_t)id * KV_ROW : pool + (size_t)(id % hot) * KV_ROW; }
             const uint4 codes = ((const uint4 *)src)[lane];
             const float scale = ((const float *)(src + KV_CODES))[mat];
             *(uint4 *)(kv + glmvq_fa_swz(j, lane * 2)) = fa_expand(make_uint2(codes.x, codes.y), scale);
