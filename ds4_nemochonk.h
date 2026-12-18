@@ -27,7 +27,7 @@ enum {
     NEMO_KV = 528,
     NEMO_GDP_IN = 28160, // q 5120 | k 15360 | v 7680
     NEMO_GDP_FLOATS = 40 * 64 * 128 + 3 * NEMO_GDP_IN, // state and the conv's three-row tail
-    NEMO_DEFAULT_CHUNK = 2048,
+    NEMO_DEFAULT_CHUNK = 4096,
     NEMO_MAX_CHUNK = 4096,
     NEMO_Q8_0 = 8,
     NEMO_Q4_K = 12,

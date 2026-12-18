@@ -141,7 +141,7 @@ const XING41_CHUNK_ENV: &str = "DS4_XING41_PREFILL_CHUNK";
 const XING41_DEFAULT_CHUNK: u32 = 4096;
 const XING41_NATIVE_MAX: u32 = 8192;
 const NEMOCHONK_CHUNK_ENV: &str = "DS4_NEMOCHONK_PREFILL_CHUNK";
-const NEMOCHONK_DEFAULT_CHUNK: u32 = 2048;
+const NEMOCHONK_DEFAULT_CHUNK: u32 = 4096;
 const NEMOCHONK_NATIVE_MAX: u32 = 4096;
 // Estimate until the native graph reports its allocation.
 const NEMOCHONK_DSA_LAYERS: u64 = 12;
@@ -8871,7 +8871,13 @@ exit 1
         let _env = lock_test_env();
         let _chunk = EnvGuard::unset(NEMOCHONK_CHUNK_ENV);
         assert_eq!(family_native_chunk(caps, 65_536), NEMOCHONK_DEFAULT_CHUNK);
-        for (value, expected) in [("768", 768), ("4096", 4096), ("4097", 2048), ("0", 2048)] {
+        for (value, expected) in [
+            ("768", 768),
+            ("2048", 2048),
+            ("4096", 4096),
+            ("4097", 4096),
+            ("0", 4096),
+        ] {
             let _set = EnvGuard::set(NEMOCHONK_CHUNK_ENV, value);
             assert_eq!(family_native_chunk(caps, 65_536), expected);
         }
