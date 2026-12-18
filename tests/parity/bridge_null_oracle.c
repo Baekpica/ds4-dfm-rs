@@ -222,6 +222,10 @@ int main(void) {
         ds4_bridge_gemma4_commit(NULL, 1, err, sizeof(err)) == 0) {
         fail("Gemma drafter NULL session");
     }
+    if (ds4_bridge_nemo_trial(NULL, 1, 3, NULL, NULL, 3, err, sizeof(err)) != -1 ||
+        ds4_bridge_nemo_commit(NULL, 1, err, sizeof(err)) == 0) {
+        fail("NemoChonk predictor NULL session");
+    }
     if (ds4_bridge_xing41_mtp_logits(NULL, NULL, 0) != 0 ||
         ds4_bridge_xing41_trial(NULL, 1, 2, NULL, NULL, 2, err, sizeof(err)) != -1 ||
         ds4_bridge_xing41_commit(NULL, 1, err, sizeof(err)) == 0) {

@@ -1965,6 +1965,7 @@ impl ResolvedPlan {
                         | ModelFamily::Dots3Note
                         | ModelFamily::Inkling2Vq
                         | ModelFamily::Xing41Vq
+                        | ModelFamily::NemochonkVq
                         | ModelFamily::Ernie55Vq
                 )
             })
