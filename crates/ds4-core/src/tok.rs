@@ -1460,6 +1460,18 @@ impl Vocab {
         vocab_token_text(self, token)
     }
 
+    /// A token's spelling in a rendered prompt, which disk KV keys compare.
+    /// NemoChonk controls decode to nothing but its prompts spell them out.
+    pub fn prompt_text(&self, token: i32) -> Vec<u8> {
+        let marker = (self.family == ModelFamily::NemochonkVq)
+            .then(|| crate::nemo_chat::MARKERS.iter().find(|m| m.0 == token))
+            .flatten();
+        match marker {
+            Some(marker) => marker.1.as_bytes().to_vec(),
+            None => self.token_text(token),
+        }
+    }
+
     /// The token index to park a conversation's cache at: the start of the
     /// last `<|turn>model\n` marker, or -1 when the family has no such
     /// marker. Gemma-4's template renders the generation prompt as that

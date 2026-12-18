@@ -537,6 +537,9 @@ mod tests {
             );
             if let Some(vocab) = &vocab {
                 assert_eq!(prompt.tokens(vocab), ids, "{}", case["case"]);
+                // Disk KV keys compare a prompt with its tokens' prompt spelling.
+                let spelled: Vec<u8> = ids.iter().flat_map(|&t| vocab.prompt_text(t)).collect();
+                assert_eq!(spelled, prompt.text.as_bytes(), "{}", case["case"]);
             }
         }
     }
