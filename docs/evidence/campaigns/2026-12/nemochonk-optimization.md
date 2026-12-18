@@ -322,6 +322,14 @@ answered Paris, streamed a `lookup` call with city Seoul and returned
 across the requests. This checks the HTTP path, including speculative
 decoding and the tool loop. It is too small for a throughput estimate.
 
+At `30d431bc` the same five requests passed again with 68/123 draft hits.
+The server emitted the complete lookup with its registered ID and the
+client returned the result. A valid call followed by a truncated one had
+previously leaked the first call before final parsing rejected the group.
+The [stream regression](../../../../crates/ds4-server/tests/nemochonk_output.rs)
+checks that the entire malformed group stays in the answer across chat
+completions, messages and responses.
+
 ### Native allocation and ring boundary
 
 The first native-context HTTP run lost its guard process during the
@@ -399,3 +407,19 @@ the busy SM clocks were 2,184–2,190 MHz, available memory stayed above
 [Plain CSV](../../../../speed-bench/gb10_spark_nemochonk_hvq_67331042_plain.csv) · [Run details](../../../../speed-bench/gb10_spark_nemochonk_hvq_67331042_plain.meta.txt) · [MTP 3 CSV](../../../../speed-bench/gb10_spark_nemochonk_hvq_67331042_mtp3.csv) · [Run details](../../../../speed-bench/gb10_spark_nemochonk_hvq_67331042_mtp3.meta.txt) ·
 [Cold 64K CSV](../../../../speed-bench/gb10_spark_nemochonk_hvq_67331042_mtp3_cold.csv) · [Run details](../../../../speed-bench/gb10_spark_nemochonk_hvq_67331042_mtp3_cold.meta.txt) ·
 [Plot](../../../../speed-bench/gb10_spark_nemochonk_hvq_67331042_ts.svg)
+
+### Repeat after the serial cache fix
+
+Both MTP 3 runs were repeated at `4738a4a32b64d0aacfa3b0f4567f6e315e673f6c`
+with the same commands. All six incremental frontiers and the cold 64K
+frontier matched their earlier 262,144 logits and all 448 generated IDs.
+The six incremental rates averaged 1,124.37 prefill and 37.88 decode
+tok/s. The 64K extension measured **1,137.92 and 38.61 tok/s** (−0.26%,
+−0.75% from the chart). The full 64K prompt measured **1,151.96 and
+37.58 tok/s** (−0.13%, −1.16%). Busy SM clocks were 2,184–2,190 MHz
+in both processes. Each build ran each case once.
+
+[Incremental CSV](../../../../speed-bench/gb10_spark_nemochonk_hvq_4738a4a3_mtp3.csv) ·
+[Run details](../../../../speed-bench/gb10_spark_nemochonk_hvq_4738a4a3_mtp3.meta.txt) ·
+[Cold CSV](../../../../speed-bench/gb10_spark_nemochonk_hvq_4738a4a3_mtp3_cold.csv) ·
+[Run details](../../../../speed-bench/gb10_spark_nemochonk_hvq_4738a4a3_mtp3_cold.meta.txt)
