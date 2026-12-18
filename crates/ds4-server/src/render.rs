@@ -204,6 +204,7 @@ pub enum ModelSyntax {
     Hy4 = 25,
     Ernie = 27,
     Xing41 = 28,
+    Nemochonk = 30,
 }
 
 /// C `server_model_syntax_for_engine`.
@@ -234,6 +235,7 @@ pub fn syntax_for_model_id(model_id: i32) -> ModelSyntax {
         25 => ModelSyntax::Hy4,
         27 => ModelSyntax::Ernie,
         28 => ModelSyntax::Xing41,
+        30 => ModelSyntax::Nemochonk,
         19 => ModelSyntax::BeamVq,
         20 => ModelSyntax::MinimaxVq,
         21 => ModelSyntax::Axk2Vq,
@@ -259,6 +261,7 @@ pub fn tool_start_marker(syntax: ModelSyntax) -> &'static str {
         ModelSyntax::IQuestQ1 => IQUEST_TOOL_CALL_START,
         ModelSyntax::Hy4 => crate::tools::hy4::START,
         ModelSyntax::Ernie => crate::tools::ernie::START,
+        ModelSyntax::Nemochonk => crate::tools::nemochonk::START,
         // Harmony opens a call as the next assistant message, after analysis;
         // `=` merges into the recipient's first token.
         ModelSyntax::BeamVq => "<|start|>assistant to",
@@ -2580,6 +2583,9 @@ pub fn render_chat_choice_ex(
         ModelSyntax::Xing41 => Err(RenderError(
             "Xing4.1 input requires its official Jinja template",
         )),
+        ModelSyntax::Nemochonk => Err(RenderError(
+            "NemoChonk chat requires structured protocol segments",
+        )),
         ModelSyntax::Hy4 => Err(RenderError(
             "Hy4 input requires its official Jinja template",
         )),
@@ -2683,6 +2689,11 @@ pub fn render_live_tool_tail(
         ModelSyntax::Xing41 => {
             return Err(RenderError(
                 "Xing4.1 tool results require structured history",
+            ))
+        }
+        ModelSyntax::Nemochonk => {
+            return Err(RenderError(
+                "NemoChonk tool results require structured history",
             ))
         }
         ModelSyntax::Hy4 => {

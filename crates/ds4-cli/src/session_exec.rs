@@ -26,6 +26,7 @@ pub fn hidden_values(shape: &Shape) -> u64 {
         | ModelFamily::NaiveN05
         | ModelFamily::Inkling2Vq
         | ModelFamily::Xing41Vq
+        | ModelFamily::NemochonkVq
         | ModelFamily::K2hVq => u64::from(shape.n_embd),
         ModelFamily::DeepSeek4
         | ModelFamily::Motif3

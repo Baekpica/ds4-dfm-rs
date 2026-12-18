@@ -40,6 +40,7 @@ pub enum ChatFormat {
     Hy4,
     Ernie,
     Xing41,
+    Nemochonk,
     Beam,
     Minimax,
     Gemma4,
@@ -53,6 +54,17 @@ enum ToolHead {
 }
 
 fn qwen_tool_head(r: &StreamReq, raw: &[u8], flush: Flush) -> ToolHead {
+    // NemoChonk opens its own think block: an answer without one is text.
+    if r.chat_format == ChatFormat::Nemochonk {
+        let open = think_start(r.chat_format).as_bytes();
+        if raw.starts_with(open) {
+            return ToolHead::Absent;
+        }
+        if flush == Flush::More && open.starts_with(raw) {
+            return ToolHead::Wait;
+        }
+        return ToolHead::Present;
+    }
     if !r.has_tools || r.syntax != ModelSyntax::Mimo2 {
         return ToolHead::Absent;
     }
@@ -77,6 +89,7 @@ pub fn think_start(fmt: ChatFormat) -> &'static str {
         // the generated text and must be stripped from the reasoning field.
         ChatFormat::Gemma4 => crate::tools::gemma4::THOUGHT_OPEN,
         ChatFormat::Ernie => "<ernie:think>",
+        ChatFormat::Nemochonk => crate::tools::nemochonk::THINK,
         ChatFormat::Hy4 => "<think:opensource>",
         _ => "<think>",
     }
@@ -91,6 +104,7 @@ pub fn think_end(fmt: ChatFormat) -> &'static str {
         ChatFormat::Minimax => crate::tools::minimax::THINK_END,
         ChatFormat::Gemma4 => crate::tools::gemma4::THOUGHT_CLOSE,
         ChatFormat::Ernie => "</ernie:think>",
+        ChatFormat::Nemochonk => crate::tools::nemochonk::THINK_END,
         ChatFormat::Hy4 => "</think:opensource>",
         _ => "</think>",
     }

@@ -1817,7 +1817,12 @@ pub fn run(name: &str, mut args: ShadowArgs) -> Result<i32, String> {
 fn run_repl(model: &ds4_core::Model, mut args: ShadowArgs) -> Result<i32, String> {
     let mut chat = repl::ReplChat::new(args.nothink, args.ctx);
     let vocab = model.vocab();
-    if model.chat_template().is_some() || model.family() == ds4_core::ModelFamily::Ernie55Vq {
+    if model.chat_template().is_some()
+        || matches!(
+            model.family(),
+            ds4_core::ModelFamily::Ernie55Vq | ds4_core::ModelFamily::NemochonkVq
+        )
+    {
         chat.conversation = Some(conversation::Conversation::new(&args.system));
     } else if model.family() == ds4_core::ModelFamily::DeepSeek4 {
         vocab

@@ -325,3 +325,87 @@ fn leave_ordinary_request() {
     assert!(!history.restore(&mut next).unwrap());
     assert_eq!(format!("{next:?}"), before);
 }
+
+// One tool round trip in each API's history shape renders the reference prompt.
+#[test]
+fn nemochonk_history_all_apis() {
+    const SYSTEM: &str = "Use the tools when they help.";
+    const THOUGHT: &str = "I need the current weather; call get_weather for Busan in Celsius.";
+    const RESULT: &str = r#"{"city": "Busan", "temp_c": 7.5, "sky": "clear"}"#;
+    const ANSWER: &str = "부산은 지금 맑고 7.5도입니다.";
+    let cases: Vec<Value> =
+        serde_json::from_str(include_str!("../../../tests/fixtures/nemochonk/chat.json")).unwrap();
+    let reference = cases
+        .iter()
+        .find(|c| c["case"] == "tool_roundtrip")
+        .unwrap();
+    let functions: Vec<&Value> = reference["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| &tool["function"])
+        .collect();
+    let tools = |schema: &str, kind: Option<&str>| -> Vec<Value> {
+        functions
+            .iter()
+            .map(|f| {
+                let mut tool = json!({"name":f["name"], "description":f["description"]});
+                tool[schema] = f["parameters"].clone();
+                if let Some(kind) = kind {
+                    tool["type"] = kind.into();
+                }
+                tool
+            })
+            .collect()
+    };
+    let env = ParseEnv {
+        default_effort: ThinkMode::High,
+        ..ParseEnv::default()
+    };
+
+    let chat = json!({"tools":reference["tools"], "messages":[
+        {"role":"system","content":SYSTEM},
+        {"role":"user","content":"부산 지금 몇 도야?"},
+        {"role":"assistant","content":"","reasoning_content":THOUGHT,"tool_calls":[
+            {"id":"000000000","type":"function","function":
+                {"name":"get_weather","arguments":r#"{"city":"Busan","unit":"c"}"#}}]},
+        {"role":"tool","tool_call_id":"000000000","content":RESULT},
+        {"role":"assistant","content":ANSWER},
+        {"role":"user","content":"고마워!"}
+    ]});
+    let messages = json!({"system":SYSTEM, "tools":tools("input_schema", None), "messages":[
+        {"role":"user","content":"부산 지금 몇 도야?"},
+        {"role":"assistant","content":[
+            {"type":"thinking","thinking":THOUGHT},
+            {"type":"tool_use","id":"000000000","name":"get_weather",
+             "input":{"city":"Busan","unit":"c"}}]},
+        {"role":"user","content":[
+            {"type":"tool_result","tool_use_id":"000000000","content":RESULT}]},
+        {"role":"assistant","content":ANSWER},
+        {"role":"user","content":"고마워!"}
+    ]});
+    let responses = json!({"instructions":SYSTEM, "tools":tools("parameters", Some("function")),
+        "input":[
+            {"role":"user","content":"부산 지금 몇 도야?"},
+            {"type":"reasoning","summary":[{"type":"summary_text","text":THOUGHT}]},
+            {"type":"function_call","call_id":"000000000","name":"get_weather",
+             "arguments":r#"{"city":"Busan","unit":"c"}"#},
+            {"type":"function_call_output","call_id":"000000000","output":RESULT},
+            {"role":"assistant","content":ANSWER},
+            {"role":"user","content":"고마워!"}
+    ]});
+
+    let want = reference["text"]
+        .as_str()
+        .unwrap()
+        .strip_suffix("천만에요.</s>")
+        .unwrap();
+    for parsed in [
+        crate::parse_chat_request(&env, &chat.to_string()),
+        parse_anthropic_request(&env, &messages.to_string()),
+        parse_responses_request(&env, &responses.to_string()),
+    ] {
+        let parsed = parsed.unwrap();
+        assert_eq!(nemo_prompt(&parsed).unwrap().text, want, "{:?}", parsed.api);
+    }
+}

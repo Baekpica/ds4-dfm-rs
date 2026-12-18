@@ -1397,6 +1397,7 @@ pub fn chat_format_for_syntax(syntax: ModelSyntax) -> ChatFormat {
         ModelSyntax::Ernie => ChatFormat::Ernie,
         ModelSyntax::Hy4 => ChatFormat::Hy4,
         ModelSyntax::Xing41 => ChatFormat::Xing41,
+        ModelSyntax::Nemochonk => ChatFormat::Nemochonk,
         ModelSyntax::BeamVq => ChatFormat::Beam,
         ModelSyntax::MinimaxVq => ChatFormat::Minimax,
         ModelSyntax::Gemma4 => ChatFormat::Gemma4,
@@ -1415,7 +1416,15 @@ pub fn stream_req_from_parsed(parsed: &ParsedRequest, model_id: i32) -> StreamRe
         kind: parsed.kind,
         api: parsed.api,
         model: parsed.model.clone(),
-        think_mode: parsed.think_mode,
+        // NemoChonk reasons at every effort and opens the block itself.
+        think_mode: if syntax == ModelSyntax::Nemochonk
+            && parsed.kind == ReqKind::Chat
+            && !think_mode_enabled(parsed.think_mode)
+        {
+            crate::route::ThinkMode::Low
+        } else {
+            parsed.think_mode
+        },
         has_tools: parsed.has_tools,
         stream: parsed.stream,
         stream_include_usage: parsed.stream_include_usage,
@@ -1522,6 +1531,7 @@ pub(crate) fn thinking_visible_key(
             | ModelSyntax::Hy4
             | ModelSyntax::Ernie
             | ModelSyntax::Xing41
+            | ModelSyntax::Nemochonk
             | ModelSyntax::BeamVq
             | ModelSyntax::Axk2Vq
     ) {
