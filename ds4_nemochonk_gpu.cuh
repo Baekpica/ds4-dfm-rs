@@ -350,6 +350,18 @@ static bool nemo_lin(const nemo_run &r, const uint8_t *const *w, float *const *o
         return true;
     }
     if (quant == NEMO_Q4_K && r.q4p && n >= (int)GLMVQ_Q4P_BN) {
+#ifdef DS4_CUDA_HAVE_MXF4
+        // One E4M3 scale per row. Keep the squared-ReLU down inputs in FP16.
+        static const bool fp8 = !ax_env_off("DS4_NEMOCHONK_Q4F8") && glmvq_q4f8_init() == cudaSuccess;
+        if (fp8 && k != nemo::FFN && k != nemo::DENSE) {
+            const auto in = glmvq_q4f8_layout(r.v.q4p, n, k);
+            if (glmvq_q4f8_prepare(in, x, n, k, r.st) != cudaSuccess) { return false; }
+            for (int i = 0; i < count; i++) {
+                if (glmvq_q4f8_gemm(w[i], in, out[i], m[i], k, n, r.st) != cudaSuccess) { return false; }
+            }
+            return true;
+        }
+#endif
         const auto in = glmvq_q4p_layout(r.v.q4p, n, k);
         if (glmvq_q4p_prepare(in, x, n, k, r.st) != cudaSuccess) { return false; }
         for (int i = 0; i < count; i++) {

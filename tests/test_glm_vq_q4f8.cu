@@ -56,7 +56,7 @@ int main() {
     int failures = 0;
     struct Case { uint32_t rows, cols, tokens; };
     for (Case c : {Case{8192, 4096, 640}, Case{4096, 1280, 300}, Case{2048, 10240, 257}, Case{128, 256, 129},
-            Case{512, 1536, 1000}, Case{4096, 8192, 256}}) {
+            Case{512, 1536, 1000}, Case{4096, 8192, 256}, Case{15360, 5632, 257}}) {
         const uint32_t blocks = c.cols / GLMVQ_Q4_BLOCK;
         std::vector<uint8_t> w((size_t)c.rows * blocks * GLMVQ_Q4_BYTES);
         for (size_t b = 0; b < w.size() / GLMVQ_Q4_BYTES; b++) {

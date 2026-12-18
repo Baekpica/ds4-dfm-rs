@@ -64,8 +64,11 @@ figures with a quantized reference. They do not measure base-model quality.
 | Document continuation | 30/32 | 0.00694 | 0.074 |
 | Pixtral image | 17/17 | 0.00647 | 0.025 |
 
-The tool sequence has the largest disagreement. This includes prompt
-positions. Short successful tool calls do not qualify arbitrary transcripts.
+The tool sequence has the largest disagreement. In zero-based logit rows
+[10, 154), the tool definition matched 98/144 top choices (KL 0.25268).
+The call turn [175, 212) matched 37/37 (0.00167), and the answer after
+the result [236, 251) matched 14/15 (0.00662). Short successful calls do
+not qualify arbitrary transcripts.
 An 8K serial HTTP process answered red and blue image prompts and a text
 question, streamed the requested lookup for Seoul, then used the supplied
 17 °C result. The client supplied the result without contacting a service.
@@ -154,3 +157,54 @@ Across the 1,152 sparse tiles of the 8K Systems trace, gather, score,
 softmax and value products took 819.71, 490.85, 88.62 and 393.99 ms.
 The fused and merge kernels took 164.50 and 15.72 ms. Kernel time
 overall dropped from 9,318.81 to 7,704.31 ms.
+
+## Q4_K body projections
+
+After sparse fusion (`09232c1e`) 752 Q4_K GEMMs cost 2,697.59 of
+7,704.31 kernel ms plus 289.62 ms of input preparation. Compute on the
+isolated 4,096 × 5,632 by 15,360 × 5,632 GDP key projection measured
+7.85 ms at 84.4% SM throughput. This is 90 TFLOP/s of useful work against
+108 TFLOP/s dense FP16 at 2,190 MHz. E4M3 offers twice the tensor rate.
+The candidate reuses the Q4_K nibble path with one E4M3 input scale
+per row. Squared-ReLU intermediates stay on FP16.
+
+| Context | FP16 prefill | E4M3 prefill | FP16 decode | E4M3 decode |
+|---:|---:|---:|---:|---:|
+| 4K | 1,014.70 / 1,014.59 | 1,115.02 / 1,124.93 | 17.42 / 17.44 | 17.40 / 17.47 |
+| 8K | 1,064.15 / 1,068.66 | 1,181.38 / 1,185.93 | 17.67 / 17.68 | 17.67 / 17.76 |
+| 16K | 1,061.56 / 1,065.52 | 1,182.32 / 1,181.47 | 17.69 / 17.63 | 17.65 / 17.70 |
+
+The retained two FP16 runs and two fresh `DS4_NEMOCHONK_Q4F8=1` runs
+gained 9.89–11.38% in prefill. Plain decode was within −0.23% to +0.45%.
+Busy SM clocks were 2,184–2,190 MHz, full PSI zero, available memory at
+least 11.3 GiB. All 192 suffix IDs matched. Mean frontier KL was
+1.87e-6 (max 5.02e-6) versus 1.10e-6 (max 2.26e-6) from the fused
+baseline to the 96-row control. The large peak probabilities on the
+story can mask arithmetic changes.
+
+Systems measured 672 E4M3 products at 1,469.25 ms, plus 80 retained FP16
+products at 466.45 ms. Preparation took 188.15 and 76.84 ms. Combined
+projection time fell from 2,987.21 to 2,200.69 ms. Total kernel time
+fell from 7,704.31 to 6,914.26 ms.
+
+To test less predictable text, build `make tests/nemochonk_quality` and
+run `tests/nemochonk_quality "$MODEL" "$CASES" "$JSONL" 0`. The cases
+use the same release reference as above. Each contains `case`, integer
+`ids` and `positions` with zero-based `position` fields. Prefill the
+prefix through the first position, then feed the reference tokens one by
+one. Score the next token at each position. Use the tool sequence p2
+at 175–262, raw p1 at 127–159 and separate histories of document p3 at
+2,048–2,111 and 2,899–2,998. All three processes score the same 285
+positions. The arithmetic control uses the 96-row chunk.
+
+| Input path | Mean NLL | Mean absolute NLL change | Equal top choices vs FP16 | Correct next token |
+|---|---:|---:|---:|---:|
+| FP16 | 2.60021 | — | — | 147/285 |
+| 96-row control | 2.57733 | 0.14757 | 269/285 | 149/285 |
+| E4M3 | 2.55431 | 0.13200 | 267/285 | 151/285 |
+
+The E4M3 NLL change by sequence was −0.16622, −0.03057, +0.01183,
++0.01799. The document increases were similar to the chunk control's
+absolute deltas of 0.02334 and 0.01787. Adopt for the repeated prefill
+gain, comparable teacher drift and unchanged scratch. The four extra
+correct choices in this small set do not establish better model quality.

@@ -1094,7 +1094,8 @@ gate-xing41: tests/test_xing41_cuda tests/test_xing41_payload
 	cargo test -p ds4-server --test grouped_output xing41
 
 .PHONY: gate-nemochonk
-gate-nemochonk: tests/test_nemochonk_cuda
+gate-nemochonk: tests/test_nemochonk_cuda tests/test_glm_vq_q4f8
+	./tests/test_glm_vq_q4f8
 	./tests/test_nemochonk_cuda
 	cargo test -p ds4-core --lib nemo -- --test-threads=1
 	cargo test -p ds4-server --lib nemo -- --test-threads=1
