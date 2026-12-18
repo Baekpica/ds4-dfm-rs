@@ -6434,7 +6434,7 @@ mod disk_sync_tests {
     }
 
     #[test]
-    fn live_rewind_beats_shallow_disk() {
+    fn live_rewind_beats_disk() {
         // The record holds 2 rows: live keeps 3 and wins, or 1 and loads it.
         // The fake's resume point also counts the rows after a restore.
         for (start, cached, loads) in [(3, 3, 0), (1, 1, 1)] {

@@ -8912,7 +8912,7 @@ exit 1
     /// The ring prices `min(ctx, resident)` K/V rows. A spill adds one
     /// layer's spilled rows to the scratch, at least a tile of them.
     #[test]
-    fn nemochonk_resident_rows_price_kv() {
+    fn nemo_ring_prices_kv() {
         let caps = serving_caps(ModelFamily::NemochonkVq, Variant::NemochonkFlashVq);
         let _env = lock_test_env();
         let _rows = EnvGuard::unset(NEMOCHONK_KV_RESIDENT_ENV);
