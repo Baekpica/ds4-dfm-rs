@@ -139,6 +139,21 @@ fn main() -> Result<(), Fail> {
             session.eval(ids[at])?;
             row("walk", k, at, check(&mut session, vocab, &goldens, k, at)?)?;
         }
+
+        // A one-chunk prompt has no earlier chunk boundary to resume from.
+        let (&answer, prefix) = ids.split_last().ok_or("empty short fixture")?;
+        let prompt = TokenBuffer::from_tokens(prefix.to_vec());
+        session.invalidate();
+        session.sync(&prompt)?;
+        let saved = session.copy_logits(vocab)?;
+        session.eval(answer)?;
+        if session.last_plan(prefix).start as usize != prefix.len() {
+            return Err("short resend lost the prompt checkpoint".into());
+        }
+        session.sync(&prompt)?;
+        if session.copy_logits(vocab)? != saved {
+            return Err("short resend lost the prompt logits".into());
+        }
     }
 
     let ids = goldens.i32s(&format!("p{CHUNKED}.tokens"))?;

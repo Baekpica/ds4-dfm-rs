@@ -346,6 +346,29 @@ This crossed the 131,072-row K/V window. One successful lookup cannot
 establish the source of the answer, sustained SSD throughput or accuracy
 at a million tokens.
 
+### Serial resends
+
+At `67331042` a 24-token question fit in one prefill chunk. After 16
+generated tokens an identical resend kept zero rows. The old rewind
+needed an earlier chunk boundary to regenerate the prompt's final logits.
+The serial checkpoint now includes that row, adding up to 2 MiB across
+two slots. Only prompt ends may use the saved logits.
+
+Under the same 8K serial HTTP settings with three proposals, requesting
+the capital of France twice now returns Paris with 0 then 24 cached tokens.
+The following question about the country returns France with 24 of 37
+tokens cached. The [release reference test](../../../../crates/ds4-cli/examples/nemochonk_goldens.rs)
+also checked the full restored logit vector on each short text sequence.
+It reused 52, 160 and 263 tokens respectively after one decode step,
+with all 262,144 logits restored exactly in each case.
+
+With all prefill changes enabled, the 495 short text and image rows had
+the same agreement statistics as the earlier build. The five document
+checkpoints matched 5/5 (mean top-20 KL 0.00765, max 0.0194). The document
+continuation matched 31/32 (mean 0.00570, max 0.0590). Both builds used
+the same reference. The throughput measurements below predate the
+checkpoint change.
+
 ## Published sweep
 
 Engine `6733104233de4c50db7e690cdce7f61ecebd6ba6`, same boot, story and context allocation as above,

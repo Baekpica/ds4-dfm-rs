@@ -37,9 +37,13 @@ make gate-nemochonk
 For two text histories use `--max-seqs 2 --mtp-mode off --prefix-reuse partial`.
 The banks share forward scratch and execute in turn. Each owns its index,
 K/V rows, GDP matrices and three convolution rows. A fork resumes from a
-saved recurrent boundary and replays the suffix. A strict rewind also
-replays the final row for its logits. Restore disk state by extending the
-saved history.
+saved recurrent boundary and replays the suffix. Restore disk state by
+extending the saved history.
+
+The serial lane keeps the prompt's final logits with its recurrent state.
+An identical resend can reuse that whole prompt after generation, even
+when it fits in one chunk. A checkpoint taken between chunks only supports
+reuse when the new input has a suffix to process.
 
 A serial session defaults to two recursive proposals and supports three. Each step uses
 the preceding hidden row and the next token embedding. The predictor owns

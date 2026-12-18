@@ -1,18 +1,16 @@
 /* GDP layers carry a recurrent state that cannot step back: a prompt that
  * diverges from the live history resumes at a serial checkpoint inside the
  * common prefix. DSA rows are positional and rewind to any row. */
-static serial_part nemo_state(const nemo_gpu_graph *g) {
-    return (serial_part){g->gdp, g->draft_kv ? nemo_draft_state() : nemo_gdp_bytes()};
-}
-
 static uint32_t nemo_sync_keep(ds4_session *s, const ds4_tokens *p) {
     const nemo_gpu_graph *g = s->nemo;
     if (!p || p->len <= 0 || !g || g->media || !s->checkpoint_valid || g->position != (uint32_t)s->checkpoint.len) { return 0; }
-    const uint32_t keep = session_keep_prefix(s, p);
+    const uint32_t keep = (uint32_t)ds4_session_common_prefix(s, p);
     if (keep == g->position) { return keep; }
-    // A recurrent checkpoint omits logits. Replay the final row on a strict rewind.
-    const uint32_t limit = keep < (uint32_t)p->len ? keep : (uint32_t)p->len - 1;
-    const int slot = serial_ckpt_find(s, limit);
+    int slot = serial_ckpt_find(s, keep);
+    // Only prompt ends have logits. A chunk boundary needs another forward.
+    if (slot >= 0 && keep == (uint32_t)p->len && s->rewind.pos[slot] == keep && !s->rewind.aux[slot][0]) {
+        slot = serial_ckpt_find(s, keep - 1);
+    }
     return slot < 0 ? 0u : s->rewind.pos[slot];
 }
 
@@ -46,13 +44,21 @@ static int nemo_session_sync(ds4_session *s, const ds4_tokens *p, char *err, siz
     }
     if (ds4_session_ensure_graph(s, err, errlen)) { return 1; }
     nemo_gpu_graph *g = s->nemo;
-    const serial_part state = nemo_state(g);
+    // A single-chunk prompt has no earlier checkpoint for an identical resend.
+    const uint64_t row = NEMO_VOCAB * sizeof(float);
+    const serial_part state[] = {
+        {g->gdp, g->draft_kv ? nemo_draft_state() : nemo_gdp_bytes()},
+        {g->logits, row},
+    };
+    const uint32_t parts = sizeof(state) / sizeof(*state);
     uint32_t start = nemo_sync_keep(s, p);
     const int slot = start && start < (uint32_t)s->checkpoint.len ? serial_ckpt_find(s, start) : -1;
     if (start && start >= (uint32_t)s->checkpoint.len) {
         if (start == (uint32_t)p->len) { return 0; }
-    } else if (slot >= 0 && ds4_gpu_nemochonk_rewind(g, start) && serial_ckpt_restore(s, slot, &state, 1)) {
+    } else if (slot >= 0 && ds4_gpu_nemochonk_rewind(g, start) && serial_ckpt_restore(s, slot, state, parts) &&
+               (start < (uint32_t)p->len || ds4_gpu_tensor_read(g->logits, 0, s->logits, row))) {
         session_rewound(s, start);
+        if (start == (uint32_t)p->len) { return 0; }
     } else {
         start = 0;
         ds4_session_invalidate(s);
@@ -62,14 +68,15 @@ static int nemo_session_sync(ds4_session *s, const ds4_tokens *p, char *err, siz
     while (start < end) {
         const uint32_t rows = end - start < g->cap ? end - start : g->cap;
         const bool last = start + rows == end;
-        // Where the final chunk starts: a resent turn resumes here.
-        if (last && start > resume) { (void)serial_ckpt_capture(s, &state, 1, start); }
+        // Keep the start of the final chunk for a diverging suffix.
+        if (last && start > resume) { (void)serial_ckpt_capture(s, state, parts, start); }
         if (nemo_rows(s, p->v + start, rows, last, err, errlen)) { return 1; }
         start += rows;
         if (s->progress) { s->progress(s->progress_ud, "prefill_chunk", (int)start, p->len); }
     }
-    // The prompt's end: a re-rendered continuation resumes here.
-    (void)serial_ckpt_capture(s, &state, 1, end);
+    // Intermediate captures leave the logits marker clear.
+    const int saved = serial_ckpt_capture(s, state, parts, end);
+    if (saved >= 0) { s->rewind.aux[saved][0] = 1; }
     ds4_tokens_copy(&s->checkpoint, p);
     s->checkpoint_valid = true;
     return 0;

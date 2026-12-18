@@ -676,7 +676,8 @@ fn quote_native_rows(
                 + (64 << 20)
                 + 2 * (512 + cap * 10 / 64 + 1) * 48
                 + 64
-                + u64::from(s.n_vocab) * SIZEOF_F32;
+                // One output row and one per serial rewind slot.
+                + 3 * u64::from(s.n_vocab) * SIZEOF_F32;
             let draft = u64::from(quote_serial_draft(req, caps, facts));
             let hidden = u64::from(s.n_embd) * SIZEOF_F32;
             let cuts = 3 * (state + hidden + u64::from(s.n_vocab) * SIZEOF_F32);
