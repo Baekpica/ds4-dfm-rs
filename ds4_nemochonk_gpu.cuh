@@ -40,7 +40,8 @@ struct nemo_gpu_weights {
     nemo_gpu_layer layer[NEMO_ALL];
     ds4_gpu_tensor *table;
     const uint8_t *output;
-    const nemo::bf *norm;
+    const nemo::bf *norm, *me, *mh, *mn;
+    const uint8_t *linear;
     nemo::mix readout;
     mutable std::once_flag q4p_once;
     mutable bool q4p_fit;
@@ -89,6 +90,12 @@ extern "C" nemo_gpu_weights *ds4_gpu_nemochonk_bind(const void *map, uint64_t si
         return p;
     };
     w->output = get(host->output);
+    if (host->mtp) {
+        w->linear = get(host->mtp_linear);
+        w->me = (const nemo::bf *)get(host->mtp_norm_e);
+        w->mh = (const nemo::bf *)get(host->mtp_norm_h);
+        w->mn = (const nemo::bf *)get(host->mtp_norm);
+    }
     w->norm = (const nemo::bf *)get(host->norm);
     w->readout = nemo_mix(map, host->readout, NEMO_MIX_READ);
     const unsigned layers = NEMO_SUBLAYERS + (host->mtp ? 1 : 0);
@@ -156,6 +163,9 @@ extern "C" void ds4_gpu_nemochonk_free(nemo_gpu_graph *g) {
     ds4_gpu_tensor_free(g->keys);
     ds4_gpu_tensor_free(g->pool);
     ds4_gpu_tensor_free(g->gdp);
+    ds4_gpu_tensor_free(g->draft_keys);
+    ds4_gpu_tensor_free(g->draft_kv);
+    ds4_gpu_tensor_free(g->cuts);
     if (!g->borrowed) {
         for (ds4_gpu_tensor *t : {g->work, g->att, g->scores, g->items, g->embed, g->logits, g->cold}) {
             ds4_gpu_tensor_free(t);
@@ -171,11 +181,13 @@ extern "C" void ds4_gpu_nemochonk_reset(nemo_gpu_graph *g) {
     if (!g) { return; }
     g->position = 0;
     g->media = false;
+    g->trial_n = 0;
     (void)cudaMemset(g->gdp->ptr, 0, nemo_gdp_bytes());
 }
 
 extern "C" nemo_gpu_graph *ds4_gpu_nemochonk_create(uint32_t ctx, uint32_t cap, const char *dir,
-                                                      const nemo_gpu_graph *owner) {
+                                                      const nemo_gpu_graph *owner, const nemo_weights *weights) {
+    const bool mtp = weights && weights->mtp;
     if (owner && (owner->ctx != ctx || owner->cap != cap)) { return nullptr; }
     if (!ctx || ctx > NEMO_CTX || !cap || cap > ctx || cap > NEMO_MAX_CHUNK) { return nullptr; }
     auto *g = new (std::nothrow) nemo_gpu_graph{};
@@ -203,7 +215,12 @@ extern "C" nemo_gpu_graph *ds4_gpu_nemochonk_create(uint32_t ctx, uint32_t cap, 
     }
     g->keys = ds4_gpu_tensor_alloc((uint64_t)NEMO_DSA * ctx * NEMO_KEY);
     g->pool = ds4_gpu_tensor_alloc((uint64_t)NEMO_DSA * g->hot * NEMO_KV);
-    g->gdp = ds4_gpu_tensor_alloc(nemo_gdp_bytes());
+    g->gdp = ds4_gpu_tensor_alloc(mtp ? nemo_draft_state() : nemo_gdp_bytes());
+    if (mtp) {
+        g->draft_keys = ds4_gpu_tensor_alloc((uint64_t)ctx * NEMO_KEY);
+        g->draft_kv = ds4_gpu_tensor_alloc((uint64_t)ctx * NEMO_DRAFT_KV);
+        g->cuts = ds4_gpu_tensor_alloc((NEMO_VERIFY - 1) * nemo_draft_state());
+    }
     // The scheduler completes a forward before switching banks.
     g->borrowed = owner != nullptr;
     if (owner) {
@@ -228,10 +245,10 @@ extern "C" nemo_gpu_graph *ds4_gpu_nemochonk_create(uint32_t ctx, uint32_t cap, 
         g->scores = ds4_gpu_tensor_alloc(nemo_score_bytes(ctx));
         g->items = ds4_gpu_tensor_alloc(nemo_item_bytes(cap));
         g->embed = ds4_gpu_tensor_alloc((uint64_t)cap * NEMO_H * sizeof(uint16_t));
-        g->logits = ds4_gpu_tensor_alloc(NEMO_VOCAB * sizeof(float));
+        g->logits = ds4_gpu_tensor_alloc((mtp ? NEMO_VERIFY : 1) * NEMO_VOCAB * sizeof(float));
         g->host_embed = new (std::nothrow) uint16_t[(size_t)cap * NEMO_H];
     }
-    const bool ok = g->keys && g->pool && g->gdp && g->work && g->att && g->scores && g->items && g->embed &&
+    const bool ok = (!mtp || (g->draft_keys && g->draft_kv && g->cuts)) && g->keys && g->pool && g->gdp && g->work && g->att && g->scores && g->items && g->embed &&
                     g->logits && g->host_embed && (!cold || (g->cold && g->host_cold && g->host_selected));
     if (!ok) {
         ds4_gpu_nemochonk_free(g);
@@ -378,8 +395,14 @@ static bool nemo_gdp(const nemo_run &r, const nemo_gpu_layer &l, unsigned index)
     const gdp_in in{{yq, yk, yv}, {(const bf *)l.cq, (const bf *)l.ck, (const bf *)l.cv}};
     gdp_gates<<<nemo_blocks((uint64_t)n * GDP_GATES), 256, 0, r.st>>>(gates, (const bf *)l.ga, (const bf *)l.gt, n);
     gdp_prep<<<nemo_blocks((uint64_t)n * GDP_BLOCKS * 32), 256, 0, r.st>>>(prep, in, tail, n);
-    gdp_tail<<<nemo_blocks(GDP_IN), 256, 0, r.st>>>(tail, in, n);
-    gdp_step<<<dim3(GDP_HEADS, GDP_V / GDP_ROWS_PER_BLOCK), GDP_ROWS_PER_BLOCK * 32, 0, r.st>>>(state, o, prep, gates, n);
+    float *cuts = r.g->trial_n ? (float *)r.g->cuts->ptr + (size_t)index * NEMO_GDP_FLOATS : nullptr;
+    gdp_tail<<<nemo_blocks(GDP_IN), 256, 0, r.st>>>(tail, in, n, cuts ? cuts + GDP_O * GDP_K : nullptr);
+    if (cuts) {
+        gdp_step<true><<<dim3(GDP_HEADS, GDP_V / GDP_ROWS_PER_BLOCK), GDP_ROWS_PER_BLOCK * 32, 0, r.st>>>(
+            state, o, prep, gates, n, cuts);
+    } else {
+        gdp_step<false><<<dim3(GDP_HEADS, GDP_V / GDP_ROWS_PER_BLOCK), GDP_ROWS_PER_BLOCK * 32, 0, r.st>>>(state, o, prep, gates, n);
+    }
     gdp_out<<<nemo_blocks((uint64_t)n * GDP_HEADS * 32), 256, 0, r.st>>>(o, gate, (const bf *)l.gn, n);
     return nemo_lin1(r, l.go, (float *)r.v.update, H, NEMO_Q4_K, o, GDP_O);
 }
@@ -437,7 +460,10 @@ static bool nemo_attend(const nemo_run &r, unsigned layer, const uint8_t *keys, 
     auto *selected = (uint32_t *)r.v.selected;
     const float one = 1.f, zero = 0.f;
     const unsigned shared = std::min<unsigned>(r.pos + r.n, TOPK);
-    if (r.pos < TOPK) { kv_expand<<<nemo_blocks((uint64_t)shared * 4 * 32), 256, 0, r.st>>>(kt, vt, pool, shared); }
+    const bool draft = layer == NEMO_DSA;
+    if (draft && r.pos < TOPK) {
+        draft_gather<<<nemo_blocks(shared * DSA_D / 8), 256, 0, r.st>>>(kt, vt, (const bf *)pool, nullptr, shared);
+    } else if (r.pos < TOPK) { kv_expand<<<nemo_blocks((uint64_t)shared * 4 * 32), 256, 0, r.st>>>(kt, vt, pool, shared); }
 
     for (unsigned a = 0; a < r.n; a += tile) {
         const unsigned count = std::min(tile, r.n - a), heads = count * DSA_HEADS, last = r.pos + a + count - 1;
@@ -467,9 +493,13 @@ static bool nemo_attend(const nemo_run &r, unsigned layer, const uint8_t *keys, 
                                                                        nkeys);
         }
         const uint32_t *chosen = selected + (size_t)a * TOPK;
-        if (oldest && !nemo_cold_rows(r, layer, chosen, a, count, oldest)) { return false; }
-        kv_gather<<<nemo_blocks((uint64_t)count * TOPK * 4 * 32), 256, 0, r.st>>>(kt, vt, pool,
-            g->cold ? (const uint8_t *)g->cold->ptr : nullptr, chosen, r.pos + a, g->hot, oldest, count);
+        if (draft) {
+            draft_gather<<<nemo_blocks(TOPK * DSA_D / 8), 256, 0, r.st>>>(kt, vt, (const bf *)pool, chosen, TOPK);
+        } else {
+            if (oldest && !nemo_cold_rows(r, layer, chosen, a, count, oldest)) { return false; }
+            kv_gather<<<nemo_blocks((uint64_t)count * TOPK * 4 * 32), 256, 0, r.st>>>(kt, vt, pool,
+                g->cold ? (const uint8_t *)g->cold->ptr : nullptr, chosen, r.pos + a, g->hot, oldest, count);
+        }
         if (!cublas_ok(cublasGemmStridedBatchedEx(g_cublas, CUBLAS_OP_T, CUBLAS_OP_N, TOPK, DSA_HEADS, DSA_D, &one, kt,
                 CUDA_R_16BF, DSA_D, (long long)TOPK * DSA_D, q, CUDA_R_16BF, DSA_D, DSA_Q, &zero, s, CUDA_R_32F, TOPK,
                 (long long)DSA_HEADS * TOPK, count, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
@@ -479,6 +509,27 @@ static bool nemo_attend(const nemo_run &r, unsigned layer, const uint8_t *keys, 
                 CUDA_R_16BF, DSA_D, (long long)TOPK * DSA_D, p, CUDA_R_16BF, TOPK, (long long)DSA_HEADS * TOPK, &zero,
                 out, CUDA_R_32F, DSA_D, DSA_Q, count, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
                 "NemoChonk sparse values")) { return false; }
+    }
+    return cudaGetLastError() == cudaSuccess;
+}
+
+static bool nemo_dsa_cache(const nemo_run &r, const nemo_gpu_layer &l, unsigned index, float *kv) {
+    using namespace nemo;
+    auto *g = r.g;
+    const bool draft = index == NEMO_DSA;
+    auto *keys = draft ? (uint8_t *)g->draft_keys->ptr : (uint8_t *)g->keys->ptr + (size_t)index * g->ctx * KEY_ROW;
+    auto *ik = kv + (size_t)g->cap * KV_CODES;
+    const auto *xb = (const bf *)r.v.xb;
+    if (!nemo_bf_lin(r, l.dk, kv, DSA_D, KV_CODES, xb) || !nemo_bf_lin(r, l.dv, kv + DSA_D, DSA_D, KV_CODES, xb) ||
+        !nemo_bf_lin(r, l.ik, ik, IDX_D, IDX_D, xb)) { return false; }
+    index_key<<<nemo_blocks((uint64_t)r.n * 32), 256, 0, r.st>>>(keys, ik, (const bf *)l.kw, (const bf *)l.kb, r.pos, r.n);
+    if (draft) {
+        auto *pool = (bf *)g->draft_kv->ptr + (size_t)r.pos * KV_CODES;
+        bf_rows<<<nemo_blocks((uint64_t)r.n * KV_CODES), 256, 0, r.st>>>(pool, kv, (size_t)r.n * KV_CODES);
+    } else {
+        if (!nemo_evict(r, (uint8_t *)g->pool->ptr + (size_t)index * g->hot * KV_ROW, index)) { return false; }
+        auto *pool = (uint8_t *)g->pool->ptr + (size_t)index * g->hot * KV_ROW;
+        kv_pack<<<nemo_blocks((uint64_t)r.n * 4 * 32), 256, 0, r.st>>>(pool, kv, r.pos, g->hot, r.n);
     }
     return cudaGetLastError() == cudaSuccess;
 }
@@ -493,18 +544,15 @@ static bool nemo_dsa(const nemo_run &r, const nemo_gpu_layer &l, unsigned index)
     auto *o = (float *)(qb + cap * DSA_Q), *kv = o + cap * DSA_Q, *ik = kv + cap * KV_CODES, *iq = ik + cap * IDX_D;
     auto *iw = iq + cap * IDX_Q, *qin = (float *)r.v.update;
     const auto *xb = (const bf *)r.v.xb;
-    auto *keys = (uint8_t *)g->keys->ptr + (size_t)index * g->ctx * KEY_ROW;
-    auto *pool = (uint8_t *)g->pool->ptr + (size_t)index * g->hot * KV_ROW;
+    const bool draft = index == NEMO_DSA;
+    auto *keys = draft ? (uint8_t *)g->draft_keys->ptr : (uint8_t *)g->keys->ptr + (size_t)index * g->ctx * KEY_ROW;
+    auto *pool = draft ? (uint8_t *)g->draft_kv->ptr : (uint8_t *)g->pool->ptr + (size_t)index * g->hot * KV_ROW;
 
-    if (!nemo_lin1(r, l.dq, q, DSA_Q, l.dq_type, x, H) || !nemo_bf_lin(r, l.dk, kv, DSA_D, KV_CODES, xb) ||
-        !nemo_bf_lin(r, l.dv, kv + DSA_D, DSA_D, KV_CODES, xb) || !nemo_bf_lin(r, l.ik, ik, IDX_D, IDX_D, xb) ||
+    if (!nemo_lin1(r, l.dq, q, DSA_Q, l.dq_type, x, H) || !nemo_dsa_cache(r, l, index, kv) ||
         !nemo_bf_lin(r, l.iw, iw, IDX_HEADS, IDX_HEADS, xb)) { return false; }
     bf_rows<<<nemo_blocks((uint64_t)n * DSA_Q), 256, 0, r.st>>>(qb, q, (size_t)n * DSA_Q);
     layer_norm<<<n, 256, 0, r.st>>>(qin, x, (const bf *)l.qw, (const bf *)l.qb);
-    if (!nemo_lin1(r, l.iq, iq, IDX_Q, NEMO_Q8_0, qin, H) || !nemo_evict(r, pool, index)) { return false; }
-
-    kv_pack<<<nemo_blocks((uint64_t)n * 4 * 32), 256, 0, r.st>>>(pool, kv, r.pos, g->hot, n);
-    index_key<<<nemo_blocks((uint64_t)n * 32), 256, 0, r.st>>>(keys, ik, (const bf *)l.kw, (const bf *)l.kb, r.pos, n);
+    if (!nemo_lin1(r, l.iq, iq, IDX_Q, NEMO_Q8_0, qin, H)) { return false; }
     index_query<<<nemo_blocks((uint64_t)n * IDX_HEADS * 32), 256, 0, r.st>>>(r.v.icodes, (float *)r.v.iwq, iq, iw, n);
     return nemo_attend(r, index, keys, pool, qb, o) &&
            nemo_lin1(r, l.dout, (float *)r.v.update, H, l.dq_type, o, DSA_Q);
@@ -605,6 +653,8 @@ static bool nemo_q4p_scan(const nemo_gpu_weights *w, cudaStream_t st) {
     return ok && !flag;
 }
 
+#include "cuda/nemochonk_mtp.cuh"
+
 extern "C" bool ds4_gpu_nemochonk_rows(nemo_gpu_graph *g, const nemo_gpu_weights *w, const int *ids, uint32_t n,
                                        const uint16_t *embedding, float *logits) {
     using namespace nemo;
@@ -660,15 +710,16 @@ extern "C" bool ds4_gpu_nemochonk_rows(nemo_gpu_graph *g, const nemo_gpu_weights
         write_streams<<<n, 256, 0, st>>>(streams, update, l.ffn_keep, l.ffn_gain);
     }
     read_norm<<<n, 256, 0, st>>>(x, nullptr, streams, w->readout, w->norm);
-    if (logits) {
+    if (logits || g->trial_n) {
         nemo_run last = r;
-        last.n = 1;
+        last.n = g->trial_n ? n : 1;
         auto *out = (float *)g->logits->ptr;
-        if (!nemo_lin1(last, w->output, out, NEMO_VOCAB, NEMO_Q4_K, x + (size_t)(n - 1) * H, H) ||
-            cudaMemcpyAsync(logits, out, NEMO_VOCAB * sizeof(float), cudaMemcpyDeviceToHost, st) != cudaSuccess) {
+        if (!nemo_lin1(last, w->output, out, NEMO_VOCAB, NEMO_Q4_K, x + (size_t)(n - last.n) * H, H)) { return false; }
+        if (logits && cudaMemcpyAsync(logits, out, NEMO_VOCAB * sizeof(float), cudaMemcpyDeviceToHost, st) != cudaSuccess) {
             return false;
         }
     }
+    if (g->draft_kv && !nemo_mtp_append(r, w, x)) { return false; }
     if (cudaStreamSynchronize(st) != cudaSuccess || cudaGetLastError() != cudaSuccess) { return false; }
     g->position += n;
     return true;

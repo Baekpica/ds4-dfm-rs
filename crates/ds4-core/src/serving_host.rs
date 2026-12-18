@@ -677,7 +677,11 @@ fn quote_native_rows(
                 + 2 * (512 + cap * 10 / 64 + 1) * 48
                 + 64
                 + u64::from(s.n_vocab) * SIZEOF_F32;
-            (bank, scratch, 0, 0)
+            let draft = u64::from(quote_serial_draft(req, caps, facts));
+            let hidden = u64::from(s.n_embd) * SIZEOF_F32;
+            let cuts = 3 * (state + hidden + u64::from(s.n_vocab) * SIZEOF_F32);
+            let mtp = draft * (ctx * (NEMOCHONK_INDEX_ROW + 1024) + 3 * hidden + cuts);
+            (bank, scratch, mtp, 0)
         }
         (ModelFamily::Ernie55Vq, Some(s)) => {
             // ds4_ernie55.h sizes every layer's ring for a whole append.

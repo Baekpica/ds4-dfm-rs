@@ -374,6 +374,8 @@ struct Inkling2Spans {
 pub fn check_mtp_draft(family: ModelFamily, draft: i32) -> Result<()> {
     let message = if draft <= 0 {
         "MTP draft tokens must be positive"
+    } else if family == ModelFamily::NemochonkVq && draft > 3 {
+        "NemoChonk provides up to three recursive proposals"
     } else if family == ModelFamily::Xing41Vq && draft > 1 {
         "Xing4.1 provides one embedded proposal"
     } else if family == ModelFamily::Hy4 && draft > 5 {
@@ -4026,7 +4028,10 @@ impl Session<'_> {
         if self.host.family == ModelFamily::Inkling {
             return self.eval_inkling_argmax(first, max_tokens, eos, limit);
         }
-        if self.host.family == ModelFamily::Step37 {
+        if matches!(
+            self.host.family,
+            ModelFamily::Step37 | ModelFamily::NemochonkVq
+        ) {
             return self.eval_block_argmax::<4>(first, max_tokens, eos, limit);
         }
         if self.host.family == ModelFamily::Gemma4Vq {
@@ -4976,6 +4981,20 @@ mod tests {
     }
 
     #[no_mangle]
+    extern "C" fn ds4_bridge_nemo_trial(
+        _s: *mut ds4_bridge_session,
+        first: i32,
+        _max: i32,
+        tokens: *mut i32,
+        target: *mut i32,
+        _cap: i32,
+        _err: *mut c_char,
+        _errlen: usize,
+    ) -> i32 {
+        ds4_bridge_hy4_trial(_s, first, _max, tokens, target, _cap, _err, _errlen)
+    }
+
+    #[no_mangle]
     extern "C" fn ds4_bridge_xing41_commit(
         _s: *mut ds4_bridge_session,
         _keep: i32,
@@ -4987,6 +5006,16 @@ mod tests {
 
     #[no_mangle]
     extern "C" fn ds4_bridge_ernie_commit(
+        _s: *mut ds4_bridge_session,
+        _keep: i32,
+        _err: *mut c_char,
+        _errlen: usize,
+    ) -> i32 {
+        ds4_bridge_hy4_commit(_s, _keep, _err, _errlen)
+    }
+
+    #[no_mangle]
+    extern "C" fn ds4_bridge_nemo_commit(
         _s: *mut ds4_bridge_session,
         _keep: i32,
         _err: *mut c_char,

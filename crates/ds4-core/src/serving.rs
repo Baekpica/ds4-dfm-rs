@@ -1060,20 +1060,20 @@ pub fn serving_caps(family: ModelFamily, variant: Variant) -> ServingCaps {
             family,
             variant,
             banks: BankLane::OptIn,
-            bank_support: Support::Present,
+            bank_support: Support::Qualified,
             reuse: ReuseKind::Partial,
-            reuse_support: Support::Present,
-            disk: Support::Present,
-            snapshot: Support::Present,
+            reuse_support: Support::Qualified,
+            disk: Support::Qualified,
+            snapshot: Support::Qualified,
             mtp: MtpKind::Embedded,
-            mtp_support: Support::Present,
+            mtp_support: Support::Qualified,
             spec_lane: SpecLane::Serial,
             spec_draft_min: 2,
             host: HostNeed::Cuda,
             ctx_max: Some(1_048_576),
-            qualified_ctx: None,
-            qualified_banks: None,
-            qualified_prompt: None,
+            qualified_ctx: Some(2048),
+            qualified_banks: Some(2),
+            qualified_prompt: Some(686),
             media_serial: true,
         },
         // K2-Horizon keeps position-indexed full GQA pages in every layer.
@@ -1516,6 +1516,7 @@ pub fn resolve_plan(
             | ModelFamily::Ling31Vq
             | ModelFamily::Hy4
             | ModelFamily::Xing41Vq
+            | ModelFamily::NemochonkVq
             | ModelFamily::Ernie55Vq
     ) {
         if let Err(failure) = crate::check_mtp_draft(caps.family, draft as i32) {

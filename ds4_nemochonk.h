@@ -10,6 +10,8 @@
  *   M  GDP mixer      *  DSA mixer      E  MoE      -  dense FFN            */
 #define NEMO_PATTERN "M-M-M*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEM-M-"
 enum {
+    NEMO_VERIFY = 4, // first token and up to three recursive predictions
+    NEMO_DRAFT_KV = 512 * 2,
     NEMO_SUBLAYERS = 92,
     NEMO_ALL = NEMO_SUBLAYERS + 1, // the MTP block binds as layer 92
     NEMO_H = 5632,
@@ -79,6 +81,14 @@ static inline uint64_t nemo_scratch_bytes(uint32_t ctx, uint32_t cap) {
 }
 static inline uint64_t nemo_gdp_bytes(void) {
     return (uint64_t)NEMO_GDP * NEMO_GDP_FLOATS * sizeof(float);
+}
+// A draft-enabled GDP slab ends with the last normalized hidden row.
+static inline uint64_t nemo_draft_state(void) {
+    return nemo_gdp_bytes() + NEMO_H * sizeof(float);
+}
+static inline uint64_t nemo_draft_bytes(uint32_t ctx) {
+    return (uint64_t)ctx * (NEMO_DRAFT_KV + NEMO_KEY) + NEMO_H * sizeof(float) +
+           (NEMO_VERIFY - 1) * (nemo_draft_state() + NEMO_VOCAB * sizeof(float));
 }
 static inline uint64_t nemo_cache_bytes(uint32_t ctx) {
     const uint32_t hot = ctx < NEMO_HOT ? ctx : NEMO_HOT;
@@ -171,6 +181,9 @@ typedef struct ds4_gpu_tensor ds4_gpu_tensor;
 
 typedef struct nemo_gpu_graph {
     ds4_gpu_tensor *keys, *pool, *gdp, *work, *att, *scores, *items, *embed, *logits, *cold;
+    ds4_gpu_tensor *draft_keys, *draft_kv, *cuts;
+    int trial[NEMO_VERIFY];
+    unsigned trial_n;
     uint16_t *host_embed;
     uint8_t *host_cold;
     uint32_t *host_selected;
@@ -202,14 +215,25 @@ bool ds4_gpu_nemo_vision(const nemo_vision *w, const float *patches, unsigned ro
 nemo_gpu_weights *ds4_gpu_nemochonk_bind(const void *map, uint64_t size, const nemo_weights *host);
 void ds4_gpu_nemochonk_unbind(nemo_gpu_weights *w);
 nemo_gpu_graph *ds4_gpu_nemochonk_create(uint32_t ctx, uint32_t cap, const char *scratch_dir,
-                                          const nemo_gpu_graph *owner);
+                                          const nemo_gpu_graph *owner, const nemo_weights *weights);
+bool ds4_gpu_nemo_draft(nemo_gpu_graph *g, const nemo_gpu_weights *w, const uint16_t *embed,
+                        int *tokens, unsigned n);
 void ds4_gpu_nemochonk_free(nemo_gpu_graph *g);
 // Appends `rows` positions at g->position; `logits` receives the last row's.
 bool ds4_gpu_nemochonk_rows(nemo_gpu_graph *g, const nemo_gpu_weights *w, const int *ids, uint32_t rows,
                             const uint16_t *embedding, float *logits);
 // Cuts the DSA caches back to `keep` rows; the caller restores the GDP state (g->gdp) of that row.
+#ifdef __APPLE__
+/* Metal rejects graph creation. Shared checkpoint code still links these hooks. */
+static inline bool ds4_gpu_nemochonk_rewind(nemo_gpu_graph *g, uint32_t keep) {
+    (void)g; (void)keep;
+    return false;
+}
+static inline void ds4_gpu_nemochonk_reset(nemo_gpu_graph *g) { (void)g; }
+#else
 bool ds4_gpu_nemochonk_rewind(nemo_gpu_graph *g, uint32_t keep);
 void ds4_gpu_nemochonk_reset(nemo_gpu_graph *g);
+#endif
 #ifdef __cplusplus
 }
 #endif

@@ -40,11 +40,14 @@ static bool nemo_layer_bound(const nemo_layer *l, unsigned i) {
     }
     if (kind == 'M') { NEMO_GDP_SPANS(NEMO_HAS) }
     if (kind == '*') { NEMO_DSA_SPANS(NEMO_HAS) }
-    if (drafter) { return ok && l->an.bytes && l->fn.bytes && l->gate.bytes && l->book.bytes && l->expert[0][0].bytes; }
-    NEMO_MIXER(NEMO_HAS)
-    if (!nemo_has_moe(i)) { return ok; }
-    NEMO_FFN(NEMO_HAS)
-    NEMO_SHORTCUT(NEMO_HAS)
+    if (drafter) {
+        ok = ok && l->an.bytes && l->fn.bytes;
+    } else {
+        NEMO_MIXER(NEMO_HAS)
+        if (!nemo_has_moe(i)) { return ok; }
+        NEMO_FFN(NEMO_HAS)
+        NEMO_SHORTCUT(NEMO_HAS)
+    }
     NEMO_MOE(NEMO_HAS)
 #undef NEMO_HAS
     for (unsigned e = 0; e < NEMO_EXPERTS; e++) {
@@ -116,7 +119,7 @@ static void nemo_bind(ds4_weights *w, const ds4_model *m) {
     model->mtp = model->mtp_linear.bytes && model->mtp_norm.bytes && model->mtp_norm_e.bytes &&
                  model->mtp_norm_h.bytes && nemo_layer_bound(&model->layer[NEMO_SUBLAYERS], NEMO_SUBLAYERS);
     // A missing span also fails device binding. No malformed directory reaches a kernel.
-    model->valid = trunk;
+    model->valid = trunk && (!model->mtp_linear.bytes || model->mtp);
 }
 
 static uint32_t nemo_prefill_cap(uint32_t ctx) {

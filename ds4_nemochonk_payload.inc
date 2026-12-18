@@ -2,14 +2,15 @@
  * rows (file rows, then the ring's), and the GDP states at the frontier. */
 enum { NEMO_PAYLOAD = 0x31434D4E }; /* NMC1 */
 
-static uint64_t nemo_payload_body(uint32_t n) {
-    return (uint64_t)NEMO_DSA * n * (NEMO_KEY + NEMO_KV) + (uint64_t)NEMO_GDP * NEMO_GDP_FLOATS * sizeof(float) +
+static uint64_t nemo_payload_body(const nemo_gpu_graph *g, uint32_t n) {
+    const uint64_t draft = g->draft_kv ? (uint64_t)(n - 1) * (NEMO_KEY + NEMO_DRAFT_KV) + NEMO_H * sizeof(float) : 0;
+    return draft + (uint64_t)NEMO_DSA * n * (NEMO_KEY + NEMO_KV) + nemo_gdp_bytes() +
            NEMO_VOCAB * sizeof(float) + (uint64_t)n * sizeof(uint32_t);
 }
 
 static uint64_t nemo_payload_bytes(const nemo_gpu_graph *g, uint32_t n) {
-    if (!g || g->media || !n || n > g->ctx || g->position != n) { return 0; }
-    return DS4_SESSION_PAYLOAD_U32_FIELDS * sizeof(uint32_t) + nemo_payload_body(n);
+    if (!g || g->media || g->trial_n || !n || n > g->ctx || g->position != n) { return 0; }
+    return DS4_SESSION_PAYLOAD_U32_FIELDS * sizeof(uint32_t) + nemo_payload_body(g, n);
 }
 
 static bool nemo_file_io(int fd, bool store, uint8_t *bytes, size_t count, off_t offset) {
@@ -57,7 +58,13 @@ static int nemo_state_transfer(kv_state_io *io, nemo_gpu_graph *g, uint32_t n) {
             pos += count;
         }
     }
-    return kv_state_span(io, g->gdp, 0, g->gdp, 0, (uint64_t)NEMO_GDP * NEMO_GDP_FLOATS * sizeof(float));
+    // Only n-1 step-one rows are live. The n-th hidden row pairs with the next token.
+    if (g->draft_kv && n > 1) {
+        const uint64_t rows = n - 1;
+        if (kv_state_span(io, g->draft_keys, 0, g->draft_keys, 0, rows * NEMO_KEY) ||
+            kv_state_span(io, g->draft_kv, 0, g->draft_kv, 0, rows * NEMO_DRAFT_KV)) { return 1; }
+    }
+    return kv_state_span(io, g->gdp, 0, g->gdp, 0, g->draft_kv ? nemo_draft_state() : nemo_gdp_bytes());
 }
 
 static bool nemo_finite_row(const float *v) {
@@ -74,7 +81,7 @@ static int nemo_payload_save(nemo_gpu_graph *g, const int *tokens, uint32_t n, c
         return 1;
     }
     const uint32_t h[DS4_SESSION_PAYLOAD_U32_FIELDS] = {DS4_SESSION_PAYLOAD_MAGIC, DS4_SESSION_PAYLOAD_VERSION,
-        g->ctx, g->hot, NEMO_SUBLAYERS, NEMO_PAYLOAD, NEMO_GDP, n, NEMO_KEY, NEMO_KV, NEMO_H, NEMO_VOCAB, n};
+        g->ctx, g->hot, NEMO_SUBLAYERS, NEMO_PAYLOAD, NEMO_GDP + (g->draft_kv != NULL), n, NEMO_KEY, NEMO_KV, NEMO_H, NEMO_VOCAB, n};
     for (unsigned i = 0; i < DS4_SESSION_PAYLOAD_U32_FIELDS; i++) {
         if (payload_write_u32(fp, h[i], err, len)) { return 1; }
     }
@@ -101,8 +108,8 @@ static int nemo_payload_restore(nemo_gpu_graph *g, FILE *fp, uint64_t *left, con
     const uint32_t n = h[7];
     if (!n || n > g->ctx || h[0] != DS4_SESSION_PAYLOAD_MAGIC || h[1] != DS4_SESSION_PAYLOAD_VERSION || h[2] < n ||
         h[2] > NEMO_CTX || h[3] != (h[2] < NEMO_HOT ? h[2] : NEMO_HOT) ||
-        h[4] != NEMO_SUBLAYERS || h[5] != NEMO_PAYLOAD || h[6] != NEMO_GDP || h[8] != NEMO_KEY ||
-        h[9] != NEMO_KV || h[10] != NEMO_H || h[11] != NEMO_VOCAB || h[12] != n || *left != nemo_payload_body(n)) {
+        h[4] != NEMO_SUBLAYERS || h[5] != NEMO_PAYLOAD || h[6] != NEMO_GDP + (g->draft_kv != NULL) || h[8] != NEMO_KEY ||
+        h[9] != NEMO_KV || h[10] != NEMO_H || h[11] != NEMO_VOCAB || h[12] != n || *left != nemo_payload_body(g, n)) {
         payload_set_err(err, len, "incompatible NemoChonk snapshot header or length");
         return 1;
     }

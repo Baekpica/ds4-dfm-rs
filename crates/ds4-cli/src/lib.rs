@@ -456,6 +456,7 @@ fn use_glm_spec(family: ds4_core::ModelFamily, draft: i32) -> bool {
             | ds4_core::ModelFamily::Glm53Vq
             | ds4_core::ModelFamily::Ling31Vq
             | ds4_core::ModelFamily::Inkling2Vq
+            | ds4_core::ModelFamily::NemochonkVq
             | ds4_core::ModelFamily::Ernie55Vq
     ) && draft > 1
         && ds4_core::check_mtp_draft(family, draft).is_ok()
@@ -514,6 +515,7 @@ fn mtp_open_options(
                     | ds4_core::ModelFamily::Glm53Vq
                     | ds4_core::ModelFamily::Ling31Vq
                     | ds4_core::ModelFamily::Inkling2Vq
+                    | ds4_core::ModelFamily::NemochonkVq
                     | ds4_core::ModelFamily::Ernie55Vq
             )
         ) && args.mtp_draft > 1)

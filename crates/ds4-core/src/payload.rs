@@ -392,7 +392,7 @@ fn validate_layout(p: &HostPrefix) -> Result<(), PayloadError> {
                 || p.ctx() > NEMOCHONK_CTX_MAX
                 || h[3] != p.ctx().min(131_072)
                 || h[4] != shape.n_layer
-                || h[6] != 40
+                || !matches!(h[6], 40 | 41)
                 || h[7] != h[12]
                 || h[8] != 132
                 || h[9] != 528

@@ -55354,7 +55354,9 @@ bool ds4_engine_has_mtp(ds4_engine *e) {
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_XING41_VQ) {
         return e->weights.xing && e->weights.xing->mtp && !getenv("DS4_MTP_SPEC_DISABLE");
     }
-    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_NEMOCHONK_VQ) { return false; }
+    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_NEMOCHONK_VQ) {
+        return e->weights.nemo && e->weights.nemo->mtp && !getenv("DS4_MTP_SPEC_DISABLE");
+    }
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_DOTS3_NOTE) {
         const char *enable = getenv("DS4_DOTS3_MTP");
         return e->backend == DS4_BACKEND_CUDA && enable && !strcmp(enable, "1") &&
@@ -61557,7 +61559,8 @@ uint64_t ds4_engine_session_graph_bytes_estimate(ds4_engine *e, int ctx) {
         return e->backend == DS4_BACKEND_CUDA ? xing_memory((uint32_t)ctx,e->weights.xing->mtp).total_bytes : 0;
     }
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_NEMOCHONK_VQ) {
-        return e->backend == DS4_BACKEND_CUDA ? nemo_memory((uint32_t)ctx).total_bytes : 0;
+        return e->backend == DS4_BACKEND_CUDA ? nemo_memory((uint32_t)ctx).total_bytes +
+            (e->weights.nemo->mtp ? nemo_draft_bytes((uint32_t)ctx) : 0) : 0;
     }
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_ERNIE55_VQ) {
         return e->backend == DS4_BACKEND_CUDA
@@ -74660,7 +74663,9 @@ int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt) {
         fprintf(stderr,"ds4: invalid Xing target tensor directory\n");
         ds4_engine_close(e); *out=NULL; return 1;
     }
-    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_NEMOCHONK_VQ && !e->weights.nemo->valid) {
+    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_NEMOCHONK_VQ && (!e->weights.nemo->valid ||
+        (!opt->inspect_only && !getenv("DS4_MTP_SPEC_DISABLE") && e->mtp_draft_tokens > 1 &&
+         (!e->weights.nemo->mtp || e->mtp_draft_tokens >= NEMO_VERIFY)))) {
         fprintf(stderr, "ds4: invalid NemoChonk tensor directory\n");
         ds4_engine_close(e);
         *out = NULL;
@@ -76892,13 +76897,14 @@ static int ds4_session_alloc_graph(ds4_session *s) {
     }
     if (ds4_session_is_nemo(s)) {
         const uint32_t ctx = (uint32_t)s->ctx_size;
-        const uint64_t estimate = nemo_memory_rows(ctx, s->prefill_cap).total_bytes;
+        const uint64_t estimate = nemo_memory_rows(ctx, s->prefill_cap).total_bytes +
+            (e->weights.nemo->mtp ? nemo_draft_bytes(ctx) : 0);
         char dir[PATH_MAX] = {0};
         if (ctx > NEMO_HOT && minimax_kv_dir(dir, sizeof(dir))) { return 1; }
         ds4_gov_publish_use(DS4_GOVC_SERIAL_SESSION, estimate, 0);
         ds4_gpu_mem_scope_begin(DS4_MEMC_SESSION_TENSORS);
         if (estimate && session_cuda_fit_bytes(e, estimate, NULL)) {
-            s->nemo = ds4_gpu_nemochonk_create(ctx, s->prefill_cap, dir, NULL);
+            s->nemo = ds4_gpu_nemochonk_create(ctx, s->prefill_cap, dir, NULL, e->weights.nemo);
         }
         ds4_gpu_mem_scope_end();
         s->graph_alloc_bytes = s->nemo ? estimate : 0;
@@ -77513,7 +77519,8 @@ int ds4_engine_session_graph_fit_quote(ds4_engine *e, int ctx_size,
         return bytes && session_cuda_fit_bytes(e,bytes,q);
     }
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_NEMOCHONK_VQ) {
-        const uint64_t bytes = nemo_memory((uint32_t)ctx_size).total_bytes;
+        const uint64_t bytes = nemo_memory((uint32_t)ctx_size).total_bytes +
+            (e->weights.nemo->mtp ? nemo_draft_bytes((uint32_t)ctx_size) : 0);
         return bytes && session_cuda_fit_bytes(e, bytes, q);
     }
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_ERNIE55_VQ) {

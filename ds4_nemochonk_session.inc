@@ -2,7 +2,7 @@
  * diverges from the live history resumes at a serial checkpoint inside the
  * common prefix. DSA rows are positional and rewind to any row. */
 static serial_part nemo_state(const nemo_gpu_graph *g) {
-    return (serial_part){g->gdp, (uint64_t)NEMO_GDP * NEMO_GDP_FLOATS * sizeof(float)};
+    return (serial_part){g->gdp, g->draft_kv ? nemo_draft_state() : nemo_gdp_bytes()};
 }
 
 static uint32_t nemo_sync_keep(ds4_session *s, const ds4_tokens *p) {
@@ -175,3 +175,70 @@ bad:
     return 1;
 }
 #endif
+
+int ds4_session_nemo_trial(ds4_session *s, int first, int max_tokens, int *tokens, int *target, int cap,
+                           char *err, size_t len) {
+#ifdef __APPLE__
+    (void)s; (void)first; (void)max_tokens; (void)tokens; (void)target; (void)cap; (void)err; (void)len;
+    return 0;
+#else
+    if (!ds4_session_is_nemo(s) || !tokens || !target || cap < 1) { return -1; }
+    nemo_gpu_graph *g = s->nemo;
+    if (!g || !g->draft_kv || max_tokens < 2 || !g->position) { return 0; }
+    if (!s->checkpoint_valid || g->trial_n || g->position != (unsigned)s->checkpoint.len ||
+        (unsigned)first >= NEMO_VOCAB) {
+        payload_set_err(err, len, "NemoChonk MTP needs a committed prefix");
+        return -1;
+    }
+    unsigned n = (unsigned)s->engine->mtp_draft_tokens + 1;
+    if (n > (unsigned)max_tokens) { n = (unsigned)max_tokens; }
+    if (n > (unsigned)cap) { n = (unsigned)cap; }
+    if (n > g->cap) { n = g->cap; }
+    if (n > g->ctx - g->position) { n = g->ctx - g->position; }
+    if (n < 2) { return 0; }
+    tokens[0] = first;
+    const ds4_weights *w = &s->engine->weights;
+    const uint16_t *embed = (const uint16_t *)(s->engine->model.map + w->token_embd->abs_offset);
+    bool ok = ds4_gpu_nemo_draft(g, w->nemo->device, embed, tokens, n) &&
+              ds4_gpu_nemochonk_rows(g, w->nemo->device, tokens, n, embed, NULL);
+    if (ok && spec_sampling(&s->spec)) {
+        const float *rows = spec_host_rows(g->logits, NEMO_VOCAB, n);
+        ok = rows != NULL;
+        if (ok) { spec_sample_rows(&s->spec, rows, NEMO_VOCAB, NEMO_VOCAB, tokens, n, target); }
+    } else if (ok) {
+        ok = ds4_gpu_argmax_rows_tensor(g->items, g->logits, NEMO_VOCAB, n) &&
+             ds4_gpu_tensor_read(g->items, 0, target, n * sizeof(int));
+    }
+    if (!ok) {
+        ds4_session_invalidate(s);
+        payload_set_err(err, len, "NemoChonk MTP proposal or verification failed");
+        return -1;
+    }
+    ds4_metric_add(&ds4_metrics_get()->spec_drafts, n - 1);
+    return (int)n;
+#endif
+}
+
+int ds4_session_nemo_commit(ds4_session *s, int keep, char *err, size_t len) {
+    nemo_gpu_graph *g = ds4_session_is_nemo(s) ? s->nemo : NULL;
+    if (!g || keep < 1 || (unsigned)keep > g->trial_n || !s->checkpoint_valid ||
+        g->position != (unsigned)s->checkpoint.len + g->trial_n) {
+        payload_set_err(err, len, "NemoChonk MTP prefix has no matching trial");
+        return 1;
+    }
+    const uint64_t row = NEMO_VOCAB * sizeof(float);
+    const uint32_t pos = (uint32_t)s->checkpoint.len + (unsigned)keep;
+    const uint64_t bytes = nemo_draft_state();
+    if ((pos < g->position && (!ds4_gpu_nemochonk_rewind(g, pos) ||
+         !ds4_gpu_tensor_copy(g->gdp, 0, g->cuts, (keep - 1) * bytes, bytes))) ||
+        !ds4_gpu_tensor_read(g->logits, (keep - 1) * row, s->logits, row) || !nemo_finite_row(s->logits)) {
+        ds4_session_invalidate(s);
+        payload_set_err(err, len, "NemoChonk MTP committed frontier restore failed");
+        return 1;
+    }
+    for (int i = 0; i < keep; i++) { token_vec_push(&s->checkpoint, g->trial[i]); }
+    g->trial_n = 0;
+    s->mtp_draft_valid = false;
+    ds4_metric_add(&ds4_metrics_get()->spec_hits, keep - 1);
+    return 0;
+}

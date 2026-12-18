@@ -36,7 +36,7 @@ static nemo_batch_runtime *nemo_batch_create(uint32_t ctx, uint32_t banks, uint3
     rt->saved = ds4_gpu_tensor_alloc(banks * 2 * nemo_gdp_bytes());
     if (!rt->saved) { nemo_batch_free(rt); return NULL; }
     for (uint32_t i = 0; i < banks; i++) {
-        rt->graph[i] = ds4_gpu_nemochonk_create(ctx, cap, dir, rt->graph[0]);
+        rt->graph[i] = ds4_gpu_nemochonk_create(ctx, cap, dir, rt->graph[0], NULL);
         if (!rt->graph[i]) { nemo_batch_free(rt); return NULL; }
     }
     rt->bank_logits = xcalloc((size_t)banks * NEMO_VOCAB, sizeof(float));

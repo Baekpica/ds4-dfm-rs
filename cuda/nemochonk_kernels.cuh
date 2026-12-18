@@ -218,10 +218,21 @@ __global__ void gdp_prep(float *out, gdp_in in, const float *tail, unsigned n) {
 }
 
 // The chunk's last three pre-conv rows replace the tail.
-__global__ void gdp_tail(float *tail, gdp_in in, unsigned n) {
+__global__ void gdp_tail(float *tail, gdp_in in, unsigned n, float *cuts) {
     const unsigned channel = blockIdx.x * blockDim.x + threadIdx.x;
     if (channel >= GDP_IN) { return; }
     const unsigned part = gdp_part(channel), width = gdp_width(part), col = channel - gdp_first(part);
+    // Record the pre-convolution tail of every possible accepted prefix.
+    if (cuts) {
+        for (unsigned count = 1; count < n; count++) {
+            for (unsigned r = 0; r < GDP_TAPS - 1; r++) {
+                const int row = (int)(count + r) - (int)(GDP_TAPS - 1);
+                cuts[(size_t)r * GDP_IN + channel] = row >= 0 ? in.y[part][(size_t)row * width + col]
+                    : tail[(size_t)(count + r) * GDP_IN + channel];
+            }
+            cuts += NEMO_GDP * NEMO_GDP_FLOATS + H;
+        }
+    }
     float keep[GDP_TAPS - 1];
     for (unsigned r = 0; r < GDP_TAPS - 1; r++) {
         const long row = (long)n + r - (GDP_TAPS - 1);
@@ -253,8 +264,9 @@ __global__ void gdp_gates(float *gates, const bf *a_log, const bf *dt_bias, unsi
  * q and k, so only the first misses L1. */
 enum { GDP_ROWS_PER_BLOCK = 16 };
 
+template<bool SAVE = false>
 __global__ void __launch_bounds__(GDP_ROWS_PER_BLOCK * 32)
-gdp_step(float *state, float *out, const float *prep, const float *gates, unsigned n) {
+gdp_step(float *state, float *out, const float *prep, const float *gates, unsigned n, float *cuts = nullptr) {
     const unsigned head = blockIdx.x, row = blockIdx.y * GDP_ROWS_PER_BLOCK + (threadIdx.x >> 5);
     const unsigned lane = threadIdx.x & 31;
     float4 *slot = (float4 *)(state + ((size_t)head * GDP_V + row) * GDP_K) + lane;
@@ -274,6 +286,12 @@ gdp_step(float *state, float *out, const float *prep, const float *gates, unsign
         const float4 q = *((const float4 *)(p + head * GDP_K) + lane);
         const float o = warp_sum(s.x * q.x + s.y * q.y + s.z * q.z + s.w * q.w);
         if (!lane) { out[t * GDP_O + head * GDP_V + row] = o; }
+        if constexpr (SAVE) {
+            if (t + 1 < n) {
+                float *p = cuts + t * (NEMO_GDP * NEMO_GDP_FLOATS + H);
+                ((float4 *)p)[slot - (float4 *)state] = s;
+            }
+        }
     }
     *slot = s;
 }
@@ -426,6 +444,16 @@ __global__ void kv_gather(bf *k, bf *v, const uint8_t *pool, const uint8_t *cold
     dst[1] = __float2bfloat16_rn(x.y);
     dst[2] = __float2bfloat16_rn(x.z);
     dst[3] = __float2bfloat16_rn(x.w);
+}
+
+// One drafter query. Step-one rows precede the private recursive steps.
+__global__ void draft_gather(bf *k, bf *v, const bf *pool, const uint32_t *chosen, unsigned cols) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= cols * DSA_D / 8) { return; }
+    const unsigned slot = i / (DSA_D / 8), row = chosen ? chosen[slot] : slot;
+    const uint4 *p = (const uint4 *)(pool + (size_t)row * KV_CODES) + i % (DSA_D / 8);
+    ((uint4 *)k)[i] = p[0];
+    ((uint4 *)v)[i] = p[DSA_D / 8];
 }
 
 // The first `keys` ring rows as BF16 K and V (a causal prefix shared by every query).

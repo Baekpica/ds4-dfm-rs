@@ -765,6 +765,16 @@ int ds4_bridge_ernie_trial(ds4_bridge_session *s, int32_t first, int32_t max_tok
     return ds4_session_ernie_trial(s->session, first, max_tokens, tokens, target, cap, err, errlen);
 }
 
+int ds4_bridge_nemo_trial(ds4_bridge_session *s, int32_t first, int32_t max_tokens,
+                              int32_t *tokens, int32_t *target, int32_t cap, char *err, size_t errlen)
+{
+    if (!s || !s->session) {
+        set_err(err, errlen, "session is NULL");
+        return -1;
+    }
+    return ds4_session_nemo_trial(s->session, first, max_tokens, tokens, target, cap, err, errlen);
+}
+
 int ds4_bridge_xing41_mtp_logits(ds4_bridge_session *s, float *out, int32_t count)
 {
     return s && s->session ? ds4_session_xing41_mtp_logits(s->session,out,count) : 0;
@@ -786,6 +796,15 @@ int ds4_bridge_ernie_commit(ds4_bridge_session *s, int32_t keep, char *err, size
         return 1;
     }
     return ds4_session_ernie_commit(s->session, keep, err, errlen);
+}
+
+int ds4_bridge_nemo_commit(ds4_bridge_session *s, int32_t keep, char *err, size_t errlen)
+{
+    if (!s || !s->session) {
+        set_err(err, errlen, "session is NULL");
+        return 1;
+    }
+    return ds4_session_nemo_commit(s->session, keep, err, errlen);
 }
 
 int ds4_bridge_inkling2_trial(ds4_bridge_session *s, int32_t first, int32_t max_tokens,
