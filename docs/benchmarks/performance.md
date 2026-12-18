@@ -61,16 +61,24 @@ The published [Qwen3.8 Flash Next Base FP8-PLE measurements](../models/qwen38-pl
 
 ## NemoChonk-Flash Preview hVQ
 
-One GB10 at `67331042`, 4,096-row chunks, 64 greedy tokens per point.
-The six-frontier arithmetic means were **1,126.16 prefill and 37.82 decode tok/s**
-with 3 proposals. The plain target averaged 1,128.28 and 17.62 tok/s.
-Each step extends the previous text prefix. The separate cold 64K run
-measured 1,153.51 prefill and 38.02 decode tok/s with 3 proposals.
+One GB10 at `8c63abb3`, 4,096-row chunks, 3 proposals and 64 greedy
+tokens per point. Six incremental frontiers from 2K to 64K averaged
+**1,185.03 prefill and 37.72 decode tok/s** (1,204.97 and 37.77 on a
+repeat). A second process allocated the native 1,048,576 tokens, prefilled
+64K cold at 1,228.18 tok/s and doubled to 1,047,552. The 256K → 512K step
+ran at **1,138.09 tok/s**. The last step, half of it past the 524,288
+resident K/V rows, ran at **978.55 tok/s**. Decode there measured 17.86
+tok/s. The previous build measured 247.40 tok/s from 128K to 256K.
 
-![NemoChonk text throughput through 64K on GB10](../../speed-bench/gb10_spark_nemochonk_hvq_67331042_ts.svg)
+![NemoChonk text throughput from 2K to 1M on GB10](../../speed-bench/gb10_spark_nemochonk_hvq_8c63abb3_ts.svg)
 
-[Plain CSV](../../speed-bench/gb10_spark_nemochonk_hvq_67331042_plain.csv) · [Run details](../../speed-bench/gb10_spark_nemochonk_hvq_67331042_plain.meta.txt) · [MTP 3 CSV](../../speed-bench/gb10_spark_nemochonk_hvq_67331042_mtp3.csv) · [Run details](../../speed-bench/gb10_spark_nemochonk_hvq_67331042_mtp3.meta.txt) ·
-[Qualification and limits](../evidence/campaigns/2026-12/nemochonk-optimization.md#published-sweep)
+[MTP 3 CSV](../../speed-bench/gb10_spark_nemochonk_hvq_8c63abb3_mtp3.csv) · [Run details](../../speed-bench/gb10_spark_nemochonk_hvq_8c63abb3_mtp3.meta.txt) · [64K–1M CSV](../../speed-bench/gb10_spark_nemochonk_hvq_8c63abb3_mtp3_long.csv) · [Run details](../../speed-bench/gb10_spark_nemochonk_hvq_8c63abb3_mtp3_long.meta.txt) ·
+[Repeat, cold run and limits](../evidence/campaigns/2026-12/nemochonk-optimization.md#published-long-context-sweep)
+
+At `67331042` the plain target averaged 1,128.28 prefill and 17.62 decode
+tok/s over the six frontiers, against 1,126.16 and 37.82 with 3 proposals.
+[Plain CSV](../../speed-bench/gb10_spark_nemochonk_hvq_67331042_plain.csv) · [Run details](../../speed-bench/gb10_spark_nemochonk_hvq_67331042_plain.meta.txt) · [Plot](../../speed-bench/gb10_spark_nemochonk_hvq_67331042_ts.svg) ·
+[Earlier sweep](../evidence/campaigns/2026-12/nemochonk-optimization.md#published-sweep)
 
 ## ERNIE 5.5 Flash Preview hVQ
 

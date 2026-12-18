@@ -1,0 +1,13 @@
+NemoChonk-Flash 422B-A24B Preview hVQ on one DGX Spark, 3 MTP proposals
+Engine source 11d6eec0 (PR #180 merge), the build before the long-context round
+Artifact Baekpica/NemoChonk-Flash-422B-A24B-Preview-VQ-GGUF revision 3a7b3b4a504739533035294fcaa9db0a57a77439
+Input tests/long_context_story_prompt.txt SHA256 29363eab21bbbccaeea8e13f669e7ce05e8eafc48e31fcf9b725edabb2058666
+Concatenate 68 copies with one newline after each, SHA256 e6ad583452029486bd17386baeccb852feaec880f88ab2f9c50b0258e0484464
+GB10, 48 SMs, driver 620.70.10, CUDA 13.5.79, sm_121a
+Linux boot 02ccb372-3ca9-4817-9d96-c6d09bc8da4a, nvidia-clocks.service 300–2200 MHz
+76 samples at >=90% utilization, 2184–2190 MHz
+Fresh Rust process, 262,400 token allocation, 4,096 row chunks, 131,072 resident K/V rows per sparse layer.
+A cold 65,536-token prefill, then two doublings. 32 greedy tokens per frontier, cycles 8 9 9.
+The last step selects spilled rows and reads each from the SSD file.
+tools/host_memory_guard.py reserve and trip 2 GiB, PSI limit 40%, min available 8.81 GiB, max full avg10 4.89%, exit 0
+taskset -c 5-9,15-19 ./ds4-bench --cuda -m "$MODEL" --prompt-file "$STORY" --ctx-alloc 262400 --ctx-start 65536 --ctx-max 262144 --step-mul 2 --gen-tokens 32 --csv "$CSV" --dump-frontier-logits-dir "$OUT" --mtp-draft 3

@@ -19,6 +19,30 @@ chunk control. Keep a gather for partial lists and evicted rows.
 See `cuda/nemochonk_flash.cuh`, `make gate-nemochonk` and the
 [NemoChonk sweep](../../evidence/campaigns/2026-12/nemochonk-optimization.md#fused-sparse-attention).
 
+Past L2 the score rows cost more than the scores. At 258K keys NemoChonk's
+radix select took 989 ms per 4,096-row chunk against 504 ms of scoring.
+For appends of at least 128 queries over at least 32,768 keys, score one
+key in 32, take each query's 128th sampled score as a floor, rescore every
+key and keep the (score, key) pairs at or above it, then select exactly
+among about 4,100 pairs. A row keeping fewer than 2,048 or more than 8,192
+pairs returns its layer-chunk to the full select. The IDs keep the full
+selector's order. Take the append in 32,768-key stripes so every query
+block meets a stripe while it is in L2. Score and select fell to 255 ms.
+See `nemo_pick`, `pick_select` and `DS4_NEMOCHONK_PICK`.
+
+Store a block's query codes by 32-dim step and then lane: a warp's MMA
+operand becomes 256 contiguous shared-memory bytes. Head-major rows put
+eight lanes on one bank and held E4M3 scoring near 56 TFLOP/s. With that
+layout and 16 queries per block reusing the keys in registers, the same
+work took 223 instead of 481 ms, about 120 TFLOP/s.
+
+Index selection has little recency bias: 26% of a 131K–262K append's
+choices fell outside a 131,072-row ring. Reading each chosen spilled row
+held that append at 247 tok/s. For a wide append, read the layer's whole
+spill once, in order, into device memory and address ring and staged rows
+in the fused kernel. A one-row decode keeps per-row reads.
+[Long-context round](../../evidence/campaigns/2026-12/nemochonk-optimization.md#long-context-prefill).
+
 At 64 queries × 131,072 candidates, ERNIE's FP8 score tile (`b410bc9c`) used packed codes directly and applied the power-of-two scales after the dot. Replay fell from 3.52 to 0.82 ms. Allowing score tiles to fill all available scratch instead lowered a real 270K append from 745.70 to 728.03 tok/s. At 270,208 candidates, shortening the reproducer tile from 155 to 16 rows raised the selector L2 hit rate from 7.7% to 80.4%. At 1M candidates split selection reduced one row from 494.6 to 64.6 µs. [Long-context score and select campaign](../../evidence/campaigns/2026-11/ernie55-optimization-2026-11-30-r2.md)
 
 Xing’s 64 FP8 index heads rank every causal key including the current position. It has no reserved recent band or attention sinks. Its 32-real-query layer-zero replay at 64K reproduced all 65,536 selected IDs with the shared score kernel. [Xing score and selection](../../evidence/campaigns/2026-12/xing41-gb10.md#sparse-mla-and-index-scoring)

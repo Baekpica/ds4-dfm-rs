@@ -46,3 +46,12 @@ amortization at the cost of 1.03 GiB shared scratch. The [paired GB10 runs](../.
 gained 4–5% on 4K and larger additions with matching greedy outputs.
 See [the grouped path](../../../ds4_nemochonk_gpu.cuh) and
 `nemochonk_chunk_env_bounds` for the override.
+
+When a one-matrix expert feeds its activation to an E4M3 down product,
+activate and quantize in the gate product's epilogue. A 64-row tile's
+peak is known once its 16 columns finish, so the kernel writes codes and
+scales and the BF16 gate rows are never stored. On NemoChonk this removed
+127 ms of quantization per 4,096-row chunk and gained 2.1–3.8% from 4K to
+32K with identical rows. See the `ACT` parameter of `mw_kernel`,
+`make test-minimax-mma8w` and the
+[paired runs](../../evidence/campaigns/2026-12/nemochonk-optimization.md#fused-expert-activation).
