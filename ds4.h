@@ -114,6 +114,7 @@ typedef struct {
 #define DS4_LING3VL_VISION_END_TOKEN_ID   157159
 #define DS4_LING3VL_IMAGE_PAD_TOKEN_ID    157157
 /* Catalog variant id, as `ds4_engine_model_id` reports it. */
+#define DS4_MODEL_ID_NEMOCHONK_VQ 30
 #define DS4_MODEL_ID_LING30_FLASH_VL      11
 
 int ds4_ling3vl_image_probe(const uint8_t *data, size_t data_len,
@@ -1403,6 +1404,8 @@ int ds4_session_sync(ds4_session *s, const ds4_tokens *prompt, char *err, size_t
 int ds4_session_sync_keep(ds4_session *s, const int *tokens, int n_tokens);
 /* Encodes each image inside the session, so the projected rows never leave
  * the device. Always refills. */
+int ds4_session_sync_nemo(ds4_session *s, const ds4_tokens *prompt,
+                           const ds4_ling3vl_image_input *images, uint32_t count, char *err, size_t len);
 int ds4_session_sync_ling3vl(ds4_session *s, const ds4_tokens *prompt,
                              const ds4_ling3vl_image_input *images,
                              uint32_t image_count, char *err, size_t errlen);

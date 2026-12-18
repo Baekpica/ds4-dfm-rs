@@ -395,7 +395,8 @@ int ds4_bridge_session_sync_vision(ds4_bridge_session *s,
     prompt.cap = n_tokens;
     /* Ling encodes inside the session so its projected rows stay on device;
      * GLM materializes an embedding per image on the host first. */
-    if (ds4_engine_model_id(s->model->engine) == DS4_MODEL_ID_LING30_FLASH_VL) {
+    const int id = ds4_engine_model_id(s->model->engine);
+    if (id == DS4_MODEL_ID_LING30_FLASH_VL || id == DS4_MODEL_ID_NEMOCHONK_VQ) {
         ds4_ling3vl_image_input native[4] = {0};
         for (uint32_t i = 0; i < image_count; i++) {
             if (!images[i].patches && (!images[i].data || images[i].data_len == 0u)) {
@@ -409,6 +410,8 @@ int ds4_bridge_session_sync_vision(ds4_bridge_session *s,
             native[i].grid_h = images[i].grid_h;
             native[i].grid_w = images[i].grid_w;
         }
+        if (id == DS4_MODEL_ID_NEMOCHONK_VQ)
+            return ds4_session_sync_nemo(s->session, &prompt, native, image_count, err, errlen);
         return ds4_session_sync_ling3vl(s->session, &prompt, native, image_count,
                                         err, errlen);
     }

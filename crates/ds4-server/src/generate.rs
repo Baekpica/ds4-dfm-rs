@@ -1336,6 +1336,7 @@ pub fn generation_blocked(parsed: &ParsedRequest, model_id: i32) -> Option<&'sta
     let v41 =
         syntax == ModelSyntax::DeepSeek && model_id == ds4_core::Variant::DeepSeek41Flash as i32;
     let image_gate = match syntax {
+        ModelSyntax::Nemochonk => None,
         ModelSyntax::Glm53
         | ModelSyntax::Inkling
         | ModelSyntax::Step37
@@ -2251,6 +2252,35 @@ fn prepare_media(
         return Ok(MediaPrompt {
             tokens,
             vision: Vec::new(),
+            audios: Vec::new(),
+            videos: Vec::new(),
+        });
+    }
+    if engine.model_id() == ds4_core::Variant::NemochonkFlashVq as i32 {
+        // The encoder already expanded the grid, including row separators.
+        let mut cursor = 0;
+        let mut vision = Vec::with_capacity(parsed.images.len());
+        for image in &parsed.images {
+            let (w, h) = ds4_core::nemo_image_size(&image.data).map_err(GenerateError::Engine)?;
+            let (cols, rows) = ds4_core::nemo_chat::image_grid(w, h);
+            let offset = tokens
+                .get(cursor..)
+                .and_then(|tail| tail.iter().position(|&t| t == ds4_core::nemo_chat::IMG))
+                .ok_or_else(|| GenerateError::Engine("missing NemoChonk image grid".into()))?
+                + cursor;
+            vision.push(VisionPromptInput {
+                data: image.data.clone(),
+                token_offset: offset as u32,
+                frames: Vec::new(),
+                minimax: None,
+                hy4: None,
+                ling32: None,
+            });
+            cursor = offset + ((cols + 1) * rows) as usize;
+        }
+        return Ok(MediaPrompt {
+            tokens,
+            vision,
             audios: Vec::new(),
             videos: Vec::new(),
         });

@@ -13,6 +13,8 @@ enum {
     NEMO_SUBLAYERS = 92,
     NEMO_ALL = NEMO_SUBLAYERS + 1, // the MTP block binds as layer 92
     NEMO_H = 5632,
+    NEMO_IMG = 10, NEMO_BREAK = 12, NEMO_END = 13,
+    NEMO_VIT_LAYERS = 30, NEMO_GRID = 110, NEMO_PATCH = 588,
     NEMO_VOCAB = 262144,
     NEMO_CTX = 1048576,
     NEMO_HOT = 131072, // newest K/V rows kept per DSA layer; older rows spill to SSD
@@ -153,6 +155,15 @@ typedef struct {
     nemo_span expert[NEMO_EXPERTS][4]; // w1, w2 and their residuals
 } nemo_layer;
 
+typedef struct {
+    const uint16_t *an, *q, *k, *v, *o, *fn, *w1, *w2, *w3;
+} nemo_vit_layer;
+
+typedef struct {
+    const uint16_t *patch, *pre, *post, *merge, *in, *out;
+    nemo_vit_layer layer[NEMO_VIT_LAYERS];
+} nemo_vision;
+
 typedef struct nemo_gpu_weights nemo_gpu_weights;
 typedef struct ds4_gpu_tensor ds4_gpu_tensor;
 
@@ -163,6 +174,9 @@ typedef struct nemo_gpu_graph {
     uint32_t *host_selected;
     uint32_t ctx, hot, cap, position;
     int fd;
+    const uint16_t *pixels; // borrowed projected rows during image prefill
+    uint32_t remaining;
+    bool media;
 } nemo_gpu_graph;
 
 typedef struct {
@@ -182,6 +196,7 @@ static inline bool nemo_has_moe(unsigned layer) {
 #ifdef __cplusplus
 extern "C" {
 #endif
+bool ds4_gpu_nemo_vision(const nemo_vision *w, const float *patches, unsigned rows, unsigned cols, uint16_t *out);
 nemo_gpu_weights *ds4_gpu_nemochonk_bind(const void *map, uint64_t size, const nemo_weights *host);
 void ds4_gpu_nemochonk_unbind(nemo_gpu_weights *w);
 nemo_gpu_graph *ds4_gpu_nemochonk_create(uint32_t ctx, uint32_t cap, const char *scratch_dir);

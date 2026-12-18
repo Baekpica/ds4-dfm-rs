@@ -24,8 +24,13 @@ fn nemo_prompt(parsed: &ParsedRequest) -> Result<ds4_core::nemo_chat::Prompt, Ge
         ThinkMode::High => Effort::High,
         ThinkMode::Max => Effort::Max,
     };
-    // No pixel sizes: image parts are refused until the media path supplies them.
-    ds4_core::nemo_chat::render(&messages(parsed)?, &tools(parsed)?, effort, &[])
+    let sizes = parsed
+        .images
+        .iter()
+        .map(|img| ds4_core::nemo_image_size(&img.data))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(input_error)?;
+    ds4_core::nemo_chat::render(&messages(parsed)?, &tools(parsed)?, effort, &sizes)
         .map_err(input_error)
 }
 

@@ -446,7 +446,7 @@ typedef enum {
     /* Ling-3.2-flash: Ling-3.1's family and runtime, plus its vision part. */
     DS4_VARIANT_LING32_FLASH_VQ = 29,
     /* Mirrors the Rust Variant::NemochonkFlashVq. */
-    DS4_VARIANT_NEMOCHONK_VQ    = 30,
+    DS4_VARIANT_NEMOCHONK_VQ    = DS4_MODEL_ID_NEMOCHONK_VQ,
 } ds4_variant;
 
 typedef struct {
@@ -74669,8 +74669,7 @@ int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt) {
         e->vision_end_token = 154831;
         e->vision_ready = true;
     }
-    // ponytail: NemoChonk's Pixtral part is not wired yet; the host names it whenever it is present.
-    if (opt->vision_path && opt->vision_path[0] && DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_NEMOCHONK_VQ) {
+    if (opt->vision_path && opt->vision_path[0]) {
         /* V4.1 takes the sidecar as the model's own vision tower (--vision-gguf
          * in the reference install.sh); the other families take it as their
          * external encoder (--vision).  Both arrive on the same open slot. */
@@ -74683,6 +74682,7 @@ int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt) {
              DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_MIMO2 &&
              DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_HY4 &&
              DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_MINIMAX_VQ &&
+             DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_NEMOCHONK_VQ &&
              DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_INKLING2_VQ) ||
             e->backend != DS4_BACKEND_CUDA ||
             opt->distributed.role != DS4_DISTRIBUTED_NONE || load_slice) {
@@ -74723,6 +74723,9 @@ int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt) {
             mimo2vq_media_bind(&e->mimo2_media, &e->vision_model, &e->audio_model);
         } else if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_MIMO2) {
             mimo2_media_bind(&e->mimo2_media, &e->vision_model);
+        } else if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_NEMOCHONK_VQ) {
+            // Pixtral stages one matrix from the verified part per projection.
+            e->vision_image_token = NEMO_IMG;
         } else if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_HY4) {
             e->vision_image_token = 120120;
         } else if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_MINIMAX_VQ) {
@@ -74773,7 +74776,8 @@ int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt) {
             e->vision_end_token = 200030;
         } else if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_INKLING2_VQ) {
             e->vision_image_token = 200054;
-        } else if (!v41_sidecar && DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_HY4) {
+        } else if (!v41_sidecar && DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_HY4 &&
+                   DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_NEMOCHONK_VQ) {
             e->vision_ready = true;
         } else if (v41_sidecar) {
             e->vision_image_token = (int)g_ds4_v41.image_token_id;
@@ -80608,6 +80612,17 @@ int ds4_session_sync(ds4_session *s, const ds4_tokens *prompt, char *err, size_t
     s->mtp_draft_valid = false;
     s->graph.mtp_n_raw = 0;
     return 0;
+#endif
+}
+
+int ds4_session_sync_nemo(ds4_session *s, const ds4_tokens *prompt,
+                           const ds4_ling3vl_image_input *images, uint32_t count, char *err, size_t len) {
+#if defined(DS4_NO_GPU) || defined(__APPLE__)
+    (void)s; (void)prompt; (void)images; (void)count;
+    payload_set_err(err, len, "NemoChonk images require CUDA");
+    return 1;
+#else
+    return nemo_image_sync(s, prompt, images, count, err, len);
 #endif
 }
 

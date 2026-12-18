@@ -52,7 +52,10 @@ mod minimax_vq;
 mod naive;
 mod naive_mtp;
 pub mod nemo_chat;
+#[path = "nemochonk_vq/media.rs"]
+mod nemo_media;
 mod nemochonk_vq;
+pub use nemo_media::size as nemo_image_size;
 mod payload;
 mod ple;
 mod progress;
@@ -3529,28 +3532,38 @@ impl Session<'_> {
             });
         }
         // Decode, resize and pack here; native adds the tower's positions.
-        let tower = vit_tower(self.host.family).ok_or_else(|| Error {
-            code: 1,
-            message: "this model family has no vision tower input".into(),
-        })?;
+        let tower = vit_tower(self.host.family);
+        if self.host.family == ModelFamily::NemochonkVq {
+            nemo_media::validate(tokens.as_slice(), images)
+                .map_err(|message| Error { code: 1, message })?;
+        }
         let packed = images
             .iter()
             .map(|image| {
+                if self.host.family == ModelFamily::NemochonkVq {
+                    let visual = nemo_media::image(image.data)?;
+                    return Ok((visual.rows * 2, visual.cols * 2, visual.patches()));
+                }
+                let tower = tower.ok_or("this model family has no vision tower input")?;
                 let plan = vit_image::probe(tower, image.data)?;
-                Ok((plan, vit_image::pack(tower, image.data, &plan)?))
+                Ok((
+                    plan.grid_h,
+                    plan.grid_w,
+                    vit_image::pack(tower, image.data, &plan)?,
+                ))
             })
             .collect::<std::result::Result<Vec<_>, String>>()
             .map_err(|message| Error { code: 1, message })?;
         let images = images
             .iter()
             .zip(&packed)
-            .map(|(image, (plan, rows))| ds4_bridge_vision_input {
+            .map(|(image, (h, w, rows))| ds4_bridge_vision_input {
                 data: image.data.as_ptr(),
                 data_len: image.data.len(),
                 token_offset: image.token_offset,
                 patches: rows.as_ptr(),
-                grid_h: plan.grid_h,
-                grid_w: plan.grid_w,
+                grid_h: *h,
+                grid_w: *w,
             })
             .collect::<Vec<_>>();
         let mut err = [0u8; 512];

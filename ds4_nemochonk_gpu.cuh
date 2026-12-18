@@ -168,6 +168,7 @@ extern "C" void ds4_gpu_nemochonk_free(nemo_gpu_graph *g) {
 extern "C" void ds4_gpu_nemochonk_reset(nemo_gpu_graph *g) {
     if (!g) { return; }
     g->position = 0;
+    g->media = false;
     (void)cudaMemset(g->gdp->ptr, 0, nemo_gdp_bytes());
 }
 
@@ -591,7 +592,14 @@ extern "C" bool ds4_gpu_nemochonk_rows(nemo_gpu_graph *g, const nemo_gpu_weights
     if (n >= 128) { ds4_prefetch_rows(embedding, row_bytes, NEMO_VOCAB, ids, n); }
     for (unsigned i = 0; i < n; i++) {
         if ((unsigned)ids[i] >= NEMO_VOCAB) { return false; }
-        memcpy(g->host_embed + (size_t)i * H, embedding + (size_t)ids[i] * H, row_bytes);
+        const uint16_t *src = embedding + (size_t)ids[i] * H;
+        if (g->pixels && ids[i] == NEMO_IMG) {
+            if (!g->remaining) { return false; }
+            src = g->pixels;
+            g->pixels += H;
+            g->remaining--;
+        }
+        memcpy(g->host_embed + (size_t)i * H, src, row_bytes);
     }
     const auto st = ds4_current_stream();
     static const bool q4p = !ax_env_off("DS4_NEMOCHONK_Q4P");
@@ -644,3 +652,4 @@ extern "C" bool ds4_gpu_nemochonk_rows(nemo_gpu_graph *g, const nemo_gpu_weights
     g->position += n;
     return true;
 }
+#include "cuda/nemochonk_vision.cuh"

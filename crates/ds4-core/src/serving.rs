@@ -1074,7 +1074,7 @@ pub fn serving_caps(family: ModelFamily, variant: Variant) -> ServingCaps {
             qualified_ctx: None,
             qualified_banks: None,
             qualified_prompt: None,
-            media_serial: false,
+            media_serial: true,
         },
         // K2-Horizon keeps position-indexed full GQA pages in every layer.
         ModelFamily::K2hVq => ServingCaps {

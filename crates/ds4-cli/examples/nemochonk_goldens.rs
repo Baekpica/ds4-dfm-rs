@@ -15,6 +15,7 @@ use std::io::{BufWriter, Write};
 const TOP: usize = 20;
 const WALKED: usize = 3;
 const CHUNKED: usize = 3;
+const IMAGE: usize = 4;
 // Frontiers of the chunked prompt, then the tokens walked after the last one.
 const FRONTIERS: [usize; 5] = [127, 999, 2047, 2559, 2899];
 const WALK_AFTER: usize = 32;
@@ -44,7 +45,9 @@ impl Goldens {
         }
         let at = |i: usize| t["data_offsets"][i].as_u64().map(|v| v as usize);
         let (a, b) = (at(0).ok_or("offsets")?, at(1).ok_or("offsets")?);
-        Ok(self.data[a..b].chunks_exact(4).map(|w| w.try_into().unwrap()))
+        Ok(self.data[a..b]
+            .chunks_exact(4)
+            .map(|w| w.try_into().unwrap()))
     }
 
     fn i32s(&self, name: &str) -> Result<Vec<i32>, Fail> {
@@ -91,7 +94,13 @@ fn compare(logits: &[f32], ids: &[i32], golden: &[f32]) -> Value {
     })
 }
 
-fn check(session: &mut Session, vocab: usize, g: &Goldens, k: usize, at: usize) -> Result<Value, Fail> {
+fn check(
+    session: &mut Session,
+    vocab: usize,
+    g: &Goldens,
+    k: usize,
+    at: usize,
+) -> Result<Value, Fail> {
     let logits = session.copy_logits(vocab)?;
     if !logits.iter().all(|x| x.is_finite()) {
         return Err("nonfinite logits".into());
@@ -136,12 +145,56 @@ fn main() -> Result<(), Fail> {
     let mut session = model.session(i32::try_from(ids.len())?)?;
     for at in FRONTIERS {
         session.sync(&TokenBuffer::from_tokens(ids[..=at].to_vec()))?;
-        row("chunk", CHUNKED, at, check(&mut session, vocab, &goldens, CHUNKED, at)?)?;
+        row(
+            "chunk",
+            CHUNKED,
+            at,
+            check(&mut session, vocab, &goldens, CHUNKED, at)?,
+        )?;
     }
     let last = FRONTIERS[FRONTIERS.len() - 1];
     for at in last + 1..=last + WALK_AFTER {
         session.eval(ids[at])?;
-        row("walk", CHUNKED, at, check(&mut session, vocab, &goldens, CHUNKED, at)?)?;
+        row(
+            "walk",
+            CHUNKED,
+            at,
+            check(&mut session, vocab, &goldens, CHUNKED, at)?,
+        )?;
     }
+
+    drop(session);
+    let ids = goldens.i32s(&format!("p{IMAGE}.tokens"))?;
+    let token_offset = ids
+        .iter()
+        .position(|&id| id == ds4_core::nemo_chat::IMG)
+        .ok_or("missing image")?;
+    let mut session = model.session(i32::try_from(ids.len())?)?;
+    let image = ds4_core::VisionInput {
+        data: include_bytes!("../../../tests/fixtures/nemochonk/bars.png"),
+        token_offset: u32::try_from(token_offset)?,
+    };
+    let end = ids
+        .iter()
+        .rposition(|&id| id == ds4_core::nemo_chat::IMG)
+        .ok_or("missing image")?
+        + 1;
+    session.sync_vision(&TokenBuffer::from_tokens(ids[..=end].to_vec()), &[image])?;
+    row(
+        "image",
+        IMAGE,
+        end,
+        check(&mut session, vocab, &goldens, IMAGE, end)?,
+    )?;
+    for at in end + 1..ids.len() {
+        session.eval(ids[at])?;
+        row(
+            "image",
+            IMAGE,
+            at,
+            check(&mut session, vocab, &goldens, IMAGE, at)?,
+        )?;
+    }
+    out.flush()?;
     Ok(())
 }
