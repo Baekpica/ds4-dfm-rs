@@ -75,27 +75,19 @@ impl Channels {
         let limit = if let Some(rel) = marker {
             if rel == 0 {
                 let first = self.pos + start.len();
-                if self.format == Some(ChatFormat::Ernie) {
-                    // ERNIE calls are terminal; later non-whitespace invalidates the group.
+                if matches!(self.format, Some(ChatFormat::Ernie | ChatFormat::Nemochonk)) {
+                    // A malformed final call turns the entire group back into text.
                     if !final_ {
                         return None;
                     }
-                    if ernie::terminal_group(&raw[first..], orders).is_some() {
+                    let valid = if self.format == Some(ChatFormat::Nemochonk) {
+                        nemochonk::terminal_group(&raw[first..], orders).is_some()
+                    } else {
+                        ernie::terminal_group(&raw[first..], orders).is_some()
+                    };
+                    if valid {
                         // The finish writer emits the calls with their registered continuation IDs.
                         self.pos = raw.len();
-                        return None;
-                    }
-                    raw.len()
-                } else if self.format == Some(ChatFormat::Nemochonk) {
-                    // Only the next marker or the end of generation closes a call.
-                    let call = nemochonk::call(&raw[first..], orders)
-                        .filter(|(used, _)| final_ || first + used < raw.len());
-                    if let Some((used, call)) = call {
-                        self.pending.push_back(call);
-                        self.pos = first + used;
-                        return self.next_call();
-                    }
-                    if !final_ {
                         return None;
                     }
                     raw.len()

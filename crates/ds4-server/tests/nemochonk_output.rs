@@ -15,6 +15,7 @@ const CALLS: &str = concat!(
     "[TOOL_CALLS]lookup[ARGS]{\"place\": \" 서울 \", \"days\": 2}",
     "[TOOL_CALLS]note[ARGS]{\"text\": \"[TOOL_CALLS]x[ARGS]{}\"}"
 );
+const CUT_GROUP: &str = "[TOOL_CALLS]lookup[ARGS]{}[TOOL_CALLS]note[ARGS]{";
 
 fn req(api: Api, has_tools: bool) -> StreamReq {
     let syntax = syntax_for_model_id(ID);
@@ -85,6 +86,7 @@ fn chat_stream(
         &calls
     ));
     let events = events(&writer);
+    assert!(events.iter().all(|e| e.get("error").is_none()));
     let names = events
         .iter()
         .flat_map(|e| e["choices"][0]["delta"]["tool_calls"].as_array().cloned())
@@ -140,7 +142,12 @@ fn reasoning_and_calls_at_byte_boundaries() {
 
 #[test]
 fn messages_and_responses_streams() {
-    let raw = format!("[THINK]생각[/THINK]앞{CALLS}");
+    check_streams(CALLS, "tool_calls", "앞", &["lookup", "note"]);
+    check_streams(CUT_GROUP, "stop", &format!("앞{CUT_GROUP}"), &[]);
+}
+
+fn check_streams(group: &str, finish: &str, answer: &str, expected: &[&str]) {
+    let raw = format!("[THINK]생각[/THINK]앞{group}");
     let (mes_req, res_req) = (req(Api::Anthropic, true), req(Api::Responses, true));
     let mut parsed = parse_generated_for_model_id(ID, raw.as_bytes(), true, &mes_req.tool_orders);
     ds4_server::assign_tool_ids(&mut parsed.calls, "toolu_");
@@ -175,7 +182,7 @@ fn messages_and_responses_streams() {
             "m",
             &mut anth,
             &seen,
-            "tool_calls",
+            finish,
             None,
             5,
             &parsed.calls
@@ -185,7 +192,7 @@ fn messages_and_responses_streams() {
             &res_req,
             &mut resp,
             &seen,
-            "tool_calls",
+            finish,
             2,
             5,
             0,
@@ -195,12 +202,12 @@ fn messages_and_responses_streams() {
 
         let mes = events(&messages);
         assert_eq!(joined(&mes, |e| &e["delta"]["thinking"]), "생각");
-        assert_eq!(joined(&mes, |e| &e["delta"]["text"]), "앞");
+        assert_eq!(joined(&mes, |e| &e["delta"]["text"]), answer);
         let names: Vec<_> = mes
             .iter()
             .filter_map(|e| e["content_block"]["name"].as_str())
             .collect();
-        assert_eq!(names, ["lookup", "note"]);
+        assert_eq!(names, expected);
 
         let res = events(&responses);
         let delta = |kind: &str| -> String {
@@ -210,13 +217,13 @@ fn messages_and_responses_streams() {
                 .collect()
         };
         assert_eq!(delta("response.reasoning_summary_text.delta"), "생각");
-        assert_eq!(delta("response.output_text.delta"), "앞");
+        assert_eq!(delta("response.output_text.delta"), answer);
         let names: Vec<_> = res
             .iter()
             .filter(|e| e["type"] == "response.output_item.done")
             .filter_map(|e| e["item"]["name"].as_str())
             .collect();
-        assert_eq!(names, ["lookup", "note"]);
+        assert_eq!(names, expected);
     }
 }
 
@@ -224,6 +231,7 @@ fn messages_and_responses_streams() {
 fn invalid_arguments_stay_in_the_answer() {
     let r = req(Api::Openai, true);
     for bad in [
+        CUT_GROUP,
         "[TOOL_CALLS]lookup[ARGS]{\"place\": ",
         "[TOOL_CALLS]lookup[ARGS]{\"place\": 1} and more",
         "[TOOL_CALLS]lookup[ARGS][1]",

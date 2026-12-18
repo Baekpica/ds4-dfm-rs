@@ -21,33 +21,36 @@ pub(super) fn split(text: &[u8]) -> (Vec<u8>, Vec<u8>) {
     }
 }
 
-/// The call after a `[TOOL_CALLS]` and its length up to the next one.
-pub(crate) fn call(tail: &[u8], orders: &[ToolSchemaOrder]) -> Option<(usize, ToolCall)> {
-    let tail = std::str::from_utf8(tail).ok()?;
-    let (name, rest) = tail.split_once(ARGS)?;
-    let name = name.trim();
-    let known = orders.is_empty() || tool_schema_orders_find(orders, name).is_some();
-    if name.is_empty() || name.contains('[') || !known {
-        return None;
-    }
+/// The first marker has been consumed. A malformed suffix invalidates every call.
+pub(crate) fn terminal_group(block: &[u8], orders: &[ToolSchemaOrder]) -> Option<Vec<ToolCall>> {
+    let mut tail = std::str::from_utf8(block).ok()?;
+    let mut calls = Vec::new();
+    loop {
+        let (name, rest) = tail.split_once(ARGS)?;
+        let name = name.trim();
+        let known = orders.is_empty() || tool_schema_orders_find(orders, name).is_some();
+        if name.is_empty() || name.contains('[') || !known {
+            return None;
+        }
 
-    // The JSON value sets the end: a marker spelled inside a string is an argument.
-    let mut values = serde_json::Deserializer::from_str(rest).into_iter::<Value>();
-    if !values.next()?.ok()?.is_object() {
-        return None;
-    }
-    let (json, after) = rest.split_at(values.byte_offset());
-    let after = after.trim_start();
-    if !after.is_empty() && !after.starts_with(START) {
-        return None;
-    }
+        // A marker inside a JSON string belongs to the argument.
+        let mut values = serde_json::Deserializer::from_str(rest).into_iter::<Value>();
+        if !values.next()?.ok()?.is_object() {
+            return None;
+        }
+        let (json, after) = rest.split_at(values.byte_offset());
+        calls.push(ToolCall {
+            name: name.into(),
+            arguments: json.trim().into(),
+            ..Default::default()
+        });
 
-    let call = ToolCall {
-        name: name.into(),
-        arguments: json.trim().into(),
-        ..Default::default()
-    };
-    Some((tail.len() - after.len(), call))
+        let after = after.trim_start();
+        if after.is_empty() {
+            return Some(calls);
+        }
+        tail = after.strip_prefix(START)?;
+    }
 }
 
 pub(super) fn parse(text: &[u8], orders: &[ToolSchemaOrder]) -> ParsedGenerated {
@@ -57,24 +60,17 @@ pub(super) fn parse(text: &[u8], orders: &[ToolSchemaOrder]) -> ParsedGenerated 
         ok: true,
         ..Default::default()
     };
-    let at = find_substr(&body, START.as_bytes()).unwrap_or(body.len());
-    out.content.extend_from_slice(&body[..at]);
-
-    // Each block starts at a marker; a malformed one leaves the answer as text.
-    let mut block = &body[at..];
-    while !block.is_empty() {
-        let Some((used, call)) = call(&block[START.len()..], orders) else {
-            return ParsedGenerated {
-                reasoning: out.reasoning,
-                content: body,
-                ..Default::default()
-            };
-        };
-        let used = START.len() + used;
-        out.raw_tool_text
-            .push_str(&String::from_utf8_lossy(&block[..used]));
-        out.calls.push(call);
-        block = &block[used..];
+    let Some(at) = find_substr(&body, START.as_bytes()) else {
+        out.content = body;
+        return out;
+    };
+    if let Some(calls) = terminal_group(&body[at + START.len()..], orders) {
+        out.content.extend_from_slice(&body[..at]);
+        out.raw_tool_text = String::from_utf8_lossy(&body[at..]).into_owned();
+        out.calls = calls;
+    } else {
+        out.ok = false;
+        out.content = body;
     }
     out
 }

@@ -57,8 +57,9 @@ rewinds the sparse cache. Use `--mtp-mode off` for plain decoding.
 The [Tekken V15 reference cases](../../tests/fixtures/nemochonk/README.md)
 pin ordinary bytes and encoder controls separately. The model can reason at
 every effort. The server separates `[THINK]` blocks from visible text and
-frames `[TOOL_CALLS]name[ARGS]{...}` as OpenAI calls. Clients execute tools
-and return their results.
+frames `[TOOL_CALLS]name[ARGS]{...}` as OpenAI calls. Streams wait for
+the complete group. If any call is malformed, the whole group stays
+in the answer as text. Clients execute tools and return their results.
 
 Send up to four base64 still images on the serial lane. Pixtral normalizes
 RGB, groups four 14-pixel patches per image token and stages its weights
