@@ -10,6 +10,15 @@ Wide appends reuse index keys across many queries. Stride the temporary score ma
 
 ## Validated and rejected techniques
 
+For full 2,048-row lists, one resident FP8 K/V pair per index and 32
+query heads, expand the selected rows in shared memory and merge four
+partial softmax results per head. On GB10 this took 180 ms across 1,152
+tiles versus 1,793 ms through a global gather and two products. The
+4K–16K prefill gain was 13–28%. Frontier KL stayed below the measured
+chunk control. Keep a gather for partial lists and evicted rows.
+See `cuda/nemochonk_flash.cuh`, `make gate-nemochonk` and the
+[NemoChonk sweep](../../evidence/campaigns/2026-12/nemochonk-optimization.md#fused-sparse-attention).
+
 At 64 queries × 131,072 candidates, ERNIE's FP8 score tile (`b410bc9c`) used packed codes directly and applied the power-of-two scales after the dot. Replay fell from 3.52 to 0.82 ms. Allowing score tiles to fill all available scratch instead lowered a real 270K append from 745.70 to 728.03 tok/s. At 270,208 candidates, shortening the reproducer tile from 155 to 16 rows raised the selector L2 hit rate from 7.7% to 80.4%. At 1M candidates split selection reduced one row from 494.6 to 64.6 µs. [Long-context score and select campaign](../../evidence/campaigns/2026-11/ernie55-optimization-2026-11-30-r2.md)
 
 Xing’s 64 FP8 index heads rank every causal key including the current position. It has no reserved recent band or attention sinks. Its 32-real-query layer-zero replay at 64K reproduced all 65,536 selected IDs with the shared score kernel. [Xing score and selection](../../evidence/campaigns/2026-12/xing41-gb10.md#sparse-mla-and-index-scoring)

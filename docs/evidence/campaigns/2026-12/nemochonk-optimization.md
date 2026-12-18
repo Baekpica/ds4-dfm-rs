@@ -113,3 +113,44 @@ rows the minimum prep traffic alone is 461 MB per launch, or 1.69 ms
 at 273 GB/s. The dependent updates add two dot products per key pair
 and cannot overlap adjacent tokens freely. The standalone test checks
 257 rows plus all three partial states of a four-row verification.
+
+## Fused sparse attention
+
+With paired rows on (`3c66b242`), gathering selected rows consumed
+819.80 of 9,318.81 kernel ms at 8K. For 64 queries × 2,048 choices,
+Compute measured 803 µs for the gather alone, with 64% excessive global
+sectors. Each 528-byte source row became 1,024 bytes of temporary BF16
+keys and values before the two matrix products. The 134 MB store alone
+would need 492 µs at peak DRAM bandwidth if fully written back.
+
+The fused kernel unpacks directly into shared memory, partitions each
+selected list four ways and merges online softmax statistics in FP32.
+For full lists before eviction it reuses attention scratch. Partial,
+narrow, spilled and predictor queries retain the gather path. Random
+selections from 16K rows in a warm pool measured 1.514–1.555 ms for
+gather, both products and softmax after warmup, versus 0.146–0.254 ms
+fused. The warm pool fits in L2. Relative RMS against the former path was
+0.00136. The model-free FP64 check spans both warp groups and measured
+0.000141.
+
+| Context | Off prefill | On prefill | Off decode | On decode |
+|---:|---:|---:|---:|---:|
+| 4K | 897.36 / 895.44 | 1,014.70 / 1,014.59 | 17.41 / 17.40 | 17.42 / 17.44 |
+| 8K | 832.11 / 836.66 | 1,064.15 / 1,068.66 | 17.69 / 17.68 | 17.67 / 17.68 |
+| 16K | 830.47 / 834.08 | 1,061.56 / 1,065.52 | 17.66 / 17.65 | 17.69 / 17.63 |
+
+`DS4_NEMOCHONK_FLASH=0/1/1/0` gained 13.1–13.3% on the mixed
+dense/sparse first chunk and 27.7–27.9% on the sparse extensions.
+Busy SM clocks stayed at 2,184–2,190 MHz with at least 11.4 GiB free
+and zero full PSI. All six frontier top choices matched. Full-vocabulary
+KL averaged 5.63e-7 (max 1.23e-6). At the same 4K, 8K and 16K token
+prefixes the stock 96-row MMQ chunk control averaged 2.23e-6 (max
+4.50e-6). That control started at 2K and used the original recurrence.
+In each pair 95/96 generated tokens matched. The 22nd generated ID at
+8K moved from 101566 to 206189, also seen in the 2K-start chunk sweeps.
+The 96-row control chose 66419 there.
+
+Across the 1,152 sparse tiles of the 8K Systems trace, gather, score,
+softmax and value products took 819.71, 490.85, 88.62 and 393.99 ms.
+The fused and merge kernels took 164.50 and 15.72 ms. Kernel time
+overall dropped from 9,318.81 to 7,704.31 ms.

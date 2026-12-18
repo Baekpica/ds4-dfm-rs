@@ -2289,7 +2289,7 @@ tests/test_minimax_mma8w: tests/test_minimax_mma8w.cu cuda/minimax_mma8w.cuh cud
 tests/test_ernie55_group: tests/test_ernie55_group.cu ds4_ernie55.h cuda/ernie55_attn.cuh cuda/ernie55_math.cuh cuda/glm_vq_decode.cuh cuda/glm_vq_ops.cuh cuda/glm_vq.cuh cuda/mmq/quantize.cuh cuda/mmq/quantize.o
 	$(NVCC) $(NVCCFLAGS) -std=c++17 -I. -o $@ $< cuda/mmq/quantize.o -lcublas
 
-tests/test_nemochonk_cuda: tests/test_nemochonk_cuda.cu ds4_nemochonk.h cuda/nemochonk_kernels.cuh cuda/minimax_mma8w.cuh cuda/glm_vq_linear.cuh cuda/axk2_index.cuh cuda/axk2_flash.cuh cuda/l31_flash.cuh cuda/l31_latent.cuh cuda/glm_vq_flash.cuh ds4_axk2.h cuda/ernie55_attn.cuh cuda/ernie55_math.cuh cuda/glm_vq_decode.cuh cuda/glm_vq_ops.cuh cuda/glm_vq.cuh
+tests/test_nemochonk_cuda: tests/test_nemochonk_cuda.cu ds4_nemochonk.h cuda/nemochonk_kernels.cuh cuda/nemochonk_flash.cuh cuda/minimax_mma8w.cuh cuda/glm_vq_linear.cuh cuda/axk2_index.cuh cuda/axk2_flash.cuh cuda/l31_flash.cuh cuda/l31_latent.cuh cuda/glm_vq_flash.cuh ds4_axk2.h cuda/ernie55_attn.cuh cuda/ernie55_math.cuh cuda/glm_vq_decode.cuh cuda/glm_vq_ops.cuh cuda/glm_vq.cuh
 	$(NVCC) $(NVCCFLAGS) -std=c++17 -I. -o $@ $< -lcublas
 
 tests/test_ernie55_attention: tests/test_ernie55_attention.cu ds4_ernie55.h cuda/ernie55_hca.cuh cuda/axk2_index.cuh cuda/axk2_flash.cuh cuda/l31_flash.cuh cuda/l31_latent.cuh cuda/glm_vq_flash.cuh ds4_axk2.h cuda/ernie55_attn.cuh cuda/ernie55_math.cuh cuda/glm_vq_decode.cuh cuda/glm_vq_ops.cuh cuda/glm_vq.cuh
@@ -2425,7 +2425,7 @@ ds4.o ds4_cpu.o ds4_cuda.o ds4_cuda_range_test.o tests/test_xing41_cuda: native/
 ds4.o ds4_cpu.o: ds4_ernie55.h ds4_ernie55_bind.inc ds4_ernie55_graph.inc ds4_ernie55_session.inc ds4_payload_state.inc \
 	ds4_ernie55_batch.inc ds4_ernie55_payload.inc ds4_ernie55_bank_payload.inc
 ds4.o ds4_cpu.o: ds4_nemochonk.h ds4_nemochonk_bind.inc ds4_nemochonk_session.inc ds4_nemochonk_payload.inc ds4_nemochonk_batch.inc ds4_nemochonk_bank_payload.inc
-ds4_cuda.o ds4_cuda_range_test.o: ds4_nemochonk.h ds4_nemochonk_gpu.cuh cuda/nemochonk_kernels.cuh cuda/nemochonk_vision.cuh cuda/nemochonk_mtp.cuh
+ds4_cuda.o ds4_cuda_range_test.o: ds4_nemochonk.h ds4_nemochonk_gpu.cuh cuda/nemochonk_kernels.cuh cuda/nemochonk_vision.cuh cuda/nemochonk_mtp.cuh cuda/nemochonk_flash.cuh
 ds4.o ds4_cpu.o: ds4_xing41.h ds4_xing41_bind.inc ds4_xing41_session.inc ds4_xing41_io.h ds4_xing41_payload.inc ds4_xing41_batch.inc ds4_xing41_bank_payload.inc
 ds4_cuda.o ds4_cuda_range_test.o: ds4_xing41.h ds4_xing41_gpu.cuh ds4_xing41_prefill.cuh ds4_xing41_io.h cuda/xing41_kernels.cuh cuda/xing41_fa8.cuh cuda/xing41_spill.cuh cuda/xing41_s8.cuh cuda/xing41_index4.cuh cuda/nvfp4_mma.cuh cuda/axk2_topk.cuh cuda/axk2_flash.cuh cuda/l31_flash.cuh cuda/glm_vq_flash.cuh
 ds4_cuda.o ds4_cuda_range_test.o: ds4_ernie55.h ds4_ernie55_gpu.cuh cuda/ernie55_math.cuh cuda/ernie55_attn.cuh cuda/ernie55_moe.cuh cuda/ernie55_hca.cuh

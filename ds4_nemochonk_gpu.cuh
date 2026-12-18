@@ -9,6 +9,7 @@
  *   write(streams, update)                                                */
 #include "ds4_nemochonk.h"
 #include "cuda/nemochonk_kernels.cuh"
+#include "cuda/nemochonk_flash.cuh"
 #include "native/mapped_rows.h"
 #include <algorithm>
 #include <cerrno>
@@ -497,6 +498,16 @@ static bool nemo_attend(const nemo_run &r, unsigned layer, const uint8_t *keys, 
                                                                        nkeys);
         }
         const uint32_t *chosen = selected + (size_t)a * TOPK;
+        // Before the first eviction, a selected logical row is its physical slot.
+        static const bool fused = !ax_env_off("DS4_NEMOCHONK_FLASH");
+        if (fused && !draft && !oldest && r.pos + a >= TOPK && count >= 32) {
+            constexpr unsigned splits = 4;
+            static_assert(DSA_HEADS * splits * (DSA_D + 2) * sizeof(float) <= NEMO_ATT_ROW);
+            auto *tmp = (float *)g->att->ptr;
+            flash<<<dim3(splits, count), 128, 0, r.st>>>(tmp, pool, chosen, q, splits);
+            flash_merge<<<heads, DSA_D, 0, r.st>>>(out, tmp, splits);
+            continue;
+        }
         if (draft) {
             draft_gather<<<nemo_blocks(TOPK * DSA_D / 8), 256, 0, r.st>>>(kt, vt, (const bf *)pool, chosen, TOPK);
         } else {
