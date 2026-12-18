@@ -1059,8 +1059,8 @@ pub fn serving_caps(family: ModelFamily, variant: Variant) -> ServingCaps {
         ModelFamily::NemochonkVq => ServingCaps {
             family,
             variant,
-            banks: BankLane::Serial,
-            bank_support: Support::None,
+            banks: BankLane::OptIn,
+            bank_support: Support::Present,
             reuse: ReuseKind::Partial,
             reuse_support: Support::Present,
             disk: Support::Present,
@@ -1360,6 +1360,7 @@ pub(crate) fn bank_opt_in_env(family: ModelFamily) -> Option<&'static str> {
         ModelFamily::Qwen4Exp => Some("DS4_QWEN_BATCH"),
         ModelFamily::Inkling2Vq => Some("DS4_INKLING2_BATCH"),
         ModelFamily::Xing41Vq => Some("DS4_XING41_BATCH"),
+        ModelFamily::NemochonkVq => Some("DS4_NEMOCHONK_BATCH"),
         ModelFamily::Ernie55Vq => Some("DS4_ERNIE55_BATCH"),
         _ => None,
     }

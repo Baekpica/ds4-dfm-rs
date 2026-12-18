@@ -77,10 +77,12 @@ static inline uint64_t nemo_scratch_bytes(uint32_t ctx, uint32_t cap) {
     return nemo_work_bytes(cap) + nemo_att_bytes(cap) + nemo_score_bytes(ctx) + nemo_item_bytes(cap) +
            nemo_cold_bytes(ctx, cap) + (uint64_t)cap * NEMO_H * 2 + NEMO_VOCAB * sizeof(float);
 }
+static inline uint64_t nemo_gdp_bytes(void) {
+    return (uint64_t)NEMO_GDP * NEMO_GDP_FLOATS * sizeof(float);
+}
 static inline uint64_t nemo_cache_bytes(uint32_t ctx) {
     const uint32_t hot = ctx < NEMO_HOT ? ctx : NEMO_HOT;
-    return (uint64_t)NEMO_DSA * ((uint64_t)ctx * NEMO_KEY + (uint64_t)hot * NEMO_KV) +
-           (uint64_t)NEMO_GDP * NEMO_GDP_FLOATS * sizeof(float);
+    return (uint64_t)NEMO_DSA * ((uint64_t)ctx * NEMO_KEY + (uint64_t)hot * NEMO_KV) + nemo_gdp_bytes();
 }
 
 #define NEMO_MIXER(X)                                                                                                  \
@@ -176,7 +178,7 @@ typedef struct nemo_gpu_graph {
     int fd;
     const uint16_t *pixels; // borrowed projected rows during image prefill
     uint32_t remaining;
-    bool media;
+    bool media, borrowed;
 } nemo_gpu_graph;
 
 typedef struct {
@@ -199,7 +201,8 @@ extern "C" {
 bool ds4_gpu_nemo_vision(const nemo_vision *w, const float *patches, unsigned rows, unsigned cols, uint16_t *out);
 nemo_gpu_weights *ds4_gpu_nemochonk_bind(const void *map, uint64_t size, const nemo_weights *host);
 void ds4_gpu_nemochonk_unbind(nemo_gpu_weights *w);
-nemo_gpu_graph *ds4_gpu_nemochonk_create(uint32_t ctx, uint32_t cap, const char *scratch_dir);
+nemo_gpu_graph *ds4_gpu_nemochonk_create(uint32_t ctx, uint32_t cap, const char *scratch_dir,
+                                          const nemo_gpu_graph *owner);
 void ds4_gpu_nemochonk_free(nemo_gpu_graph *g);
 // Appends `rows` positions at g->position; `logits` receives the last row's.
 bool ds4_gpu_nemochonk_rows(nemo_gpu_graph *g, const nemo_gpu_weights *w, const int *ids, uint32_t rows,

@@ -143,14 +143,15 @@ const XING41_NATIVE_MAX: u32 = 8192;
 const NEMOCHONK_CHUNK_ENV: &str = "DS4_NEMOCHONK_PREFILL_CHUNK";
 const NEMOCHONK_DEFAULT_CHUNK: u32 = 4096;
 const NEMOCHONK_NATIVE_MAX: u32 = 4096;
-// Estimate until the native graph reports its allocation.
+// Cache and scratch layout in ds4_nemochonk.h.
 const NEMOCHONK_DSA_LAYERS: u64 = 12;
 const NEMOCHONK_INDEX_ROW: u64 = 132;
 const NEMOCHONK_KV_ROW: u64 = 528;
 const NEMOCHONK_KV_RESIDENT_ROWS: u64 = 131_072;
 const NEMOCHONK_GDP_LAYERS: u64 = 40;
-const NEMOCHONK_GDP_STATE: u64 = 1_338_880;
-const NEMOCHONK_ROW_FLOATS: u64 = 64;
+const NEMOCHONK_GDP_STATE: u64 = (40 * 64 * 128 + 3 * 28_160) * SIZEOF_F32;
+const NEMOCHONK_WORK_ROW: u64 = 526_128;
+const NEMOCHONK_TOPK: u64 = 2048;
 const ERNIE55_NATIVE_DEFAULT: u32 = 2048;
 const ERNIE55_NATIVE_MAX: u32 = 2048;
 // C inkling2_resident_ctx: the largest context whose full-layer K/V stays
@@ -664,9 +665,18 @@ fn quote_native_rows(
                 * (ctx * NEMOCHONK_INDEX_ROW
                     + ctx.min(NEMOCHONK_KV_RESIDENT_ROWS) * NEMOCHONK_KV_ROW);
             let state = NEMOCHONK_GDP_LAYERS * NEMOCHONK_GDP_STATE;
-            let bank = kv + state + u64::from(s.n_vocab) * SIZEOF_F32;
+            // Two GDP checkpoints per lane. Only the forward workspace is shared.
+            let bank = kv + 3 * state + u64::from(s.n_vocab) * SIZEOF_F32 + ctx * SIZEOF_I32;
             let cap = u64::from(native).min(ctx);
-            let scratch = cap * u64::from(s.n_embd) * SIZEOF_F32 * NEMOCHONK_ROW_FLOATS;
+            let tile = cap.min(64) * NEMOCHONK_TOPK;
+            let cold = u64::from(ctx > NEMOCHONK_KV_RESIDENT_ROWS);
+            let scratch = cap * (NEMOCHONK_WORK_ROW + u64::from(s.n_embd) * SIZEOF_U16)
+                + 21 * 64
+                + tile * (2 * 256 * SIZEOF_U16 + 32 * 6 + cold * NEMOCHONK_KV_ROW)
+                + (64 << 20)
+                + 2 * (512 + cap * 10 / 64 + 1) * 48
+                + 64
+                + u64::from(s.n_vocab) * SIZEOF_F32;
             (bank, scratch, 0, 0)
         }
         (ModelFamily::Ernie55Vq, Some(s)) => {

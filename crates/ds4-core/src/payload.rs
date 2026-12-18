@@ -384,12 +384,21 @@ fn validate_layout(p: &HostPrefix) -> Result<(), PayloadError> {
             }
         }
         PayloadLayout::NemochonkVq => {
-            let vocab = crate::shape::SHAPE_NEMOCHONK_VQ.n_vocab;
+            let shape = &crate::shape::SHAPE_NEMOCHONK_VQ;
+            let h = &p.fields;
             if p.version() != VERSION
                 || p.tokens.is_empty()
                 || p.token_count() > p.ctx()
                 || p.ctx() > NEMOCHONK_CTX_MAX
-                || p.tokens.iter().any(|&token| token >= vocab)
+                || h[3] != p.ctx().min(131_072)
+                || h[4] != shape.n_layer
+                || h[6] != 40
+                || h[7] != h[12]
+                || h[8] != 132
+                || h[9] != 528
+                || h[10] != shape.n_embd
+                || h[11] != shape.n_vocab
+                || p.tokens.iter().any(|&token| token >= shape.n_vocab)
             {
                 return Err(err("invalid NemoChonk session payload prefix"));
             }
@@ -1100,15 +1109,15 @@ mod tests {
                 MAGIC,
                 VERSION,
                 4096,
-                0,
-                0,
+                4096,
+                92,
                 LAYOUT_NEMOCHONK,
-                0,
+                40,
                 3,
-                0,
-                0,
-                0,
-                0,
+                132,
+                528,
+                5632,
+                262_144,
                 3,
             ],
             tokens: vec![1, 3, 262_143],
@@ -1121,6 +1130,11 @@ mod tests {
         assert_eq!(read(&p, family, 3).unwrap().tokens, p.tokens);
         assert!(read(&p, family, 2).is_err());
         assert!(read(&p, ModelFamily::Xing41Vq, 4096).is_err());
+        for field in [3, 4, 6, 7, 8, 9, 10, 11, 12] {
+            let mut corrupt = p.clone();
+            corrupt.fields[field] = 0;
+            assert!(read(&corrupt, family, 4096).is_err(), "field {field}");
+        }
         let mut bad = p.clone();
         bad.tokens[2] = 262_144;
         assert!(read(&bad, family, 4096).is_err());

@@ -7,10 +7,12 @@ static serial_part nemo_state(const nemo_gpu_graph *g) {
 
 static uint32_t nemo_sync_keep(ds4_session *s, const ds4_tokens *p) {
     const nemo_gpu_graph *g = s->nemo;
-    if (!g || g->media || !s->checkpoint_valid || g->position != (uint32_t)s->checkpoint.len) { return 0; }
+    if (!p || p->len <= 0 || !g || g->media || !s->checkpoint_valid || g->position != (uint32_t)s->checkpoint.len) { return 0; }
     const uint32_t keep = session_keep_prefix(s, p);
     if (keep == g->position) { return keep; }
-    const int slot = serial_ckpt_find(s, keep);
+    // A recurrent checkpoint omits logits. Replay the final row on a strict rewind.
+    const uint32_t limit = keep < (uint32_t)p->len ? keep : (uint32_t)p->len - 1;
+    const int slot = serial_ckpt_find(s, limit);
     return slot < 0 ? 0u : s->rewind.pos[slot];
 }
 

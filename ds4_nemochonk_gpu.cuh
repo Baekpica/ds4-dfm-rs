@@ -150,18 +150,20 @@ static nemo_view nemo_view_of(const nemo_gpu_graph *g) {
     return v;
 }
 
-static uint64_t nemo_gdp_bytes() { return (uint64_t)NEMO_GDP * NEMO_GDP_FLOATS * sizeof(float); }
-
 extern "C" void ds4_gpu_nemochonk_free(nemo_gpu_graph *g) {
     if (!g) { return; }
     if (g->fd != -1) { close(g->fd); }
-    for (ds4_gpu_tensor *t : {g->keys, g->pool, g->gdp, g->work, g->att, g->scores, g->items, g->embed, g->logits,
-                              g->cold}) {
-        ds4_gpu_tensor_free(t);
+    ds4_gpu_tensor_free(g->keys);
+    ds4_gpu_tensor_free(g->pool);
+    ds4_gpu_tensor_free(g->gdp);
+    if (!g->borrowed) {
+        for (ds4_gpu_tensor *t : {g->work, g->att, g->scores, g->items, g->embed, g->logits, g->cold}) {
+            ds4_gpu_tensor_free(t);
+        }
+        delete[] g->host_embed;
+        delete[] g->host_cold;
+        delete[] g->host_selected;
     }
-    delete[] g->host_embed;
-    delete[] g->host_cold;
-    delete[] g->host_selected;
     delete g;
 }
 
@@ -172,7 +174,9 @@ extern "C" void ds4_gpu_nemochonk_reset(nemo_gpu_graph *g) {
     (void)cudaMemset(g->gdp->ptr, 0, nemo_gdp_bytes());
 }
 
-extern "C" nemo_gpu_graph *ds4_gpu_nemochonk_create(uint32_t ctx, uint32_t cap, const char *dir) {
+extern "C" nemo_gpu_graph *ds4_gpu_nemochonk_create(uint32_t ctx, uint32_t cap, const char *dir,
+                                                      const nemo_gpu_graph *owner) {
+    if (owner && (owner->ctx != ctx || owner->cap != cap)) { return nullptr; }
     if (!ctx || ctx > NEMO_CTX || !cap || cap > ctx || cap > NEMO_MAX_CHUNK) { return nullptr; }
     auto *g = new (std::nothrow) nemo_gpu_graph{};
     if (!g) { return nullptr; }
@@ -196,20 +200,37 @@ extern "C" nemo_gpu_graph *ds4_gpu_nemochonk_create(uint32_t ctx, uint32_t cap, 
             return nullptr;
         }
         (void)posix_fadvise(g->fd, 0, 0, POSIX_FADV_RANDOM);
-        g->cold = ds4_gpu_tensor_alloc(cold);
-        g->host_cold = new (std::nothrow) uint8_t[cold];
-        g->host_selected = new (std::nothrow) uint32_t[(size_t)NEMO_ATT_ROWS * NEMO_TOPK];
     }
     g->keys = ds4_gpu_tensor_alloc((uint64_t)NEMO_DSA * ctx * NEMO_KEY);
     g->pool = ds4_gpu_tensor_alloc((uint64_t)NEMO_DSA * g->hot * NEMO_KV);
     g->gdp = ds4_gpu_tensor_alloc(nemo_gdp_bytes());
-    g->work = ds4_gpu_tensor_alloc(nemo_work_bytes(cap));
-    g->att = ds4_gpu_tensor_alloc(nemo_att_bytes(cap));
-    g->scores = ds4_gpu_tensor_alloc(nemo_score_bytes(ctx));
-    g->items = ds4_gpu_tensor_alloc(nemo_item_bytes(cap));
-    g->embed = ds4_gpu_tensor_alloc((uint64_t)cap * NEMO_H * sizeof(uint16_t));
-    g->logits = ds4_gpu_tensor_alloc(NEMO_VOCAB * sizeof(float));
-    g->host_embed = new (std::nothrow) uint16_t[(size_t)cap * NEMO_H];
+    // The scheduler completes a forward before switching banks.
+    g->borrowed = owner != nullptr;
+    if (owner) {
+        g->work = owner->work;
+        g->att = owner->att;
+        g->scores = owner->scores;
+        g->items = owner->items;
+        g->embed = owner->embed;
+        g->logits = owner->logits;
+        g->cold = owner->cold;
+        g->host_embed = owner->host_embed;
+        g->host_cold = owner->host_cold;
+        g->host_selected = owner->host_selected;
+    } else {
+        if (cold) {
+            g->cold = ds4_gpu_tensor_alloc(cold);
+            g->host_cold = new (std::nothrow) uint8_t[cold];
+            g->host_selected = new (std::nothrow) uint32_t[(size_t)NEMO_ATT_ROWS * NEMO_TOPK];
+        }
+        g->work = ds4_gpu_tensor_alloc(nemo_work_bytes(cap));
+        g->att = ds4_gpu_tensor_alloc(nemo_att_bytes(cap));
+        g->scores = ds4_gpu_tensor_alloc(nemo_score_bytes(ctx));
+        g->items = ds4_gpu_tensor_alloc(nemo_item_bytes(cap));
+        g->embed = ds4_gpu_tensor_alloc((uint64_t)cap * NEMO_H * sizeof(uint16_t));
+        g->logits = ds4_gpu_tensor_alloc(NEMO_VOCAB * sizeof(float));
+        g->host_embed = new (std::nothrow) uint16_t[(size_t)cap * NEMO_H];
+    }
     const bool ok = g->keys && g->pool && g->gdp && g->work && g->att && g->scores && g->items && g->embed &&
                     g->logits && g->host_embed && (!cold || (g->cold && g->host_cold && g->host_selected));
     if (!ok) {

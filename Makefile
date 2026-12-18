@@ -2414,7 +2414,7 @@ ds4_cuda.o ds4_cuda_range_test.o: ds4_hy4.h ds4_hy4_gpu.cuh cuda/hy4_moe.cuh
 ds4.o ds4_cpu.o ds4_cuda.o ds4_cuda_range_test.o tests/test_xing41_cuda: native/mapped_rows.h
 ds4.o ds4_cpu.o: ds4_ernie55.h ds4_ernie55_bind.inc ds4_ernie55_graph.inc ds4_ernie55_session.inc ds4_payload_state.inc \
 	ds4_ernie55_batch.inc ds4_ernie55_payload.inc ds4_ernie55_bank_payload.inc
-ds4.o ds4_cpu.o: ds4_nemochonk.h ds4_nemochonk_bind.inc ds4_nemochonk_session.inc ds4_nemochonk_payload.inc
+ds4.o ds4_cpu.o: ds4_nemochonk.h ds4_nemochonk_bind.inc ds4_nemochonk_session.inc ds4_nemochonk_payload.inc ds4_nemochonk_batch.inc ds4_nemochonk_bank_payload.inc
 ds4_cuda.o ds4_cuda_range_test.o: ds4_nemochonk.h ds4_nemochonk_gpu.cuh cuda/nemochonk_kernels.cuh cuda/nemochonk_vision.cuh
 ds4.o ds4_cpu.o: ds4_xing41.h ds4_xing41_bind.inc ds4_xing41_session.inc ds4_xing41_io.h ds4_xing41_payload.inc ds4_xing41_batch.inc ds4_xing41_bank_payload.inc
 ds4_cuda.o ds4_cuda_range_test.o: ds4_xing41.h ds4_xing41_gpu.cuh ds4_xing41_prefill.cuh ds4_xing41_io.h cuda/xing41_kernels.cuh cuda/xing41_fa8.cuh cuda/xing41_spill.cuh cuda/xing41_s8.cuh cuda/xing41_index4.cuh cuda/nvfp4_mma.cuh cuda/axk2_topk.cuh cuda/axk2_flash.cuh cuda/l31_flash.cuh cuda/glm_vq_flash.cuh
