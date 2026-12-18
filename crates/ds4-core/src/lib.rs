@@ -51,6 +51,8 @@ mod minimax_mtp;
 mod minimax_vq;
 mod naive;
 mod naive_mtp;
+pub mod nemo_chat;
+mod nemochonk_vq;
 mod payload;
 mod ple;
 mod progress;
@@ -1469,6 +1471,12 @@ fn open_input_assets(path: &Path, shape: &Shape) -> Result<(GgufFile, Vocab)> {
             message: e.token(),
         })?;
         (g, Vocab::load_path(path, shape.family))
+    } else if shape.family == ModelFamily::NemochonkVq {
+        let g = nemochonk_vq::metadata(path).map_err(|e| Error {
+            code: 1,
+            message: e.token(),
+        })?;
+        (g, Vocab::load_path(path, shape.family))
     } else if shape.family == ModelFamily::Ernie55Vq {
         let g = ernie55_vq::metadata(path).map_err(|e| Error {
             code: 1,
@@ -1559,6 +1567,8 @@ pub fn probe_model_artifact(path: &str, parts: ProbeParts) -> Result<()> {
         TensorInventory::open_minimax(Path::new(path), feature)
     } else if identified.shape.family == ModelFamily::Xing41Vq {
         xing41_vq::inventory(Path::new(path), matches!(parts, ProbeParts::WithMtp))
+    } else if identified.shape.family == ModelFamily::NemochonkVq {
+        nemochonk_vq::inventory(Path::new(path), matches!(parts, ProbeParts::WithMtp))
     } else if identified.shape.family == ModelFamily::Ernie55Vq {
         ernie55_vq::inventory(Path::new(path), matches!(parts, ProbeParts::WithMtp))
     } else if identified.shape.family == ModelFamily::Inkling2Vq {
@@ -1857,7 +1867,10 @@ impl Model {
         // These releases bundle their drafter parts.
         if matches!(
             identified.shape.family,
-            ModelFamily::Ernie55Vq | ModelFamily::Inkling2Vq | ModelFamily::Xing41Vq
+            ModelFamily::Ernie55Vq
+                | ModelFamily::Inkling2Vq
+                | ModelFamily::Xing41Vq
+                | ModelFamily::NemochonkVq
         ) && (backend != Backend::Cuda
             || distributed.is_some()
             || mtp_path.is_some()
@@ -1968,6 +1981,11 @@ impl Model {
             )
         } else if identified.shape.family == ModelFamily::Xing41Vq {
             xing41_vq::inventory(Path::new(path), xing41_vq::map_predictor())
+        } else if identified.shape.family == ModelFamily::NemochonkVq {
+            nemochonk_vq::inventory(
+                Path::new(path),
+                nemochonk_vq::drafting(tuning.mtp_draft_tokens),
+            )
         } else if identified.shape.family == ModelFamily::Ernie55Vq {
             ernie55_vq::inventory(
                 Path::new(path),
@@ -2263,6 +2281,11 @@ impl Model {
                     code: 1,
                     message: e.to_string(),
                 })?
+                .map(|p| p.to_string_lossy().into_owned());
+        }
+        if identified.shape.family == ModelFamily::NemochonkVq {
+            tuning.vision_path = nemochonk_vq::vision_path(Path::new(path))
+                .ok()
                 .map(|p| p.to_string_lossy().into_owned());
         }
         // So does Inkling-2 (read only for images).
@@ -2759,6 +2782,11 @@ impl Model {
                 .map_err(|message| Error { code: 1, message })?;
             return Ok(TokenBuffer::from_tokens(prompt.tokens(&self.vocab)));
         }
+        if self.family == ModelFamily::NemochonkVq {
+            let prompt = nemo_chat::render(messages, &[], nemo_chat::Effort::from_mode(mode), &[])
+                .map_err(|message| Error { code: 1, message })?;
+            return Ok(TokenBuffer::from_tokens(prompt.tokens(&self.vocab)));
+        }
         let template = self.chat_template().ok_or_else(|| Error {
             code: 1,
             message: "missing chat_template.jinja or tokenizer.chat_template".into(),
@@ -2896,6 +2924,7 @@ impl Session<'_> {
                 | ModelFamily::Inkling2Vq
                 | ModelFamily::Ernie55Vq
                 | ModelFamily::Xing41Vq
+                | ModelFamily::NemochonkVq
                 | ModelFamily::K2hVq
         ) {
             return;

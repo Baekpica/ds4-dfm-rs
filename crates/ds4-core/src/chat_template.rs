@@ -125,6 +125,10 @@ impl Template {
             let gguf = crate::k2h_vq::metadata(path).map_err(asset_error)?;
             return Self::load(path, &gguf);
         }
+        if path.is_dir() && crate::nemochonk_vq::is_release(path) {
+            let gguf = crate::nemochonk_vq::metadata(path).map_err(asset_error)?;
+            return Self::load(path, &gguf);
+        }
         if path.is_dir() && crate::xing41_vq::is_release(path) {
             let gguf = crate::xing41_vq::metadata(path).map_err(asset_error)?;
             return Self::load(path, &gguf);
@@ -155,7 +159,10 @@ impl Template {
     }
 
     pub(crate) fn load(path: &Path, gguf: &GgufFile) -> Result<Option<Self>> {
-        if gguf.get_string("general.architecture") == Some(b"ernie55_vq") {
+        if matches!(
+            gguf.get_string("general.architecture"),
+            Some(b"ernie55_vq" | b"nemochonk_vq")
+        ) {
             // The official Python renderer keeps control IDs separate from caller text.
             return Ok(None);
         }

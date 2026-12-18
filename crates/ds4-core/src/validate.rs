@@ -2001,6 +2001,9 @@ pub fn validate_file(g: &GgufFile, shape: &Shape) -> Result<(), ValidateError> {
         ModelFamily::Inkling2Vq => Err(ValidateError::Token(
             "Inkling-2 VQ requires a complete release directory",
         )),
+        ModelFamily::NemochonkVq => Err(ValidateError::Token(
+            "NemoChonk requires its release directory",
+        )),
         ModelFamily::Xing41Vq => Err(ValidateError::Token(
             "Xing4.1 requires its release directory",
         )),
@@ -2024,6 +2027,14 @@ pub fn validate_file(g: &GgufFile, shape: &Shape) -> Result<(), ValidateError> {
 }
 
 pub fn validate_gguf(path: &std::path::Path) -> Result<Shape, ValidateError> {
+    if path.is_dir() && crate::nemochonk_vq::is_release(path) {
+        let id = crate::nemochonk_vq::identify(path)?;
+        let inv = crate::nemochonk_vq::inventory(path, false)
+            .map_err(|e| ValidateError::TokenKey("NemoChonk inventory", e.token()))?;
+        crate::validate_layouts(&crate::BindPlan::resolve(id.shape, &inv))
+            .map_err(|e| ValidateError::TokenKey("NemoChonk layout", e.token()))?;
+        return Ok(id.shape);
+    }
     if path.is_dir() && crate::xing41_vq::is_release(path) {
         let id = crate::xing41_vq::identify(path)?;
         let inv = crate::xing41_vq::inventory(path, false)
@@ -2162,6 +2173,7 @@ pub fn dump_validate(path: &std::path::Path) -> String {
                         Variant::Gemma4A4bVq => crate::shape::SHAPE_GEMMA4_A4B_VQ,
                         Variant::Hy4FlashMxq => crate::shape::SHAPE_HY4,
                         Variant::Xing41PreviewVq => crate::shape::SHAPE_XING41_VQ,
+                        Variant::NemochonkFlashVq => crate::shape::SHAPE_NEMOCHONK_VQ,
                         Variant::Ernie55FlashPreviewVq => crate::shape::SHAPE_ERNIE55_VQ,
                         Variant::Inkling2SmallVq => crate::shape::SHAPE_INKLING2_VQ,
                         Variant::K2HorizonVq => crate::shape::SHAPE_K2H_VQ,

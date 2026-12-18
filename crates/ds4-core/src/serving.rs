@@ -681,6 +681,7 @@ pub fn native_ctx_default(caps: ServingCaps) -> Option<u32> {
         | ModelFamily::Inkling2Vq
         | ModelFamily::Ernie55Vq
         | ModelFamily::Xing41Vq
+        | ModelFamily::NemochonkVq
         | ModelFamily::K2hVq => caps.ctx_max,
         ModelFamily::Mimo2 if caps.variant == Variant::Mimo26FlashVq => caps.ctx_max,
         _ => None,
@@ -1053,6 +1054,26 @@ pub fn serving_caps(family: ModelFamily, variant: Variant) -> ServingCaps {
             qualified_ctx: Some(4096),
             qualified_banks: Some(2),
             qualified_prompt: Some(2750),
+            media_serial: false,
+        },
+        ModelFamily::NemochonkVq => ServingCaps {
+            family,
+            variant,
+            banks: BankLane::Serial,
+            bank_support: Support::None,
+            reuse: ReuseKind::Partial,
+            reuse_support: Support::Present,
+            disk: Support::Present,
+            snapshot: Support::Present,
+            mtp: MtpKind::Embedded,
+            mtp_support: Support::Present,
+            spec_lane: SpecLane::Serial,
+            spec_draft_min: 2,
+            host: HostNeed::Cuda,
+            ctx_max: Some(1_048_576),
+            qualified_ctx: None,
+            qualified_banks: None,
+            qualified_prompt: None,
             media_serial: false,
         },
         // K2-Horizon keeps position-indexed full GQA pages in every layer.
@@ -1844,6 +1865,7 @@ impl ServingCaps {
             Variant::BeamVq => "beam_vq",
             Variant::MinimaxVq => "minimax_m3_vq",
             Variant::Xing41PreviewVq => "xing41_vq",
+            Variant::NemochonkFlashVq => "nemochonk_vq",
             Variant::Ernie55FlashPreviewVq => "ernie55_vq",
             Variant::Axk2Vq => "axk2_vq",
             Variant::Gemma4A4bVq => "gemma4_vq",
@@ -2062,6 +2084,7 @@ impl ResolvedPlan {
             Some(ModelFamily::Gemma4Vq) => Some("DS4_GEMMA4_PREFILL_CHUNK"),
             Some(ModelFamily::Inkling2Vq) => Some("DS4_INKLING2_PREFILL_CHUNK"),
             Some(ModelFamily::Xing41Vq) => Some("DS4_XING41_PREFILL_CHUNK"),
+            Some(ModelFamily::NemochonkVq) => Some("DS4_NEMOCHONK_PREFILL_CHUNK"),
             Some(ModelFamily::Ernie55Vq) => Some("DS4_ERNIE55_PREFILL_CHUNK"),
             Some(ModelFamily::K2hVq) => Some("DS4_K2H_PREFILL_CHUNK"),
             _ => None,
@@ -2465,7 +2488,10 @@ fn partial_block(
         // These serial graphs restore their retained window at a common prefix.
         return (!matches!(
             family,
-            ModelFamily::Ernie55Vq | ModelFamily::Xing41Vq | ModelFamily::Gemma4Vq
+            ModelFamily::Ernie55Vq
+                | ModelFamily::Xing41Vq
+                | ModelFamily::NemochonkVq
+                | ModelFamily::Gemma4Vq
         ))
         .then_some(PartialBlock::Lane);
     }
