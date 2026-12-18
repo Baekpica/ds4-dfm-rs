@@ -166,7 +166,9 @@ isolated 4,096 × 5,632 by 15,360 × 5,632 GDP key projection measured
 7.85 ms at 84.4% SM throughput. This is 90 TFLOP/s of useful work against
 108 TFLOP/s dense FP16 at 2,190 MHz. E4M3 offers twice the tensor rate.
 The candidate reuses the Q4_K nibble path with one E4M3 input scale
-per row. Squared-ReLU intermediates stay on FP16.
+per row. Squared-ReLU intermediates stay on FP16. At 257 tokens, the
+15,360 × 5,632 projection test measured 2.29e-5 relative RMS against
+FP64 using the same E4M3 operands and 0.0233 against F32 inputs.
 
 | Context | FP16 prefill | E4M3 prefill | FP16 decode | E4M3 decode |
 |---:|---:|---:|---:|---:|
@@ -208,3 +210,169 @@ The E4M3 NLL change by sequence was −0.16622, −0.03057, +0.01183,
 absolute deltas of 0.02334 and 0.01787. Adopt for the repeated prefill
 gain, comparable teacher drift and unchanged scratch. The four extra
 correct choices in this small set do not establish better model quality.
+
+## Decode quality and acceptance
+
+The first three rows use the same trial build with paired recurrence,
+sparse fusion and FP16 body prefill. The three-proposal run at `67331042`
+sets `DS4_NEMOCHONK_Q4F8=0` to keep that prefill path. Use the quality command
+above with cases 4, 5, 12 and 13 (zero-based) from the
+[chat fixture](../../../../tests/fixtures/nemochonk/chat.json).
+Take each token list from its first end-of-instruction marker (ID 4)
+through the penultimate token as the logit positions, retaining the entire
+preceding history. Compare depth 0, depth 0 with
+`DS4_NEMOCHONK_EXACT=1` for BF16-expanded Q4_K, depth 2 and depth 3. At each
+step commit only the teacher token, including after a rejected draft.
+
+| Path | Mean NLL | Mean absolute NLL change | Equal top choices vs plain | Correct next token |
+|---|---:|---:|---:|---:|
+| Plain | 4.12186 | — | — | 126/228 |
+| BF16 projection reference | 4.10695 | 0.20459 | 218/228 | 125/228 |
+| MTP 2 | 4.12713 | 0.21505 | 219/228 | 126/228 |
+| MTP 3 | 4.07674 | 0.18945 | 220/228 | 126/228 |
+
+With two proposals the mean NLL increased 0.00527. Its mean absolute change slightly
+exceeded the projection control. Top choices moved at nine positions
+against ten for that control. The first row of each case uses direct
+prefill. Of 224 subsequent trials, 68 accepted only the initiating token,
+37 accepted two tokens and 119 accepted all three, averaging 2.23 tokens.
+With three proposals, mean NLL fell 0.04512 and the match count against
+the next teacher token stayed at 126. Of 224 trials, 73 accepted one
+token, 36 accepted two, 45 accepted three and 70 accepted four (mean 2.50).
+These fixed-history counts precede the one-token host cut. They measure
+acceptance separately from throughput.
+
+## Decode timing
+
+With the three retained switches enabled, a 4K prompt and 96 generated
+tokens under Systems measured 17.61 tok/s plain and 31.49 tok/s with
+two proposals. The latter used 33 width-three target calls and one
+width-one call. Ignoring the first call and terminal boundary, compare
+successive equal-width target embedding launches. Each interval includes
+any proposals before the following target pass.
+
+| Per interval | Plain | MTP 2 |
+|---|---:|---:|
+| Intervals | 94 | 31 |
+| Mean ms | 56.26 | 89.20 |
+| Range ms | 55.76–58.24 | 84.47–92.61 |
+| Kernel ms | 54.94 | 87.31 |
+| Quantized matrix-vector ms | 36.00 | 49.27 |
+| Expert MMA ms | 11.71 | 26.61 |
+| Launches | 1,716 | 1,891 |
+
+Plain decode reads about 8.68 GB of body projections and 1.95 GB of
+routed experts per token. Even at 273 GB/s this traffic costs 38.9 ms.
+Verifying several tokens amortizes the body read. The expert and
+proposal cost makes the result sensitive to acceptance.
+
+With profiling off, compare `--mtp-draft 2` and `--mtp-draft 3` on the
+same 4K-start sweep with 64 generated tokens. Each depth ran once.
+Busy SM clocks were 2,184–2,190 MHz and the minimum available memory
+was 9.1 GiB. Neither process recorded full PSI.
+
+| Context | Prefill 2 | Prefill 3 | Decode 2 | Decode 3 | Cycles 2 / 3 |
+|---:|---:|---:|---:|---:|---:|
+| 4K | 1,107.35 | 1,118.23 | 31.17 | 36.41 | 23 / 17 |
+| 8K | 1,179.15 | 1,178.48 | 33.67 | 36.55 | 22 / 18 |
+| 16K | 1,175.08 | 1,180.63 | 33.00 | 38.49 | 22 / 17 |
+
+The three-proposal run gained 8.55–16.81% on this story with the same
+frontier logits and 192/192 identical generated IDs. Use three for the
+published comparison. The serial automatic plan retains two proposals.
+The teacher cases show why a repeated story alone cannot predict draft
+acceptance on an interactive workload.
+
+## Serving checks
+
+At `67331042`, `make gate-nemochonk` passed the CUDA and Rust gates.
+Both release-dependent tests passed separately with the model directory
+in `DS4_NEMOCHONK_MODEL`. They check the named tensors and tokenizer IDs.
+
+For the larger serving check, use the first 20,500 bytes of
+`tests/long_context_story_prompt.txt` (SHA-256
+`fc7a340bac66589d42dd2ac9e22b8ace7e8753b6882959525bd75c0fe081c29f`).
+Run `ds4 --cuda -m "$MODEL" -c 8192 --serving-check --prompt-file "$PROMPT" --mtp-draft 3`.
+All 11 checks passed at 4,588 prompt tokens and a 4,096-row grid.
+
+| Check | Observation |
+|---|---|
+| Prefix and rewind | Kept 4,096, exact logits |
+| Continuation | Kept 4,604, 17/17 top choices agreed, maximum absolute logit difference 5.192 |
+| Disk and snapshot | Kept 4,604, exact logits |
+| Warm bank, fork, partial fork, disk | Kept 4,096, matched 16/16 tokens in each case |
+| Two active banks | Matched 16/16 tokens on both histories |
+| MTP | Exact replay for 16 greedy and eight temperature-0.8 tokens, up to four tokens committed. Both streams also matched width one on this prompt. Snapshot and stop checks passed. |
+
+`ds4-server --check-config` admitted the native 1,048,576-token plan with
+one history, automatic MTP depth two and partial reuse. Its estimate of
+113.57 GiB includes a 4 GiB floor. Both the native and 8K plans warn about
+the smaller declared qualification. Forcing MTP on with two banks at 8K
+returned `mtp_lane`.
+
+With `-c 8192 --max-seqs 2 --mtp-mode off --prefix-reuse partial`, two
+simultaneous HTTP requests returned 67 and 68 for 55 + 12 and 56 + 12.
+The continuous scheduler reported two served and no fallback.
+
+With `-c 8192 --max-seqs 1 --mtp-mode on --mtp-draft 3 --prefix-reuse partial`,
+five greedy low-effort requests identified solid red and blue PNGs,
+answered Paris, streamed a `lookup` call with city Seoul and returned
+17 °C after the client supplied that value. The follow-up reused 87 of
+107 input tokens. The server counted 123 drafts and 68 hits (55.28%)
+across the requests. This checks the HTTP path, including speculative
+decoding and the tool loop. It is too small for a throughput estimate.
+
+### Native allocation and ring boundary
+
+The first native-context HTTP run lost its guard process during the
+second image request. The parent exited with status 143 without a logged
+trip. The last sample had 7.02 GiB available, and peak full PSI over
+10 seconds reached 36.77%. The server was stopped. The cause is unknown.
+
+A fresh process kept the same context, automatic MTP, clock policy and
+guard with a disk-backed `DS4_KV_OFFLOAD_DIR`. It served the text and
+streaming tool exchange first, then a retrieval and both image requests.
+The serial graph allocated 1,048,576 positions and reserved a 6,643,777,536-byte
+spill file. It recorded 83 hits in 124 draft tokens. The guard exited
+normally, with 6.07 GiB minimum available and 0.54% peak full PSI.
+
+The retrieval placed one badge code at the start of a repeated story
+and asked for it at the end. The user text contained 131,136 ordinary
+Tekken tokens (SHA-256 of UTF-8 bytes
+`a9080cda384b030dbecd232b235bef016575b3dfe3aef954c417ffc6a5f913d5`).
+The server counted 131,151 input tokens, zero cached and 36 generated.
+It returned `QX-8472` correctly in 118.77 seconds including generation.
+This crossed the 131,072-row K/V window. One successful lookup cannot
+establish the source of the answer, sustained SSD throughput or accuracy
+at a million tokens.
+
+## Published sweep
+
+Engine `6733104233de4c50db7e690cdce7f61ecebd6ba6`, same boot, story and context allocation as above,
+default dispatch, 64 greedy tokens at each frontier and separate fresh
+processes. The MTP arm adds `--mtp-draft 3`. Decode uses `gen_tps` and
+includes the first step. Tokens per cycle include the initiating target token.
+All 262,144 saved logits matched between the two modes at each frontier,
+as did all 384 generated IDs. Every proposal at 64K was accepted on the
+repeated story. The short HTTP prompts above had lower acceptance.
+
+| Context | Added | Plain prefill | MTP 3 prefill | Plain decode | MTP 3 decode | Tokens/cycle |
+|---:|---:|---:|---:|---:|---:|---:|
+| 2K | 2K | 984.69 | 981.31 | 17.58 | 36.31 | 3.76 |
+| 4K | 2K | 1,110.21 | 1,102.21 | 17.75 | 37.16 | 3.76 |
+| 8K | 4K | 1,188.59 | 1,184.73 | 17.67 | 37.92 | 3.76 |
+| 16K | 8K | 1,177.72 | 1,181.23 | 17.66 | 38.37 | 3.76 |
+| 32K | 16K | 1,166.48 | 1,166.55 | 17.61 | 38.26 | 3.76 |
+| 64K | 32K | 1,142.00 | 1,140.92 | 17.45 | 38.90 | 4.00 |
+
+A fresh process with both `--ctx-start` and `--ctx-max` set to 65,536
+prefilled all 65,536 tokens at **1,153.51 tok/s**, then generated 64
+tokens in 16 cycles at **38.02 tok/s** with three proposals. Its 64 IDs
+matched the incremental run. Full-vocabulary KL (incremental to cold)
+was 1.40e-8. Each measurement ran once. Across these three processes
+the busy SM clocks were 2,184–2,190 MHz, available memory stayed above
+9 GiB and full memory PSI (10 s average) peaked at 0.18%.
+
+[Plain CSV](../../../../speed-bench/gb10_spark_nemochonk_hvq_67331042_plain.csv) · [Run details](../../../../speed-bench/gb10_spark_nemochonk_hvq_67331042_plain.meta.txt) · [MTP 3 CSV](../../../../speed-bench/gb10_spark_nemochonk_hvq_67331042_mtp3.csv) · [Run details](../../../../speed-bench/gb10_spark_nemochonk_hvq_67331042_mtp3.meta.txt) ·
+[Cold 64K CSV](../../../../speed-bench/gb10_spark_nemochonk_hvq_67331042_mtp3_cold.csv) · [Run details](../../../../speed-bench/gb10_spark_nemochonk_hvq_67331042_mtp3_cold.meta.txt) ·
+[Plot](../../../../speed-bench/gb10_spark_nemochonk_hvq_67331042_ts.svg)

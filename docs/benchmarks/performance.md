@@ -59,6 +59,19 @@ Tencent Hy4-flash MXQ's `MQ-Q5-Q8` recipe on one DGX Spark processed **1,170.10 
 
 The published [Qwen3.8 Flash Next Base FP8-PLE measurements](../models/qwen38-ple-fp8.md) used the same novel, frontiers and generation length. Hy4 reached **88.4%** of Qwen's 1,323.1 prefill tok/s and **72.5%** of its 28.93 decode tok/s (MQ-Q5: 89.7% and 67.4%). The Qwen reference takes the median of three run means and used its 2 GiB PLE cache, an 8,192-token chunk cap and embedded MTP. Hy4's single run used SSD Engram and the separate DFly2. An MQ-Q5-Q8 decode token reads 11.17 GB of weights (MQ-Q5: 13.45 GB), which bounds plain decode at 21.5 tok/s on this host. [Hy4 optimization and quality measurements](../evidence/campaigns/2026-11/hy4-optimization-2026-11-19.md).
 
+## NemoChonk-Flash Preview hVQ
+
+One GB10 at `67331042`, 4,096-row chunks, 64 greedy tokens per point.
+The six-frontier arithmetic means were **1,126.16 prefill and 37.82 decode tok/s**
+with 3 proposals. The plain target averaged 1,128.28 and 17.62 tok/s.
+Each step extends the previous text prefix. The separate cold 64K run
+measured 1,153.51 prefill and 38.02 decode tok/s with 3 proposals.
+
+![NemoChonk text throughput through 64K on GB10](../../speed-bench/gb10_spark_nemochonk_hvq_67331042_ts.svg)
+
+[Plain CSV](../../speed-bench/gb10_spark_nemochonk_hvq_67331042_plain.csv) · [Run details](../../speed-bench/gb10_spark_nemochonk_hvq_67331042_plain.meta.txt) · [MTP 3 CSV](../../speed-bench/gb10_spark_nemochonk_hvq_67331042_mtp3.csv) · [Run details](../../speed-bench/gb10_spark_nemochonk_hvq_67331042_mtp3.meta.txt) ·
+[Qualification and limits](../evidence/campaigns/2026-12/nemochonk-optimization.md#published-sweep)
+
 ## ERNIE 5.5 Flash Preview hVQ
 
 On one GB10, `6dd4b8e3` processed the last 128K of a 256K story at

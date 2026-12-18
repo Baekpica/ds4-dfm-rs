@@ -6,6 +6,13 @@ A carried recurrence describes a specific token history. Editing an earlier toke
 
 ## Prefill and decode
 
+A GDP cut includes every matrix, three pre-convolution projection rows
+and, for recursive speculation, the last target hidden row. NemoChonk
+saves these in the verify pass. Its 257-row test compares each of three
+cuts against serial updates. Full terminal logits live in the snapshot,
+so a strict prefix rewind replays at least one row from a previous cut.
+[GB10 checks](../../evidence/campaigns/2026-12/nemochonk-optimization.md#input-and-state-checks)
+
 Capture a recurrent checkpoint at a useful prompt boundary. To fork, restore the latest compatible checkpoint at or before the common prefix, copy the attention rows it requires and replay the suffix. On speculative decode, save trial state for the legal accepted prefixes and restore the selected one. A disk-restore test must send a prompt extending the stored history. [Solar checkpoint design](../../evidence/campaigns/2026-08/solar-partial-reuse-2026-08-21.md) · [GLM bank payload](../../evidence/experiments/glm53-vq-state-2026-10-16.md)
 
 ## Validated and rejected techniques

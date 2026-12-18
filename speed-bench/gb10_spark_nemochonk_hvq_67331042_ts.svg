@@ -1,0 +1,129 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1240 900" width="1240" height="900" role="img" aria-labelledby="title desc">
+<title id="title">NemoChonk-Flash 422B-A24B Preview throughput by context</title>
+<desc id="desc">Incremental text prefill and greedy decode at six context sizes for the plain target and 3 MTP proposals.</desc>
+<rect width="1240" height="900" fill="#fbfcfd"/>
+<g font-family="DejaVu Sans, sans-serif">
+<text x="54.0" y="57.0" fill="#132b43" font-size="36" text-anchor="start" font-weight="700">NemoChonk-Flash 422B-A24B Preview</text>
+<text x="55.0" y="91.0" fill="#53677a" font-size="19" text-anchor="start" font-weight="400">One DGX Spark   /   GB10 · CUDA 13.5   /   ds4-dfm-rs 67331042   /   hVQ</text>
+<path d="M912.0 85.0 L955.0 85.0" stroke="#1553a5" stroke-width="3" fill="none"/>
+<circle cx="934.0" cy="85.0" r="6" fill="white" stroke="#1553a5" stroke-width="3"/>
+<text x="966.0" y="92.0" fill="#1553a5" font-size="19" text-anchor="start" font-weight="700">Plain</text>
+<path d="M1057.0 85.0 L1100.0 85.0" stroke="#ad4625" stroke-width="3" fill="none"/>
+<path d="M1079.0 77.0 l8 8 -8 8 -8 -8Z" fill="#ad4625" stroke="white" stroke-width="1"/>
+<text x="1111.0" y="92.0" fill="#ad4625" font-size="19" text-anchor="start" font-weight="700">MTP 3</text>
+<path d="M55.0 118.0 L1185.0 118.0" stroke="#cdd9e4" stroke-width="1" fill="none"/>
+<text x="55.0" y="161.0" fill="#132b43" font-size="27" text-anchor="start" font-weight="700">Prefill</text>
+<text x="214.0" y="160.0" fill="#53677a" font-size="18" text-anchor="start" font-weight="400">New prompt tokens per second</text>
+<path d="M141.0 404.0 L1135.0 404.0" stroke="#d9e4ed" stroke-width="1" fill="none"/>
+<text x="105.0" y="410.0" fill="#53677a" font-size="17" text-anchor="end" font-weight="400">900</text>
+<path d="M141.0 353.2 L1135.0 353.2" stroke="#d9e4ed" stroke-width="1" fill="none"/>
+<text x="105.0" y="359.2" fill="#53677a" font-size="17" text-anchor="end" font-weight="400">1,000</text>
+<path d="M141.0 302.5 L1135.0 302.5" stroke="#d9e4ed" stroke-width="1" fill="none"/>
+<text x="105.0" y="308.5" fill="#53677a" font-size="17" text-anchor="end" font-weight="400">1,100</text>
+<path d="M141.0 251.8 L1135.0 251.8" stroke="#d9e4ed" stroke-width="1" fill="none"/>
+<text x="105.0" y="257.8" fill="#53677a" font-size="17" text-anchor="end" font-weight="400">1,200</text>
+<path d="M141.0 201.0 L1135.0 201.0" stroke="#d9e4ed" stroke-width="1" fill="none"/>
+<text x="105.0" y="207.0" fill="#53677a" font-size="17" text-anchor="end" font-weight="400">1,300</text>
+<text x="156.0" y="442.0" fill="#53677a" font-size="18" text-anchor="middle" font-weight="700">2K</text>
+<text x="348.8" y="442.0" fill="#53677a" font-size="18" text-anchor="middle" font-weight="700">4K</text>
+<text x="541.6" y="442.0" fill="#53677a" font-size="18" text-anchor="middle" font-weight="700">8K</text>
+<text x="734.4" y="442.0" fill="#53677a" font-size="18" text-anchor="middle" font-weight="700">16K</text>
+<text x="927.2" y="442.0" fill="#53677a" font-size="18" text-anchor="middle" font-weight="700">32K</text>
+<text x="1120.0" y="442.0" fill="#53677a" font-size="18" text-anchor="middle" font-weight="700">64K</text>
+<path d="M156.0 361.0 L348.8 297.3" stroke="#1553a5" stroke-width="3" fill="none"/>
+<path d="M348.8 297.3 L541.6 257.5" stroke="#1553a5" stroke-width="3" fill="none"/>
+<path d="M541.6 257.5 L734.4 263.1" stroke="#1553a5" stroke-width="3" fill="none"/>
+<path d="M734.4 263.1 L927.2 268.8" stroke="#1553a5" stroke-width="3" fill="none"/>
+<path d="M927.2 268.8 L1120.0 281.2" stroke="#1553a5" stroke-width="3" fill="none"/>
+<path d="M156.0 362.7 L348.8 301.4" stroke="#ad4625" stroke-width="3" fill="none"/>
+<path d="M348.8 301.4 L541.6 259.5" stroke="#ad4625" stroke-width="3" fill="none"/>
+<path d="M541.6 259.5 L734.4 261.3" stroke="#ad4625" stroke-width="3" fill="none"/>
+<path d="M734.4 261.3 L927.2 268.7" stroke="#ad4625" stroke-width="3" fill="none"/>
+<path d="M927.2 268.7 L1120.0 281.7" stroke="#ad4625" stroke-width="3" fill="none"/>
+<circle cx="156.0" cy="361.0" r="6" fill="white" stroke="#1553a5" stroke-width="3"/>
+<text x="156.0" y="347.0" fill="#1553a5" font-size="18" text-anchor="middle" font-weight="700">985</text>
+<circle cx="348.8" cy="297.3" r="6" fill="white" stroke="#1553a5" stroke-width="3"/>
+<text x="348.8" y="283.3" fill="#1553a5" font-size="18" text-anchor="middle" font-weight="700">1,110</text>
+<circle cx="541.6" cy="257.5" r="6" fill="white" stroke="#1553a5" stroke-width="3"/>
+<text x="541.6" y="243.5" fill="#1553a5" font-size="18" text-anchor="middle" font-weight="700">1,189</text>
+<circle cx="734.4" cy="263.1" r="6" fill="white" stroke="#1553a5" stroke-width="3"/>
+<text x="734.4" y="292.1" fill="#1553a5" font-size="18" text-anchor="middle" font-weight="700">1,178</text>
+<circle cx="927.2" cy="268.8" r="6" fill="white" stroke="#1553a5" stroke-width="3"/>
+<text x="927.2" y="297.8" fill="#1553a5" font-size="18" text-anchor="middle" font-weight="700">1,166</text>
+<circle cx="1120.0" cy="281.2" r="6" fill="white" stroke="#1553a5" stroke-width="3"/>
+<text x="1120.0" y="267.2" fill="#1553a5" font-size="18" text-anchor="middle" font-weight="700">1,142</text>
+<path d="M156.0 354.7 l8 8 -8 8 -8 -8Z" fill="#ad4625" stroke="white" stroke-width="1"/>
+<text x="156.0" y="391.7" fill="#ad4625" font-size="18" text-anchor="middle" font-weight="700">981</text>
+<path d="M348.8 293.4 l8 8 -8 8 -8 -8Z" fill="#ad4625" stroke="white" stroke-width="1"/>
+<text x="348.8" y="330.4" fill="#ad4625" font-size="18" text-anchor="middle" font-weight="700">1,102</text>
+<path d="M541.6 251.5 l8 8 -8 8 -8 -8Z" fill="#ad4625" stroke="white" stroke-width="1"/>
+<text x="541.6" y="288.5" fill="#ad4625" font-size="18" text-anchor="middle" font-weight="700">1,185</text>
+<path d="M734.4 253.3 l8 8 -8 8 -8 -8Z" fill="#ad4625" stroke="white" stroke-width="1"/>
+<text x="734.4" y="247.3" fill="#ad4625" font-size="18" text-anchor="middle" font-weight="700">1,181</text>
+<path d="M927.2 260.7 l8 8 -8 8 -8 -8Z" fill="#ad4625" stroke="white" stroke-width="1"/>
+<text x="927.2" y="254.7" fill="#ad4625" font-size="18" text-anchor="middle" font-weight="700">1,167</text>
+<path d="M1120.0 273.7 l8 8 -8 8 -8 -8Z" fill="#ad4625" stroke="white" stroke-width="1"/>
+<text x="1120.0" y="310.7" fill="#ad4625" font-size="18" text-anchor="middle" font-weight="700">1,141</text>
+<text x="55.0" y="515.0" fill="#132b43" font-size="27" text-anchor="start" font-weight="700">Decode</text>
+<text x="214.0" y="514.0" fill="#53677a" font-size="18" text-anchor="start" font-weight="400">Generated tokens per second  ·  64 per point</text>
+<path d="M141.0 758.0 L1135.0 758.0" stroke="#d9e4ed" stroke-width="1" fill="none"/>
+<text x="105.0" y="764.0" fill="#53677a" font-size="17" text-anchor="end" font-weight="400">10</text>
+<path d="M141.0 729.0 L1135.0 729.0" stroke="#d9e4ed" stroke-width="1" fill="none"/>
+<text x="105.0" y="735.0" fill="#53677a" font-size="17" text-anchor="end" font-weight="400">15</text>
+<path d="M141.0 700.0 L1135.0 700.0" stroke="#d9e4ed" stroke-width="1" fill="none"/>
+<text x="105.0" y="706.0" fill="#53677a" font-size="17" text-anchor="end" font-weight="400">20</text>
+<path d="M141.0 671.0 L1135.0 671.0" stroke="#d9e4ed" stroke-width="1" fill="none"/>
+<text x="105.0" y="677.0" fill="#53677a" font-size="17" text-anchor="end" font-weight="400">25</text>
+<path d="M141.0 642.0 L1135.0 642.0" stroke="#d9e4ed" stroke-width="1" fill="none"/>
+<text x="105.0" y="648.0" fill="#53677a" font-size="17" text-anchor="end" font-weight="400">30</text>
+<path d="M141.0 613.0 L1135.0 613.0" stroke="#d9e4ed" stroke-width="1" fill="none"/>
+<text x="105.0" y="619.0" fill="#53677a" font-size="17" text-anchor="end" font-weight="400">35</text>
+<path d="M141.0 584.0 L1135.0 584.0" stroke="#d9e4ed" stroke-width="1" fill="none"/>
+<text x="105.0" y="590.0" fill="#53677a" font-size="17" text-anchor="end" font-weight="400">40</text>
+<path d="M141.0 555.0 L1135.0 555.0" stroke="#d9e4ed" stroke-width="1" fill="none"/>
+<text x="105.0" y="561.0" fill="#53677a" font-size="17" text-anchor="end" font-weight="400">45</text>
+<text x="156.0" y="796.0" fill="#53677a" font-size="18" text-anchor="middle" font-weight="700">2K</text>
+<text x="348.8" y="796.0" fill="#53677a" font-size="18" text-anchor="middle" font-weight="700">4K</text>
+<text x="541.6" y="796.0" fill="#53677a" font-size="18" text-anchor="middle" font-weight="700">8K</text>
+<text x="734.4" y="796.0" fill="#53677a" font-size="18" text-anchor="middle" font-weight="700">16K</text>
+<text x="927.2" y="796.0" fill="#53677a" font-size="18" text-anchor="middle" font-weight="700">32K</text>
+<text x="1120.0" y="796.0" fill="#53677a" font-size="18" text-anchor="middle" font-weight="700">64K</text>
+<path d="M156.0 714.0 L348.8 713.0" stroke="#1553a5" stroke-width="3" fill="none"/>
+<path d="M348.8 713.0 L541.6 713.5" stroke="#1553a5" stroke-width="3" fill="none"/>
+<path d="M541.6 713.5 L734.4 713.6" stroke="#1553a5" stroke-width="3" fill="none"/>
+<path d="M734.4 713.6 L927.2 713.9" stroke="#1553a5" stroke-width="3" fill="none"/>
+<path d="M927.2 713.9 L1120.0 714.8" stroke="#1553a5" stroke-width="3" fill="none"/>
+<path d="M156.0 605.4 L348.8 600.5" stroke="#ad4625" stroke-width="3" fill="none"/>
+<path d="M348.8 600.5 L541.6 596.1" stroke="#ad4625" stroke-width="3" fill="none"/>
+<path d="M541.6 596.1 L734.4 593.5" stroke="#ad4625" stroke-width="3" fill="none"/>
+<path d="M734.4 593.5 L927.2 594.1" stroke="#ad4625" stroke-width="3" fill="none"/>
+<path d="M927.2 594.1 L1120.0 590.4" stroke="#ad4625" stroke-width="3" fill="none"/>
+<circle cx="156.0" cy="714.0" r="6" fill="white" stroke="#1553a5" stroke-width="3"/>
+<text x="156.0" y="743.0" fill="#1553a5" font-size="18" text-anchor="middle" font-weight="700">17.58</text>
+<circle cx="348.8" cy="713.0" r="6" fill="white" stroke="#1553a5" stroke-width="3"/>
+<text x="348.8" y="742.0" fill="#1553a5" font-size="18" text-anchor="middle" font-weight="700">17.75</text>
+<circle cx="541.6" cy="713.5" r="6" fill="white" stroke="#1553a5" stroke-width="3"/>
+<text x="541.6" y="742.5" fill="#1553a5" font-size="18" text-anchor="middle" font-weight="700">17.67</text>
+<circle cx="734.4" cy="713.6" r="6" fill="white" stroke="#1553a5" stroke-width="3"/>
+<text x="734.4" y="742.6" fill="#1553a5" font-size="18" text-anchor="middle" font-weight="700">17.66</text>
+<circle cx="927.2" cy="713.9" r="6" fill="white" stroke="#1553a5" stroke-width="3"/>
+<text x="927.2" y="742.9" fill="#1553a5" font-size="18" text-anchor="middle" font-weight="700">17.61</text>
+<circle cx="1120.0" cy="714.8" r="6" fill="white" stroke="#1553a5" stroke-width="3"/>
+<text x="1120.0" y="743.8" fill="#1553a5" font-size="18" text-anchor="middle" font-weight="700">17.45</text>
+<path d="M156.0 597.4 l8 8 -8 8 -8 -8Z" fill="#ad4625" stroke="white" stroke-width="1"/>
+<text x="156.0" y="591.4" fill="#ad4625" font-size="18" text-anchor="middle" font-weight="700">36.31</text>
+<path d="M348.8 592.5 l8 8 -8 8 -8 -8Z" fill="#ad4625" stroke="white" stroke-width="1"/>
+<text x="348.8" y="586.5" fill="#ad4625" font-size="18" text-anchor="middle" font-weight="700">37.16</text>
+<path d="M541.6 588.1 l8 8 -8 8 -8 -8Z" fill="#ad4625" stroke="white" stroke-width="1"/>
+<text x="541.6" y="582.1" fill="#ad4625" font-size="18" text-anchor="middle" font-weight="700">37.92</text>
+<path d="M734.4 585.5 l8 8 -8 8 -8 -8Z" fill="#ad4625" stroke="white" stroke-width="1"/>
+<text x="734.4" y="579.5" fill="#ad4625" font-size="18" text-anchor="middle" font-weight="700">38.37</text>
+<path d="M927.2 586.1 l8 8 -8 8 -8 -8Z" fill="#ad4625" stroke="white" stroke-width="1"/>
+<text x="927.2" y="580.1" fill="#ad4625" font-size="18" text-anchor="middle" font-weight="700">38.26</text>
+<path d="M1120.0 582.4 l8 8 -8 8 -8 -8Z" fill="#ad4625" stroke="white" stroke-width="1"/>
+<text x="1120.0" y="576.4" fill="#ad4625" font-size="18" text-anchor="middle" font-weight="700">38.90</text>
+<path d="M55.0 825.0 L1185.0 825.0" stroke="#cdd9e4" stroke-width="1" fill="none"/>
+<text x="55.0" y="858.0" fill="#53677a" font-size="18" text-anchor="start" font-weight="400">Context doubles at each step. Prefill measures the added text, including 32K new tokens at 64K.</text>
+<text x="55.0" y="883.0" fill="#53677a" font-size="17" text-anchor="start" font-weight="400">Greedy text generation. Draft acceptance and throughput depend on the input.</text>
+</g>
+</svg>
