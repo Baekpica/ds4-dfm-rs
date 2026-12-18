@@ -46,6 +46,14 @@ name = "xing41_quality"
 required-features = ["native"]
 
 [[example]]
+name = "nemochonk_quality"
+required-features = ["native"]
+
+[[example]]
+name = "nemochonk_goldens"
+required-features = ["native"]
+
+[[example]]
 name = "xing41_mtp_logits"
 required-features = ["native"]
 
