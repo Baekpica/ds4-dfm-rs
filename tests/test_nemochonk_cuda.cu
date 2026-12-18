@@ -52,7 +52,8 @@ static void recurrence() {
     auto *cuts = managed<float>(stride * (NEMO_VERIFY - 1));
     auto *tail = managed<float>(3 * GDP_IN);
     std::fill_n(tail, 3 * GDP_IN, -1.f);
-    const gdp_in proj{{x, x + NEMO_VERIFY * GDP_Q, x + NEMO_VERIFY * (GDP_Q + GDP_KD)}, {}};
+    const float *const y[] = {x, x + NEMO_VERIFY * GDP_Q, x + NEMO_VERIFY * (GDP_Q + GDP_KD)};
+    const gdp_in proj{{y[0], y[1], y[2]}, {}, PROJ_F32};
     gdp_step<true><<<grid, GDP_ROWS_PER_BLOCK * 32>>>(a, u, x, w, NEMO_VERIFY, cuts);
     gdp_tail<<<GDP_IN / 256, 256>>>(tail, proj, NEMO_VERIFY, cuts + state);
     sync_gpu();
@@ -66,7 +67,8 @@ static void recurrence() {
                 const int t = int(n + r) - 3;
                 const unsigned p = c < GDP_Q ? 0 : c < GDP_Q + GDP_KD ? 1 : 2;
                 const unsigned width[] = {GDP_Q, GDP_KD, GDP_VD}, off[] = {0, GDP_Q, GDP_Q + GDP_KD};
-                const float expected = t < 0 ? -1.f : proj.y[p][t * width[p] + c - off[p]];
+                // The tail keeps the BF16 value the convolution reads.
+                const float expected = t < 0 ? -1.f : __bfloat162float(__float2bfloat16_rn(y[p][t * width[p] + c - off[p]]));
                 assert(cut[state + r * GDP_IN + c] == expected);
             }
         }
@@ -90,9 +92,21 @@ static void sparse() {
         for (unsigned j = 0; j < 4; j++) { ((float *)(p + KV_CODES))[j] = ldexpf(1.f, -3 - int(rng() % 4)); }
     }
     kv_gather<<<TOPK / 2, 256>>>(k, v, cache, nullptr, ids, keys - 1, keys, 0, 1);
-    flash<<<dim3(splits, 1), 128>>>(tmp, cache, ids, q, splits);
+    flash<false><<<dim3(splits, 1), 128>>>(tmp, cache, ids, q, splits, nullptr, 0, 0);
     flash_merge<<<DSA_HEADS, DSA_D>>>(o, tmp, splits);
     sync_gpu();
+
+    // The same rows split between a staged spill and a wrapped ring.
+    constexpr unsigned hot = 1024, oldest = keys - hot;
+    auto *ring = managed<uint8_t>(hot * KV_ROW);
+    auto *ringed = managed<float>(DSA_Q);
+    for (unsigned r = oldest; r < keys; r++) { std::copy_n(cache + r * KV_ROW, KV_ROW, ring + (r % hot) * KV_ROW); }
+    flash<true><<<dim3(splits, 1), 128>>>(tmp, ring, ids, q, splits, cache, hot, oldest);
+    flash_merge<<<DSA_HEADS, DSA_D>>>(ringed, tmp, splits);
+    sync_gpu();
+    assert(std::equal(o, o + DSA_Q, ringed));
+    cudaFree(ring);
+    cudaFree(ringed);
 
     // A few heads span both warp groups. Accumulate the reference in double.
     double err = 0., norm = 0.;
@@ -127,8 +141,73 @@ static void sparse() {
     cudaFree(o);
 }
 
+// The sampled floor keeps a few thousand pairs. Their exact top-k must
+// equal the radix select over every score, order included.
+static void selection() {
+    constexpr unsigned keys = 40000, rows = 6, period = 5000, columns = (keys + PICK_STEP - 1) / PICK_STEP;
+    auto *cache = managed<uint8_t>(keys * KEY_ROW), *codes = managed<uint8_t>(rows * IDX_Q);
+    auto *wq = managed<float>(rows * IDX_HEADS), *scores = managed<float>(rows * keys);
+    auto *sample = managed<float>(rows * columns), *floor = managed<float>(rows);
+    auto *full = managed<uint32_t>(rows * TOPK), *fast = managed<uint32_t>(rows * TOPK);
+    auto *count = managed<uint32_t>(rows), *failed = managed<uint32_t>(1);
+    auto *picked = managed<uint2>(rows * PICK_CAP);
+    assert(cudaFuncSetAttribute(pick_select, cudaFuncAttributeMaxDynamicSharedMemorySize, pick_bytes()) == cudaSuccess);
+    std::mt19937 rng(12);
+    for (unsigned i = 0; i < rows * IDX_Q; i++) { codes[i] = (rng() % 96 + 24) | (rng() & 128); }
+    for (unsigned i = 0; i < rows * IDX_HEADS; i++) { wq[i] = (int(rng() % 64) - 16) / 64.f; }
+    const dim3 grid((rows + SCORE_ROWS - 1) / SCORE_ROWS, 48);
+
+    // Distinct keys, then repeated ones whose equal scores straddle the k-th.
+    for (unsigned distinct : {keys, period}) {
+        for (unsigned r = 0; r < keys; r++) {
+            auto *p = cache + r * KEY_ROW;
+            if (r >= distinct) {
+                std::copy_n(p - distinct * KEY_ROW, KEY_ROW, p);
+                continue;
+            }
+            for (unsigned j = 0; j < IDX_D; j++) { p[j] = (rng() % 96 + 24) | (rng() & 128); }
+            *(float *)(p + IDX_D) = ldexpf(1.f, -3 - int(rng() % 4));
+        }
+        const unsigned pos = keys - rows;
+        std::fill_n(count, rows, 0u);
+        *failed = 0;
+        score_fp8<SCORE_STORE><<<grid, SCORE_WARPS * 32>>>({scores, keys, nullptr, nullptr, nullptr}, codes, wq, cache,
+                                                         rows, pos, keys);
+        axk2_topk_kernel<TOPK><<<rows, AXK2_TOPK_THREADS>>>(full, scores, keys, keys);
+        score_fp8<SCORE_SAMPLE><<<grid, SCORE_WARPS * 32>>>({sample, columns, nullptr, nullptr, nullptr}, codes, wq,
+                                                          cache, rows, pos, keys);
+        pick_floor<<<rows, 256>>>(floor, sample, columns, columns);
+        score_fp8<SCORE_PICK><<<grid, SCORE_WARPS * 32>>>({nullptr, 0, floor, count, picked}, codes, wq, cache, rows,
+                                                        pos, keys);
+        pick_select<<<rows, PICK_THREADS, pick_bytes()>>>(fast, failed, count, picked);
+        sync_gpu();
+        assert(!*failed);
+        assert(std::equal(full, full + rows * TOPK, fast));
+        printf("NemoChonk sampled selection kept %u..%u of %u keys\n", *std::min_element(count, count + rows),
+               *std::max_element(count, count + rows), keys);
+    }
+
+    // A floor nothing reaches leaves the row to the full path.
+    std::fill_n(count, rows, 0u);
+    pick_select<<<rows, PICK_THREADS, pick_bytes()>>>(fast, failed, count, picked);
+    sync_gpu();
+    assert(*failed);
+    cudaFree(cache);
+    cudaFree(codes);
+    cudaFree(wq);
+    cudaFree(scores);
+    cudaFree(sample);
+    cudaFree(floor);
+    cudaFree(full);
+    cudaFree(fast);
+    cudaFree(count);
+    cudaFree(failed);
+    cudaFree(picked);
+}
+
 int main() {
     recurrence();
     sparse();
+    selection();
     puts("NemoChonk CUDA checks passed");
 }

@@ -2,6 +2,7 @@
 #define DS4_NEMOCHONK_H
 #include <stdint.h>
 #include <stdbool.h>
+#include <stdlib.h>
 
 /* mistralai/NemoChonk-Flash-422B-A24B-Preview @ 418b84aa. 92 sublayers over
  * three residual streams; `layers.N.` holds sublayer N's mixer or dense FFN
@@ -19,7 +20,7 @@ enum {
     NEMO_VIT_LAYERS = 30, NEMO_GRID = 110, NEMO_PATCH = 588,
     NEMO_VOCAB = 262144,
     NEMO_CTX = 1048576,
-    NEMO_HOT = 131072, // newest K/V rows kept per DSA layer; older rows spill to SSD
+    NEMO_HOT = 524288, // default newest K/V rows kept per DSA layer; older rows spill to SSD
     NEMO_EXPERTS = 512,
     NEMO_USED = 10,
     NEMO_GDP = 40,
@@ -49,13 +50,30 @@ enum {
 #define NEMO_COUNT(field, bytes) + (bytes)
 enum { NEMO_ROW = 0 NEMO_ROW_BYTES(NEMO_COUNT) };
 #undef NEMO_COUNT
+#define NEMO_SIZE(field, bytes) NEMO_ROW_##field = (bytes),
+enum { NEMO_ROW_BYTES(NEMO_SIZE) };
+#undef NEMO_SIZE
 enum {
     NEMO_ROW_FIELDS = 21,
     NEMO_ATT_ROWS = 64, // queries per attention tile
     NEMO_ATT_ROW = 2 * NEMO_TOPK * 256 * 2 + 32 * NEMO_TOPK * 6, // K and V tiles, scores, probabilities
     NEMO_SCORE_BYTES = 64 << 20,
+    NEMO_PICK_ROWS = 128,   // appends this wide select through a sampled floor
+    NEMO_PICK_KEYS = 32768, // once the context holds this many keys
     NEMO_ITEM = 48
 };
+
+/* DS4_NEMOCHONK_KV_RESIDENT_ROWS: newest K/V rows a DSA layer keeps in memory
+ * (6,336 bytes a row over 12 layers). Index selection reaches the whole
+ * history, so a spilled row costs a file read wherever it is chosen. */
+static inline uint32_t nemo_hot_rows(uint32_t ctx) {
+    const char *value = getenv("DS4_NEMOCHONK_KV_RESIDENT_ROWS");
+    char *end = NULL;
+    const unsigned long parsed = value ? strtoul(value, &end, 10) : 0;
+    const bool valid = value && *value && !*end && parsed >= NEMO_MAX_CHUNK && parsed <= NEMO_CTX;
+    const uint32_t rows = valid ? (uint32_t)parsed : NEMO_HOT;
+    return ctx < rows ? ctx : rows;
+}
 
 static inline uint64_t nemo_att_bytes(uint32_t cap) {
     return (uint64_t)(cap < NEMO_ATT_ROWS ? cap : NEMO_ATT_ROWS) * NEMO_ATT_ROW;
@@ -71,9 +89,14 @@ static inline uint64_t nemo_item_bytes(uint32_t cap) {
 static inline uint64_t nemo_work_bytes(uint32_t cap) {
     return (uint64_t)cap * NEMO_ROW + NEMO_ROW_FIELDS * 64;
 }
-// Rows older than the ring come back from the spill file a tile at a time.
+// A narrow call reads back the spilled rows its tile selected.
+static inline uint64_t nemo_cold_tile(uint32_t cap) {
+    return (uint64_t)(cap < NEMO_ATT_ROWS ? cap : NEMO_ATT_ROWS) * NEMO_TOPK * NEMO_KV;
+}
+// A wide append stages one layer's whole spill instead (see nemo_stage_cold).
 static inline uint64_t nemo_cold_bytes(uint32_t ctx, uint32_t cap) {
-    return ctx > NEMO_HOT ? (uint64_t)(cap < NEMO_ATT_ROWS ? cap : NEMO_ATT_ROWS) * NEMO_TOPK * NEMO_KV : 0;
+    const uint64_t spill = (uint64_t)(ctx - nemo_hot_rows(ctx)) * NEMO_KV, tile = nemo_cold_tile(cap);
+    return !spill ? 0 : spill > tile ? spill : tile;
 }
 static inline uint64_t nemo_scratch_bytes(uint32_t ctx, uint32_t cap) {
     return nemo_work_bytes(cap) + nemo_att_bytes(cap) + nemo_score_bytes(ctx) + nemo_item_bytes(cap) +
@@ -91,8 +114,7 @@ static inline uint64_t nemo_draft_bytes(uint32_t ctx) {
            (NEMO_VERIFY - 1) * (nemo_draft_state() + NEMO_VOCAB * sizeof(float));
 }
 static inline uint64_t nemo_cache_bytes(uint32_t ctx) {
-    const uint32_t hot = ctx < NEMO_HOT ? ctx : NEMO_HOT;
-    return (uint64_t)NEMO_DSA * ((uint64_t)ctx * NEMO_KEY + (uint64_t)hot * NEMO_KV) + nemo_gdp_bytes();
+    return (uint64_t)NEMO_DSA * ((uint64_t)ctx * NEMO_KEY + (uint64_t)nemo_hot_rows(ctx) * NEMO_KV) + nemo_gdp_bytes();
 }
 
 #define NEMO_MIXER(X)                                                                                                  \

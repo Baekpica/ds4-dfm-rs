@@ -390,7 +390,8 @@ fn validate_layout(p: &HostPrefix) -> Result<(), PayloadError> {
                 || p.tokens.is_empty()
                 || p.token_count() > p.ctx()
                 || p.ctx() > NEMOCHONK_CTX_MAX
-                || h[3] != p.ctx().min(131_072)
+                || h[3] == 0
+                || h[3] > p.ctx()
                 || h[4] != shape.n_layer
                 || !matches!(h[6], 40 | 41)
                 || h[7] != h[12]
@@ -1135,6 +1136,12 @@ mod tests {
             corrupt.fields[field] = 0;
             assert!(read(&corrupt, family, 4096).is_err(), "field {field}");
         }
+        // The ring is an operator setting: any size up to the saved context.
+        let mut ring = p.clone();
+        ring.fields[2] = 16_384;
+        assert!(read(&ring, family, 4096).is_ok());
+        ring.fields[3] = 16_385;
+        assert!(read(&ring, family, 4096).is_err());
         let mut bad = p.clone();
         bad.tokens[2] = 262_144;
         assert!(read(&bad, family, 4096).is_err());

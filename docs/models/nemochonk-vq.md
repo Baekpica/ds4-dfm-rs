@@ -15,12 +15,20 @@ routed block selects ten of 512 experts with a 1,536-wide latent input and
 eight-value expert vectors with 13-bit indices. Twelve routed layers add
 an eight-bit residual code. The embedded predictor uses one more 13-bit block.
 
-Each sparse layer retains a 132-byte index key per token and at most 131,072
-recent 528-byte K/V rows. Queries select up to 2,048 causal rows. Larger
-contexts reserve an unlinked local file of `12 × context × 528` bytes per
-history on a disk-backed filesystem. Set `DS4_KV_OFFLOAD_DIR` to an existing
-SSD directory or use the default under the user's cache. The file holds live
-spill rows. The operator's disk KV directory holds persistent checkpoints.
+Each sparse layer retains a 132-byte index key per token and at most 524,288
+recent 528-byte K/V rows. Queries select up to 2,048 causal rows from the
+whole history, so rows outside that ring are read back wherever they are
+chosen. Larger contexts reserve an unlinked local file of
+`12 × context × 528` bytes per history on a disk-backed filesystem. Set
+`DS4_KV_OFFLOAD_DIR` to an existing SSD directory or use the default under
+the user's cache. The file holds live spill rows. The operator's disk KV
+directory holds persistent checkpoints.
+
+A prefill chunk past the ring reads each layer's spilled rows once, in
+order, into a buffer of `(context − ring) × 528` bytes. Decode reads the
+selected spilled rows individually. `DS4_NEMOCHONK_KV_RESIDENT_ROWS` sets
+the ring from 4,096 to 1,048,576 rows at 6,336 bytes per row. The admission
+plan prices the ring and the buffer.
 
 ## Serving
 
@@ -79,15 +87,19 @@ For the pinned assets, also run
 `DS4_NEMOCHONK_MODEL="$MODEL" cargo test -p ds4-core --lib nemo -- --ignored --test-threads=1`
 under the [memory guard](../serving/host-memory-guard.md).
 At the native allocation, [one retrieval](../evidence/campaigns/2026-12/nemochonk-optimization.md#native-allocation-and-ring-boundary)
-with 131,151 uncached prompt tokens returned the requested code. Full-context
-execution and SSD spill throughput remain unqualified.
+with 131,151 uncached prompt tokens returned the requested code. A
+1,047,552-token story has been prefilled and decoded for throughput.
+Answer quality at that length remains unqualified.
 
 ### Text throughput
 
-At `67331042` the 64K incremental frontier on one GB10 processed
-32K new tokens at 1,140.92 tok/s with 3 MTP proposals and
-generated 64 greedy tokens at 38.90 tok/s. Plain decode reached
-17.45 tok/s. [Workload and plot](../benchmarks/performance.md#nemochonk-flash-preview-hvq)
+At `8c63abb3` the 64K incremental frontier on one GB10 processed
+32K new tokens at 1,239.86 tok/s with 3 MTP proposals and
+generated 64 greedy tokens at 38.67 tok/s. At the native allocation the
+256K → 512K step ran at 1,138.09 tok/s and the 512K → 1M step, which
+stages spilled rows, at 978.55 tok/s with 17.86 tok/s decode. Plain
+decode reached 17.45 tok/s at 64K on the earlier build.
+[Workload and plot](../benchmarks/performance.md#nemochonk-flash-preview-hvq)
 
 ## Diagnostics
 
@@ -100,3 +112,8 @@ generated 64 greedy tokens at 38.90 tok/s. Plain decode reached
 | `DS4_NEMOCHONK_EXACT=1` | Expand Q4_K to BF16 for a projection reference |
 | `DS4_NEMOCHONK_GDP_PAIR=0` | One GDP state row per warp |
 | `DS4_NEMOCHONK_FLASH=0` | Gather sparse K/V rows and use separate BF16 products |
+| `DS4_NEMOCHONK_KV_RESIDENT_ROWS` | K/V rows kept per sparse layer, 524,288 by default |
+| `DS4_NEMOCHONK_PICK=0` | Store full index score rows for wide long-context appends |
+| `DS4_NEMOCHONK_STREAMS=0` | Write and read the residual streams in separate passes |
+| `DS4_NEMOCHONK_GDP_BF16=0` | Keep F32 GDP projection rows |
+| `DS4_NEMOCHONK_ACT=0` | Activate and quantize expert rows in a second pass |

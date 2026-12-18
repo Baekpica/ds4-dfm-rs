@@ -155,6 +155,15 @@ __host__ __device__ constexpr uint32_t mw_bytes() {
 static_assert(mw_bytes<true>() <= 101376 && mw_bytes<false>() <= 101376,
     "the rings fit GB10's 99 KiB of shared memory per block");
 
+// With ACT, the consumers also share one peak per pair of two m16 tiles.
+template <bool RES>
+__host__ __device__ constexpr uint32_t mw_act_bytes() { return mw_bytes<RES>() + MW_BT / 2 * sizeof(uint32_t); }
+static_assert(mw_act_bytes<true>() <= 101376 && mw_act_bytes<false>() <= 101376, "the peaks fit beside the rings");
+
+__device__ __forceinline__ void mw_consumers_sync() {
+    asm volatile("bar.sync 1, %0;" :: "n"(MW_CONSUMERS * 32) : "memory");
+}
+
 // Activations: [row][K] E4M3 in beam_w_quant's ldmatrix k order with one
 // scale per (row, 128 k) (glmvq_mma8_quant's values, permuted). One warp per
 // 128 block: lane l's four values are 4-byte group l % 8 of 32-byte block l / 8.
@@ -177,13 +186,20 @@ __global__ void mw_quant(uint8_t *out, float *scales, const float *input, uint64
 /* MODE: GATE (gate and up) reads token rows (token_of[pair]) of `act` with
  * their stage scales `act_scale[token][kt]` and writes BF16 rows into
  * `gate`; DOWN reads pair rows of mw_swiglu_quant's `act` (mid8) with
- * `act_scale[pair][kt]` and writes BF16 rows into `out`. */
-template <glmvq_mma_stage MODE, bool RES, typename Count = uint32_t>
+ * `act_scale[pair][kt]` and writes BF16 rows into `out`.
+ *
+ * GATE with ACT (a one-matrix expert): the epilogue applies ACT::apply to
+ * each BF16-rounded value and writes down's input itself, E4M3 rows in
+ * `mid8` with one `mid_scale` per (pair, 128 rows), a unit's tile. The BF16
+ * rows (14 KiB a pair, DRAM-bound) and their second pass are never written. */
+template <glmvq_mma_stage MODE, bool RES, typename Count = uint32_t, typename ACT = void>
 __global__ void __launch_bounds__(MW_THREADS, 1) mw_kernel(const mw_item *items, Count work_count,
         const uint8_t *book, const uint8_t *res_book, const uint8_t *act, const float *act_scale,
-        const uint32_t *token_of, __nv_bfloat16 *gate, __nv_bfloat16 *out, uint32_t rows, uint32_t cols) {
+        const uint32_t *token_of, __nv_bfloat16 *gate, __nv_bfloat16 *out, uint32_t rows, uint32_t cols,
+        uint8_t *mid8 = nullptr, float *mid_scale = nullptr) {
     const uint32_t nitems = work_count;
     static_assert(MODE == GLMVQ_MMA_GATE || MODE == GLMVQ_MMA_DOWN, "up runs as GATE, then mw_swiglu_quant");
+    static_assert(MODE == GLMVQ_MMA_GATE || std::is_void_v<ACT>, "only a gate's rows are activated");
     constexpr uint32_t BM = MW_BM, BT = MW_BT, S = mw_stages<RES>(), C = MW_CONSUMERS, MT = MW_MT;
     constexpr uint32_t PT = MW_PRODUCERS * 32, IXB = mw_index_bytes<RES>(), ATB = BT * GLMVQ_MMA8_ROW;
     constexpr uint32_t STB = mw_stage_bytes<RES>();
@@ -449,6 +465,62 @@ __global__ void __launch_bounds__(MW_THREADS, 1) mw_kernel(const mw_item *items,
         for (uint32_t n = 0; n < NT; n++) {
             const float2 f = __half22float2(hg[n]);
             gn[n][0] = f.x; gn[n][1] = f.y;
+        }
+        if constexpr (!std::is_void_v<ACT>) {
+            uint32_t *amax = (uint32_t *)(empty + S);
+            #pragma unroll
+            for (uint32_t half = 0; half < MT; half += 2) {
+                for (uint32_t i = tid; i < BT / 2; i += C * 32) { amax[i] = 0; }
+                mw_consumers_sync();
+                #pragma unroll
+                for (uint32_t m = half; m < half + 2; m++) {
+                    if (m >= nmt) { break; }
+                    #pragma unroll
+                    for (uint32_t h = 0; h < 2; h++) {
+                        float peak = 0.0f;
+                        #pragma unroll
+                        for (uint32_t n = 0; n < NT; n++) {
+                            #pragma unroll
+                            for (uint32_t j = 0; j < 2; j++) {
+                                const float v = ACT::apply(__bfloat162float(__float2bfloat16_rn(
+                                    glmvq_round(glmvq_mul(acc[m][n][2 * h + j], gn[n][j])))));
+                                acc[m][n][2 * h + j] = v;
+                                peak = fmaxf(peak, fabsf(v));
+                            }
+                        }
+                        // The lanes of q share pair t; the four warps meet in amax.
+                        peak = fmaxf(peak, __shfl_xor_sync(0xffffffffu, peak, 1));
+                        peak = fmaxf(peak, __shfl_xor_sync(0xffffffffu, peak, 2));
+                        const uint32_t t = m * 16 + h * 8 + g;
+                        if (q == 0 && t < nt) { atomicMax(amax + t - half * 16, __float_as_uint(peak)); }
+                    }
+                }
+                mw_consumers_sync();
+                #pragma unroll
+                for (uint32_t m = half; m < half + 2; m++) {
+                    if (m >= nmt) { break; }
+                    #pragma unroll
+                    for (uint32_t h = 0; h < 2; h++) {
+                        const uint32_t t = m * 16 + h * 8 + g;
+                        if (t >= nt) { continue; }
+                        const float peak = __uint_as_float(amax[t - half * 16]), scale = peak / GLMVQ_E4M3_MAX;
+                        const float inv = peak > 0.0f ? 1.0f / scale : 0.0f;
+                        uint8_t *to = mid8 + (uint64_t)(offset + t) * rows;
+                        // Down reads these rows with ldmatrix: store them in its k order.
+                        #pragma unroll
+                        for (uint32_t n = 0; n < NT; n++) {
+                            *(uint16_t *)(to + beam_w_perm(c0 + 8 * n)) = (uint16_t)__nv_cvt_float2_to_fp8x2(
+                                make_float2(acc[m][n][2 * h] * inv, acc[m][n][2 * h + 1] * inv), __NV_SATFINITE, __NV_E4M3);
+                        }
+                        if (q == 0 && warp == 0) {
+                            mid_scale[(uint64_t)(offset + t) * (rows / GLMVQ_MMA8_K) + row / GLMVQ_MMA8_K] = scale;
+                        }
+                    }
+                }
+                // amax is rewritten only after every consumer read it.
+                mw_consumers_sync();
+            }
+            continue;
         }
         __nv_bfloat16 *dst = MODE == GLMVQ_MMA_GATE ? gate : out;
         #pragma unroll

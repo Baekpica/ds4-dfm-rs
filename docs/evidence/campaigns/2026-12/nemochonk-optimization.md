@@ -423,3 +423,245 @@ in both processes. Each build ran each case once.
 [Run details](../../../../speed-bench/gb10_spark_nemochonk_hvq_4738a4a3_mtp3.meta.txt) ·
 [Cold CSV](../../../../speed-bench/gb10_spark_nemochonk_hvq_4738a4a3_mtp3_cold.csv) ·
 [Run details](../../../../speed-bench/gb10_spark_nemochonk_hvq_4738a4a3_mtp3_cold.meta.txt)
+
+## Long-context prefill
+
+The `11d6eec0` build slowed sharply past its 131,072-row K/V ring. The
+steps below were measured on working builds of the tree committed as
+`8c63abb30369716b04382145d3a548512f8e02c0`. Each switch selects the
+earlier path in that tree. Boot, driver, clock service and guard are
+those of the published sweep. Busy SM clocks were 2,164–2,190 MHz and
+every process exited normally.
+
+Concatenate 68 copies of `tests/long_context_story_prompt.txt` with one
+newline after each (SHA-256
+`e6ad583452029486bd17386baeccb852feaec880f88ab2f9c50b0258e0484464`).
+Run `ds4-bench` with `--ctx-alloc 262400 --ctx-start 65536 --ctx-max
+262144 --step-mul 2 --gen-tokens 32 --mtp-draft 3`. Prefill tok/s:
+
+| Build | 64K cold | 64K → 128K | 128K → 256K | Minimum available |
+|---|---:|---:|---:|---:|
+| `11d6eec0` | 1,149.20 | 1,093.04 | 247.40 | 8.81 GiB |
+| 524,288 resident rows | 1,146.12 | 1,089.86 | 906.49 | 6.95 GiB |
+| Sampled floor, per tile | 1,143.22 | 1,099.89 | 1,047.46 | 6.65 GiB |
+| Striped floor, score layout, stream and projection rows | 1,201.62 | 1,188.01 | 1,162.83 | 6.66 GiB |
+
+Generated IDs and draft cycles were identical in all four runs, as were
+the 64K and 128K logits. At 256K the last three share their logits. The
+first build differs from them by a full-vocabulary KL of 3.04e-8 with the
+same top choice: it gathered spilled rows outside the fused kernel. Its
+256K decode ran the same nine cycles at 27.37 tok/s against 34.00, 33.30
+and 33.95, since one-row calls also read spilled rows.
+
+### Resident rows
+
+Index scores select from the whole history with little recency bias.
+In the 128K → 256K append 26% of the selected rows were older than the
+ring, and each came back through its own file read. A layer now keeps
+524,288 rows by default: 2.49 GiB more than the earlier ring across 12
+layers once the context exceeds it. `DS4_NEMOCHONK_KV_RESIDENT_ROWS`
+accepts 4,096 to 1,048,576. The host plan prices the rows and the
+staging buffer. Snapshots record their own ring size and store rows in
+history order, so a restore accepts any ring up to the saved context.
+
+### Staged spill rows
+
+Past the ring, an append of at least 128 rows reads each layer's whole
+spill once, in order, into a device buffer the size of the spill. The
+fused attention kernel then addresses ring and staged rows. Narrower
+calls keep per-row reads. With `DS4_NEMOCHONK_KV_RESIDENT_ROWS=4096` the
+2K–32K sweep spills nearly everything:
+
+| Frontier | 2K | 4K | 8K | 16K | 32K |
+|---|---:|---:|---:|---:|---:|
+| Prefill, 4,096 resident | 1,015.74 | 1,096.39 | 1,156.63 | 1,152.04 | 1,138.84 |
+| Prefill, default | 971.99 | 1,095.43 | 1,171.55 | 1,169.22 | 1,153.24 |
+| MTP 3 decode, 4,096 resident | 34.3 | 32.9 | 29.3 | 28.4 | 29.5 |
+| MTP 3 decode, default | 33.7 | 36.0 | 36.1 | 36.5 | 39.4 |
+
+All 15 logit, token and cycle files matched. Decode with spilled rows
+remains slower: one-row calls read each selected row.
+
+At the final commit, `DS4_NEMOCHONK_KV_RESIDENT_ROWS=131072` repeats the
+first table's workload with the earlier ring:
+
+| Ring rows | 64K cold | 64K → 128K | 128K → 256K | 256K decode |
+|---|---:|---:|---:|---:|
+| 131,072 at `11d6eec0` | 1,149.20 | 1,093.04 | 247.40 | 27.37 |
+| 131,072, staged | 1,241.19 | 1,220.99 | 1,155.53 | 26.39 |
+| 524,288 | 1,201.62 | 1,188.01 | 1,162.83 | 33.95 |
+
+The 524,288-row line is the earlier working build. Staged and resident
+rows gave equal logits and tokens at all three frontiers. Staging
+restores the append with 69 MB of buffer at this context. The larger
+ring is kept for decode, which ran the same nine cycles 29% faster.
+
+### Sampled selection floor
+
+Systems traces of a cold 262,144-token plain prefill give the
+kernel time of the chunk ending near 258K, over 12 sparse layers:
+
+| Kernel ms per 4,096 rows | Full select | Floor per tile | Striped | Score layout, 16 rows |
+|---|---:|---:|---:|---:|
+| `score_fp8` | 504 | 516 | 481 | 223 |
+| `axk2_topk_kernel` | 989 | – | – | – |
+| `pick_select` and `pick_floor` | – | 46 | 32 | 32 |
+| Chunk wall | 4,919 | 3,991 | 3,942 | 3,446 |
+
+The last column also contains the stream, projection and activation
+changes below. Each query scores one key in 32, offset by a hash, and
+takes the 128th of those scores as its floor. A second pass scores every
+key and keeps the pairs at or above the floor. An exact select over the
+pairs writes IDs in the full selector's order. A row that keeps fewer
+than 2,048 or more than 8,192 pairs sets a flag and the layer-chunk
+repeats through the full select. The model-free check kept 3,664–4,475
+of 40,000 keys per row and reproduced the full selection, including a
+forced fallback. Appends under 128 rows or 32,768 keys keep the full
+select. `DS4_NEMOCHONK_PICK=0` disables the floor.
+
+Query codes previously sat head-major in shared memory, which placed
+eight lanes of a warp's MMA operand on one bank. Stored by 32-dim step
+and lane, the operand is 256 contiguous bytes. Blocks now hold 16
+queries, so keys stay in registers across more products. At 258K keys
+the two changes took scoring from about 56 to 120 TFLOP/s against the
+215.6 TFLOP/s E4M3 peak at this clock.
+
+### Stream and projection rows
+
+A chunk's three residual streams occupy 138 MB and every sublayer wrote
+them, then read them back in a second kernel. `write_read` defers each
+write to the following read and folds in the routed block's shared
+update. A GDP mixer's projections feed a convolution and a gate that
+round to BF16, so the E4M3 product now writes BF16 rows (503 → 252 MB
+per chunk). Paired fresh MTP 3 processes, prefill tok/s:
+
+| Frontier | 2K | 4K | 8K | 16K | 32K |
+|---|---:|---:|---:|---:|---:|
+| Fused streams | 1,030.66 | 1,132.85 | 1,207.51 | 1,212.93 | 1,197.54 |
+| `DS4_NEMOCHONK_STREAMS=0` | 994.37 | 1,099.99 | 1,179.64 | 1,177.71 | 1,163.59 |
+| BF16 projections | 1,039.00 | 1,147.46 | 1,228.96 | 1,227.80 | 1,213.19 |
+| `DS4_NEMOCHONK_GDP_BF16=0` | 1,025.05 | 1,132.90 | 1,208.52 | 1,212.02 | 1,197.47 |
+| BF16 projections, repeat | 1,043.72 | 1,144.35 | 1,233.32 | 1,233.20 | 1,218.60 |
+
+Stream fusion gained 2.4–3.6% and BF16 projections 1.0–2.1%. Logits
+and tokens were identical within each group.
+
+### Fused expert activation
+
+The routed experts wrote 10 × 7,168 BF16 gate values per row, and a
+second kernel activated and quantized them for the down product. The
+gate product now applies the squared ReLU in its epilogue, takes each
+64-row tile's peak in shared memory and writes E4M3 codes and scales.
+`make test-minimax-mma8w` compares rows and scales bit for bit with the
+two-pass path in four layouts. Its isolated R13 case took 4.31 against
+5.05 ms. Paired fresh MTP 3 processes in the order on, off, on, off:
+
+| Frontier | 2K | 4K | 8K | 16K | 32K |
+|---|---:|---:|---:|---:|---:|
+| Fused | 977.14 | 1,181.00 | 1,269.80 | 1,273.87 | 1,251.58 |
+| `DS4_NEMOCHONK_ACT=0` | 975.32 | 1,153.21 | 1,231.11 | 1,227.45 | 1,215.24 |
+| Fused | 1,065.71 | 1,186.03 | 1,266.60 | 1,262.55 | 1,254.17 |
+| `DS4_NEMOCHONK_ACT=0` | 1,037.02 | 1,148.57 | 1,238.23 | 1,236.12 | 1,219.91 |
+
+From 4K the gain was 2.1–3.8% with identical logits. The first 2K chunk
+varied by 9% between equal runs. MTP 3 decode stayed at 34–39.5 tok/s.
+
+### Disk checkpoints
+
+A restart check on the new ring found three host faults, fixed in
+`38a37ce3`:
+
+- The host's payload check required a 131,072-row ring. With any other
+  ring every save failed with `invalid NemoChonk session payload prefix`.
+  It now accepts a ring up to the saved context.
+- A record is found by its text. That text came from decoded tokens,
+  and NemoChonk controls decode to nothing while the prompt spells
+  them, so no record ever matched. `Vocab::prompt_text` spells them.
+- Once records matched, a re-rendered turn restored the shallower
+  record instead of rewinding the live state. In every family, a record
+  no deeper than the live rewind is now skipped.
+
+Cached tokens at 16,384 context with three proposals, thinking disabled
+and an 8,531-token first prompt:
+
+| Request | Before | Key text only | All three |
+|---|---:|---:|---:|
+| Next turn in the same process | 8,531 | 8,192 | 8,531 |
+| Next turn after a restart | 0 | 8,192 | 8,192 |
+
+The server keys records by its binary and every `DS4_*` setting, so a
+record never crosses ring sizes there. Turn records serve OpenAI chat
+requests without thinking or tools, as in every family.
+
+### Remaining kernel time
+
+The same cold 262,144-token trace at the final tree measured 1,225.62
+tok/s under Systems, against 1,005.03 for the full select with resident
+rows. Kernel ms per 4,096-row chunk:
+
+| Kernel | Near 16K | Near 258K |
+|---|---:|---:|
+| Routed experts (`mw_kernel`) | 1,030.6 | 1,038.4 |
+| Q4_K E4M3 products and preparation | 825.4 | 826.7 |
+| GDP recurrence, preparation and output | 456.0 | 452.8 |
+| Stream write and read | 267.7 | 264.4 |
+| Q4_K FP16 products and preparation | 250.8 | 249.8 |
+| Sparse attention | 123.1 | 155.3 |
+| Index score and select | 48.4 | 254.8 |
+| Chunk wall | 3,194.3 | 3,446.0 |
+
+Expert and Q4_K products now take 61% of a long-context chunk. Both were
+tuned in the first campaign and stay as they are. Decode over a long
+history still selects through the full score rows and reads spilled rows
+one at a time.
+
+### Published long-context sweep
+
+Engine `8c63abb30369716b04382145d3a548512f8e02c0`, three proposals, 64
+greedy tokens per frontier, fresh processes, same boot and guard. The
+incremental command is the published one. Prefill tok/s:
+
+| Context | Added | `4738a4a3` | Run 1 | Repeat | MTP 3 decode, run 1 |
+|---:|---:|---:|---:|---:|---:|
+| 2K | 2K | 975.01 | 916.71 | 997.65 | 36.13 |
+| 4K | 2K | 1,103.59 | 1,179.29 | 1,190.11 | 37.31 |
+| 8K | 4K | 1,186.52 | 1,266.21 | 1,274.60 | 37.82 |
+| 16K | 8K | 1,179.01 | 1,262.42 | 1,266.97 | 38.26 |
+| 32K | 16K | 1,164.17 | 1,245.69 | 1,252.33 | 38.11 |
+| 64K | 32K | 1,137.92 | 1,239.86 | 1,248.17 | 38.67 |
+
+From 4K the two runs gained 6.7–9.7%. Their six-frontier means were
+1,185.03 and 1,204.97 prefill and 37.72 and 37.77 decode tok/s, against
+1,124.37 and 37.88. The first 2,048-row chunk ranged from 917 to 1,066
+tok/s across equal processes in this round. Its cause was not isolated.
+Both runs gave equal logits at every frontier, the same 384 IDs and the
+earlier 17, 17, 17, 17, 17 and 16 cycles. A cold 65,536-token prompt
+measured **1,243.38 prefill and 37.84 decode tok/s** (1,151.96 and 37.58
+before). All its 262,144 logits equal the `11d6eec0` cold frontier.
+
+The long run allocates the native 1,048,576 tokens, prefills 65,472 cold
+and doubles four times. It keeps the default 524,288 rows, so the last
+step stages spilled rows for every chunk:
+
+| Context | Added | Prefill | MTP 3 decode | Cycles | ms per cycle |
+|---:|---:|---:|---:|---:|---:|
+| 65,472 | 65,472 | 1,228.18 | 36.06 | 17 | 104 |
+| 130,944 | 65,472 | 1,218.60 | 34.63 | 18 | 103 |
+| 261,888 | 130,944 | 1,189.65 | 32.02 | 19 | 105 |
+| 523,776 | 261,888 | 1,138.09 | 25.76 | 23 | 108 |
+| 1,047,552 | 523,776 | 978.55 | 17.86 | 25 | 143 |
+
+The 1,047,552 tokens took 982 s of prefill, 1,066 tok/s overall. Decode
+falls with accepted proposals on this text. Only the last frontier adds
+time per cycle, from row reads. Busy SM clocks were 2,184–2,190 MHz in
+the short runs. The long run recorded 457 samples from 2,093 to 2,190
+MHz, 416 of them at 2,184 and five below 2,171. Available memory stayed
+above 9.5 GiB in the short runs and 4.43 GiB in the long one. Full PSI
+peaked at 1.43%.
+
+[MTP 3 CSV](../../../../speed-bench/gb10_spark_nemochonk_hvq_8c63abb3_mtp3.csv) · [Run details](../../../../speed-bench/gb10_spark_nemochonk_hvq_8c63abb3_mtp3.meta.txt) ·
+[Repeat CSV](../../../../speed-bench/gb10_spark_nemochonk_hvq_8c63abb3_mtp3_repeat.csv) · [Run details](../../../../speed-bench/gb10_spark_nemochonk_hvq_8c63abb3_mtp3_repeat.meta.txt) ·
+[Cold 64K CSV](../../../../speed-bench/gb10_spark_nemochonk_hvq_8c63abb3_mtp3_cold.csv) · [Run details](../../../../speed-bench/gb10_spark_nemochonk_hvq_8c63abb3_mtp3_cold.meta.txt) ·
+[64K–1M CSV](../../../../speed-bench/gb10_spark_nemochonk_hvq_8c63abb3_mtp3_long.csv) · [Run details](../../../../speed-bench/gb10_spark_nemochonk_hvq_8c63abb3_mtp3_long.meta.txt) ·
+[`11d6eec0` 64K–256K CSV](../../../../speed-bench/gb10_spark_nemochonk_hvq_11d6eec0_mtp3_long.csv) · [Run details](../../../../speed-bench/gb10_spark_nemochonk_hvq_11d6eec0_mtp3_long.meta.txt) ·
+[Plot](../../../../speed-bench/gb10_spark_nemochonk_hvq_8c63abb3_ts.svg)

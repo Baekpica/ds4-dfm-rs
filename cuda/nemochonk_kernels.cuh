@@ -1,6 +1,8 @@
 #ifndef DS4_NEMOCHONK_KERNELS_CUH
 #define DS4_NEMOCHONK_KERNELS_CUH
 
+#include "axk2_topk.cuh"
+
 /* NemoChonk-Flash row kernels. Every position carries three BF16 residual
  * streams; a sublayer reads their mix, and writes its update back into each.
  *
@@ -127,6 +129,58 @@ __global__ void write_streams(bf *st, const float *update, mix keep, mix gain) {
     }
 }
 
+/* A write and the reads that follow it in one pass over the row's streams
+ * (a chunk's streams, 138 MB at 4,096 rows, do not fit L2): write_streams of
+ * update (+ add), then read_norm into each of `out`. A thread reads its
+ * columns before any output is written, so out[i].x may be update or add. */
+struct stream_read {
+    float *x;
+    bf *xb;
+    mix f;
+    const bf *weight;
+};
+
+template <unsigned READS>
+struct stream_reads { stream_read r[READS]; };
+
+template <unsigned READS>
+__global__ void write_read(bf *st, const float *update, const float *add, mix keep, mix gain, stream_reads<READS> out) {
+    constexpr unsigned T = 256, V = H / T;
+    __shared__ float part[T / 32];
+    const size_t t = blockIdx.x;
+    float v[READS][V], ss[READS] = {};
+    #pragma unroll
+    for (unsigned j = 0; j < V; j++) {
+        const size_t d = t * H + threadIdx.x + j * T;
+        const float u = round_bf(add ? update[d] + add[d] : update[d]);
+        float a[READS] = {};
+        for (unsigned s = 0; s < STREAMS; s++) {
+            bf *p = st + (t * STREAMS + s) * H + threadIdx.x + j * T;
+            const bf w = __float2bfloat16_rn(fmaf(float(*p), keep.f[s], u * gain.f[s]));
+            *p = w;
+            #pragma unroll
+            for (unsigned i = 0; i < READS; i++) { a[i] = fmaf(float(w), out.r[i].f.f[s], a[i]); }
+        }
+        #pragma unroll
+        for (unsigned i = 0; i < READS; i++) {
+            v[i][j] = a[i];
+            ss[i] = fmaf(a[i], a[i], ss[i]);
+        }
+    }
+    #pragma unroll
+    for (unsigned i = 0; i < READS; i++) {
+        const stream_read &o = out.r[i];
+        const float inv = rsqrtf(block_sum(ss[i], part, T / 32) / H + EPS);
+        #pragma unroll
+        for (unsigned j = 0; j < V; j++) {
+            const unsigned d = threadIdx.x + j * T;
+            const bf y = __float2bfloat16_rn(v[i][j] * inv * float(o.weight[d]));
+            o.x[t * H + d] = __bfloat162float(y);
+            if (o.xb) { o.xb[t * H + d] = y; }
+        }
+    }
+}
+
 __global__ void act_rows(float *x, size_t count) {
     const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i < count) { x[i] = round_bf(act(round_bf(x[i]))); }
@@ -168,12 +222,21 @@ __global__ void layer_norm(float *out, const float *x, const bf *weight, const b
     }
 }
 
+/* A projection's rows. Their readers round to BF16, so the E4M3 path writes
+ * BF16 itself: half the bytes of a chunk's rows, which do not fit L2. */
+enum proj_type { PROJ_F32, PROJ_BF16 };
+
+__device__ __forceinline__ float proj_value(const void *rows, proj_type type, size_t i) {
+    return type == PROJ_BF16 ? float(((const bf *)rows)[i]) : round_bf(((const float *)rows)[i]);
+}
+
 /* GDP inputs. y holds the q | k | v projections of one row, each channel
  * convolved over its last four rows; `tail` carries the three rows before
  * the chunk. */
 struct gdp_in {
-    const float *y[3];
+    const void *y[3];
     const bf *tap[3];
+    proj_type type;
 };
 
 __device__ __forceinline__ unsigned gdp_part(unsigned channel) {
@@ -203,9 +266,9 @@ __global__ void gdp_prep(float *out, gdp_in in, const float *tail, unsigned n) {
         #pragma unroll
         for (unsigned w = 0; w < GDP_TAPS; w++) {
             const long row = (long)t + w - (GDP_TAPS - 1);
-            const float x = row >= 0 ? in.y[part][(size_t)row * width + col + i]
-                                     : tail[(size_t)(row + GDP_TAPS - 1) * GDP_IN + channel + i];
-            acc = fmaf(round_bf(x), float(in.tap[part][(col + i) * GDP_TAPS + w]), acc);
+            const float x = row >= 0 ? proj_value(in.y[part], in.type, (size_t)row * width + col + i)
+                                     : round_bf(tail[(size_t)(row + GDP_TAPS - 1) * GDP_IN + channel + i]);
+            acc = fmaf(x, float(in.tap[part][(col + i) * GDP_TAPS + w]), acc);
         }
         v[i] = silu(acc);
         ss = fmaf(v[i], v[i], ss);
@@ -227,7 +290,7 @@ __global__ void gdp_tail(float *tail, gdp_in in, unsigned n, float *cuts) {
         for (unsigned count = 1; count < n; count++) {
             for (unsigned r = 0; r < GDP_TAPS - 1; r++) {
                 const int row = (int)(count + r) - (int)(GDP_TAPS - 1);
-                cuts[(size_t)r * GDP_IN + channel] = row >= 0 ? in.y[part][(size_t)row * width + col]
+                cuts[(size_t)r * GDP_IN + channel] = row >= 0 ? proj_value(in.y[part], in.type, (size_t)row * width + col)
                     : tail[(size_t)(count + r) * GDP_IN + channel];
             }
             cuts += NEMO_GDP * NEMO_GDP_FLOATS + H;
@@ -236,7 +299,8 @@ __global__ void gdp_tail(float *tail, gdp_in in, unsigned n, float *cuts) {
     float keep[GDP_TAPS - 1];
     for (unsigned r = 0; r < GDP_TAPS - 1; r++) {
         const long row = (long)n + r - (GDP_TAPS - 1);
-        keep[r] = row >= 0 ? in.y[part][(size_t)row * width + col] : tail[(size_t)(row + GDP_TAPS - 1) * GDP_IN + channel];
+        keep[r] = row >= 0 ? proj_value(in.y[part], in.type, (size_t)row * width + col)
+                           : tail[(size_t)(row + GDP_TAPS - 1) * GDP_IN + channel];
     }
     for (unsigned r = 0; r < GDP_TAPS - 1; r++) { tail[(size_t)r * GDP_IN + channel] = keep[r]; }
 }
@@ -330,13 +394,13 @@ gdp_pair(float *state, float *out, const float *__restrict__ prep, const float *
 }
 
 // o = RMSNorm_64(out * silu(gate)) * o_norm, a warp per head.
-__global__ void gdp_out(float *o, const float *gate, const bf *weight, unsigned n) {
+__global__ void gdp_out(float *o, const void *gate, proj_type type, const bf *weight, unsigned n) {
     const size_t warp = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) / 32, t = warp / GDP_HEADS;
     if (t >= n) { return; }
     const unsigned d = (warp % GDP_HEADS) * GDP_V + (threadIdx.x & 31) * 2;
     float2 *p = (float2 *)(o + t * GDP_O + d);
-    const float2 g = *(const float2 *)(gate + t * GDP_O + d);
-    const float a = p->x * silu(round_bf(g.x)), b = p->y * silu(round_bf(g.y));
+    const float a = p->x * silu(proj_value(gate, type, t * GDP_O + d));
+    const float b = p->y * silu(proj_value(gate, type, t * GDP_O + d + 1));
     const float inv = rsqrtf(warp_sum(a * a + b * b) / GDP_V + EPS);
     *p = make_float2(round_bf(a * inv * float(weight[d])), round_bf(b * inv * float(weight[d + 1])));
 }
@@ -386,38 +450,86 @@ __global__ void index_query(uint8_t *codes, float *wq, const float *iq, const fl
 
 /* Index scores on E4M3 tensor cores (ERNIE's kernel with one n8 tile: the
  * eight heads are the MMA's columns). score = s_k sum_h wq_h relu(c_h); keys
- * after the query's position score -inf. Eight warps take 16 keys each. */
-enum { SCORE_WARPS = 8, SCORE_KEYS = 16 * SCORE_WARPS, SCORE_ROWS = 4 };
+ * after the query's position score -inf. Eight warps take 16 keys each and
+ * hold them in registers across the block's queries. Query codes sit in
+ * shared memory by 32-dim step, then lane: a warp's B operand is 256
+ * contiguous bytes (head-major rows put eight lanes on one bank, and the
+ * shared-memory pipe then set the MMA rate at a quarter of its peak).
+ *
+ * A wide append at a long context never writes its score rows (4 bytes a
+ * key, read five times by the radix select: DRAM-bound past L2):
+ *
+ *   SAMPLE  one key in PICK_STEP, jittered     -> floor = PICK_RANK-th score
+ *   PICK    every key; score >= floor is kept  -> ~PICK_RANK * PICK_STEP pairs
+ *   pick_select: exact top-k of the kept pairs, in the full selection's order
+ *
+ * Grid: x a block of SCORE_ROWS queries, y a contiguous stripe of keys. One
+ * PICK launch takes the whole append stripe by stripe (x runs first), so
+ * every query block meets a PICK_STRIPE of keys while it sits in L2. */
+enum { SCORE_WARPS = 8, SCORE_KEYS = 16 * SCORE_WARPS, SCORE_ROWS = 16 };
+enum { PICK_STEP = 32, PICK_RANK = 128, PICK_CAP = 8192, PICK_THREADS = 512, PICK_WARPS = PICK_THREADS / 32,
+       PICK_STRIPE = 32768 };
+enum score_mode { SCORE_STORE, SCORE_SAMPLE, SCORE_PICK };
 
+// STORE and SAMPLE write `scores` rows of `stride`; PICK appends (score bits, key) pairs per row.
+struct score_sink {
+    float *scores;
+    unsigned stride;
+    const float *floor;
+    uint32_t *count;
+    uint2 *picked;
+};
+
+// A sampled column's key: one per PICK_STEP keys, offset by a hash so periodic text does not alias.
+template <score_mode MODE>
+__device__ __forceinline__ unsigned score_key(unsigned column, unsigned nkeys) {
+    if constexpr (MODE != SCORE_SAMPLE) { return column; }
+    return min(column * PICK_STEP + ((column * 0x9E3779B1u) >> 27), nkeys - 1);
+}
+
+template <score_mode MODE>
 __global__ void __launch_bounds__(SCORE_WARPS * 32)
-score_fp8(float *scores, const uint8_t *codes, const float *wq, const uint8_t *keys, unsigned rows, unsigned pos0,
-          unsigned nkeys, unsigned stride) {
+score_fp8(score_sink sink, const uint8_t *codes, const float *wq, const uint8_t *keys, unsigned rows, unsigned pos0,
+          unsigned nkeys) {
     __shared__ __align__(16) uint8_t qc[SCORE_ROWS * IDX_Q];
     __shared__ float ws[SCORE_ROWS * IDX_HEADS];
     const unsigned tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, qd = lane & 3;
     const unsigned r0 = blockIdx.x * SCORE_ROWS, nrows = min((unsigned)SCORE_ROWS, rows - r0);
+    // Unit i of a row: head i / 16, step (i % 16) / 4, lane part i % 4.
     for (unsigned i = tid; i < SCORE_ROWS * IDX_Q / 8; i += SCORE_WARPS * 32) {
-        const unsigned r = i / (IDX_Q / 8);
-        *(uint2 *)(qc + i * 8) = r < nrows ? *(const uint2 *)(codes + (size_t)r0 * IDX_Q + i * 8) : make_uint2(0, 0);
+        const unsigned r = i / (IDX_Q / 8), unit = i % (IDX_Q / 8), head = unit / 16, step = unit % 16 / 4;
+        *(uint2 *)(qc + ((r * 4 + step) * 32 + head * 4 + unit % 4) * 8) =
+            r < nrows ? *(const uint2 *)(codes + (size_t)r0 * IDX_Q + i * 8) : make_uint2(0, 0);
     }
     for (unsigned i = tid; i < SCORE_ROWS * IDX_HEADS; i += SCORE_WARPS * 32) {
         ws[i] = i / IDX_HEADS < nrows ? wq[(size_t)r0 * IDX_HEADS + i] : 0.f;
     }
     __syncthreads();
 
-    const unsigned last = pos0 + r0 + nrows - 1, tiles = (nkeys + SCORE_KEYS - 1) / SCORE_KEYS;
-    for (unsigned tile = blockIdx.y; tile < tiles; tile += gridDim.y) {
+    float floor[SCORE_ROWS] = {};
+    if constexpr (MODE == SCORE_PICK) {
+        for (unsigned r = 0; r < nrows; r++) { floor[r] = sink.floor[r0 + r]; }
+    }
+    constexpr unsigned STEP = MODE == SCORE_SAMPLE ? PICK_STEP : 1;
+    const unsigned columns = (nkeys + STEP - 1) / STEP;
+    const unsigned last = pos0 + r0 + nrows - 1, tiles = (columns + SCORE_KEYS - 1) / SCORE_KEYS;
+    const unsigned stripe = (tiles + gridDim.y - 1) / gridDim.y, end = min(tiles, (blockIdx.y + 1) * stripe);
+    for (unsigned tile = blockIdx.y * stripe; tile < end; tile++) {
         const unsigned key0 = tile * SCORE_KEYS + warp * 16;
-        if (key0 >= nkeys) { continue; }
-        if (key0 > last) {
-            for (unsigned i = lane; i < 16 * nrows; i += 32) {
-                const unsigned key = key0 + i % 16;
-                if (key < nkeys) { scores[(size_t)(r0 + i / 16) * stride + key] = -INFINITY; }
+        if (key0 >= columns) { continue; }
+        if (key0 * STEP > last) {
+            if constexpr (MODE != SCORE_PICK) {
+                for (unsigned i = lane; i < 16 * nrows; i += 32) {
+                    const unsigned key = key0 + i % 16;
+                    if (key < columns) { sink.scores[(size_t)(r0 + i / 16) * sink.stride + key] = -INFINITY; }
+                }
             }
             continue;
         }
         // A: keys key0 + g and + 8. Both operands read bytes 8qd..8qd+7 of a k block as k 4qd.. and 16+4qd..
-        const unsigned k_lo = min(key0 + g, nkeys - 1), k_hi = min(key0 + g + 8, nkeys - 1);
+        const unsigned col_lo = key0 + g, col_hi = col_lo + 8;
+        const unsigned k_lo = score_key<MODE>(min(col_lo, columns - 1), nkeys);
+        const unsigned k_hi = score_key<MODE>(min(col_hi, columns - 1), nkeys);
         const uint8_t *lo_row = keys + (size_t)k_lo * KEY_ROW, *hi_row = keys + (size_t)k_hi * KEY_ROW;
         uint32_t a[4][4];
         #pragma unroll
@@ -432,10 +544,9 @@ score_fp8(float *scores, const uint8_t *codes, const float *wq, const uint8_t *k
         const float s_lo = *(const float *)(lo_row + IDX_D), s_hi = *(const float *)(hi_row + IDX_D);
         for (unsigned r = 0; r < nrows; r++) {
             float c[4] = {};
-            const uint8_t *q = qc + (r * IDX_HEADS + g) * IDX_D;
             #pragma unroll
             for (unsigned kb = 0; kb < 4; kb++) {
-                const uint2 b = *(const uint2 *)(q + kb * 32 + qd * 8);
+                const uint2 b = *(const uint2 *)(qc + ((r * 4 + kb) * 32 + lane) * 8);
                 ernie_mma_e4m3(c, a[kb], b.x, b.y);
             }
             // c[0..1]: key g, heads 2qd and 2qd + 1; c[2..3]: key g + 8.
@@ -446,12 +557,146 @@ score_fp8(float *scores, const uint8_t *codes, const float *wq, const uint8_t *k
                 lo += __shfl_xor_sync(0xffffffffu, lo, s);
                 hi += __shfl_xor_sync(0xffffffffu, hi, s);
             }
-            const unsigned position = pos0 + r0 + r, key_lo = key0 + g, key_hi = key_lo + 8;
-            float *dst = scores + (size_t)(r0 + r) * stride;
-            if (qd == 0 && key_lo < nkeys) { dst[key_lo] = key_lo <= position ? lo * s_lo : -INFINITY; }
-            if (qd == 1 && key_hi < nkeys) { dst[key_hi] = key_hi <= position ? hi * s_hi : -INFINITY; }
+            if (qd > 1) { continue; }
+            const unsigned position = pos0 + r0 + r, column = qd ? col_hi : col_lo, key = qd ? k_hi : k_lo;
+            const float score = qd ? hi * s_hi : lo * s_lo;
+            if (column >= columns) { continue; }
+            if constexpr (MODE == SCORE_PICK) {
+                if (key > position || !(score >= floor[r])) { continue; }
+                const uint32_t slot = atomicAdd(sink.count + r0 + r, 1u);
+                if (slot < PICK_CAP) {
+                    sink.picked[(size_t)(r0 + r) * PICK_CAP + slot] = make_uint2(__float_as_uint(score), key);
+                }
+            } else {
+                sink.scores[(size_t)(r0 + r) * sink.stride + column] = key <= position ? score : -INFINITY;
+            }
         }
     }
+}
+
+// Warp 0 of a radix pass: the digit holding the `need`-th largest key, bins from the top, eight per lane.
+__device__ __forceinline__ void pick_digit(const uint32_t *total, uint32_t need, uint32_t lane, uint32_t *digit,
+                                           uint32_t *left) {
+    uint32_t count[8], local = 0;
+    #pragma unroll
+    for (uint32_t j = 0; j < 8; j++) {
+        count[j] = total[255u - (lane * 8u + j)];
+        local += count[j];
+    }
+    const uint32_t incl = axk2_warp_scan(local, lane), excl = incl - local;
+    if (excl >= need || need > incl) { return; }
+    uint32_t run = excl;
+    #pragma unroll
+    for (uint32_t j = 0; j < 8; j++) {
+        if (run + count[j] >= need) {
+            *digit = 255u - (lane * 8u + j);
+            *left = need - run;
+            return;
+        }
+        run += count[j];
+    }
+}
+
+// floor[row] = the PICK_RANK-th largest of a row's `n` sampled scores.
+__global__ void __launch_bounds__(256) pick_floor(float *floor, const float *scores, uint32_t n, uint32_t stride) {
+    constexpr uint32_t WARPS = 8;
+    __shared__ uint32_t hist[WARPS][256], total[256], digit, left;
+    const uint32_t t = threadIdx.x, lane = t & 31u, warp = t >> 5;
+    const float *row = scores + (size_t)blockIdx.x * stride;
+    uint32_t prefix = 0, mask = 0, need = PICK_RANK;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        for (uint32_t b = lane; b < 256; b += 32) { hist[warp][b] = 0; }
+        __syncwarp();
+        for (uint32_t i = t; i < n; i += WARPS * 32) {
+            const uint32_t key = axk2_topk_key(row[i]);
+            if ((key & mask) == prefix) { atomicAdd(&hist[warp][(key >> shift) & 255u], 1u); }
+        }
+        __syncthreads();
+        uint32_t c = 0;
+        for (uint32_t w = 0; w < WARPS; w++) { c += hist[w][t]; }
+        total[t] = c;
+        __syncthreads();
+        if (warp == 0) { pick_digit(total, need, lane, &digit, &left); }
+        __syncthreads();
+        prefix |= digit << shift;
+        need = left;
+        mask |= 255u << shift;
+    }
+    // Undo axk2_topk_key.
+    if (!t) { floor[blockIdx.x] = __uint_as_float(prefix & 0x80000000u ? prefix ^ 0x80000000u : ~prefix); }
+}
+
+constexpr uint32_t pick_bytes() {
+    return PICK_CAP * sizeof(uint64_t) + (PICK_WARPS + 1) * 256 * sizeof(uint32_t) + TOPK * sizeof(uint32_t);
+}
+
+/* Exact top-k of a row's kept pairs, a block per row. Pairs arrive in any
+ * order, so the select runs on unique (score, lowest key first) words and
+ * the winners are sorted: keys above the k-th score by position, then the
+ * ties at it, as axk2_topk_kernel writes them. A row whose floor kept fewer
+ * than TOPK pairs or overflowed PICK_CAP sets `failed`. */
+__global__ void __launch_bounds__(PICK_THREADS)
+pick_select(uint32_t *selected, uint32_t *failed, const uint32_t *count, const uint2 *picked) {
+    extern __shared__ __align__(8) uint8_t memory[];
+    __shared__ uint32_t digit, left, cursor;
+    auto *word = (uint64_t *)memory;
+    auto *hist = (uint32_t *)(word + PICK_CAP), *total = hist + PICK_WARPS * 256, *chosen = total + 256;
+    const uint32_t t = threadIdx.x, lane = t & 31u, warp = t >> 5, n = count[blockIdx.x];
+    if (n < TOPK || n > PICK_CAP) {
+        if (!t) { atomicOr(failed, 1u); }
+        return;
+    }
+    const uint2 *src = picked + (size_t)blockIdx.x * PICK_CAP;
+    for (uint32_t i = t; i < n; i += PICK_THREADS) {
+        word[i] = (uint64_t)axk2_topk_key(__uint_as_float(src[i].x)) << 32 | (0xFFFFFFFFu - src[i].y);
+    }
+    if (!t) { cursor = 0; }
+    __syncthreads();
+
+    uint64_t prefix = 0, mask = 0;
+    uint32_t need = TOPK;
+    for (int shift = 56; shift >= 0; shift -= 8) {
+        for (uint32_t b = lane; b < 256; b += 32) { hist[warp * 256 + b] = 0; }
+        __syncwarp();
+        for (uint32_t i = t; i < n; i += PICK_THREADS) {
+            if ((word[i] & mask) == prefix) { atomicAdd(&hist[warp * 256 + ((word[i] >> shift) & 255u)], 1u); }
+        }
+        __syncthreads();
+        if (t < 256) {
+            uint32_t c = 0;
+            for (uint32_t w = 0; w < PICK_WARPS; w++) { c += hist[w * 256 + t]; }
+            total[t] = c;
+        }
+        __syncthreads();
+        if (warp == 0) { pick_digit(total, need, lane, &digit, &left); }
+        __syncthreads();
+        prefix |= (uint64_t)digit << shift;
+        need = left;
+        mask |= 255ull << shift;
+    }
+
+    // `prefix` is the k-th word: exactly TOPK words reach it. Bit 31 marks a tie at its score.
+    for (uint32_t i = t; i < n; i += PICK_THREADS) {
+        if (word[i] < prefix) { continue; }
+        const uint32_t tie = (word[i] >> 32) == (prefix >> 32);
+        chosen[atomicAdd(&cursor, 1u)] = tie << 31 | (0xFFFFFFFFu - (uint32_t)word[i]);
+    }
+    __syncthreads();
+    // Bitonic sort, ascending: comparator c of a stage pairs i (bit j clear) with i | j.
+    for (uint32_t k = 2; k <= TOPK; k <<= 1) {
+        for (uint32_t j = k >> 1; j; j >>= 1) {
+            for (uint32_t c = t; c < TOPK / 2; c += PICK_THREADS) {
+                const uint32_t i = (c & ~(j - 1)) << 1 | (c & (j - 1)), a = chosen[i], b = chosen[i | j];
+                if ((a > b) != ((i & k) != 0)) {
+                    chosen[i] = b;
+                    chosen[i | j] = a;
+                }
+            }
+            __syncthreads();
+        }
+    }
+    uint32_t *out = selected + (size_t)blockIdx.x * TOPK;
+    for (uint32_t i = t; i < TOPK; i += PICK_THREADS) { out[i] = chosen[i] & 0x7FFFFFFFu; }
 }
 
 /* Candidate rows as BF16 K and V tiles of [TOPK][256] per query: positions
@@ -590,6 +835,11 @@ __global__ void route_items(mw_item *items, uint32_t capacity, uint32_t *nitems,
         tokens[packed] = i / USED;
     }
 }
+
+// mw_kernel's activation: its gate epilogue then writes what act_quant would.
+struct expert_act {
+    static __device__ __forceinline__ float apply(float x) { return act(x); }
+};
 
 // w2's input: act(w1 rows) as E4M3 in mw_kernel's k order, one scale per (pair, 128 values).
 __global__ void act_quant(uint8_t *mid8, float *scales, const bf *gate, uint32_t pairs) {

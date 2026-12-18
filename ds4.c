@@ -76900,7 +76900,7 @@ static int ds4_session_alloc_graph(ds4_session *s) {
         const uint64_t estimate = nemo_memory_rows(ctx, s->prefill_cap).total_bytes +
             (e->weights.nemo->mtp ? nemo_draft_bytes(ctx) : 0);
         char dir[PATH_MAX] = {0};
-        if (ctx > NEMO_HOT && minimax_kv_dir(dir, sizeof(dir))) { return 1; }
+        if (ctx > nemo_hot_rows(ctx) && minimax_kv_dir(dir, sizeof(dir))) { return 1; }
         ds4_gov_publish_use(DS4_GOVC_SERIAL_SESSION, estimate, 0);
         ds4_gpu_mem_scope_begin(DS4_MEMC_SESSION_TENSORS);
         if (estimate && session_cuda_fit_bytes(e, estimate, NULL)) {

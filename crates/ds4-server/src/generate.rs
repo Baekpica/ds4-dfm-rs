@@ -708,6 +708,17 @@ fn rewind_reuse(io: &mut impl SerialKvIo, live: &[i32], tokens: &[i32]) -> Optio
     (start > 0 && start as usize <= common).then(|| record_prefix_reuse(io, tokens, common))
 }
 
+// Rows a live rewind keeps: the engine's resume point in the common prefix.
+#[cfg(any(feature = "native", test))]
+fn rewind_rows(io: &impl SerialKvIo, live: &[i32], tokens: &[i32]) -> usize {
+    let common = live.iter().zip(tokens).take_while(|(a, b)| a == b).count();
+    let start = usize::try_from(io.sync_start(tokens)).unwrap_or(0);
+    if start > common {
+        return 0;
+    }
+    start
+}
+
 #[cfg(any(feature = "native", test))]
 fn rewound_sync(
     io: &mut impl SerialKvIo,
@@ -1146,6 +1157,10 @@ fn disk_sync_prompt_impl(
             );
         }
     };
+    // A record no deeper than the live rewind costs a restore and more
+    // prefill: 8,192 rows from disk against 8,531 kept by a NemoChonk turn.
+    let kept = rewind_rows(io, &live, canonical_tokens);
+    let candidate = candidate.filter(|(_, envelope)| envelope.header.tokens as usize > kept);
     let Some((path, envelope)) = candidate else {
         // A disk miss leaves the live state available for a token-prefix rewind.
         if let Some(cached) = rewind_reuse(io, &live, canonical_tokens) {
@@ -4420,7 +4435,7 @@ impl SerialKvIo for NativeSerialKvIo<'_, '_, '_, '_> {
     fn render_tokens(&self, tokens: &[i32]) -> Result<Vec<u8>, GenerateError> {
         let mut text = Vec::new();
         for &token in tokens {
-            text.extend(self.vocab.token_text(token));
+            text.extend(self.vocab.prompt_text(token));
         }
         Ok(text)
     }
@@ -6416,6 +6431,37 @@ mod disk_sync_tests {
         assert_eq!(io.reuse, ReuseTaken::Partial);
         assert_eq!(io.syncs, [tokens]);
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn live_rewind_beats_disk() {
+        // The record holds 2 rows: live keeps 3 and wins, or 1 and loads it.
+        // The fake's resume point also counts the rows after a restore.
+        for (start, cached, loads) in [(3, 3, 0), (1, 1, 1)] {
+            let (dir, mut store) = store("rewind-depth");
+            candidate(&mut store, b"prefix", 2);
+            let mut io = FakeSerial::new(&[1, 2, 3, 4], b"old");
+            io.planned_start = Some(start);
+            io.loaded_tokens = vec![1, 2];
+            let tokens = [1, 2, 3, 5];
+            let actual = super::disk_sync_template(
+                &mut io,
+                Some(&mut store),
+                0,
+                2,
+                b"prefix suffix",
+                &tokens,
+                DiskSyncPolicy {
+                    save_current: false,
+                    load: true,
+                },
+            )
+            .unwrap();
+            assert_eq!(actual, cached, "start={start}");
+            assert_eq!(io.loads.len(), loads, "start={start}");
+            assert_eq!(io.live, tokens, "start={start}");
+            let _ = fs::remove_dir_all(dir);
+        }
     }
 
     #[test]

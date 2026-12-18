@@ -1,0 +1,20 @@
+NemoChonk-Flash 422B-A24B Preview hVQ on one DGX Spark, 3 MTP proposals
+Engine source 8c63abb30369716b04382145d3a548512f8e02c0
+Benchmark SHA256 567ffd973e95dd6ddaa24a2cee92438a08cf4b7bbf050a01524409ed84852188
+Artifact Baekpica/NemoChonk-Flash-422B-A24B-Preview-VQ-GGUF revision 3a7b3b4a504739533035294fcaa9db0a57a77439
+Part hashes in release.json, manifest SHA256 ae425d434c17107f88045cd6b143273ee0e808bc6fcc8ba863294fe9fede5ae4
+Mistral source 418b84aa0a1f4c912fe220f544f515a44b259389
+Input tests/long_context_story_prompt.txt SHA256 29363eab21bbbccaeea8e13f669e7ce05e8eafc48e31fcf9b725edabb2058666
+Concatenate 68 copies with one newline after each, SHA256 e6ad583452029486bd17386baeccb852feaec880f88ab2f9c50b0258e0484464
+GB10, 48 SMs, driver 620.70.10, CUDA 13.5.79, sm_121a
+Linux boot 02ccb372-3ca9-4817-9d96-c6d09bc8da4a, nvidia-clocks.service 300–2200 MHz
+457 samples at >=90% utilization, 2093–2190 MHz (416 at 2184, 5 below 2171)
+Fresh Rust process, 1,048,576 token allocation, 4,096 row chunks, 524,288 resident K/V rows per sparse layer.
+A cold 65,472-token prefill, then four doublings to 1,047,552. The last step adds 523,776 tokens
+past the resident rows: each chunk stages the spilled rows of a layer from an unlinked SSD file.
+64 greedy tokens per frontier. Decode cycles in frontier order 17 18 19 23 25
+Decode ms per cycle 104 103 105 108 143: one-row calls read selected spilled rows from the file
+tools/host_memory_guard.py reserve and trip 2 GiB, PSI limit 40%, min available 4.43 GiB, max full avg10 1.43%, exit 0
+Build with make cuda-spark
+Command under the guard
+taskset -c 5-9,15-19 ./ds4-bench --cuda -m "$MODEL" --prompt-file "$STORY" --ctx-alloc 1048576 --ctx-start 65472 --ctx-max 1047552 --step-mul 2 --gen-tokens 64 --csv "$CSV" --dump-frontier-logits-dir "$OUT" --mtp-draft 3

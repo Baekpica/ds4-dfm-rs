@@ -147,7 +147,9 @@ const NEMOCHONK_NATIVE_MAX: u32 = 4096;
 const NEMOCHONK_DSA_LAYERS: u64 = 12;
 const NEMOCHONK_INDEX_ROW: u64 = 132;
 const NEMOCHONK_KV_ROW: u64 = 528;
-const NEMOCHONK_KV_RESIDENT_ROWS: u64 = 131_072;
+// C nemo_hot_rows: newest K/V rows a sparse layer keeps in memory.
+const NEMOCHONK_KV_RESIDENT_ENV: &str = "DS4_NEMOCHONK_KV_RESIDENT_ROWS";
+const NEMOCHONK_KV_RESIDENT_ROWS: u32 = 524_288;
 const NEMOCHONK_GDP_LAYERS: u64 = 40;
 const NEMOCHONK_GDP_STATE: u64 = (40 * 64 * 128 + 3 * 28_160) * SIZEOF_F32;
 const NEMOCHONK_WORK_ROW: u64 = 526_128;
@@ -661,18 +663,26 @@ fn quote_native_rows(
             (bank, scratch, predictor, 0)
         }
         (ModelFamily::NemochonkVq, Some(s)) => {
+            let resident = u64::from(env_u32(
+                NEMOCHONK_KV_RESIDENT_ENV,
+                NEMOCHONK_KV_RESIDENT_ROWS,
+                NEMOCHONK_NATIVE_MAX,
+                1 << 20,
+            ));
             let kv = NEMOCHONK_DSA_LAYERS
-                * (ctx * NEMOCHONK_INDEX_ROW
-                    + ctx.min(NEMOCHONK_KV_RESIDENT_ROWS) * NEMOCHONK_KV_ROW);
+                * (ctx * NEMOCHONK_INDEX_ROW + ctx.min(resident) * NEMOCHONK_KV_ROW);
             let state = NEMOCHONK_GDP_LAYERS * NEMOCHONK_GDP_STATE;
             // Two GDP checkpoints per lane. Only the forward workspace is shared.
             let bank = kv + 3 * state + u64::from(s.n_vocab) * SIZEOF_F32 + ctx * SIZEOF_I32;
             let cap = u64::from(native).min(ctx);
             let tile = cap.min(64) * NEMOCHONK_TOPK;
-            let cold = u64::from(ctx > NEMOCHONK_KV_RESIDENT_ROWS);
+            // A spill stages one layer's spilled rows, at least a tile of them.
+            let spill = ctx.saturating_sub(resident);
+            let cold = spill.max(tile * u64::from(spill > 0)) * NEMOCHONK_KV_ROW;
             let scratch = cap * (NEMOCHONK_WORK_ROW + u64::from(s.n_embd) * SIZEOF_U16)
                 + 21 * 64
-                + tile * (2 * 256 * SIZEOF_U16 + 32 * 6 + cold * NEMOCHONK_KV_ROW)
+                + tile * (2 * 256 * SIZEOF_U16 + 32 * 6)
+                + cold
                 + (64 << 20)
                 + 2 * (512 + cap * 10 / 64 + 1) * 48
                 + 64
@@ -8897,6 +8907,64 @@ exit 1
             assert_eq!(family_native_chunk(caps, 65_536), expected);
         }
         assert_eq!(family_native_limit(caps), NEMOCHONK_NATIVE_MAX);
+    }
+
+    /// The ring prices `min(ctx, resident)` K/V rows. A spill adds one
+    /// layer's spilled rows to the scratch, at least a tile of them.
+    #[test]
+    fn nemo_ring_prices_kv() {
+        let caps = serving_caps(ModelFamily::NemochonkVq, Variant::NemochonkFlashVq);
+        let _env = lock_test_env();
+        let _rows = EnvGuard::unset(NEMOCHONK_KV_RESIDENT_ENV);
+        let quote = |ctx: u32| {
+            let req = ServingRequest {
+                ctx: ctx as i32,
+                ..ServingRequest::default()
+            };
+            let mut facts = EngineFacts::default();
+            fill_quote_facts(
+                &mut facts,
+                &req,
+                caps,
+                Some(crate::shape::SHAPE_NEMOCHONK_VQ),
+                QuoteHost {
+                    weights_bytes: 0,
+                    mtp_bytes: 0,
+                    available_bytes: u64::MAX,
+                    native_chunk: None,
+                    vision: false,
+                },
+            );
+            (facts.per_bank_bytes.unwrap(), facts.scratch_bytes.unwrap())
+        };
+        let row = NEMOCHONK_DSA_LAYERS * NEMOCHONK_KV_ROW;
+        let tile = 64 * NEMOCHONK_TOPK;
+        let native = 1 << 20;
+        let cold = |resident: u32| match u64::from(native - resident) {
+            0 => 0,
+            spill => spill.max(tile) * NEMOCHONK_KV_ROW,
+        };
+        let (bank, scratch) = quote(native);
+        for (value, resident) in [
+            ("131072", 131_072),
+            ("1048576", native),
+            ("1048000", 1_048_000),
+            ("4095", NEMOCHONK_KV_RESIDENT_ROWS),
+        ] {
+            let _set = EnvGuard::set(NEMOCHONK_KV_RESIDENT_ENV, value);
+            let (b, s) = quote(native);
+            let rows = i128::from(resident) - i128::from(NEMOCHONK_KV_RESIDENT_ROWS);
+            assert_eq!(
+                i128::from(b) - i128::from(bank),
+                rows * i128::from(row),
+                "{value}"
+            );
+            assert_eq!(
+                s - cold(resident),
+                scratch - cold(NEMOCHONK_KV_RESIDENT_ROWS),
+                "{value}"
+            );
+        }
     }
 
     #[test]

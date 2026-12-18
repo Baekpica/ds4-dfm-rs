@@ -107,7 +107,7 @@ static int nemo_payload_restore(nemo_gpu_graph *g, FILE *fp, uint64_t *left, con
     ds4_gpu_nemochonk_reset(g);
     const uint32_t n = h[7];
     if (!n || n > g->ctx || h[0] != DS4_SESSION_PAYLOAD_MAGIC || h[1] != DS4_SESSION_PAYLOAD_VERSION || h[2] < n ||
-        h[2] > NEMO_CTX || h[3] != (h[2] < NEMO_HOT ? h[2] : NEMO_HOT) ||
+        h[2] > NEMO_CTX || !h[3] || h[3] > h[2] ||
         h[4] != NEMO_SUBLAYERS || h[5] != NEMO_PAYLOAD || h[6] != NEMO_GDP + (g->draft_kv != NULL) || h[8] != NEMO_KEY ||
         h[9] != NEMO_KV || h[10] != NEMO_H || h[11] != NEMO_VOCAB || h[12] != n || *left != nemo_payload_body(g, n)) {
         payload_set_err(err, len, "incompatible NemoChonk snapshot header or length");

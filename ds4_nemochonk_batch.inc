@@ -26,7 +26,7 @@ static nemo_batch_runtime *nemo_batch_create(uint32_t ctx, uint32_t banks, uint3
     return NULL;
 #else
     char dir[PATH_MAX] = {0};
-    if (!banks || banks > DS4_MULTISEQ_MAX_SEQ || (ctx > NEMO_HOT && minimax_kv_dir(dir, sizeof(dir)))) {
+    if (!banks || banks > DS4_MULTISEQ_MAX_SEQ || (ctx > nemo_hot_rows(ctx) && minimax_kv_dir(dir, sizeof(dir)))) {
         return NULL;
     }
     nemo_batch_runtime *rt = xcalloc(1, sizeof(*rt));
