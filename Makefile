@@ -1093,6 +1093,13 @@ gate-xing41: tests/test_xing41_cuda tests/test_xing41_payload
 	cargo test -p ds4-core --lib xing41_vq::
 	cargo test -p ds4-server --test grouped_output xing41
 
+.PHONY: gate-nemochonk
+gate-nemochonk: tests/test_nemochonk_cuda
+	./tests/test_nemochonk_cuda
+	cargo test -p ds4-core --lib nemo -- --test-threads=1
+	cargo test -p ds4-server --lib nemo -- --test-threads=1
+	cargo test -p ds4-server --test nemochonk_output
+
 .PHONY: gate-ernie55
 gate-ernie55: tests/test_ernie55_routes tests/test_ernie55_group tests/test_ernie55_attention
 	./tests/test_ernie55_routes
@@ -2282,6 +2289,9 @@ tests/test_minimax_mma8w: tests/test_minimax_mma8w.cu cuda/minimax_mma8w.cuh cud
 tests/test_ernie55_group: tests/test_ernie55_group.cu ds4_ernie55.h cuda/ernie55_attn.cuh cuda/ernie55_math.cuh cuda/glm_vq_decode.cuh cuda/glm_vq_ops.cuh cuda/glm_vq.cuh cuda/mmq/quantize.cuh cuda/mmq/quantize.o
 	$(NVCC) $(NVCCFLAGS) -std=c++17 -I. -o $@ $< cuda/mmq/quantize.o -lcublas
 
+tests/test_nemochonk_cuda: tests/test_nemochonk_cuda.cu ds4_nemochonk.h cuda/nemochonk_kernels.cuh cuda/minimax_mma8w.cuh cuda/glm_vq_linear.cuh cuda/axk2_index.cuh cuda/axk2_flash.cuh cuda/l31_flash.cuh cuda/l31_latent.cuh cuda/glm_vq_flash.cuh ds4_axk2.h cuda/ernie55_attn.cuh cuda/ernie55_math.cuh cuda/glm_vq_decode.cuh cuda/glm_vq_ops.cuh cuda/glm_vq.cuh
+	$(NVCC) $(NVCCFLAGS) -std=c++17 -I. -o $@ $< -lcublas
+
 tests/test_ernie55_attention: tests/test_ernie55_attention.cu ds4_ernie55.h cuda/ernie55_hca.cuh cuda/axk2_index.cuh cuda/axk2_flash.cuh cuda/l31_flash.cuh cuda/l31_latent.cuh cuda/glm_vq_flash.cuh ds4_axk2.h cuda/ernie55_attn.cuh cuda/ernie55_math.cuh cuda/glm_vq_decode.cuh cuda/glm_vq_ops.cuh cuda/glm_vq.cuh
 	$(NVCC) $(NVCCFLAGS) -std=c++17 -I. -o $@ $< -lcublas
 
@@ -2954,7 +2964,7 @@ BUILD_PROGRAMS := \
     tests/test_ling31_stop tests/test_ling3vl_matmul tests/test_ling3vl_media tests/test_ling3vl_mla \
     tests/test_ling3vl_mla_expand tests/test_ling3vl_moefuse tests/test_ling3vl_primitives \
     tests/test_ling3vl_q5pair tests/test_ling3vl_vision tests/test_minimax_artifacts \
-    tests/test_xing41_cuda tests/test_xing41_payload tests/xing41_mtp_logits tests/xing41_quality tests/nemochonk_quality tests/nemochonk_goldens \
+    tests/test_xing41_cuda tests/test_xing41_payload tests/xing41_mtp_logits tests/xing41_quality tests/nemochonk_quality tests/nemochonk_goldens tests/test_nemochonk_cuda \
     tests/test_ernie55_routes tests/test_ernie55_group tests/test_ernie55_attention tests/test_minimax_decode tests/test_minimax_mma8w tests/test_minimax_rows tests/test_minimax_reduce tests/test_minimax_payload \
     tests/test_mmid_fast tests/test_mmq_parity tests/test_model_family_kernels \
     tests/test_model_range tests/test_motif3_batch tests/test_motif3_cuda tests/test_motif3_loader \

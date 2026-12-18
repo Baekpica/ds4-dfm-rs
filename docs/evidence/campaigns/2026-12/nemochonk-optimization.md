@@ -43,3 +43,73 @@ On the retained 4,096-row setting, Systems at 8K with one decode token
 recorded 2,029 ms in expert MMAs, 2,695 ms in Q4_K, 1,531 ms in GDP
 and 824 ms gathering selected rows in 10,213 kernel ms overall. These
 kernel totals include setup launches. Throughput comes from unprofiled runs.
+
+## Input and state checks
+
+The trunk at `ab223315` was checked against the same quantized weights
+in a separate PyTorch forward. The [release reference](https://huggingface.co/Baekpica/NemoChonk-Flash-422B-A24B-Preview-VQ-GGUF/blob/3a7b3b4a504739533035294fcaa9db0a57a77439/tools/make_goldens_nemo.py)
+produces the student fixture (SHA-256
+`a6c789298384e2595273a71f891823fc34548d6e9aab837f6a7e2c4f458e6b1c`).
+Build `make tests/nemochonk_goldens` and run
+`tests/nemochonk_goldens "$MODEL" "$STUDENT" "$JSONL"`. Compare each fixed history at the reference
+top 20, renormalizing each distribution on that set. These are agreement
+figures with a quantized reference. They do not measure base-model quality.
+
+| Sequence | Top-1 matches | Mean KL | Max KL |
+|---|---:|---:|---:|
+| Short answer | 52/53 | 0.00572 | 0.171 |
+| Raw text | 152/161 | 0.01537 | 0.195 |
+| Tool exchange | 211/264 | 0.16082 | 4.279 |
+| Document checkpoints | 5/5 | 0.00406 | 0.006 |
+| Document continuation | 30/32 | 0.00694 | 0.074 |
+| Pixtral image | 17/17 | 0.00647 | 0.025 |
+
+The tool sequence has the largest disagreement. This includes prompt
+positions. Short successful tool calls do not qualify arbitrary transcripts.
+An 8K serial HTTP process answered red and blue image prompts and a text
+question, streamed the requested lookup for Seoul, then used the supplied
+17 °C result. The client supplied the result without contacting a service.
+
+With banks and the bundled predictor added, `ds4 --serving-check` ran at
+2,048 context, 686 prompt tokens and a 512-row prefill grid with two
+proposals. All 11 checks passed. The partial bank fork retained 512 tokens.
+Both concurrent histories matched their 16 reference tokens. The serial
+continuation matched 16/17 top choices, with one 0.133 logit margin.
+The verifier reproduced all 16 greedy and eight temperature-0.8 draws at
+matched width, including snapshot and stop handling. Neither full sequence
+matched width-one sampling. Compare the restored frontier at verify width.
+
+## Paired GDP rows
+
+The following projection, recurrence and sparse-attention trials share one
+binary (SHA-256 `25142f977532198c72a88f48b6a56b86fb21813e1088c2b3e0f9d6f0a33de669`).
+The base implements the state transitions of `97eb0908`. Each run selects
+only the named candidates, with 4,096-row chunks and the sweep above
+starting at 4K and ending at 16K. A single 8K prefill plus one generated
+token under Systems measures kernel time independently of these sweeps.
+
+At 4,096 rows the old GDP kernel had 160 CTAs of 16 warps, 1.11 waves
+per SM and 15.22% of issue slots busy. Compute measured 18.13 ms for one
+layer on a zero-filled input. An independent synthetic test with nonzero
+inputs at the same geometry took 18.03–19.06 ms, falling to 7.05–8.00 ms
+with two independent state rows per warp and eight warps per CTA. Both
+rows share key, query and gate loads. The state and outputs matched
+exactly. The kernel uses the same storage and arithmetic per state row.
+
+| Context | Off prefill | On prefill | Off decode | On decode |
+|---:|---:|---:|---:|---:|
+| 4K | 817.21 / 813.79 | 897.03 / 897.36 | 17.44 / 17.39 | 17.45 / 17.41 |
+| 8K | 763.65 / 762.95 | 840.31 / 832.11 | 17.78 / 17.71 | 17.73 / 17.69 |
+| 16K | 760.97 / 759.62 | 834.08 / 830.47 | 17.71 / 17.65 | 17.65 / 17.66 |
+
+`DS4_NEMOCHONK_GDP_PAIR=0/1/1/0` improved prefill 9.06–10.27%.
+Busy SM clocks were 2,184–2,190 MHz with zero full PSI and at least
+11.4 GiB available. Decode changed by −0.34% to +0.12% on its unmodified
+dispatch. All six full-vocabulary KLs were zero and all 192 IDs matched.
+
+For 80 prefill launches the measured recurrence fell from 1,530.47 to
+602.45 ms. Total kernel time fell from 10,213 to 9,319 ms. At 4,096
+rows the minimum prep traffic alone is 461 MB per launch, or 1.69 ms
+at 273 GB/s. The dependent updates add two dot products per key pair
+and cannot overlap adjacent tokens freely. The standalone test checks
+257 rows plus all three partial states of a four-row verification.

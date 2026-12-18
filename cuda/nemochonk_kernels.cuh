@@ -296,6 +296,39 @@ gdp_step(float *state, float *out, const float *prep, const float *gates, unsign
     *slot = s;
 }
 
+// The two adjacent output rows share all keys and the query. Keeping
+// both states live hides the dependent dot products in a single wave.
+enum { GDP_PAIR_WARPS = 8 };
+__global__ void __launch_bounds__(GDP_PAIR_WARPS * 32)
+gdp_pair(float *state, float *out, const float *__restrict__ prep, const float *__restrict__ gates, unsigned n) {
+    const unsigned head = blockIdx.x, row = 2 * (blockIdx.y * GDP_PAIR_WARPS + (threadIdx.x >> 5)), lane = threadIdx.x & 31;
+    float4 *slot = (float4 *)(state + ((size_t)head * GDP_V + row) * GDP_K) + lane;
+    float4 a = slot[0], b = slot[GDP_K / 4];
+    #pragma unroll 1
+    for (size_t t = 0; t < n; t++) {
+        const float *p = prep + t * GDP_IN, *g = gates + t * GDP_GATES;
+        const float decay = g[head];
+        a = make_float4(a.x * decay, a.y * decay, a.z * decay, a.w * decay);
+        b = make_float4(b.x * decay, b.y * decay, b.z * decay, b.w * decay);
+        #pragma unroll
+        for (unsigned j = 0; j < GDP_STEPS; j++) {
+            const unsigned hj = head * GDP_STEPS + j;
+            const float4 k = *((const float4 *)(p + GDP_Q + hj * GDP_K) + lane);
+            const float2 v = *(const float2 *)(p + GDP_Q + GDP_KD + hj * GDP_V + row);
+            const float x = (v.x - warp_sum(a.x * k.x + a.y * k.y + a.z * k.z + a.w * k.w)) * g[GDP_HEADS + hj];
+            const float y = (v.y - warp_sum(b.x * k.x + b.y * k.y + b.z * k.z + b.w * k.w)) * g[GDP_HEADS + hj];
+            a = make_float4(fmaf(x, k.x, a.x), fmaf(x, k.y, a.y), fmaf(x, k.z, a.z), fmaf(x, k.w, a.w));
+            b = make_float4(fmaf(y, k.x, b.x), fmaf(y, k.y, b.y), fmaf(y, k.z, b.z), fmaf(y, k.w, b.w));
+        }
+        const float4 q = *((const float4 *)(p + head * GDP_K) + lane);
+        const float x = warp_sum(a.x * q.x + a.y * q.y + a.z * q.z + a.w * q.w);
+        const float y = warp_sum(b.x * q.x + b.y * q.y + b.z * q.z + b.w * q.w);
+        if (!lane) { *(float2 *)(out + t * GDP_O + head * GDP_V + row) = make_float2(x, y); }
+    }
+    slot[0] = a;
+    slot[GDP_K / 4] = b;
+}
+
 // o = RMSNorm_64(out * silu(gate)) * o_norm, a warp per head.
 __global__ void gdp_out(float *o, const float *gate, const bf *weight, unsigned n) {
     const size_t warp = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) / 32, t = warp / GDP_HEADS;
