@@ -6,7 +6,7 @@
 //!       ─▶ (v / 255 - mean) / std ─▶ 14 px patches [2 rows][2 cols][588]
 //!       ─▶ native tower ─▶ rows [rows * cols][5632] BF16, one per [IMG]
 //! ```
-use crate::nemo_chat::{image_grid, IMG};
+use crate::nemo_chat::{image_grid, image_row_end, IMG};
 use crate::vit_image::{self, Rgb};
 use image::{DynamicImage, ImageDecoder, ImageReader};
 use std::io::Cursor;
@@ -215,7 +215,7 @@ pub(super) fn validate(ids: &[i32], images: &[crate::VisionInput<'_>]) -> Result
         end = start;
         for y in 0..rows {
             let next = end + cols as usize;
-            let sep = if y + 1 == rows { 13 } else { 12 };
+            let sep = image_row_end(y, rows);
             if ids.get(next) != Some(&sep) || !ids[end..next].iter().all(|&id| id == IMG) {
                 return Err("NemoChonk image grid mismatch".into());
             }

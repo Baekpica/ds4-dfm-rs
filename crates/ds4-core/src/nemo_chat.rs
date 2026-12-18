@@ -89,6 +89,14 @@ impl Effort {
     }
 }
 
+pub(crate) fn image_row_end(row: u32, rows: u32) -> i32 {
+    if row + 1 < rows {
+        IMG_BREAK
+    } else {
+        IMG_END
+    }
+}
+
 /// Token columns and rows of an image of this pixel size.
 pub fn image_grid(width: u32, height: u32) -> (u32, u32) {
     let (mut w, mut h) = (f64::from(width), f64::from(height));
@@ -150,7 +158,7 @@ impl Prompt {
             for _ in 0..cols {
                 self.mark(IMG);
             }
-            self.mark(if row + 1 < rows { IMG_BREAK } else { IMG_END });
+            self.mark(image_row_end(row, rows));
         }
     }
 

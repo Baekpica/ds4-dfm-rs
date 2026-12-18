@@ -4490,6 +4490,37 @@ mod tests {
     }
 
     #[test]
+    fn nemochonk_lanes() {
+        for (width, mode, draft, valid) in [
+            (1, MtpMode::On, 1, false),
+            (1, MtpMode::On, 2, true),
+            (1, MtpMode::On, 3, true),
+            (1, MtpMode::On, 4, false),
+            (2, MtpMode::On, 2, false),
+            (2, MtpMode::Off, 2, true),
+        ] {
+            let req = ServingRequest {
+                max_seqs: MaxSeqs::Fixed(width),
+                prefix_reuse: PrefixReuse::Partial,
+                mtp_mode: mode,
+                mtp_draft: Some(draft),
+                ..Default::default()
+            };
+            let p = plan(req, ModelFamily::NemochonkVq, Variant::NemochonkFlashVq);
+            assert_eq!(!p.has_errors(), valid, "{width}/{draft} {:?}", p.issues);
+            if !valid {
+                continue;
+            }
+            assert_eq!(p.effective.mtp_mode, mode);
+            assert_eq!(p.effective.prefix_reuse, ReuseKind::Partial);
+            let batch = if width == 1 { "0" } else { "1" };
+            assert!(p
+                .env_overrides()
+                .contains(&("DS4_NEMOCHONK_BATCH".into(), batch.into())));
+        }
+    }
+
+    #[test]
     fn xing41_bank_and_serial_plans() {
         for (width, mode) in [(1, MtpMode::On), (2, MtpMode::Off)] {
             let p = plan(
