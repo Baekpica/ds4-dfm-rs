@@ -45,6 +45,8 @@ const LAYOUT_MINIMAX_DRAFT: u32 = u32::from_le_bytes(*b"MMX2");
 const LAYOUT_AXK2: u32 = u32::from_le_bytes(*b"AXK1");
 const LAYOUT_K2H: u32 = u32::from_le_bytes(*b"K2H1");
 const LAYOUT_XING41: u32 = u32::from_le_bytes(*b"XG41");
+const LAYOUT_NEMOCHONK: u32 = u32::from_le_bytes(*b"NMC1");
+const NEMOCHONK_CTX_MAX: u32 = 1_048_576;
 const LAYOUT_ERNIE55: u32 = u32::from_le_bytes(*b"ER51");
 const LAYOUT_HY4: u32 = u32::from_le_bytes(*b"HYF1");
 // Inkling-2: IK22 carries the drafter's context rows (words 8 and 9 count
@@ -82,6 +84,7 @@ pub enum PayloadLayout {
     Hy4,
     Ernie55Vq,
     Xing41Vq,
+    NemochonkVq,
     K2hVq,
 }
 
@@ -110,6 +113,7 @@ impl PayloadLayout {
             LAYOUT_AXK2 => Self::Axk2Vq,
             LAYOUT_K2H => Self::K2hVq,
             LAYOUT_XING41 => Self::Xing41Vq,
+            LAYOUT_NEMOCHONK => Self::NemochonkVq,
             LAYOUT_ERNIE55 => Self::Ernie55Vq,
             LAYOUT_HY4 => Self::Hy4,
             LAYOUT_GEMMA4 => Self::Gemma4Vq,
@@ -140,6 +144,7 @@ impl PayloadLayout {
             Self::Axk2Vq => ModelFamily::Axk2Vq,
             Self::Hy4 => ModelFamily::Hy4,
             Self::Xing41Vq => ModelFamily::Xing41Vq,
+            Self::NemochonkVq => ModelFamily::NemochonkVq,
             Self::Ernie55Vq => ModelFamily::Ernie55Vq,
             Self::Gemma4Vq => ModelFamily::Gemma4Vq,
             Self::Inkling2Vq => ModelFamily::Inkling2Vq,
@@ -165,6 +170,7 @@ impl PayloadLayout {
                         | Self::Axk2Vq
                         | Self::Hy4
                         | Self::Xing41Vq
+                        | Self::NemochonkVq
                         | Self::Ernie55Vq
                         | Self::Gemma4Vq
                         | Self::Inkling2Vq
@@ -375,6 +381,26 @@ fn validate_layout(p: &HostPrefix) -> Result<(), PayloadError> {
         | PayloadLayout::K2hVq => {
             if p.fields[12] != p.fields[7] {
                 return Err(err("session payload token count does not match live rows"));
+            }
+        }
+        PayloadLayout::NemochonkVq => {
+            let shape = &crate::shape::SHAPE_NEMOCHONK_VQ;
+            let h = &p.fields;
+            if p.version() != VERSION
+                || p.tokens.is_empty()
+                || p.token_count() > p.ctx()
+                || p.ctx() > NEMOCHONK_CTX_MAX
+                || h[3] != p.ctx().min(131_072)
+                || h[4] != shape.n_layer
+                || !matches!(h[6], 40 | 41)
+                || h[7] != h[12]
+                || h[8] != 132
+                || h[9] != 528
+                || h[10] != shape.n_embd
+                || h[11] != shape.n_vocab
+                || p.tokens.iter().any(|&token| token >= shape.n_vocab)
+            {
+                return Err(err("invalid NemoChonk session payload prefix"));
             }
         }
         PayloadLayout::Xing41Vq => {
@@ -616,6 +642,7 @@ impl SessionLedger {
                 | PayloadLayout::Hy4
                 | PayloadLayout::Ernie55Vq
                 | PayloadLayout::Xing41Vq
+                | PayloadLayout::NemochonkVq
         ) {
             validate_layout(prefix)?;
         }
@@ -1073,6 +1100,47 @@ mod tests {
             bad.fields[word] = value;
             assert!(read(&bad, ModelFamily::Xing41Vq, 4096).is_err());
         }
+    }
+
+    #[test]
+    fn nemochonk_disk_prefix() {
+        let p = HostPrefix {
+            fields: [
+                MAGIC,
+                VERSION,
+                4096,
+                4096,
+                92,
+                LAYOUT_NEMOCHONK,
+                40,
+                3,
+                132,
+                528,
+                5632,
+                262_144,
+                3,
+            ],
+            tokens: vec![1, 3, 262_143],
+        };
+        let read = |p: &HostPrefix, family, ctx| {
+            let bytes = p.encode();
+            read_prefix_range(&mut Cursor::new(&bytes), 0, bytes.len() as u64, family, ctx)
+        };
+        let family = ModelFamily::NemochonkVq;
+        assert_eq!(read(&p, family, 3).unwrap().tokens, p.tokens);
+        assert!(read(&p, family, 2).is_err());
+        assert!(read(&p, ModelFamily::Xing41Vq, 4096).is_err());
+        for field in [3, 4, 6, 7, 8, 9, 10, 11, 12] {
+            let mut corrupt = p.clone();
+            corrupt.fields[field] = 0;
+            assert!(read(&corrupt, family, 4096).is_err(), "field {field}");
+        }
+        let mut bad = p.clone();
+        bad.tokens[2] = 262_144;
+        assert!(read(&bad, family, 4096).is_err());
+        bad = p.clone();
+        bad.fields[2] = NEMOCHONK_CTX_MAX + 1;
+        assert!(read(&bad, family, 4096).is_err());
     }
 
     #[test]

@@ -10,7 +10,28 @@ use crate::parse::{ChatMsg, ChatPart, ParsedRequest};
 use crate::route::{Api, ReqKind, ThinkMode};
 
 pub(crate) fn renders_history(model_id: i32, template: Option<&Template>) -> bool {
-    template.is_some() || model_id == Variant::Ernie55FlashPreviewVq as i32
+    template.is_some()
+        || model_id == Variant::Ernie55FlashPreviewVq as i32
+        || model_id == Variant::NemochonkFlashVq as i32
+}
+
+fn nemo_prompt(parsed: &ParsedRequest) -> Result<ds4_core::nemo_chat::Prompt, GenerateError> {
+    use ds4_core::nemo_chat::Effort;
+
+    // The model reasons at every effort; disabled thinking takes the lowest.
+    let effort = match parsed.think_mode {
+        ThinkMode::None | ThinkMode::Low => Effort::Low,
+        ThinkMode::High => Effort::High,
+        ThinkMode::Max => Effort::Max,
+    };
+    let sizes = parsed
+        .images
+        .iter()
+        .map(|img| ds4_core::nemo_image_size(&img.data))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(input_error)?;
+    ds4_core::nemo_chat::render(&messages(parsed)?, &tools(parsed)?, effort, &sizes)
+        .map_err(input_error)
 }
 
 fn ernie_prompt(parsed: &ParsedRequest) -> Result<ds4_core::ernie_chat::Prompt, GenerateError> {
@@ -53,6 +74,9 @@ pub(crate) fn render_model(
 ) -> Result<Vec<u8>, GenerateError> {
     if model_id == Variant::Ernie55FlashPreviewVq as i32 && parsed.kind == ReqKind::Chat {
         return Ok(ernie_prompt(parsed)?.text.into_bytes());
+    }
+    if model_id == Variant::NemochonkFlashVq as i32 && parsed.kind == ReqKind::Chat {
+        return Ok(nemo_prompt(parsed)?.text.into_bytes());
     }
     if let Some(template) = template {
         return render(template, model_id, parsed);
@@ -177,6 +201,11 @@ pub(crate) fn encode_request(
         let ids = p.encode(ordinary)?;
         return Ok((p.text.into_bytes(), ids));
     }
+    if model_id == Variant::NemochonkFlashVq as i32 && parsed.kind == ReqKind::Chat {
+        let p = nemo_prompt(parsed)?;
+        let ids = p.encode(ordinary)?;
+        return Ok((p.text.into_bytes(), ids));
+    }
     if model_id == Variant::DeepSeek41Flash as i32 && parsed.kind == ReqKind::Chat {
         let (prompt, spans) = v41_prompt(parsed)?;
         let ids = rendered(&prompt, &spans)?;
@@ -187,6 +216,9 @@ pub(crate) fn encode_request(
         let mut ids = ordinary(std::str::from_utf8(&prompt).unwrap_or(""))?;
         if model_id == Variant::Ernie55FlashPreviewVq as i32 {
             ids.insert(0, 2);
+        }
+        if model_id == Variant::NemochonkFlashVq as i32 {
+            ids.insert(0, ds4_core::nemo_chat::BOS);
         }
         ids
     } else {

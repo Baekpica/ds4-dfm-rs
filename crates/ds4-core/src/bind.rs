@@ -1005,6 +1005,7 @@ pub fn bind_names(shape: &Shape) -> Vec<BindName> {
         ModelFamily::Inkling2Vq => return layout_names(crate::inkling2_vq::layouts()),
         ModelFamily::Axk2Vq => return layout_names(crate::axk2_vq::layouts()),
         ModelFamily::Xing41Vq => return layout_names(crate::xing41_vq::layouts()),
+        ModelFamily::NemochonkVq => return layout_names(crate::nemochonk_vq::layouts()),
         ModelFamily::Ernie55Vq => return layout_names(crate::ernie55_vq::layouts()),
         ModelFamily::K2hVq => return layout_names(crate::k2h_vq::layouts()),
         ModelFamily::Gemma4Vq => return layout_names(crate::gemma4_vq::layouts()),
@@ -1255,6 +1256,9 @@ impl BindPlan {
                 ModelFamily::MinimaxVq | ModelFamily::Ernie55Vq => {
                     slot.name.contains(".block_sparse_moe.experts.")
                         && slot.name.ends_with(".w1.weight")
+                }
+                ModelFamily::NemochonkVq => {
+                    slot.name.contains(".experts.") && slot.name.ends_with(".w1.weight")
                 }
                 // Gemma-4 VQ keeps the release's own names and no `.weight`
                 // suffix: model.layers.N.experts.M.gate_proj.
@@ -1533,6 +1537,7 @@ pub fn dump_bind_match_oracle() -> String {
 pub fn variant_from_bind_name(s: &str) -> Option<Variant> {
     match s {
         "xing41_vq" => Some(Variant::Xing41PreviewVq),
+        "nemochonk_vq" => Some(Variant::NemochonkFlashVq),
         "flash" => Some(Variant::Flash),
         "pro" => Some(Variant::Pro),
         "solar-open2" => Some(Variant::SolarOpen2_250B),

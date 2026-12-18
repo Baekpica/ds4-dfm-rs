@@ -10,6 +10,14 @@ Time image preprocessing, the vision tower, projected-row prefill and first toke
 
 ## Validated and rejected techniques
 
+For a Pixtral tower with a 2 × 2 patch merger, each 28-pixel image cell
+holds four 14-pixel patches. Index the underlying patch plane with the
+14-pixel grid stride. Check rectangular images, row separators and alpha
+over white. The
+NemoChonk [input fixtures](../../../tests/fixtures/nemochonk/README.md)
+and `make gate-nemochonk` cover these boundaries. The release forward
+matched all 17 image top choices on [GB10](../../evidence/campaigns/2026-12/nemochonk-optimization.md#input-and-state-checks).
+
 For Darwin on GB10, 16 heads × 72 dimensions, packing shared K/V reduced shared-load instructions from 226.5M to 75.5M at 3,072 rows. Four-image TTFT fell from 5.569 to 5.092 s. In a separate MiMo mixed-quant/BF16 projector campaign, padded coalesced key tiles helped 512–3,072 rows. Larger shapes regressed and kept the previous path. [Darwin counter and HTTP comparisons](../../evidence/campaigns/2026-10/qwen-vision-followup-2026-10-02.md) · [MiMo video round](../../benchmarks/mimo2-media-2026-09-26/README.md)
 
 ## Numerical constraints and performance bound

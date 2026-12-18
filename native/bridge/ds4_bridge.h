@@ -265,10 +265,15 @@ int ds4_bridge_xing41_trial(ds4_bridge_session *s, int32_t first, int32_t max_to
 
 int ds4_bridge_ernie_trial(ds4_bridge_session *s, int32_t first, int32_t max_tokens,
                               int32_t *tokens, int32_t *target, int32_t cap, char *err, size_t errlen);
+
+int ds4_bridge_nemo_trial(ds4_bridge_session *s, int32_t first, int32_t max_tokens,
+                              int32_t *tokens, int32_t *target, int32_t cap, char *err, size_t errlen);
 int ds4_bridge_xing41_mtp_logits(ds4_bridge_session *s, float *out, int32_t count);
 int ds4_bridge_xing41_commit(ds4_bridge_session *s, int32_t keep, char *err, size_t errlen);
 
 int ds4_bridge_ernie_commit(ds4_bridge_session *s, int32_t keep, char *err, size_t errlen);
+
+int ds4_bridge_nemo_commit(ds4_bridge_session *s, int32_t keep, char *err, size_t errlen);
 int ds4_bridge_inkling2_trial(ds4_bridge_session *s, int32_t first, int32_t max_tokens,
                               int32_t *tokens, int32_t *target, int32_t cap, char *err, size_t errlen);
 int ds4_bridge_inkling2_commit(ds4_bridge_session *s, int32_t keep, char *err, size_t errlen);

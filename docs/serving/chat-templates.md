@@ -67,6 +67,11 @@ encoder, checked against `ds4.c` by the tokenizer oracle; the
 historical embedded Jinja is not selected automatically. No replacement Jinja
 was invented or downloaded from a different family.
 
+**NemoChonk-Flash Preview uses Tekken V15.** The Rust adapter follows
+`mistral-common` 2.0.0rc1. Caller text stays in ordinary BPE even if it
+spells a control. [Reference cases](../../tests/fixtures/nemochonk/README.md)
+cover message and tool boundaries, effort, non-ASCII text and image grids.
+
 **ERNIE 5.5 Flash Preview ships a segmented Python encoder.** Its Rust
 adapter recognizes a control token only where the renderer introduced
 it. The same spelling inside a user message passes through ordinary BPE.

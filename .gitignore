@@ -257,6 +257,9 @@ tests/naive_banks
 /tests/test_ernie55_group
 /tests/test_ernie55_attention
 /tests/xing41_quality
+/tests/test_nemochonk_cuda
+/tests/nemochonk_quality
+/tests/nemochonk_goldens
 /tests/test_xing41_cuda
 /tests/test_xing41_payload
 /tests/xing41_mtp_logits

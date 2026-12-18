@@ -1,0 +1,634 @@
+#ifndef DS4_NEMOCHONK_KERNELS_CUH
+#define DS4_NEMOCHONK_KERNELS_CUH
+
+/* NemoChonk-Flash row kernels. Every position carries three BF16 residual
+ * streams; a sublayer reads their mix, and writes its update back into each.
+ *
+ *   read   x        = sum_s f_s stream_s
+ *   write  stream_s = stream_s keep_s + update gain_s
+ *
+ * Mixers are GDP (a gated delta rule over a [64, 128] state per head) or DSA
+ * (one shared 256-d key and value row per token, top-2,048 by index score). */
+namespace nemo {
+
+using bf = __nv_bfloat16;
+
+constexpr unsigned H = 5632, STREAMS = 3;
+constexpr unsigned GDP_HEADS = 40, GDP_K = 128, GDP_V = 64, GDP_STEPS = 3;
+constexpr unsigned GDP_Q = GDP_HEADS * GDP_K, GDP_KD = GDP_Q * GDP_STEPS, GDP_VD = GDP_HEADS * GDP_STEPS * GDP_V;
+constexpr unsigned GDP_IN = GDP_Q + GDP_KD + GDP_VD, GDP_O = GDP_HEADS * GDP_V, GDP_TAPS = 4;
+constexpr unsigned GDP_GATES = GDP_HEADS * (1 + GDP_STEPS);
+constexpr unsigned GDP_BLOCKS = GDP_IN / 128, GDP_NORMED = (GDP_Q + GDP_KD) / 128;
+constexpr unsigned DSA_HEADS = 32, DSA_D = 256, DSA_Q = DSA_HEADS * DSA_D, TOPK = 2048;
+constexpr unsigned KV_CODES = 2 * DSA_D, KV_ROW = KV_CODES + 4 * sizeof(float);
+constexpr unsigned IDX_HEADS = 8, IDX_D = 128, IDX_Q = IDX_HEADS * IDX_D, KEY_ROW = IDX_D + sizeof(float);
+constexpr unsigned EXPERTS = 512, USED = 10, LATENT = 1536, FFN = 7168, DENSE = 22528;
+constexpr float EPS = 1e-5f, IDX_EPS = 1e-6f, L2_EPS = 1e-6f, IDX_FLOOR = 1e-10f;
+constexpr float ROUTED_SCALE = 3.16f, CLAMP = 16.f, E4M3_MAX = 448.f;
+
+struct mix { float f[STREAMS]; };
+
+__device__ __forceinline__ float round_bf(float v) { return __bfloat162float(__float2bfloat16_rn(v)); }
+
+__device__ __forceinline__ float warp_sum(float v) {
+    for (unsigned s = 16; s; s >>= 1) { v += __shfl_xor_sync(0xffffffffu, v, s); }
+    return v;
+}
+
+__device__ __forceinline__ float warp_max(float v) {
+    for (unsigned s = 16; s; s >>= 1) { v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, s)); }
+    return v;
+}
+
+// Sum over a block of `warps` warps; `part` holds one float per warp.
+__device__ __forceinline__ float block_sum(float v, float *part, unsigned warps) {
+    v = warp_sum(v);
+    if (!(threadIdx.x & 31)) { part[threadIdx.x >> 5] = v; }
+    __syncthreads();
+    float total = 0.f;
+    for (unsigned w = 0; w < warps; w++) { total += part[w]; }
+    __syncthreads();
+    return total;
+}
+
+__device__ __forceinline__ float silu(float x) { return x / (1.f + expf(-x)); }
+
+// relu(16 tanh(x / 16))^2, the clamp rounded to BF16 as in the checkpoint's forward.
+__device__ __forceinline__ float act(float x) {
+    const float c = fmaxf(round_bf(CLAMP * tanhf(x / CLAMP)), 0.f);
+    return c * c;
+}
+
+// The FP8 caches' scale: amax / 448 rounded up to a power of two.
+__device__ __forceinline__ float pow2_scale(float amax) {
+    return __uint_as_float((__float_as_uint(amax / E4M3_MAX) + 0x007FFFFFu) & 0x7F800000u);
+}
+
+__device__ __forceinline__ uint32_t e4m3x4(float4 v, float inv) {
+    const uint32_t lo = __nv_cvt_float2_to_fp8x2(make_float2(v.x * inv, v.y * inv), __NV_SATFINITE, __NV_E4M3);
+    const uint32_t hi = __nv_cvt_float2_to_fp8x2(make_float2(v.z * inv, v.w * inv), __NV_SATFINITE, __NV_E4M3);
+    return lo | (hi << 16);
+}
+
+__device__ __forceinline__ float4 e4m3_decode(uint32_t codes, float scale) {
+    return make_float4(glmvq_e4m3(codes & 255u) * scale, glmvq_e4m3((codes >> 8) & 255u) * scale,
+                       glmvq_e4m3((codes >> 16) & 255u) * scale, glmvq_e4m3(codes >> 24) * scale);
+}
+
+__device__ __forceinline__ float4 round_bf(float4 v) {
+    return make_float4(round_bf(v.x), round_bf(v.y), round_bf(v.z), round_bf(v.w));
+}
+
+__device__ __forceinline__ float abs_max(float4 v) {
+    return fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+}
+
+// The embedding row seeds all three streams.
+__global__ void embed(bf *st, const bf *rows) {
+    const size_t t = blockIdx.x;
+    for (unsigned d = threadIdx.x; d < H; d += blockDim.x) {
+        const bf v = rows[t * H + d];
+        for (unsigned s = 0; s < STREAMS; s++) { st[(t * STREAMS + s) * H + d] = v; }
+    }
+}
+
+// x = RMSNorm(read) * weight, as F32 and, with `xb`, as BF16.
+__global__ void read_norm(float *x, bf *xb, const bf *st, mix f, const bf *weight) {
+    constexpr unsigned T = 256, V = H / T;
+    __shared__ float part[T / 32];
+    const size_t t = blockIdx.x;
+    float v[V], ss = 0.f;
+    #pragma unroll
+    for (unsigned j = 0; j < V; j++) {
+        const unsigned d = threadIdx.x + j * T;
+        float a = 0.f;
+        for (unsigned s = 0; s < STREAMS; s++) { a = fmaf(float(st[(t * STREAMS + s) * H + d]), f.f[s], a); }
+        v[j] = a;
+        ss = fmaf(a, a, ss);
+    }
+    const float inv = rsqrtf(block_sum(ss, part, T / 32) / H + EPS);
+    #pragma unroll
+    for (unsigned j = 0; j < V; j++) {
+        const unsigned d = threadIdx.x + j * T;
+        const bf y = __float2bfloat16_rn(v[j] * inv * float(weight[d]));
+        x[t * H + d] = __bfloat162float(y);
+        if (xb) { xb[t * H + d] = y; }
+    }
+}
+
+__global__ void write_streams(bf *st, const float *update, mix keep, mix gain) {
+    const size_t t = blockIdx.x;
+    for (unsigned d = threadIdx.x; d < H; d += blockDim.x) {
+        const float u = round_bf(update[t * H + d]);
+        for (unsigned s = 0; s < STREAMS; s++) {
+            bf *p = st + (t * STREAMS + s) * H + d;
+            *p = __float2bfloat16_rn(fmaf(float(*p), keep.f[s], u * gain.f[s]));
+        }
+    }
+}
+
+__global__ void act_rows(float *x, size_t count) {
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) { x[i] = round_bf(act(round_bf(x[i]))); }
+}
+
+__global__ void add_rows(float *x, const float *y, size_t count) {
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) { x[i] += y[i]; }
+}
+
+__global__ void bf_rows(bf *out, const float *x, size_t count) {
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) { out[i] = __float2bfloat16_rn(x[i]); }
+}
+
+// LayerNorm over H with bias (the index query's input norm).
+__global__ void layer_norm(float *out, const float *x, const bf *weight, const bf *bias) {
+    constexpr unsigned T = 256, V = H / T;
+    __shared__ float part[T / 32];
+    const size_t t = blockIdx.x;
+    float v[V], sum = 0.f;
+    #pragma unroll
+    for (unsigned j = 0; j < V; j++) {
+        v[j] = x[t * H + threadIdx.x + j * T];
+        sum += v[j];
+    }
+    const float mean = block_sum(sum, part, T / 32) / H;
+    float ss = 0.f;
+    #pragma unroll
+    for (unsigned j = 0; j < V; j++) {
+        v[j] -= mean;
+        ss = fmaf(v[j], v[j], ss);
+    }
+    const float inv = rsqrtf(block_sum(ss, part, T / 32) / H + IDX_EPS);
+    #pragma unroll
+    for (unsigned j = 0; j < V; j++) {
+        const unsigned d = threadIdx.x + j * T;
+        out[t * H + d] = round_bf(v[j] * inv * float(weight[d]) + float(bias[d]));
+    }
+}
+
+/* GDP inputs. y holds the q | k | v projections of one row, each channel
+ * convolved over its last four rows; `tail` carries the three rows before
+ * the chunk. */
+struct gdp_in {
+    const float *y[3];
+    const bf *tap[3];
+};
+
+__device__ __forceinline__ unsigned gdp_part(unsigned channel) {
+    return channel < GDP_Q ? 0u : channel < GDP_Q + GDP_KD ? 1u : 2u;
+}
+
+__device__ __forceinline__ unsigned gdp_width(unsigned part) {
+    return part == 0 ? GDP_Q : part == 1 ? GDP_KD : GDP_VD;
+}
+
+__device__ __forceinline__ unsigned gdp_first(unsigned part) {
+    return part == 0 ? 0u : part == 1 ? GDP_Q : GDP_Q + GDP_KD;
+}
+
+// One warp per 128 channels: conv + SiLU, then l2 norm on q and each key (q also * 128^-0.5).
+__global__ void gdp_prep(float *out, gdp_in in, const float *tail, unsigned n) {
+    const size_t warp = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    const unsigned lane = threadIdx.x & 31, block = warp % GDP_BLOCKS;
+    const size_t t = warp / GDP_BLOCKS;
+    if (t >= n) { return; }
+    const unsigned channel = block * 128 + lane * 4, part = gdp_part(channel);
+    const unsigned width = gdp_width(part), col = channel - gdp_first(part);
+    float v[4], ss = 0.f;
+    #pragma unroll
+    for (unsigned i = 0; i < 4; i++) {
+        float acc = 0.f;
+        #pragma unroll
+        for (unsigned w = 0; w < GDP_TAPS; w++) {
+            const long row = (long)t + w - (GDP_TAPS - 1);
+            const float x = row >= 0 ? in.y[part][(size_t)row * width + col + i]
+                                     : tail[(size_t)(row + GDP_TAPS - 1) * GDP_IN + channel + i];
+            acc = fmaf(round_bf(x), float(in.tap[part][(col + i) * GDP_TAPS + w]), acc);
+        }
+        v[i] = silu(acc);
+        ss = fmaf(v[i], v[i], ss);
+    }
+    float scale = 1.f;
+    if (block < GDP_NORMED) {
+        scale = rsqrtf(warp_sum(ss) + L2_EPS) * (part == 0 ? 0.08838834764831845f : 1.f);
+    }
+    *(float4 *)(out + t * GDP_IN + channel) = make_float4(v[0] * scale, v[1] * scale, v[2] * scale, v[3] * scale);
+}
+
+// The chunk's last three pre-conv rows replace the tail.
+__global__ void gdp_tail(float *tail, gdp_in in, unsigned n, float *cuts) {
+    const unsigned channel = blockIdx.x * blockDim.x + threadIdx.x;
+    if (channel >= GDP_IN) { return; }
+    const unsigned part = gdp_part(channel), width = gdp_width(part), col = channel - gdp_first(part);
+    // Record the pre-convolution tail of every possible accepted prefix.
+    if (cuts) {
+        for (unsigned count = 1; count < n; count++) {
+            for (unsigned r = 0; r < GDP_TAPS - 1; r++) {
+                const int row = (int)(count + r) - (int)(GDP_TAPS - 1);
+                cuts[(size_t)r * GDP_IN + channel] = row >= 0 ? in.y[part][(size_t)row * width + col]
+                    : tail[(size_t)(count + r) * GDP_IN + channel];
+            }
+            cuts += NEMO_GDP * NEMO_GDP_FLOATS + H;
+        }
+    }
+    float keep[GDP_TAPS - 1];
+    for (unsigned r = 0; r < GDP_TAPS - 1; r++) {
+        const long row = (long)n + r - (GDP_TAPS - 1);
+        keep[r] = row >= 0 ? in.y[part][(size_t)row * width + col] : tail[(size_t)(row + GDP_TAPS - 1) * GDP_IN + channel];
+    }
+    for (unsigned r = 0; r < GDP_TAPS - 1; r++) { tail[(size_t)r * GDP_IN + channel] = keep[r]; }
+}
+
+// gates: decay logits [40] | beta logits [120] -> exp(log decay) | sigmoid.
+__global__ void gdp_gates(float *gates, const bf *a_log, const bf *dt_bias, unsigned n) {
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const unsigned g = i % GDP_GATES;
+    if (i / GDP_GATES >= n) { return; }
+    const float x = round_bf(gates[i]);
+    if (g >= GDP_HEADS) {
+        gates[i] = 1.f / (1.f + expf(-x));
+        return;
+    }
+    const float z = x + float(dt_bias[g]), softplus = z > 20.f ? z : log1pf(expf(z));
+    gates[i] = expf(fmaxf(-expf(float(a_log[g])) * softplus, -20.f));
+}
+
+/* The recurrence. Rows of S are independent, so a warp owns one [128] row
+ * in registers (four values a lane) and walks the chunk's tokens:
+ *
+ *   S <- decay S;  S <- S + beta_j (v_j - S k_j) k_j^T  (j = 0..2);  out = S q
+ *
+ * A block takes 16 of a head's 64 rows; every warp of a head reads the same
+ * q and k, so only the first misses L1. */
+enum { GDP_ROWS_PER_BLOCK = 16 };
+
+template<bool SAVE = false>
+__global__ void __launch_bounds__(GDP_ROWS_PER_BLOCK * 32)
+gdp_step(float *state, float *out, const float *prep, const float *gates, unsigned n, float *cuts = nullptr) {
+    const unsigned head = blockIdx.x, row = blockIdx.y * GDP_ROWS_PER_BLOCK + (threadIdx.x >> 5);
+    const unsigned lane = threadIdx.x & 31;
+    float4 *slot = (float4 *)(state + ((size_t)head * GDP_V + row) * GDP_K) + lane;
+    float4 s = *slot;
+    for (size_t t = 0; t < n; t++) {
+        const float *p = prep + t * GDP_IN, *g = gates + t * GDP_GATES;
+        const float decay = g[head];
+        s = make_float4(s.x * decay, s.y * decay, s.z * decay, s.w * decay);
+        #pragma unroll
+        for (unsigned j = 0; j < GDP_STEPS; j++) {
+            const unsigned hj = head * GDP_STEPS + j;
+            const float4 k = *((const float4 *)(p + GDP_Q + hj * GDP_K) + lane);
+            const float dot = warp_sum(s.x * k.x + s.y * k.y + s.z * k.z + s.w * k.w);
+            const float u = (p[GDP_Q + GDP_KD + hj * GDP_V + row] - dot) * g[GDP_HEADS + hj];
+            s = make_float4(fmaf(u, k.x, s.x), fmaf(u, k.y, s.y), fmaf(u, k.z, s.z), fmaf(u, k.w, s.w));
+        }
+        const float4 q = *((const float4 *)(p + head * GDP_K) + lane);
+        const float o = warp_sum(s.x * q.x + s.y * q.y + s.z * q.z + s.w * q.w);
+        if (!lane) { out[t * GDP_O + head * GDP_V + row] = o; }
+        if constexpr (SAVE) {
+            if (t + 1 < n) {
+                float *p = cuts + t * (NEMO_GDP * NEMO_GDP_FLOATS + H);
+                ((float4 *)p)[slot - (float4 *)state] = s;
+            }
+        }
+    }
+    *slot = s;
+}
+
+// The two adjacent output rows share all keys and the query. Keeping
+// both states live hides the dependent dot products in a single wave.
+enum { GDP_PAIR_WARPS = 8 };
+__global__ void __launch_bounds__(GDP_PAIR_WARPS * 32)
+gdp_pair(float *state, float *out, const float *__restrict__ prep, const float *__restrict__ gates, unsigned n) {
+    const unsigned head = blockIdx.x, row = 2 * (blockIdx.y * GDP_PAIR_WARPS + (threadIdx.x >> 5)), lane = threadIdx.x & 31;
+    float4 *slot = (float4 *)(state + ((size_t)head * GDP_V + row) * GDP_K) + lane;
+    float4 a = slot[0], b = slot[GDP_K / 4];
+    #pragma unroll 1
+    for (size_t t = 0; t < n; t++) {
+        const float *p = prep + t * GDP_IN, *g = gates + t * GDP_GATES;
+        const float decay = g[head];
+        a = make_float4(a.x * decay, a.y * decay, a.z * decay, a.w * decay);
+        b = make_float4(b.x * decay, b.y * decay, b.z * decay, b.w * decay);
+        #pragma unroll
+        for (unsigned j = 0; j < GDP_STEPS; j++) {
+            const unsigned hj = head * GDP_STEPS + j;
+            const float4 k = *((const float4 *)(p + GDP_Q + hj * GDP_K) + lane);
+            const float2 v = *(const float2 *)(p + GDP_Q + GDP_KD + hj * GDP_V + row);
+            const float x = (v.x - warp_sum(a.x * k.x + a.y * k.y + a.z * k.z + a.w * k.w)) * g[GDP_HEADS + hj];
+            const float y = (v.y - warp_sum(b.x * k.x + b.y * k.y + b.z * k.z + b.w * k.w)) * g[GDP_HEADS + hj];
+            a = make_float4(fmaf(x, k.x, a.x), fmaf(x, k.y, a.y), fmaf(x, k.z, a.z), fmaf(x, k.w, a.w));
+            b = make_float4(fmaf(y, k.x, b.x), fmaf(y, k.y, b.y), fmaf(y, k.z, b.z), fmaf(y, k.w, b.w));
+        }
+        const float4 q = *((const float4 *)(p + head * GDP_K) + lane);
+        const float x = warp_sum(a.x * q.x + a.y * q.y + a.z * q.z + a.w * q.w);
+        const float y = warp_sum(b.x * q.x + b.y * q.y + b.z * q.z + b.w * q.w);
+        if (!lane) { *(float2 *)(out + t * GDP_O + head * GDP_V + row) = make_float2(x, y); }
+    }
+    slot[0] = a;
+    slot[GDP_K / 4] = b;
+}
+
+// o = RMSNorm_64(out * silu(gate)) * o_norm, a warp per head.
+__global__ void gdp_out(float *o, const float *gate, const bf *weight, unsigned n) {
+    const size_t warp = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) / 32, t = warp / GDP_HEADS;
+    if (t >= n) { return; }
+    const unsigned d = (warp % GDP_HEADS) * GDP_V + (threadIdx.x & 31) * 2;
+    float2 *p = (float2 *)(o + t * GDP_O + d);
+    const float2 g = *(const float2 *)(gate + t * GDP_O + d);
+    const float a = p->x * silu(round_bf(g.x)), b = p->y * silu(round_bf(g.y));
+    const float inv = rsqrtf(warp_sum(a * a + b * b) / GDP_V + EPS);
+    *p = make_float2(round_bf(a * inv * float(weight[d])), round_bf(b * inv * float(weight[d + 1])));
+}
+
+/* DSA cache rows. K | V: 512 E4M3 codes and one scale per 128 values; the
+ * row of position p sits in ring slot p % hot. A warp packs one group. */
+__global__ void kv_pack(uint8_t *pool, const float *kv, unsigned pos, unsigned hot, unsigned n) {
+    const size_t warp = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) / 32, t = warp / 4;
+    if (t >= n) { return; }
+    const unsigned group = warp % 4, lane = threadIdx.x & 31;
+    const float4 v = round_bf(*(const float4 *)(kv + t * KV_CODES + group * 128 + lane * 4));
+    const float scale = pow2_scale(warp_max(abs_max(v)));
+    uint8_t *row = pool + (size_t)((pos + t) % hot) * KV_ROW;
+    *(uint32_t *)(row + group * 128 + lane * 4) = e4m3x4(v, scale > 0.f ? 1.f / scale : 0.f);
+    if (!lane) { *(float *)(row + KV_CODES + group * sizeof(float)) = scale; }
+}
+
+// Index key: LayerNorm(128) then E4M3 with one scale, 132 bytes at its position.
+__global__ void index_key(uint8_t *keys, const float *ik, const bf *weight, const bf *bias, unsigned pos, unsigned n) {
+    const size_t t = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    if (t >= n) { return; }
+    const unsigned lane = threadIdx.x & 31;
+    float4 v = round_bf(*(const float4 *)(ik + t * IDX_D + lane * 4));
+    const float mean = warp_sum(v.x + v.y + v.z + v.w) / IDX_D;
+    v = make_float4(v.x - mean, v.y - mean, v.z - mean, v.w - mean);
+    const float inv = rsqrtf(warp_sum(v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w) / IDX_D + IDX_EPS);
+    const float4 w = make_float4(float(weight[lane * 4]), float(weight[lane * 4 + 1]), float(weight[lane * 4 + 2]),
+                                 float(weight[lane * 4 + 3]));
+    v = make_float4(v.x * inv * w.x + float(bias[lane * 4]), v.y * inv * w.y + float(bias[lane * 4 + 1]),
+                    v.z * inv * w.z + float(bias[lane * 4 + 2]), v.w * inv * w.w + float(bias[lane * 4 + 3]));
+    const float scale = pow2_scale(fmaxf(warp_max(abs_max(v)), IDX_FLOOR));
+    uint8_t *row = keys + (size_t)(pos + t) * KEY_ROW;
+    *(uint32_t *)(row + lane * 4) = e4m3x4(v, 1.f / scale);
+    if (!lane) { *(float *)(row + IDX_D) = scale; }
+}
+
+// Index query head: E4M3 codes, its scale and the 1024^-0.5 score factor folded into the head weight.
+__global__ void index_query(uint8_t *codes, float *wq, const float *iq, const float *iw, unsigned n) {
+    const size_t head = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    if (head >= (size_t)n * IDX_HEADS) { return; }
+    const unsigned lane = threadIdx.x & 31;
+    const float4 v = round_bf(*(const float4 *)(iq + head * IDX_D + lane * 4));
+    const float scale = pow2_scale(fmaxf(warp_max(abs_max(v)), IDX_FLOOR));
+    *(uint32_t *)(codes + head * IDX_D + lane * 4) = e4m3x4(v, 1.f / scale);
+    if (!lane) { wq[head] = round_bf(iw[head]) * scale * 0.03125f; }
+}
+
+/* Index scores on E4M3 tensor cores (ERNIE's kernel with one n8 tile: the
+ * eight heads are the MMA's columns). score = s_k sum_h wq_h relu(c_h); keys
+ * after the query's position score -inf. Eight warps take 16 keys each. */
+enum { SCORE_WARPS = 8, SCORE_KEYS = 16 * SCORE_WARPS, SCORE_ROWS = 4 };
+
+__global__ void __launch_bounds__(SCORE_WARPS * 32)
+score_fp8(float *scores, const uint8_t *codes, const float *wq, const uint8_t *keys, unsigned rows, unsigned pos0,
+          unsigned nkeys, unsigned stride) {
+    __shared__ __align__(16) uint8_t qc[SCORE_ROWS * IDX_Q];
+    __shared__ float ws[SCORE_ROWS * IDX_HEADS];
+    const unsigned tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, qd = lane & 3;
+    const unsigned r0 = blockIdx.x * SCORE_ROWS, nrows = min((unsigned)SCORE_ROWS, rows - r0);
+    for (unsigned i = tid; i < SCORE_ROWS * IDX_Q / 8; i += SCORE_WARPS * 32) {
+        const unsigned r = i / (IDX_Q / 8);
+        *(uint2 *)(qc + i * 8) = r < nrows ? *(const uint2 *)(codes + (size_t)r0 * IDX_Q + i * 8) : make_uint2(0, 0);
+    }
+    for (unsigned i = tid; i < SCORE_ROWS * IDX_HEADS; i += SCORE_WARPS * 32) {
+        ws[i] = i / IDX_HEADS < nrows ? wq[(size_t)r0 * IDX_HEADS + i] : 0.f;
+    }
+    __syncthreads();
+
+    const unsigned last = pos0 + r0 + nrows - 1, tiles = (nkeys + SCORE_KEYS - 1) / SCORE_KEYS;
+    for (unsigned tile = blockIdx.y; tile < tiles; tile += gridDim.y) {
+        const unsigned key0 = tile * SCORE_KEYS + warp * 16;
+        if (key0 >= nkeys) { continue; }
+        if (key0 > last) {
+            for (unsigned i = lane; i < 16 * nrows; i += 32) {
+                const unsigned key = key0 + i % 16;
+                if (key < nkeys) { scores[(size_t)(r0 + i / 16) * stride + key] = -INFINITY; }
+            }
+            continue;
+        }
+        // A: keys key0 + g and + 8. Both operands read bytes 8qd..8qd+7 of a k block as k 4qd.. and 16+4qd..
+        const unsigned k_lo = min(key0 + g, nkeys - 1), k_hi = min(key0 + g + 8, nkeys - 1);
+        const uint8_t *lo_row = keys + (size_t)k_lo * KEY_ROW, *hi_row = keys + (size_t)k_hi * KEY_ROW;
+        uint32_t a[4][4];
+        #pragma unroll
+        for (unsigned kb = 0; kb < 4; kb++) {
+            const auto *lo = (const uint32_t *)(lo_row + kb * 32 + qd * 8);
+            const auto *hi = (const uint32_t *)(hi_row + kb * 32 + qd * 8);
+            a[kb][0] = lo[0];
+            a[kb][1] = hi[0];
+            a[kb][2] = lo[1];
+            a[kb][3] = hi[1];
+        }
+        const float s_lo = *(const float *)(lo_row + IDX_D), s_hi = *(const float *)(hi_row + IDX_D);
+        for (unsigned r = 0; r < nrows; r++) {
+            float c[4] = {};
+            const uint8_t *q = qc + (r * IDX_HEADS + g) * IDX_D;
+            #pragma unroll
+            for (unsigned kb = 0; kb < 4; kb++) {
+                const uint2 b = *(const uint2 *)(q + kb * 32 + qd * 8);
+                ernie_mma_e4m3(c, a[kb], b.x, b.y);
+            }
+            // c[0..1]: key g, heads 2qd and 2qd + 1; c[2..3]: key g + 8.
+            const float *w = ws + r * IDX_HEADS + 2 * qd;
+            float lo = fmaf(w[0], fmaxf(c[0], 0.f), w[1] * fmaxf(c[1], 0.f));
+            float hi = fmaf(w[0], fmaxf(c[2], 0.f), w[1] * fmaxf(c[3], 0.f));
+            for (unsigned s = 1; s < 4; s <<= 1) {
+                lo += __shfl_xor_sync(0xffffffffu, lo, s);
+                hi += __shfl_xor_sync(0xffffffffu, hi, s);
+            }
+            const unsigned position = pos0 + r0 + r, key_lo = key0 + g, key_hi = key_lo + 8;
+            float *dst = scores + (size_t)(r0 + r) * stride;
+            if (qd == 0 && key_lo < nkeys) { dst[key_lo] = key_lo <= position ? lo * s_lo : -INFINITY; }
+            if (qd == 1 && key_hi < nkeys) { dst[key_hi] = key_hi <= position ? hi * s_hi : -INFINITY; }
+        }
+    }
+}
+
+/* Candidate rows as BF16 K and V tiles of [TOPK][256] per query: positions
+ * 0..p while p < TOPK, the index selection after. Unused slots are zero. A
+ * warp expands one 128-value group. `cold` holds a query's selected rows
+ * that left the ring (in selection order), read back from the spill file. */
+__global__ void kv_gather(bf *k, bf *v, const uint8_t *pool, const uint8_t *cold, const uint32_t *selected,
+                          unsigned pos, unsigned hot, unsigned oldest, unsigned queries) {
+    const size_t warp = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    const size_t slot = warp / 4, t = slot / TOPK;
+    if (t >= queries) { return; }
+    const unsigned group = warp % 4, j = slot % TOPK, lane = threadIdx.x & 31, p = pos + t;
+    bf *dst = (group < 2 ? k : v) + slot * DSA_D + (group & 1) * 128 + lane * 4;
+    if (p < TOPK && j > p) {
+        *(uint2 *)dst = make_uint2(0, 0);
+        return;
+    }
+    const unsigned row = p < TOPK ? j : selected[slot];
+    const uint8_t *src = row < oldest ? cold + slot * KV_ROW : pool + (size_t)(row % hot) * KV_ROW;
+    const float4 x = e4m3_decode(*(const uint32_t *)(src + group * 128 + lane * 4),
+                                 *(const float *)(src + KV_CODES + group * sizeof(float)));
+    dst[0] = __float2bfloat16_rn(x.x);
+    dst[1] = __float2bfloat16_rn(x.y);
+    dst[2] = __float2bfloat16_rn(x.z);
+    dst[3] = __float2bfloat16_rn(x.w);
+}
+
+// One drafter query. Step-one rows precede the private recursive steps.
+__global__ void draft_gather(bf *k, bf *v, const bf *pool, const uint32_t *chosen, unsigned cols) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= cols * DSA_D / 8) { return; }
+    const unsigned slot = i / (DSA_D / 8), row = chosen ? chosen[slot] : slot;
+    const uint4 *p = (const uint4 *)(pool + (size_t)row * KV_CODES) + i % (DSA_D / 8);
+    ((uint4 *)k)[i] = p[0];
+    ((uint4 *)v)[i] = p[DSA_D / 8];
+}
+
+// The first `keys` ring rows as BF16 K and V (a causal prefix shared by every query).
+__global__ void kv_expand(bf *k, bf *v, const uint8_t *pool, unsigned keys) {
+    const size_t warp = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) / 32, row = warp / 4;
+    if (row >= keys) { return; }
+    const unsigned group = warp % 4, lane = threadIdx.x & 31;
+    const uint8_t *src = pool + row * KV_ROW;
+    const float4 x = e4m3_decode(*(const uint32_t *)(src + group * 128 + lane * 4),
+                                 *(const float *)(src + KV_CODES + group * sizeof(float)));
+    bf *dst = (group < 2 ? k : v) + row * DSA_D + (group & 1) * 128 + lane * 4;
+    dst[0] = __float2bfloat16_rn(x.x);
+    dst[1] = __float2bfloat16_rn(x.y);
+    dst[2] = __float2bfloat16_rn(x.z);
+    dst[3] = __float2bfloat16_rn(x.w);
+}
+
+// P = softmax(S / 16) over a query's causal columns (at most TOPK); the rest are zero. A block per (query, head).
+__global__ void softmax(bf *p, const float *s, unsigned cols, unsigned pos) {
+    __shared__ float part[8];
+    const size_t row = blockIdx.x;
+    const unsigned count = min(pos + (unsigned)(row / DSA_HEADS) + 1, cols);
+    const float *in = s + row * cols;
+    float peak = -INFINITY;
+    for (unsigned j = threadIdx.x; j < count; j += blockDim.x) { peak = fmaxf(peak, in[j]); }
+    peak = warp_max(peak);
+    if (!(threadIdx.x & 31)) { part[threadIdx.x >> 5] = peak; }
+    __syncthreads();
+    peak = part[0];
+    for (unsigned w = 1; w < blockDim.x / 32; w++) { peak = fmaxf(peak, part[w]); }
+    __syncthreads();
+    float sum = 0.f;
+    for (unsigned j = threadIdx.x; j < count; j += blockDim.x) { sum += expf((in[j] - peak) * 0.0625f); }
+    const float inv = 1.f / block_sum(sum, part, blockDim.x / 32);
+    for (unsigned j = threadIdx.x; j < cols; j += blockDim.x) {
+        p[row * cols + j] = __float2bfloat16_rn(j < count ? expf((in[j] - peak) * 0.0625f) * inv : 0.f);
+    }
+}
+
+// Top-10 of logits + bias by rank; weights are the chosen sigmoids normalized to 3.16.
+__global__ void route(int *ids, float *weights, const float *logits, const float *bias) {
+    __shared__ float key[EXPERTS], chosen[USED];
+    const size_t t = blockIdx.x;
+    const unsigned e = threadIdx.x;
+    const float logit = round_bf(logits[t * EXPERTS + e]);
+    key[e] = logit + bias[e];
+    __syncthreads();
+    unsigned rank = 0;
+    for (unsigned j = 0; j < EXPERTS; j++) { rank += key[j] > key[e] || (key[j] == key[e] && j < e); }
+    if (rank < USED) {
+        ids[t * USED + rank] = e;
+        chosen[rank] = 1.f / (1.f + expf(-logit));
+    }
+    __syncthreads();
+    if (e >= USED) { return; }
+    float sum = 0.f;
+    for (unsigned j = 0; j < USED; j++) { sum += chosen[j]; }
+    weights[t * USED + e] = chosen[e] / sum * ROUTED_SCALE;
+}
+
+// GVQ1 w1 and w2 and, on residual layers, their GVR8 tensors.
+struct expert { const uint8_t *slot[4]; };
+
+/* Group (token, k) pairs by expert for mw_kernel: runs of at most MW_BT
+ * pairs per expert, w1 items then w2 items. `inverse` maps a pair to its
+ * grouped slot for the weighted sum. */
+__global__ void route_items(mw_item *items, uint32_t capacity, uint32_t *nitems, uint32_t *tokens, uint32_t *inverse,
+                            const int *ids, const expert *experts, int pairs) {
+    __shared__ uint2 offsets[EXPERTS];
+    __shared__ uint32_t cursors[EXPERTS];
+    const unsigned e = threadIdx.x;
+    cursors[e] = 0;
+    __syncthreads();
+    for (int i = e; i < pairs; i += EXPERTS) { atomicAdd(cursors + ids[i], 1u); }
+    __syncthreads();
+    const unsigned count = cursors[e], tiles = (count + MW_BT - 1) / MW_BT;
+    offsets[e] = make_uint2(count, tiles);
+    for (unsigned step = 1; step < EXPERTS; step <<= 1) {
+        __syncthreads();
+        const uint2 prev = e >= step ? offsets[e - step] : make_uint2(0, 0);
+        __syncthreads();
+        offsets[e].x += prev.x;
+        offsets[e].y += prev.y;
+    }
+    const uint32_t first_pair = offsets[e].x - count, first_item = offsets[e].y - tiles;
+    cursors[e] = first_pair;
+    if (e + 1 == EXPERTS) { *nitems = offsets[e].y; }
+    for (uint32_t j = 0; j < tiles; j++) {
+        for (unsigned m = 0; m < 2; m++) {
+            const unsigned rows = m ? LATENT : FFN, cols = m ? FFN : LATENT;
+            const uint8_t *w = experts[e].slot[m], *low = w + 128 + 2 * rows;
+            items[m * capacity + first_item + j] = {first_pair + j * MW_BT, min((unsigned)MW_BT, count - j * MW_BT),
+                                                    (const __half *)(w + 128), low, low + rows * cols * 3 / 16,
+                                                    experts[e].slot[m + 2] + 128, 0};
+        }
+    }
+    __syncthreads();
+    for (int i = e; i < pairs; i += EXPERTS) {
+        const uint32_t packed = atomicAdd(cursors + ids[i], 1u);
+        inverse[i] = packed;
+        tokens[packed] = i / USED;
+    }
+}
+
+// w2's input: act(w1 rows) as E4M3 in mw_kernel's k order, one scale per (pair, 128 values).
+__global__ void act_quant(uint8_t *mid8, float *scales, const bf *gate, uint32_t pairs) {
+    constexpr unsigned BLOCKS = FFN / GLMVQ_MMA8_K;
+    const uint64_t warp = ((uint64_t)blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    if (warp >= (uint64_t)pairs * BLOCKS) { return; }
+    const uint64_t pair = warp / BLOCKS;
+    const unsigned lane = threadIdx.x & 31, block = warp % BLOCKS, c = block * GLMVQ_MMA8_K + lane * 4;
+    const bf *g = gate + pair * FFN + c;
+    const float4 v = make_float4(act(float(g[0])), act(float(g[1])), act(float(g[2])), act(float(g[3])));
+    const float peak = warp_max(abs_max(v)), scale = peak / E4M3_MAX;
+    const uint32_t codes = e4m3x4(v, peak > 0.f ? 1.f / scale : 0.f);
+    *(uint16_t *)(mid8 + pair * FFN + beam_w_perm(c)) = (uint16_t)codes;
+    *(uint16_t *)(mid8 + pair * FFN + beam_w_perm(c + 2)) = (uint16_t)(codes >> 16);
+    if (!lane) { scales[pair * BLOCKS + block] = scale; }
+}
+
+// latent = RMSNorm(sum_k w_k w2 rows) * weight.
+__global__ void routed_norm(float *latent, const bf *down, const uint32_t *inverse, const float *weights, const bf *norm) {
+    constexpr unsigned T = 256, V = LATENT / T;
+    __shared__ float part[T / 32];
+    const size_t t = blockIdx.x;
+    float v[V] = {}, ss = 0.f;
+    for (unsigned k = 0; k < USED; k++) {
+        const bf *row = down + (size_t)inverse[t * USED + k] * LATENT;
+        const float w = weights[t * USED + k];
+        #pragma unroll
+        for (unsigned j = 0; j < V; j++) { v[j] = fmaf(w, float(row[threadIdx.x + j * T]), v[j]); }
+    }
+    #pragma unroll
+    for (unsigned j = 0; j < V; j++) { ss = fmaf(v[j], v[j], ss); }
+    const float inv = rsqrtf(block_sum(ss, part, T / 32) / LATENT + EPS);
+    #pragma unroll
+    for (unsigned j = 0; j < V; j++) {
+        const unsigned d = threadIdx.x + j * T;
+        latent[t * LATENT + d] = round_bf(v[j] * inv * float(norm[d]));
+    }
+}
+
+}  // namespace nemo
+
+#endif

@@ -10,6 +10,15 @@ For wide GEMMs, overlap unpacking with compute across stages. GLM uses this path
 
 ## Validated and rejected techniques
 
+On NemoChonk the 5,632-column GDP key projection used 90 of 108 FP16
+TFLOP/s. E4M3 per input row reduced total Q4_K preparation and projection
+time by 26% and lifted 4K–16K prefill by 9.9–11.4%. Retain FP16 after
+squared ReLU. The largest story KL exceeded the chunk control. Over
+285 teacher positions the absolute NLL change averaged 0.132 versus
+0.148 for that control. See `nemo_lin`, the 15,360-row case in
+`tests/test_glm_vq_q4f8.cu` and the
+[GB10 record](../../evidence/campaigns/2026-12/nemochonk-optimization.md#q4_k-body-projections).
+
 For GLM's 8,192 × 4,096 × 4,096 projection, the packed FP16 path reduced time from 4.48 to 3.37 ms. The MMQ baseline spent 74% of its instructions on per-k32 scales. A fourth pipeline stage ran 3–5% slower than three. Prefetching raw rows two stages ahead cost 2% relative to one ahead.
 
 ## Numerical constraints and performance bound

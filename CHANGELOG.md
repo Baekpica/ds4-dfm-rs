@@ -8,6 +8,12 @@ for exact provenance. Historical entries retain their original scope.
 
 ## Unreleased
 
+- Baekpica added [NemoChonk-Flash Preview hVQ](docs/models/nemochonk-vq.md)
+  to the CUDA hosts, including Pixtral, tool calls, two text banks and
+  serial MTP. With three proposals the GB10 64K frontier measured
+  1,140.92 prefill and 38.90 decode tok/s on a 32K extension.
+  [PR #180](https://github.com/Baekpica/ds4-dfm-rs/pull/180) · [Measurements](docs/evidence/campaigns/2026-12/nemochonk-optimization.md#published-sweep)
+
 - Added DeepSeek V4.1 Flash 1214 hVQ to the ds41 family. ds41 prompt token
   ids now follow the 1214 release's `tokenize_prompt`: a special-token
   spelling in caller text stays ordinary text.

@@ -140,6 +140,18 @@ const ERNIE55_PREFILL_CHUNK_ENV: &str = "DS4_ERNIE55_PREFILL_CHUNK";
 const XING41_CHUNK_ENV: &str = "DS4_XING41_PREFILL_CHUNK";
 const XING41_DEFAULT_CHUNK: u32 = 4096;
 const XING41_NATIVE_MAX: u32 = 8192;
+const NEMOCHONK_CHUNK_ENV: &str = "DS4_NEMOCHONK_PREFILL_CHUNK";
+const NEMOCHONK_DEFAULT_CHUNK: u32 = 4096;
+const NEMOCHONK_NATIVE_MAX: u32 = 4096;
+// Cache and scratch layout in ds4_nemochonk.h.
+const NEMOCHONK_DSA_LAYERS: u64 = 12;
+const NEMOCHONK_INDEX_ROW: u64 = 132;
+const NEMOCHONK_KV_ROW: u64 = 528;
+const NEMOCHONK_KV_RESIDENT_ROWS: u64 = 131_072;
+const NEMOCHONK_GDP_LAYERS: u64 = 40;
+const NEMOCHONK_GDP_STATE: u64 = (40 * 64 * 128 + 3 * 28_160) * SIZEOF_F32;
+const NEMOCHONK_WORK_ROW: u64 = 526_128;
+const NEMOCHONK_TOPK: u64 = 2048;
 const ERNIE55_NATIVE_DEFAULT: u32 = 2048;
 const ERNIE55_NATIVE_MAX: u32 = 2048;
 // C inkling2_resident_ctx: the largest context whose full-layer K/V stays
@@ -647,6 +659,30 @@ fn quote_native_rows(
             let scratch = 8 * MIB + ctx * SIZEOF_F32 + rows;
             let predictor = verify_mtp * (4 * vocab + 4 * 4096 * SIZEOF_F32 + 16);
             (bank, scratch, predictor, 0)
+        }
+        (ModelFamily::NemochonkVq, Some(s)) => {
+            let kv = NEMOCHONK_DSA_LAYERS
+                * (ctx * NEMOCHONK_INDEX_ROW
+                    + ctx.min(NEMOCHONK_KV_RESIDENT_ROWS) * NEMOCHONK_KV_ROW);
+            let state = NEMOCHONK_GDP_LAYERS * NEMOCHONK_GDP_STATE;
+            // Two GDP checkpoints per lane. Only the forward workspace is shared.
+            let bank = kv + 3 * state + u64::from(s.n_vocab) * SIZEOF_F32 + ctx * SIZEOF_I32;
+            let cap = u64::from(native).min(ctx);
+            let tile = cap.min(64) * NEMOCHONK_TOPK;
+            let cold = u64::from(ctx > NEMOCHONK_KV_RESIDENT_ROWS);
+            let scratch = cap * (NEMOCHONK_WORK_ROW + u64::from(s.n_embd) * SIZEOF_U16)
+                + 21 * 64
+                + tile * (2 * 256 * SIZEOF_U16 + 32 * 6 + cold * NEMOCHONK_KV_ROW)
+                + (64 << 20)
+                + 2 * (512 + cap * 10 / 64 + 1) * 48
+                + 64
+                // One output row and one per serial rewind slot.
+                + 3 * u64::from(s.n_vocab) * SIZEOF_F32;
+            let draft = u64::from(quote_serial_draft(req, caps, facts));
+            let hidden = u64::from(s.n_embd) * SIZEOF_F32;
+            let cuts = 3 * (state + hidden + u64::from(s.n_vocab) * SIZEOF_F32);
+            let mtp = draft * (ctx * (NEMOCHONK_INDEX_ROW + 1024) + 3 * hidden + cuts);
+            (bank, scratch, mtp, 0)
         }
         (ModelFamily::Ernie55Vq, Some(s)) => {
             // ds4_ernie55.h sizes every layer's ring for a whole append.
@@ -1253,6 +1289,12 @@ pub fn attach_host_quote(
         let part = |draft| crate::xing41_vq::resident_bytes(path, draft).unwrap_or(0);
         mtp_bytes = part(true).saturating_sub(part(false));
     }
+    if let Some(path) = model_path
+        .filter(|_| caps.family == ModelFamily::NemochonkVq && quote_serial_draft(req, caps, facts))
+    {
+        let part = |draft| crate::nemochonk_vq::resident_bytes(path, draft).unwrap_or(0);
+        mtp_bytes = part(true).saturating_sub(part(false));
+    }
     // Inkling-2 maps its drafter part beside the trunk only when drafting.
     if let (ModelFamily::Inkling2Vq, MtpMode::On, Some(path)) =
         (caps.family, req.mtp_mode, model_path)
@@ -1517,6 +1559,9 @@ pub fn gguf_span_bytes(path: &Path, split_count: u32) -> u64 {
             return crate::ling31_vq::part_bytes(path, crate::Ling31Feature::Trunk).unwrap_or(0);
         }
         // A.X-K2's embedding part stays on SSD (Beam's rule).
+        if crate::nemochonk_vq::is_release(path) {
+            return crate::nemochonk_vq::resident_bytes(path, false).unwrap_or(0);
+        }
         if crate::xing41_vq::is_release(path) {
             return crate::xing41_vq::resident_bytes(path, false).unwrap_or(0);
         }
@@ -1713,6 +1758,7 @@ fn family_native_limit(caps: ServingCaps) -> u32 {
         ModelFamily::MinimaxVq => MINIMAX_NATIVE_MAX,
         ModelFamily::Inkling2Vq => INKLING2_NATIVE_MAX,
         ModelFamily::Xing41Vq => XING41_NATIVE_MAX,
+        ModelFamily::NemochonkVq => NEMOCHONK_NATIVE_MAX,
         ModelFamily::Ernie55Vq => ERNIE55_NATIVE_MAX,
         ModelFamily::Axk2Vq => AXK2_NATIVE_MAX,
         ModelFamily::K2hVq => K2H_NATIVE_MAX,
@@ -1828,6 +1874,12 @@ fn family_native_chunk(caps: ServingCaps, ctx: u32) -> u32 {
         ModelFamily::Xing41Vq => {
             env_u32(XING41_CHUNK_ENV, XING41_DEFAULT_CHUNK, 1, XING41_NATIVE_MAX)
         }
+        ModelFamily::NemochonkVq => env_u32(
+            NEMOCHONK_CHUNK_ENV,
+            NEMOCHONK_DEFAULT_CHUNK,
+            1,
+            NEMOCHONK_NATIVE_MAX,
+        ),
         ModelFamily::Ernie55Vq => env_u32(
             ERNIE55_PREFILL_CHUNK_ENV,
             ERNIE55_NATIVE_DEFAULT,
@@ -8826,6 +8878,25 @@ exit 1
             let _set = EnvGuard::set(name, value);
             assert_eq!(gemma4_host_cold_layers(), cold, "{name}={value}");
         }
+    }
+
+    #[test]
+    fn nemochonk_chunk_env_bounds() {
+        let caps = serving_caps(ModelFamily::NemochonkVq, Variant::NemochonkFlashVq);
+        let _env = lock_test_env();
+        let _chunk = EnvGuard::unset(NEMOCHONK_CHUNK_ENV);
+        assert_eq!(family_native_chunk(caps, 65_536), NEMOCHONK_DEFAULT_CHUNK);
+        for (value, expected) in [
+            ("768", 768),
+            ("2048", 2048),
+            ("4096", 4096),
+            ("4097", 4096),
+            ("0", 4096),
+        ] {
+            let _set = EnvGuard::set(NEMOCHONK_CHUNK_ENV, value);
+            assert_eq!(family_native_chunk(caps, 65_536), expected);
+        }
+        assert_eq!(family_native_limit(caps), NEMOCHONK_NATIVE_MAX);
     }
 
     #[test]

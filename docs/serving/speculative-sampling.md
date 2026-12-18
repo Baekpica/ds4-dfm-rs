@@ -76,6 +76,7 @@ New families implement step 1 in their trial and call the shared step 2.
 | Beam VQ | serial | DFlash2 |
 | Hy4-flash MXQ | serial, banks | DFly2 sidecar |
 | MiniMax VQ | serial | DSpark |
+| [NemoChonk-Flash Preview hVQ](../models/nemochonk-vq.md) | serial | one embedded block, two or three recursive proposals, recurrent state saved at each cut |
 | ERNIE 5.5 Flash Preview hVQ | serial | three bundled DSpark blocks, two proposals in automatic mode, selectable from two to seven |
 | DeepSeek V4, Qwen4Exp | banks | MTP (bank lanes sampled before this change) |
 | DeepSeek V4.1 | serial | in-kernel sampling of its own engine |

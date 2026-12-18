@@ -1336,6 +1336,7 @@ pub fn generation_blocked(parsed: &ParsedRequest, model_id: i32) -> Option<&'sta
     let v41 =
         syntax == ModelSyntax::DeepSeek && model_id == ds4_core::Variant::DeepSeek41Flash as i32;
     let image_gate = match syntax {
+        ModelSyntax::Nemochonk => None,
         ModelSyntax::Glm53
         | ModelSyntax::Inkling
         | ModelSyntax::Step37
@@ -1397,6 +1398,7 @@ pub fn chat_format_for_syntax(syntax: ModelSyntax) -> ChatFormat {
         ModelSyntax::Ernie => ChatFormat::Ernie,
         ModelSyntax::Hy4 => ChatFormat::Hy4,
         ModelSyntax::Xing41 => ChatFormat::Xing41,
+        ModelSyntax::Nemochonk => ChatFormat::Nemochonk,
         ModelSyntax::BeamVq => ChatFormat::Beam,
         ModelSyntax::MinimaxVq => ChatFormat::Minimax,
         ModelSyntax::Gemma4 => ChatFormat::Gemma4,
@@ -1415,7 +1417,15 @@ pub fn stream_req_from_parsed(parsed: &ParsedRequest, model_id: i32) -> StreamRe
         kind: parsed.kind,
         api: parsed.api,
         model: parsed.model.clone(),
-        think_mode: parsed.think_mode,
+        // NemoChonk reasons at every effort and opens the block itself.
+        think_mode: if syntax == ModelSyntax::Nemochonk
+            && parsed.kind == ReqKind::Chat
+            && !think_mode_enabled(parsed.think_mode)
+        {
+            crate::route::ThinkMode::Low
+        } else {
+            parsed.think_mode
+        },
         has_tools: parsed.has_tools,
         stream: parsed.stream,
         stream_include_usage: parsed.stream_include_usage,
@@ -1522,6 +1532,7 @@ pub(crate) fn thinking_visible_key(
             | ModelSyntax::Hy4
             | ModelSyntax::Ernie
             | ModelSyntax::Xing41
+            | ModelSyntax::Nemochonk
             | ModelSyntax::BeamVq
             | ModelSyntax::Axk2Vq
     ) {
@@ -2241,6 +2252,35 @@ fn prepare_media(
         return Ok(MediaPrompt {
             tokens,
             vision: Vec::new(),
+            audios: Vec::new(),
+            videos: Vec::new(),
+        });
+    }
+    if engine.model_id() == ds4_core::Variant::NemochonkFlashVq as i32 {
+        // The encoder already expanded the grid, including row separators.
+        let mut cursor = 0;
+        let mut vision = Vec::with_capacity(parsed.images.len());
+        for image in &parsed.images {
+            let (w, h) = ds4_core::nemo_image_size(&image.data).map_err(GenerateError::Engine)?;
+            let (cols, rows) = ds4_core::nemo_chat::image_grid(w, h);
+            let offset = tokens
+                .get(cursor..)
+                .and_then(|tail| tail.iter().position(|&t| t == ds4_core::nemo_chat::IMG))
+                .ok_or_else(|| GenerateError::Engine("missing NemoChonk image grid".into()))?
+                + cursor;
+            vision.push(VisionPromptInput {
+                data: image.data.clone(),
+                token_offset: offset as u32,
+                frames: Vec::new(),
+                minimax: None,
+                hy4: None,
+                ling32: None,
+            });
+            cursor = offset + ((cols + 1) * rows) as usize;
+        }
+        return Ok(MediaPrompt {
+            tokens,
+            vision,
             audios: Vec::new(),
             videos: Vec::new(),
         });
@@ -4509,6 +4549,7 @@ fn serial_mtp_ready(family: ds4_core::ModelFamily, sidecar: bool, dots3: bool, d
         | ds4_core::ModelFamily::BeamVq
         | ds4_core::ModelFamily::MinimaxVq
         | ds4_core::ModelFamily::Inkling2Vq
+        | ds4_core::ModelFamily::NemochonkVq
         | ds4_core::ModelFamily::Ernie55Vq => draft > 1,
         _ => false,
     }

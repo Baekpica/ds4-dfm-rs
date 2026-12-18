@@ -439,7 +439,8 @@ fn replay_verify_rows(
         let start_rng = rng;
         let expected = (budget.min(run.ctx() - run.pos()) - 1)
             .clamp(0, model.mtp_draft_tokens().max(0)) as u64;
-        let drafts = gemma.then(crate::snapshot_spec);
+        let drafts =
+            (gemma || model.family() == ModelFamily::NemochonkVq).then(crate::snapshot_spec);
         let tokens =
             run.eval_speculative(first, budget, eos, sampler, &mut rng, &mut |p| p.len())?;
         if tokens.is_empty() || tokens[0] != first {
@@ -449,7 +450,7 @@ fn replay_verify_rows(
         if let Some(actual) = offered {
             if actual != expected {
                 return Err(fail(format!(
-                    "Gemma offered {actual} drafts, expected {expected}"
+                    "drafter offered {actual} drafts, expected {expected}"
                 )));
             }
         }
@@ -574,7 +575,11 @@ pub(super) fn sidecar_gate(model: &Model, prompt: &[i32], ctx: i32, n: usize) ->
     let sampled_n = (n / 2).max(4);
     let replay = if matches!(
         model.family(),
-        ModelFamily::Gemma4Vq | ModelFamily::Hy4 | ModelFamily::Ernie55Vq | ModelFamily::Xing41Vq
+        ModelFamily::Gemma4Vq
+            | ModelFamily::Hy4
+            | ModelFamily::Ernie55Vq
+            | ModelFamily::NemochonkVq
+            | ModelFamily::Xing41Vq
     ) {
         Some((
             replay_verify_rows(model, &buf, ctx, n, crate::Sampler::GREEDY)?,

@@ -10,6 +10,14 @@ Parallelize independent state columns while traversing tokens in order. Keep the
 
 ## Validated and rejected techniques
 
+For three delta updates per token and 40 independent 64 × 128 states,
+two rows per warp expose independent dot products while sharing each key
+load. Eight warps per CTA reduced 8K prefill recurrence time from 1,530 to
+602 ms on GB10. The 4K–16K sweep gained 9.1–10.3% with equal logits.
+Use the one-row path for short launches and speculative state cuts.
+See `gdp_pair` in `cuda/nemochonk_kernels.cuh`, `make gate-nemochonk`
+and the [NemoChonk measurements](../../evidence/campaigns/2026-12/nemochonk-optimization.md#paired-gdp-rows).
+
 Keeping 32 state rows per thread in registers halved an 8,025-row replay from 33.1 to 16.7 ms (`9829286f`). Replacing block-wide barriers with warp-local reductions cut the next comparison from 16.55 to 7.12 ms. Cold 65,536-token Qwen MQ-Q5 prefill rose from 1,204.8–1,207.0 to 1,269.6–1,274.4 tok/s. Decode stayed at 24.0 tok/s on that frontier. Two columns per lane was an untested idea in this campaign.
 
 ## Numerical constraints and performance bound

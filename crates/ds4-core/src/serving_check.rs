@@ -1003,6 +1003,8 @@ pub fn serving_check(model: &Model, prompt: &[i32], ctx: i32) -> Result<Checklis
         && std::env::var_os("DS4_MTP_SPEC_DISABLE").is_none())
         || (matches!(model.family(), ModelFamily::Gemma4Vq | ModelFamily::Hy4)
             && model.drafter_path().is_some())
+        || (model.family() == ModelFamily::NemochonkVq
+            && crate::nemochonk_vq::drafting(model.mtp_draft_tokens()))
         || (model.family() == ModelFamily::Ernie55Vq
             && crate::ernie55_vq::drafting(model.mtp_draft_tokens()))
     {
@@ -1271,6 +1273,7 @@ mod tests {
                 | Variant::Inkling2SmallVq
                 | Variant::Hy4FlashMxq
                 | Variant::Xing41PreviewVq
+                | Variant::NemochonkFlashVq
                 | Variant::Ernie55FlashPreviewVq
                 | Variant::K2HorizonVq => {}
             }

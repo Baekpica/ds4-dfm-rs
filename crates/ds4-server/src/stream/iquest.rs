@@ -8,7 +8,7 @@ use crate::render::{
 use crate::tools::iquest::call_body;
 
 use super::{utf8_stream_safe_len, ChatFormat};
-use crate::tools::{ernie, hy4, xing41};
+use crate::tools::{ernie, hy4, nemochonk, xing41};
 use std::collections::VecDeque;
 
 #[derive(Debug)]
@@ -31,7 +31,11 @@ impl Channels {
         (enabled
             && matches!(
                 format,
-                ChatFormat::IQuestQ1 | ChatFormat::Hy4 | ChatFormat::Ernie | ChatFormat::Xing41
+                ChatFormat::IQuestQ1
+                    | ChatFormat::Hy4
+                    | ChatFormat::Ernie
+                    | ChatFormat::Xing41
+                    | ChatFormat::Nemochonk
             ))
         .then(|| Self {
             format: Some(format),
@@ -62,6 +66,7 @@ impl Channels {
             Some(ChatFormat::Hy4) => (hy4::START, hy4::END),
             Some(ChatFormat::Xing41) => (GLM_TOOL_CALL_START, GLM_TOOL_CALL_END),
             Some(ChatFormat::Ernie) => (ernie::START, ernie::END),
+            Some(ChatFormat::Nemochonk) => (nemochonk::START, ""),
             _ => (IQUEST_TOOL_CALL_START, IQUEST_TOOL_CALL_END),
         };
         let (start, end) = (start.as_bytes(), end.as_bytes());
@@ -70,12 +75,17 @@ impl Channels {
         let limit = if let Some(rel) = marker {
             if rel == 0 {
                 let first = self.pos + start.len();
-                if self.format == Some(ChatFormat::Ernie) {
-                    // ERNIE calls are terminal; later non-whitespace invalidates the group.
+                if matches!(self.format, Some(ChatFormat::Ernie | ChatFormat::Nemochonk)) {
+                    // A malformed final call turns the entire group back into text.
                     if !final_ {
                         return None;
                     }
-                    if ernie::terminal_group(&raw[first..], orders).is_some() {
+                    let valid = if self.format == Some(ChatFormat::Nemochonk) {
+                        nemochonk::terminal_group(&raw[first..], orders).is_some()
+                    } else {
+                        ernie::terminal_group(&raw[first..], orders).is_some()
+                    };
+                    if valid {
                         // The finish writer emits the calls with their registered continuation IDs.
                         self.pos = raw.len();
                         return None;

@@ -26,6 +26,7 @@ mod ling3vl;
 mod mimo2;
 mod minimax;
 mod naive;
+mod nemochonk;
 mod qwen4exp;
 mod step37;
 mod xing41;
@@ -491,6 +492,7 @@ impl Vocab {
             ModelFamily::BeamVq => beam::specials(self)?,
             ModelFamily::MinimaxVq => minimax::specials(self)?,
             ModelFamily::Ernie55Vq => ernie55::specials(self)?,
+            ModelFamily::NemochonkVq => nemochonk::specials(self),
             ModelFamily::Axk2Vq => axk2::specials(self)?,
             ModelFamily::Xing41Vq => xing41::specials(self)?,
             ModelFamily::K2hVq => k2h::specials(self)?,
@@ -810,6 +812,10 @@ impl Vocab {
             let g = crate::ernie55_vq::metadata(path).map_err(|_| ernie55::invalid())?;
             return Self::load_tables(&g, family, Some(ernie55::tables(path)?));
         }
+        if family == ModelFamily::NemochonkVq {
+            let g = crate::nemochonk_vq::metadata(path).map_err(|_| nemochonk::invalid())?;
+            return Self::load_tables(&g, family, Some(nemochonk::tables(path)?));
+        }
         if family == ModelFamily::Xing41Vq {
             let g = crate::xing41_vq::metadata(path).map_err(|_| xing41::invalid())?;
             return Self::load_tables(&g, family, Some(xing41::tables(path)?));
@@ -936,6 +942,9 @@ impl Vocab {
             )),
             ModelFamily::Ernie55Vq => Some(TokError::InvalidTokenizer(
                 "ERNIE chat requires protocol segments",
+            )),
+            ModelFamily::NemochonkVq => Some(TokError::InvalidTokenizer(
+                "NemoChonk chat requires protocol segments",
             )),
             ModelFamily::Axk2Vq => Some(TokError::InvalidTokenizer(
                 "A.X-K2 VQ chat requires official Jinja",
@@ -1073,6 +1082,7 @@ impl Vocab {
             | ModelFamily::MinimaxVq
             | ModelFamily::Axk2Vq
             | ModelFamily::Ernie55Vq
+            | ModelFamily::NemochonkVq
             | ModelFamily::Mimo2
             | ModelFamily::NaiveN05
             | ModelFamily::IQuestQ1
@@ -1280,6 +1290,7 @@ impl Vocab {
             | ModelFamily::MinimaxVq
             | ModelFamily::Axk2Vq
             | ModelFamily::Ernie55Vq
+            | ModelFamily::NemochonkVq
             | ModelFamily::Mimo2
             | ModelFamily::NaiveN05
             | ModelFamily::IQuestQ1
@@ -2781,6 +2792,7 @@ fn bpe_tokenize_text(vocab: &Vocab, text: &[u8], out: &mut Vec<i32>) {
         }
         ModelFamily::MinimaxVq => minimax::encode(vocab, text, out),
         ModelFamily::Ernie55Vq => ernie55::encode(vocab, text, out),
+        ModelFamily::NemochonkVq => nemochonk::encode(vocab, text, out),
         ModelFamily::Axk2Vq => axk2::encode(vocab, text, out),
         ModelFamily::K2hVq => k2h::encode(vocab, text, out),
         ModelFamily::Glm53 | ModelFamily::Glm53Vq | ModelFamily::Xing41Vq => {
@@ -2813,6 +2825,7 @@ fn special_token_at(vocab: &Vocab, p: &[u8]) -> Option<(i32, usize)> {
             | ModelFamily::MinimaxVq
             | ModelFamily::Axk2Vq
             | ModelFamily::Ernie55Vq
+            | ModelFamily::NemochonkVq
             | ModelFamily::Mimo2
             | ModelFamily::NaiveN05
             | ModelFamily::IQuestQ1

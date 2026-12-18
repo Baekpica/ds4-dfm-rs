@@ -51,6 +51,11 @@ mod minimax_mtp;
 mod minimax_vq;
 mod naive;
 mod naive_mtp;
+pub mod nemo_chat;
+#[path = "nemochonk_vq/media.rs"]
+mod nemo_media;
+mod nemochonk_vq;
+pub use nemo_media::size as nemo_image_size;
 mod payload;
 mod ple;
 mod progress;
@@ -369,6 +374,8 @@ struct Inkling2Spans {
 pub fn check_mtp_draft(family: ModelFamily, draft: i32) -> Result<()> {
     let message = if draft <= 0 {
         "MTP draft tokens must be positive"
+    } else if family == ModelFamily::NemochonkVq && draft > 3 {
+        "NemoChonk provides up to three recursive proposals"
     } else if family == ModelFamily::Xing41Vq && draft > 1 {
         "Xing4.1 provides one embedded proposal"
     } else if family == ModelFamily::Hy4 && draft > 5 {
@@ -1469,6 +1476,12 @@ fn open_input_assets(path: &Path, shape: &Shape) -> Result<(GgufFile, Vocab)> {
             message: e.token(),
         })?;
         (g, Vocab::load_path(path, shape.family))
+    } else if shape.family == ModelFamily::NemochonkVq {
+        let g = nemochonk_vq::metadata(path).map_err(|e| Error {
+            code: 1,
+            message: e.token(),
+        })?;
+        (g, Vocab::load_path(path, shape.family))
     } else if shape.family == ModelFamily::Ernie55Vq {
         let g = ernie55_vq::metadata(path).map_err(|e| Error {
             code: 1,
@@ -1559,6 +1572,8 @@ pub fn probe_model_artifact(path: &str, parts: ProbeParts) -> Result<()> {
         TensorInventory::open_minimax(Path::new(path), feature)
     } else if identified.shape.family == ModelFamily::Xing41Vq {
         xing41_vq::inventory(Path::new(path), matches!(parts, ProbeParts::WithMtp))
+    } else if identified.shape.family == ModelFamily::NemochonkVq {
+        nemochonk_vq::inventory(Path::new(path), matches!(parts, ProbeParts::WithMtp))
     } else if identified.shape.family == ModelFamily::Ernie55Vq {
         ernie55_vq::inventory(Path::new(path), matches!(parts, ProbeParts::WithMtp))
     } else if identified.shape.family == ModelFamily::Inkling2Vq {
@@ -1857,7 +1872,10 @@ impl Model {
         // These releases bundle their drafter parts.
         if matches!(
             identified.shape.family,
-            ModelFamily::Ernie55Vq | ModelFamily::Inkling2Vq | ModelFamily::Xing41Vq
+            ModelFamily::Ernie55Vq
+                | ModelFamily::Inkling2Vq
+                | ModelFamily::Xing41Vq
+                | ModelFamily::NemochonkVq
         ) && (backend != Backend::Cuda
             || distributed.is_some()
             || mtp_path.is_some()
@@ -1968,6 +1986,11 @@ impl Model {
             )
         } else if identified.shape.family == ModelFamily::Xing41Vq {
             xing41_vq::inventory(Path::new(path), xing41_vq::map_predictor())
+        } else if identified.shape.family == ModelFamily::NemochonkVq {
+            nemochonk_vq::inventory(
+                Path::new(path),
+                nemochonk_vq::drafting(tuning.mtp_draft_tokens),
+            )
         } else if identified.shape.family == ModelFamily::Ernie55Vq {
             ernie55_vq::inventory(
                 Path::new(path),
@@ -2263,6 +2286,11 @@ impl Model {
                     code: 1,
                     message: e.to_string(),
                 })?
+                .map(|p| p.to_string_lossy().into_owned());
+        }
+        if identified.shape.family == ModelFamily::NemochonkVq {
+            tuning.vision_path = nemochonk_vq::vision_path(Path::new(path))
+                .ok()
                 .map(|p| p.to_string_lossy().into_owned());
         }
         // So does Inkling-2 (read only for images).
@@ -2759,6 +2787,11 @@ impl Model {
                 .map_err(|message| Error { code: 1, message })?;
             return Ok(TokenBuffer::from_tokens(prompt.tokens(&self.vocab)));
         }
+        if self.family == ModelFamily::NemochonkVq {
+            let prompt = nemo_chat::render(messages, &[], nemo_chat::Effort::from_mode(mode), &[])
+                .map_err(|message| Error { code: 1, message })?;
+            return Ok(TokenBuffer::from_tokens(prompt.tokens(&self.vocab)));
+        }
         let template = self.chat_template().ok_or_else(|| Error {
             code: 1,
             message: "missing chat_template.jinja or tokenizer.chat_template".into(),
@@ -2896,6 +2929,7 @@ impl Session<'_> {
                 | ModelFamily::Inkling2Vq
                 | ModelFamily::Ernie55Vq
                 | ModelFamily::Xing41Vq
+                | ModelFamily::NemochonkVq
                 | ModelFamily::K2hVq
         ) {
             return;
@@ -3500,28 +3534,38 @@ impl Session<'_> {
             });
         }
         // Decode, resize and pack here; native adds the tower's positions.
-        let tower = vit_tower(self.host.family).ok_or_else(|| Error {
-            code: 1,
-            message: "this model family has no vision tower input".into(),
-        })?;
+        let tower = vit_tower(self.host.family);
+        if self.host.family == ModelFamily::NemochonkVq {
+            nemo_media::validate(tokens.as_slice(), images)
+                .map_err(|message| Error { code: 1, message })?;
+        }
         let packed = images
             .iter()
             .map(|image| {
+                if self.host.family == ModelFamily::NemochonkVq {
+                    let visual = nemo_media::image(image.data)?;
+                    return Ok((visual.rows * 2, visual.cols * 2, visual.patches()));
+                }
+                let tower = tower.ok_or("this model family has no vision tower input")?;
                 let plan = vit_image::probe(tower, image.data)?;
-                Ok((plan, vit_image::pack(tower, image.data, &plan)?))
+                Ok((
+                    plan.grid_h,
+                    plan.grid_w,
+                    vit_image::pack(tower, image.data, &plan)?,
+                ))
             })
             .collect::<std::result::Result<Vec<_>, String>>()
             .map_err(|message| Error { code: 1, message })?;
         let images = images
             .iter()
             .zip(&packed)
-            .map(|(image, (plan, rows))| ds4_bridge_vision_input {
+            .map(|(image, (h, w, rows))| ds4_bridge_vision_input {
                 data: image.data.as_ptr(),
                 data_len: image.data.len(),
                 token_offset: image.token_offset,
                 patches: rows.as_ptr(),
-                grid_h: plan.grid_h,
-                grid_w: plan.grid_w,
+                grid_h: *h,
+                grid_w: *w,
             })
             .collect::<Vec<_>>();
         let mut err = [0u8; 512];
@@ -3984,7 +4028,10 @@ impl Session<'_> {
         if self.host.family == ModelFamily::Inkling {
             return self.eval_inkling_argmax(first, max_tokens, eos, limit);
         }
-        if self.host.family == ModelFamily::Step37 {
+        if matches!(
+            self.host.family,
+            ModelFamily::Step37 | ModelFamily::NemochonkVq
+        ) {
             return self.eval_block_argmax::<4>(first, max_tokens, eos, limit);
         }
         if self.host.family == ModelFamily::Gemma4Vq {
@@ -4934,6 +4981,20 @@ mod tests {
     }
 
     #[no_mangle]
+    extern "C" fn ds4_bridge_nemo_trial(
+        _s: *mut ds4_bridge_session,
+        first: i32,
+        _max: i32,
+        tokens: *mut i32,
+        target: *mut i32,
+        _cap: i32,
+        _err: *mut c_char,
+        _errlen: usize,
+    ) -> i32 {
+        ds4_bridge_hy4_trial(_s, first, _max, tokens, target, _cap, _err, _errlen)
+    }
+
+    #[no_mangle]
     extern "C" fn ds4_bridge_xing41_commit(
         _s: *mut ds4_bridge_session,
         _keep: i32,
@@ -4945,6 +5006,16 @@ mod tests {
 
     #[no_mangle]
     extern "C" fn ds4_bridge_ernie_commit(
+        _s: *mut ds4_bridge_session,
+        _keep: i32,
+        _err: *mut c_char,
+        _errlen: usize,
+    ) -> i32 {
+        ds4_bridge_hy4_commit(_s, _keep, _err, _errlen)
+    }
+
+    #[no_mangle]
+    extern "C" fn ds4_bridge_nemo_commit(
         _s: *mut ds4_bridge_session,
         _keep: i32,
         _err: *mut c_char,

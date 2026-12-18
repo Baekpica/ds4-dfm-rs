@@ -43,6 +43,7 @@ pub enum ModelFamily {
     K2hVq = 22,
     Ernie55Vq = 23,
     Xing41Vq = 24,
+    NemochonkVq = 25,
 }
 
 impl ModelFamily {
@@ -72,6 +73,7 @@ impl ModelFamily {
             "inkling2_vq" => Some(Self::Inkling2Vq),
             "k2_horizon_vq" => Some(Self::K2hVq),
             "xing41_vq" => Some(Self::Xing41Vq),
+            "nemochonk_vq" => Some(Self::NemochonkVq),
             "ernie55_vq" => Some(Self::Ernie55Vq),
             _ => None,
         }
@@ -103,6 +105,7 @@ impl ModelFamily {
             Self::Inkling2Vq => "inkling2_vq",
             Self::K2hVq => "k2_horizon_vq",
             Self::Xing41Vq => "xing41_vq",
+            Self::NemochonkVq => "nemochonk_vq",
             Self::Ernie55Vq => "ernie55_vq",
         }
     }
@@ -141,6 +144,7 @@ pub enum Variant {
     Ernie55FlashPreviewVq = 27,
     Xing41PreviewVq = 28,
     Ling32FlashVq = 29,
+    NemochonkFlashVq = 30,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -408,6 +412,7 @@ pub fn route_architecture(arch: Option<&[u8]>) -> ArchRoute {
         Some(b"inkling2_vq") => ArchRoute::Fixed(Variant::Inkling2SmallVq),
         Some(b"k2_horizon_vq") => ArchRoute::Fixed(Variant::K2HorizonVq),
         Some(b"xing41_vq") => ArchRoute::Fixed(Variant::Xing41PreviewVq),
+        Some(b"nemochonk_vq") => ArchRoute::Fixed(Variant::NemochonkFlashVq),
         Some(b"ernie55_vq") => ArchRoute::Fixed(Variant::Ernie55FlashPreviewVq),
         Some(_) => ArchRoute::Unsupported,
     }
@@ -444,6 +449,7 @@ pub fn shape_for_variant(v: Variant) -> Shape {
         Variant::Inkling2SmallVq => SHAPE_INKLING2_VQ,
         Variant::K2HorizonVq => SHAPE_K2H_VQ,
         Variant::Xing41PreviewVq => SHAPE_XING41_VQ,
+        Variant::NemochonkFlashVq => SHAPE_NEMOCHONK_VQ,
         Variant::Ernie55FlashPreviewVq => SHAPE_ERNIE55_VQ,
     }
 }
@@ -1628,6 +1634,66 @@ pub(crate) const SHAPE_ERNIE55_VQ: Shape = Shape {
     rope_orig_ctx: 65_536,
     compress_rope_freq_base: 160_000.0,
     ..SHAPE_AXK2_VQ
+};
+
+// NemoChonk params.json at 418b84aa: 92 sublayers (40 GDP mixers, 12 DSA,
+// 36 latent MoE, 4 dense FFN) over three residual streams, no positions.
+pub(crate) const SHAPE_NEMOCHONK_VQ: Shape = Shape {
+    name: "NemoChonk-Flash-VQ",
+    family: ModelFamily::NemochonkVq,
+    variant: Variant::NemochonkFlashVq,
+    n_layer: 92,
+    n_embd: 5632,
+    n_vocab: 262144,
+    n_head: 32,
+    n_head_kv: 0,
+    n_noise_head: 0,
+    n_head_dim: 256,
+    n_value_dim: 0,
+    n_rot: 0,
+    n_out_group: 0,
+    n_lora_q: 0,
+    n_lora_o: 0,
+    n_expert: 512,
+    n_expert_used: 10,
+    n_expert_shared: 1,
+    n_ff_exp: 7168,
+    n_ff_dense: 22528,
+    n_ff_shexp: 7168,
+    n_hash_layer: 0,
+    n_swa: 0,
+    n_swa_period: 0,
+    n_indexer_head: 8,
+    n_indexer_head_dim: 128,
+    n_indexer_top_k: 2048,
+    n_hc: 0,
+    n_hc_sinkhorn_iter: 0,
+    n_nextn_predict: 1,
+    n_leading_dense: 0,
+    n_kv_lora: 0,
+    n_key_mla: 0,
+    n_value_mla: 0,
+    n_swa_head: 0,
+    n_swa_kv_lora: 0,
+    n_swa_key_mla: 0,
+    n_full_attn_count: 12,
+    n_kda_head_dim: 0,
+    n_ssm_conv: 0,
+    use_rope: false,
+    use_qk_norm: false,
+    rms_eps: 1.0e-5,
+    kda_l2_eps: 0.0,
+    kda_gate_clamp_min: 0.0,
+    hc_eps: 0.0,
+    expert_weight_scale: 3.16,
+    swiglu_clamp_exp: 0.0,
+    rope_freq_base: 0.0,
+    rope_freq_base_swa: 0.0,
+    rope_scale_factor: 0.0,
+    rope_yarn_beta_fast: 0.0,
+    rope_yarn_beta_slow: 0.0,
+    compress_rope_freq_base: 0.0,
+    rope_orig_ctx: 0,
 };
 
 // K2-Horizon's VQ release (k2h_vq/layout.rs): the same graph as the GGUF

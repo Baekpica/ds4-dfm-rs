@@ -39,3 +39,10 @@ For wide Xing workspaces, raising chunk 4,096 to 8,192 cost 2.83 GiB for 1.3–1
 For R13+8, joining two layer-local codebooks into one signed dot saved 55.49 ms of routed GEMMs per 2,048 new tokens at 64K on Xing. Its 16K code NLL dispersion exceeded the measured chunk control, so the original E4M3 expert path remains the default. [Actual routes, counters and fixed targets](../../evidence/campaigns/2026-12/xing41-optimization.md#wide-routed-expert-arithmetic)
 
 On Xing’s 4,096-row R13+8 expert path, changing the prefetch step or fixing the matrix shape left the E4M3 output identical but slowed six or more of eight pairs. Signed single-product experts lost six correct next-token hits on a second selector configuration. [Source-row errors, schedules and target counts](../../evidence/campaigns/2026-12/xing41-optimization.md#r21-expert-precision-and-scheduling)
+
+For NemoChonk's ten routes across 512 experts, 2,048 input rows average
+40 assignments per expert in 64-row tiles. Doubling the chunk improves
+amortization at the cost of 1.03 GiB shared scratch. The [paired GB10 runs](../../evidence/campaigns/2026-12/nemochonk-optimization.md#chunk-size)
+gained 4–5% on 4K and larger additions with matching greedy outputs.
+See [the grouped path](../../../ds4_nemochonk_gpu.cuh) and
+`nemochonk_chunk_env_bounds` for the override.
