@@ -2,6 +2,7 @@
 #define DS4_NEMOCHONK_KERNELS_CUH
 
 #include "axk2_topk.cuh"
+#include "glm_vq_q4f8.cuh"
 
 /* NemoChonk-Flash row kernels. Every position carries three BF16 residual
  * streams; a sublayer reads their mix, and writes its update back into each.
@@ -53,6 +54,17 @@ __device__ __forceinline__ float block_sum(float v, float *part, unsigned warps)
     return total;
 }
 
+// Max over a block of `warps` warps; `part` holds one float per warp.
+__device__ __forceinline__ float block_max(float v, float *part, unsigned warps) {
+    v = warp_max(v);
+    if (!(threadIdx.x & 31)) { part[threadIdx.x >> 5] = v; }
+    __syncthreads();
+    float peak = 0.f;
+    for (unsigned w = 0; w < warps; w++) { peak = fmaxf(peak, part[w]); }
+    __syncthreads();
+    return peak;
+}
+
 __device__ __forceinline__ float silu(float x) { return x / (1.f + expf(-x)); }
 
 // relu(16 tanh(x / 16))^2, the clamp rounded to BF16 as in the checkpoint's forward.
@@ -94,28 +106,88 @@ __global__ void embed(bf *st, const bf *rows) {
     }
 }
 
-// x = RMSNorm(read) * weight, as F32 and, with `xb`, as BF16.
-__global__ void read_norm(float *x, bf *xb, const bf *st, mix f, const bf *weight) {
-    constexpr unsigned T = 256, V = H / T;
-    __shared__ float part[T / 32];
+/* Row passes: a block owns a row and a thread ROW_QUADS quads of four
+ * columns, so F32 rows move in 16-byte and the streams in 8-byte accesses. */
+enum { ROW_THREADS = 128, ROW_QUADS = H / (4 * ROW_THREADS) };
+static_assert(ROW_QUADS * 4 * ROW_THREADS == H, "quads tile a row");
+static_assert((unsigned)ROW_THREADS == (unsigned)GLMVQ_Q4P_PREP, "glmvq_q4f8_token's quad lanes");
+
+__device__ __forceinline__ float4 bf4(uint2 v) {
+    return make_float4(__uint_as_float(v.x << 16), __uint_as_float(v.x & 0xffff0000u),
+                       __uint_as_float(v.y << 16), __uint_as_float(v.y & 0xffff0000u));
+}
+
+__device__ __forceinline__ uint2 bf4_pack(float4 v) {
+    const __nv_bfloat162 lo = __floats2bfloat162_rn(v.x, v.y), hi = __floats2bfloat162_rn(v.z, v.w);
+    return make_uint2(*(const uint32_t *)&lo, *(const uint32_t *)&hi);
+}
+
+__device__ __forceinline__ float4 fma4(float4 a, float b, float4 c) {
+    return make_float4(fmaf(a.x, b, c.x), fmaf(a.y, b, c.y), fmaf(a.z, b, c.z), fmaf(a.w, b, c.w));
+}
+
+__device__ __forceinline__ float sq4(float4 a, float ss) {
+    return fmaf(a.w, a.w, fmaf(a.z, a.z, fmaf(a.y, a.y, fmaf(a.x, a.x, ss))));
+}
+
+/* A read's outputs: F32 and BF16 rows, and E4M3 rows that glmvq_q4f8 takes
+ * as glmvq_q4f8_prepare would write them from the F32 rows. Each is
+ * optional (null). */
+struct stream_read {
+    float *x;
+    bf *xb;
+    mix f;
+    const bf *weight;
+    glmvq_q4f8_input e8;
+};
+
+// Row quads of RMSNorm(v) * weight, BF16-rounded, into the read's outputs.
+__device__ __forceinline__ void norm_out(const stream_read &o, float4 (&v)[ROW_QUADS], float inv, float *part) {
     const size_t t = blockIdx.x;
-    float v[V], ss = 0.f;
+    float peak = 0.f;
     #pragma unroll
-    for (unsigned j = 0; j < V; j++) {
-        const unsigned d = threadIdx.x + j * T;
-        float a = 0.f;
-        for (unsigned s = 0; s < STREAMS; s++) { a = fmaf(float(st[(t * STREAMS + s) * H + d]), f.f[s], a); }
+    for (unsigned j = 0; j < ROW_QUADS; j++) {
+        const unsigned q = threadIdx.x + j * ROW_THREADS;
+        const float4 w = bf4(((const uint2 *)o.weight)[q]);
+        const uint2 y = bf4_pack(make_float4(v[j].x * inv * w.x, v[j].y * inv * w.y, v[j].z * inv * w.z, v[j].w * inv * w.w));
+        v[j] = bf4(y);
+        peak = fmaxf(peak, abs_max(v[j]));
+        if (o.x) { ((float4 *)(o.x + t * H))[q] = v[j]; }
+        if (o.xb) { ((uint2 *)(o.xb + t * H))[q] = y; }
+    }
+    if (!o.e8.xe) { return; }
+
+    // glmvq_q4f8_token's bytes, sub-block sums and scale: quads 8m..8m+7 (eight lanes) form sub-block m.
+    const float scale = block_max(peak, part, ROW_THREADS / 32) / GLMVQ_Q4F8_E4M3_MAX;
+    constexpr unsigned STAGE_QUADS = GLMVQ_Q4P_BK / 4;
+    uint32_t *row = (uint32_t *)o.e8.xe + t * STAGE_QUADS;
+    #pragma unroll
+    for (unsigned j = 0; j < ROW_QUADS; j++) {
+        const unsigned i = threadIdx.x + j * ROW_THREADS;
+        const unsigned at = ((i >> 1) & 3u) << 2 | ((i >> 3) & 1u) << 1 | (i & 1u);
+        const uint64_t stage = (uint64_t)(i / STAGE_QUADS) * gridDim.x;
+        float sum = glmvq_q4f8_quad(v[j], scale, row + stage * STAGE_QUADS + at);
+        for (unsigned s = 1; s < 8; s <<= 1) { sum += __shfl_xor_sync(0xffffffffu, sum, s); }
+        if (!(threadIdx.x & 7)) { o.e8.xsum[(stage + t) * 2 + (i / 8 % 2)] = __float2half_rn(sum); }
+    }
+    if (!threadIdx.x) { o.e8.xscale[t] = scale / (1u << GLMVQ_Q4P_SHIFT); }
+}
+
+// The read's RMSNorm(read) * weight rows.
+__global__ void __launch_bounds__(ROW_THREADS) read_norm(const bf *st, stream_read o) {
+    __shared__ float part[ROW_THREADS / 32];
+    const size_t t = blockIdx.x;
+    float4 v[ROW_QUADS];
+    float ss = 0.f;
+    #pragma unroll
+    for (unsigned j = 0; j < ROW_QUADS; j++) {
+        const unsigned q = threadIdx.x + j * ROW_THREADS;
+        float4 a = {};
+        for (unsigned s = 0; s < STREAMS; s++) { a = fma4(bf4(((const uint2 *)(st + (t * STREAMS + s) * H))[q]), o.f.f[s], a); }
         v[j] = a;
-        ss = fmaf(a, a, ss);
+        ss = sq4(a, ss);
     }
-    const float inv = rsqrtf(block_sum(ss, part, T / 32) / H + EPS);
-    #pragma unroll
-    for (unsigned j = 0; j < V; j++) {
-        const unsigned d = threadIdx.x + j * T;
-        const bf y = __float2bfloat16_rn(v[j] * inv * float(weight[d]));
-        x[t * H + d] = __bfloat162float(y);
-        if (xb) { xb[t * H + d] = y; }
-    }
+    norm_out(o, v, rsqrtf(block_sum(ss, part, ROW_THREADS / 32) / H + EPS), part);
 }
 
 __global__ void write_streams(bf *st, const float *update, mix keep, mix gain) {
@@ -133,57 +205,71 @@ __global__ void write_streams(bf *st, const float *update, mix keep, mix gain) {
  * (a chunk's streams, 138 MB at 4,096 rows, do not fit L2): write_streams of
  * update (+ add), then read_norm into each of `out`. A thread reads its
  * columns before any output is written, so out[i].x may be update or add. */
-struct stream_read {
-    float *x;
-    bf *xb;
-    mix f;
-    const bf *weight;
-};
-
 template <unsigned READS>
 struct stream_reads { stream_read r[READS]; };
 
-template <unsigned READS>
-__global__ void write_read(bf *st, const float *update, const float *add, mix keep, mix gain, stream_reads<READS> out) {
-    constexpr unsigned T = 256, V = H / T;
-    __shared__ float part[T / 32];
+// `update` holds F32 or BF16 rows (U); either is rounded to BF16 before the write.
+template <unsigned READS, class U>
+__global__ void __launch_bounds__(ROW_THREADS) write_read(bf *st, const U *update, const float *add, mix keep,
+                                                          mix gain, stream_reads<READS> out) {
+    __shared__ float part[ROW_THREADS / 32];
     const size_t t = blockIdx.x;
-    float v[READS][V], ss[READS] = {};
+    float4 v[READS][ROW_QUADS];
+    float ss[READS] = {};
     #pragma unroll
-    for (unsigned j = 0; j < V; j++) {
-        const size_t d = t * H + threadIdx.x + j * T;
-        const float u = round_bf(add ? update[d] + add[d] : update[d]);
-        float a[READS] = {};
+    for (unsigned j = 0; j < ROW_QUADS; j++) {
+        const unsigned q = threadIdx.x + j * ROW_THREADS;
+        float4 u = ::glmvq_q4p_quad(update + t * H, q);
+        if (add) {
+            const float4 b = ((const float4 *)(add + t * H))[q];
+            u = make_float4(u.x + b.x, u.y + b.y, u.z + b.z, u.w + b.w);
+        }
+        u = round_bf(u);
+        uint2 *p[STREAMS], old[STREAMS];
+        #pragma unroll
         for (unsigned s = 0; s < STREAMS; s++) {
-            bf *p = st + (t * STREAMS + s) * H + threadIdx.x + j * T;
-            const bf w = __float2bfloat16_rn(fmaf(float(*p), keep.f[s], u * gain.f[s]));
-            *p = w;
+            p[s] = (uint2 *)(st + (t * STREAMS + s) * H) + q;
+            old[s] = *p[s];
+        }
+        float4 a[READS] = {};
+        #pragma unroll
+        for (unsigned s = 0; s < STREAMS; s++) {
+            const float4 x = bf4(old[s]), g = make_float4(u.x * gain.f[s], u.y * gain.f[s], u.z * gain.f[s], u.w * gain.f[s]);
+            const uint2 w = bf4_pack(fma4(x, keep.f[s], g));
+            *p[s] = w;
             #pragma unroll
-            for (unsigned i = 0; i < READS; i++) { a[i] = fmaf(float(w), out.r[i].f.f[s], a[i]); }
+            for (unsigned i = 0; i < READS; i++) { a[i] = fma4(bf4(w), out.r[i].f.f[s], a[i]); }
         }
         #pragma unroll
         for (unsigned i = 0; i < READS; i++) {
             v[i][j] = a[i];
-            ss[i] = fmaf(a[i], a[i], ss[i]);
+            ss[i] = sq4(a[i], ss[i]);
         }
     }
     #pragma unroll
-    for (unsigned i = 0; i < READS; i++) {
-        const stream_read &o = out.r[i];
-        const float inv = rsqrtf(block_sum(ss[i], part, T / 32) / H + EPS);
-        #pragma unroll
-        for (unsigned j = 0; j < V; j++) {
-            const unsigned d = threadIdx.x + j * T;
-            const bf y = __float2bfloat16_rn(v[i][j] * inv * float(o.weight[d]));
-            o.x[t * H + d] = __bfloat162float(y);
-            if (o.xb) { o.xb[t * H + d] = y; }
-        }
-    }
+    for (unsigned i = 0; i < READS; i++) { norm_out(out.r[i], v[i], rsqrtf(block_sum(ss[i], part, ROW_THREADS / 32) / H + EPS), part); }
 }
 
 __global__ void act_rows(float *x, size_t count) {
     const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i < count) { x[i] = round_bf(act(round_bf(x[i]))); }
+}
+
+// F32 FFN rows the wide Q4_K paths read through act: act_rows in their preparation.
+struct act_row { float v; };
+
+__device__ __forceinline__ float4 glmvq_q4p_quad(const act_row *x, uint32_t i) {
+    const float4 v = ((const float4 *)x)[i];
+    return make_float4(round_bf(act(round_bf(v.x))), round_bf(act(round_bf(v.y))), round_bf(act(round_bf(v.z))),
+                       round_bf(act(round_bf(v.w))));
+}
+
+// The same rows written as BF16: act_row's first rounding already done.
+struct act_bf { bf v; };
+
+__device__ __forceinline__ float4 glmvq_q4p_quad(const act_bf *x, uint32_t i) {
+    const float4 v = ::glmvq_q4p_quad((const bf *)x, i);
+    return make_float4(round_bf(act(v.x)), round_bf(act(v.y)), round_bf(act(v.z)), round_bf(act(v.w)));
 }
 
 __global__ void add_rows(float *x, const float *y, size_t count) {
@@ -393,6 +479,242 @@ gdp_pair(float *state, float *out, const float *__restrict__ prep, const float *
     slot[GDP_K / 4] = b;
 }
 
+/* gdp_prep and gdp_pair in one pass, equal bit for bit. A block owns a
+ * head. Four maker warps convolve its q, k and v channels of the next
+ * GDP_TILE rows into shared memory while the walker warps run the
+ * recurrence over the current tile, so the [n, 28,160] F32 prep rows
+ * (461 MB at 4,096 rows) are neither written nor read back.
+ *
+ * A walker lane holds two rows' columns of GDP_PART lanes of gdp_pair's
+ * view (lane c: lanes c, c + 8, c + 16, c + 24), so the xor-16 and xor-8
+ * levels of warp_sum add in registers and three shuffle, and a warp reads
+ * each operand once for eight rows, not two. Walkers alone take 2.9 of the
+ * 3.1 ms at 4,096 rows (prep + pair: 10.4 ms). */
+enum {
+    GDP_TILE = 16, GDP_WROWS = 2, GDP_LANES = 8, GDP_PART = 32 / GDP_LANES,
+    GDP_WALKERS = GDP_V / (32 / GDP_LANES * GDP_WROWS), GDP_MAKERS = 4,
+    GDP_FUSED_THREADS = (GDP_WALKERS + GDP_MAKERS) * 32
+};
+
+struct gdp_tile {
+    float q[GDP_TILE][GDP_K];
+    float k[GDP_TILE][GDP_STEPS][GDP_K];
+    float v[GDP_TILE][GDP_STEPS][GDP_V];
+    float4 g[GDP_TILE];   // decay, beta 0..2
+};
+
+// Makers and walkers meet once per tile, from their own call sites.
+__device__ __forceinline__ void gdp_barrier() {
+    asm volatile("bar.sync 1, %0;" :: "r"((unsigned)GDP_FUSED_THREADS) : "memory");
+}
+
+// gdp_pair's per-lane partials and warp_sum tree: xor 16 .. GDP_LANES in registers, the rest shuffled.
+__device__ __forceinline__ float gdp_dot(const float4 (&s)[GDP_PART], const float4 (&k)[GDP_PART]) {
+    float p[GDP_PART];
+    #pragma unroll
+    for (unsigned i = 0; i < GDP_PART; i++) { p[i] = s[i].x * k[i].x + s[i].y * k[i].y + s[i].z * k[i].z + s[i].w * k[i].w; }
+    #pragma unroll
+    for (unsigned h = GDP_PART / 2; h; h >>= 1) {
+        #pragma unroll
+        for (unsigned i = 0; i < h; i++) { p[i] = p[i] + p[i + h]; }
+    }
+    float d = p[0];
+    #pragma unroll
+    for (unsigned m = GDP_LANES / 2; m; m >>= 1) { d += __shfl_xor_sync(0xffffffffu, d, m); }
+    return d;
+}
+
+// W projection values from index i, as proj_value reads them.
+template <proj_type TYPE, unsigned W>
+__device__ __forceinline__ void proj_values(const void *rows, size_t i, float (&x)[W]) {
+    if constexpr (TYPE == PROJ_BF16) {
+        const __nv_bfloat162 *h = (const __nv_bfloat162 *)((const bf *)rows + i);
+        __nv_bfloat162 u[W / 2];
+        if constexpr (W == 4) { *(uint2 *)u = *(const uint2 *)h; }
+        else { *(uint32_t *)u = *(const uint32_t *)h; }
+        #pragma unroll
+        for (unsigned j = 0; j < W / 2; j++) {
+            x[2 * j] = __low2float(u[j]);
+            x[2 * j + 1] = __high2float(u[j]);
+        }
+    } else {
+        #pragma unroll
+        for (unsigned j = 0; j < W; j++) { x[j] = round_bf(((const float *)rows)[i + j]); }
+    }
+}
+
+/* Maker lane state: channels `col` .. `col + W - 1` of one projection part,
+ * the three rows before the tile, the tile's raw rows and the taps. A tile's
+ * loads are all in flight before its first row is convolved: one row at a
+ * time left the makers a DRAM latency behind every row. */
+template <unsigned W>
+struct gdp_maker {
+    float hist[GDP_TAPS - 1][W], tap[W][GDP_TAPS], raw[GDP_TILE][W];
+    const void *y;
+    unsigned col, width, channel;
+
+    __device__ void init(const gdp_in &in, const float *tail, unsigned part, unsigned c) {
+        y = in.y[part];
+        width = gdp_width(part);
+        col = c;
+        channel = gdp_first(part) + c;
+        #pragma unroll
+        for (unsigned i = 0; i < W; i++) {
+            #pragma unroll
+            for (unsigned w = 0; w < GDP_TAPS; w++) { tap[i][w] = float(in.tap[part][(col + i) * GDP_TAPS + w]); }
+            #pragma unroll
+            for (unsigned r = 0; r < GDP_TAPS - 1; r++) { hist[r][i] = round_bf(tail[(size_t)r * GDP_IN + channel + i]); }
+        }
+    }
+
+    // The next tile's rows head for L2 while this one is convolved: the loads
+    // below wait on L2, not DRAM. `bytes` lanes per row, W values each.
+    template <proj_type TYPE>
+    __device__ void prefetch(size_t t0, unsigned rows, unsigned lane) {
+        constexpr unsigned LINE = 128, ROW = 32 * W * (TYPE == PROJ_BF16 ? 2 : 4), LINES = ROW / LINE;
+        const unsigned tt = lane / LINES;
+        const size_t at = ((t0 + tt) * width + col - (lane % 32) * W) * (TYPE == PROJ_BF16 ? 2 : 4) + lane % LINES * LINE;
+        if (tt < rows) { asm volatile("prefetch.global.L2 [%0];" :: "l"((const char *)y + at)); }
+    }
+
+    template <proj_type TYPE>
+    __device__ void load(size_t t0, unsigned rows) {
+        #pragma unroll
+        for (unsigned tt = 0; tt < GDP_TILE; tt++) {
+            if (tt < rows) { proj_values<TYPE>(y, (t0 + tt) * width + col, raw[tt]); }
+        }
+    }
+
+    // Tile row tt convolved and SiLU-activated; its raw row joins the history.
+    __device__ void next(unsigned tt, float (&v)[W]) {
+        #pragma unroll
+        for (unsigned i = 0; i < W; i++) {
+            const float x = raw[tt][i];
+            float acc = 0.f;
+            #pragma unroll
+            for (unsigned w = 0; w < GDP_TAPS; w++) { acc = fmaf(w < GDP_TAPS - 1 ? hist[w][i] : x, tap[i][w], acc); }
+            v[i] = silu(acc);
+            #pragma unroll
+            for (unsigned r = 0; r + 1 < GDP_TAPS - 1; r++) { hist[r][i] = hist[r + 1][i]; }
+            hist[GDP_TAPS - 2][i] = x;
+        }
+    }
+};
+
+__global__ void __launch_bounds__(GDP_FUSED_THREADS)
+gdp_fused(float *state, float *out, gdp_in in, const float *tail, const float *gates, unsigned n) {
+    extern __shared__ __align__(16) uint8_t gdp_memory[];
+    gdp_tile *tiles = (gdp_tile *)gdp_memory;
+    const unsigned head = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const unsigned count = (n + GDP_TILE - 1) / GDP_TILE;
+    if (warp >= GDP_WALKERS) {
+        // Maker m: vector m (q, then k 0..2) and, for m < 3, v of step m; maker 3 also copies the gates.
+        const unsigned m = warp - GDP_WALKERS;
+        gdp_maker<4> vec;
+        gdp_maker<2> val;
+        vec.init(in, tail, m ? 1u : 0u, m ? (head * GDP_STEPS + m - 1) * GDP_K + lane * 4 : head * GDP_K + lane * 4);
+        if (m < GDP_STEPS) { val.init(in, tail, 2u, (head * GDP_STEPS + m) * GDP_V + lane * 2); }
+        for (unsigned i = 0; i < count; i++) {
+            gdp_tile &T = tiles[i & 1];
+            const unsigned t0 = i * GDP_TILE, rows = min(GDP_TILE, n - t0);
+            if (in.type == PROJ_BF16) {
+                if (i + 1 < count) {
+                    const unsigned next = min(GDP_TILE, n - t0 - GDP_TILE);
+                    vec.prefetch<PROJ_BF16>(t0 + GDP_TILE, next, lane);
+                    if (m < GDP_STEPS) { val.prefetch<PROJ_BF16>(t0 + GDP_TILE, next, lane); }
+                }
+                vec.load<PROJ_BF16>(t0, rows);
+                if (m < GDP_STEPS) { val.load<PROJ_BF16>(t0, rows); }
+            } else {
+                vec.load<PROJ_F32>(t0, rows);
+                if (m < GDP_STEPS) { val.load<PROJ_F32>(t0, rows); }
+            }
+            #pragma unroll
+            for (unsigned tt = 0; tt < GDP_TILE; tt++) {
+                if (tt >= rows) { break; }
+                float v[4], ss = 0.f;
+                vec.next(tt, v);
+                #pragma unroll
+                for (unsigned c = 0; c < 4; c++) { ss = fmaf(v[c], v[c], ss); }
+                const float scale = rsqrtf(warp_sum(ss) + L2_EPS) * (m ? 1.f : 0.08838834764831845f);
+                const float4 o = make_float4(v[0] * scale, v[1] * scale, v[2] * scale, v[3] * scale);
+                *(float4 *)(m ? &T.k[tt][m - 1][lane * 4] : &T.q[tt][lane * 4]) = o;
+                if (m < GDP_STEPS) {
+                    float u[2];
+                    val.next(tt, u);
+                    *(float2 *)&T.v[tt][m][lane * 2] = make_float2(u[0] * 1.f, u[1] * 1.f);
+                }
+            }
+            if (m == GDP_STEPS && lane < rows) {
+                const float *g = gates + (size_t)(t0 + lane) * GDP_GATES;
+                const unsigned b = GDP_HEADS + head * GDP_STEPS;
+                T.g[lane] = make_float4(g[head], g[b], g[b + 1], g[b + 2]);
+            }
+            // Tile i is ready; tile i + 1 overwrites tile i - 1, which the walkers left.
+            gdp_barrier();
+        }
+        return;
+    }
+    constexpr unsigned R = GDP_WROWS;
+    const unsigned g = lane / GDP_LANES, c = lane % GDP_LANES, row = (32 / GDP_LANES) * R * warp + R * g;
+    float4 *slot = (float4 *)(state + ((size_t)head * GDP_V + row) * GDP_K);
+    float4 s[R][GDP_PART];
+    #pragma unroll
+    for (unsigned r = 0; r < R; r++) {
+        #pragma unroll
+        for (unsigned i = 0; i < GDP_PART; i++) { s[r][i] = slot[r * (GDP_K / 4) + c + GDP_LANES * i]; }
+    }
+    for (unsigned i = 0; i < count; i++) {
+        gdp_barrier();
+        const gdp_tile &T = tiles[i & 1];
+        const unsigned t0 = i * GDP_TILE, rows = min(GDP_TILE, n - t0);
+        #pragma unroll 1
+        for (unsigned tt = 0; tt < rows; tt++) {
+            const float4 gt = T.g[tt];
+            const float beta[GDP_STEPS] = {gt.y, gt.z, gt.w};
+            #pragma unroll
+            for (unsigned r = 0; r < R; r++) {
+                #pragma unroll
+                for (unsigned i = 0; i < GDP_PART; i++) {
+                    s[r][i] = make_float4(s[r][i].x * gt.x, s[r][i].y * gt.x, s[r][i].z * gt.x, s[r][i].w * gt.x);
+                }
+            }
+            #pragma unroll
+            for (unsigned j = 0; j < GDP_STEPS; j++) {
+                float4 k[GDP_PART];
+                #pragma unroll
+                for (unsigned i = 0; i < GDP_PART; i++) { k[i] = ((const float4 *)T.k[tt][j])[c + GDP_LANES * i]; }
+                float x[R];
+                #pragma unroll
+                for (unsigned r = 0; r < R; r++) { x[r] = (T.v[tt][j][row + r] - gdp_dot(s[r], k)) * beta[j]; }
+                #pragma unroll
+                for (unsigned r = 0; r < R; r++) {
+                    #pragma unroll
+                    for (unsigned i = 0; i < GDP_PART; i++) {
+                        s[r][i] = make_float4(fmaf(x[r], k[i].x, s[r][i].x), fmaf(x[r], k[i].y, s[r][i].y),
+                                              fmaf(x[r], k[i].z, s[r][i].z), fmaf(x[r], k[i].w, s[r][i].w));
+                    }
+                }
+            }
+            float4 q[GDP_PART];
+            #pragma unroll
+            for (unsigned i = 0; i < GDP_PART; i++) { q[i] = ((const float4 *)T.q[tt])[c + GDP_LANES * i]; }
+            float o[R];
+            #pragma unroll
+            for (unsigned r = 0; r < R; r++) { o[r] = gdp_dot(s[r], q); }
+            if (!c) {
+                #pragma unroll
+                for (unsigned r = 0; r < R; r++) { out[(size_t)(t0 + tt) * GDP_O + head * GDP_V + row + r] = o[r]; }
+            }
+        }
+    }
+    #pragma unroll
+    for (unsigned r = 0; r < R; r++) {
+        #pragma unroll
+        for (unsigned i = 0; i < GDP_PART; i++) { slot[r * (GDP_K / 4) + c + GDP_LANES * i] = s[r][i]; }
+    }
+}
+
 // o = RMSNorm_64(out * silu(gate)) * o_norm, a warp per head.
 __global__ void gdp_out(float *o, const void *gate, proj_type type, const bf *weight, unsigned n) {
     const size_t warp = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) / 32, t = warp / GDP_HEADS;
@@ -403,6 +725,49 @@ __global__ void gdp_out(float *o, const void *gate, proj_type type, const bf *we
     const float b = p->y * silu(proj_value(gate, type, t * GDP_O + d + 1));
     const float inv = rsqrtf(warp_sum(a * a + b * b) / GDP_V + EPS);
     *p = make_float2(round_bf(a * inv * float(weight[d])), round_bf(b * inv * float(weight[d + 1])));
+}
+
+/* gdp_out's rows as go's E4M3 input, the bytes glmvq_q4f8_prepare writes
+ * from them: a block per token, each warp a head (one k64 stage) in turn.
+ * Lane L holds values 2L, 2L + 1, half of quad L / 2. */
+__global__ void __launch_bounds__(ROW_THREADS) gdp_out8(glmvq_q4f8_input e8, const float *o, const void *gate,
+                                                        proj_type type, const bf *weight) {
+    constexpr unsigned WARPS = ROW_THREADS / 32, HEADS = GDP_HEADS / WARPS;
+    static_assert(HEADS * WARPS == GDP_HEADS && GDP_V == (unsigned)GLMVQ_Q4P_BK, "a head per warp and stage");
+    __shared__ float part[WARPS];
+    const size_t t = blockIdx.x;
+    const unsigned lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    float2 v[HEADS];
+    float peak = 0.f;
+    #pragma unroll
+    for (unsigned j = 0; j < HEADS; j++) {
+        const size_t d = t * GDP_O + (warp + j * WARPS) * GDP_V + lane * 2;
+        const float2 p = *(const float2 *)(o + d);
+        const float a = p.x * silu(proj_value(gate, type, d)), b = p.y * silu(proj_value(gate, type, d + 1));
+        const float inv = rsqrtf(warp_sum(a * a + b * b) / GDP_V + EPS);
+        const unsigned w = (warp + j * WARPS) * GDP_V + lane * 2;
+        v[j] = make_float2(round_bf(a * inv * float(weight[w])), round_bf(b * inv * float(weight[w + 1])));
+        peak = fmaxf(peak, fmaxf(fabsf(v[j].x), fabsf(v[j].y)));
+    }
+    const float scale = block_max(peak, part, WARPS) / GLMVQ_Q4F8_E4M3_MAX;
+    const bool live = scale > 0.f;
+
+    // Value 32n + 8c + r of a stage sits at byte 16c + 8n + r.
+    const unsigned at = lane % 16 / 4 * 16 + lane / 16 * 8 + lane % 4 * 2;
+    #pragma unroll
+    for (unsigned j = 0; j < HEADS; j++) {
+        const uint64_t row = (uint64_t)(warp + j * WARPS) * gridDim.x + t;
+        const float2 q = live ? make_float2(__fdiv_rn(v[j].x, scale), __fdiv_rn(v[j].y, scale)) : make_float2(0.f, 0.f);
+        const __nv_fp8x2_storage_t b = __nv_cvt_float2_to_fp8x2(q, __NV_SATFINITE, __NV_E4M3);
+        *(__nv_fp8x2_storage_t *)(e8.xe + row * GLMVQ_Q4P_BK + at) = b;
+        const __half2_raw h = __nv_cvt_fp8x2_to_halfraw2(b, __NV_E4M3);
+        const float2 f = __half22float2(*(const __half2 *)&h);
+        float sum = f.x + f.y;
+        sum += __shfl_xor_sync(0xffffffffu, sum, 1);
+        for (unsigned s = 2; s < 16; s <<= 1) { sum += __shfl_xor_sync(0xffffffffu, sum, s); }
+        if (!(lane & 15)) { e8.xsum[row * 2 + lane / 16] = __float2half_rn(sum); }
+    }
+    if (!threadIdx.x) { e8.xscale[t] = scale / (1u << GLMVQ_Q4P_SHIFT); }
 }
 
 /* DSA cache rows. K | V: 512 E4M3 codes and one scale per 128 values; the
@@ -857,8 +1222,11 @@ __global__ void act_quant(uint8_t *mid8, float *scales, const bf *gate, uint32_t
     if (!lane) { scales[pair * BLOCKS + block] = scale; }
 }
 
-// latent = RMSNorm(sum_k w_k w2 rows) * weight.
-__global__ void routed_norm(float *latent, const bf *down, const uint32_t *inverse, const float *weights, const bf *norm) {
+/* latent = RMSNorm(sum_k w_k w2 rows) * weight, as F32 rows (may be null)
+ * and, with e8.xe, as up's E4M3 rows that glmvq_q4f8_prepare would write
+ * from them. */
+__global__ void routed_norm(float *latent, glmvq_q4f8_input e8, const bf *down, const uint32_t *inverse,
+                            const float *weights, const bf *norm) {
     constexpr unsigned T = 256, V = LATENT / T;
     __shared__ float part[T / 32];
     const size_t t = blockIdx.x;
@@ -872,11 +1240,33 @@ __global__ void routed_norm(float *latent, const bf *down, const uint32_t *inver
     #pragma unroll
     for (unsigned j = 0; j < V; j++) { ss = fmaf(v[j], v[j], ss); }
     const float inv = rsqrtf(block_sum(ss, part, T / 32) / LATENT + EPS);
+    float peak = 0.f;
     #pragma unroll
     for (unsigned j = 0; j < V; j++) {
         const unsigned d = threadIdx.x + j * T;
-        latent[t * LATENT + d] = round_bf(v[j] * inv * float(norm[d]));
+        v[j] = round_bf(v[j] * inv * float(norm[d]));
+        peak = fmaxf(peak, fabsf(v[j]));
+        if (latent) { latent[t * LATENT + d] = v[j]; }
     }
+    if (!e8.xe) { return; }
+
+    /* glmvq_q4f8_token's bytes, sums and scale. A warp's 32 values are one
+     * sub-block and lanes 4c..4c+3 a quad: two shuffles give the quad's
+     * (a + b) + (c + d), lanes 4, 8, 16 apart its quad butterfly. */
+    const float scale = block_max(peak, part, T / 32) / GLMVQ_Q4F8_E4M3_MAX;
+    #pragma unroll
+    for (unsigned j = 0; j < V; j++) {
+        const unsigned d = threadIdx.x + j * T, at = d % GLMVQ_Q4P_BK;
+        const uint64_t row = (uint64_t)(d / GLMVQ_Q4P_BK) * gridDim.x + t;
+        const __nv_fp8_storage_t q =
+            __nv_cvt_float_to_fp8(scale > 0.f ? __fdiv_rn(v[j], scale) : 0.f, __NV_SATFINITE, __NV_E4M3);
+        e8.xe[row * GLMVQ_Q4P_BK + at % 32 / 8 * 16 + at / 32 * 8 + at % 8] = q;   // value 32n + 8c + r at 16c + 8n + r
+        const __half_raw h = __nv_cvt_fp8_to_halfraw(q, __NV_E4M3);
+        float sum = __half2float(*(const __half *)&h);
+        for (unsigned s = 1; s < 32; s <<= 1) { sum += __shfl_xor_sync(0xffffffffu, sum, s); }
+        if (!(threadIdx.x & 31)) { e8.xsum[row * 2 + at / 32] = __float2half_rn(sum); }
+    }
+    if (!threadIdx.x) { e8.xscale[t] = scale / (1u << GLMVQ_Q4P_SHIFT); }
 }
 
 }  // namespace nemo

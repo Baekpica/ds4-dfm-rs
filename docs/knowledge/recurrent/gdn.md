@@ -24,6 +24,17 @@ fit L2. NemoChonk's 2K–32K prefill gained 1.0–2.1% with equal logits.
 See `proj_type` and `DS4_NEMOCHONK_GDP_BF16` in the
 [same record](../../evidence/campaigns/2026-12/nemochonk-optimization.md#stream-and-projection-rows).
 
+When the recurrence is the only reader of the convolved rows, convolve
+them in its kernel. NemoChonk's separate pass wrote a 4,096-row chunk's
+q, k and v as F32 (461 MB) for the recurrence to read back: 10.4 ms per
+layer. `gdp_fused` gives each head a CTA. Four warps convolve the next
+16 rows into shared memory while eight run the current ones. The isolated
+layer took 3.10 ms at 4,096 rows and 0.435 ms at 512 with equal bits.
+The 2K–64K sweep gained 7.3–10.8% with identical logits. Verify cuts and
+chunks under 16 rows keep two passes. See `DS4_NEMOCHONK_GDP_FUSE`, the
+`fused` CUDA test and the
+[record](../../evidence/campaigns/2026-12/nemochonk-optimization.md#fused-gdp-recurrence).
+
 Keeping 32 state rows per thread in registers halved an 8,025-row replay from 33.1 to 16.7 ms (`9829286f`). Replacing block-wide barriers with warp-local reductions cut the next comparison from 16.55 to 7.12 ms. Cold 65,536-token Qwen MQ-Q5 prefill rose from 1,204.8–1,207.0 to 1,269.6–1,274.4 tok/s. Decode stayed at 24.0 tok/s on that frontier. Two columns per lane was an untested idea in this campaign.
 
 ## Numerical constraints and performance bound

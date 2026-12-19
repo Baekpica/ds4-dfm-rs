@@ -93,13 +93,15 @@ Answer quality at that length remains unqualified.
 
 ### Text throughput
 
-At `8c63abb3` the 64K incremental frontier on one GB10 processed
-32K new tokens at 1,239.86 tok/s with 3 MTP proposals and
-generated 64 greedy tokens at 38.67 tok/s. At the native allocation the
-256K → 512K step ran at 1,138.09 tok/s and the 512K → 1M step, which
-stages spilled rows, at 978.55 tok/s with 17.86 tok/s decode. Plain
-decode reached 17.45 tok/s at 64K on the earlier build.
-[Workload and plot](../benchmarks/performance.md#nemochonk-flash-preview-hvq)
+At `68a3b46d` the 64K incremental frontier on one GB10 processed
+32K new tokens at 1,542.16 tok/s with 3 MTP proposals and
+generated 64 greedy tokens at 37.03 tok/s. At the native allocation the
+256K → 512K step ran at 1,361.69 tok/s and the 512K → 1M step, which
+stages spilled rows, at 1,109.67 tok/s with 17.73 tok/s decode. Plain
+decode reached 17.45 tok/s at 64K on an earlier build.
+[Workload and plot](../benchmarks/performance.md#nemochonk-flash-preview-hvq) ·
+mechanisms: [fused GDP recurrence](../knowledge/recurrent/gdn.md),
+[producer-written Q4_K inputs](../knowledge/kernels/fused-dequant.md)
 
 ## Diagnostics
 
@@ -117,3 +119,10 @@ decode reached 17.45 tok/s at 64K on the earlier build.
 | `DS4_NEMOCHONK_STREAMS=0` | Write and read the residual streams in separate passes |
 | `DS4_NEMOCHONK_GDP_BF16=0` | Keep F32 GDP projection rows |
 | `DS4_NEMOCHONK_ACT=0` | Activate and quantize expert rows in a second pass |
+| `DS4_NEMOCHONK_GDP_FUSE=0` | Convolve GDP rows in a pass before the recurrence |
+| `DS4_NEMOCHONK_FFN_ACT=0` | Activate shared and dense FFN rows in a separate pass |
+| `DS4_NEMOCHONK_RELU_FP8=0` | Keep FP16 inputs for the shared and dense down products |
+| `DS4_NEMOCHONK_NORM_FP8=0` | Prepare the E4M3 inputs of normed rows in separate passes |
+| `DS4_NEMOCHONK_DSA_BF16=0` | Round sparse queries to BF16 in a separate pass |
+| `DS4_NEMOCHONK_GDP_OUT8=0` | Prepare the GDP output projection's E4M3 input separately |
+| `DS4_NEMOCHONK_ROWS_BF16=0` | Keep F32 update and FFN gate rows from wide Q4_K products |
