@@ -93,13 +93,15 @@ Answer quality at that length remains unqualified.
 
 ### Text throughput
 
-At `8c63abb3` the 64K incremental frontier on one GB10 processed
-32K new tokens at 1,239.86 tok/s with 3 MTP proposals and
-generated 64 greedy tokens at 38.67 tok/s. At the native allocation the
-256K → 512K step ran at 1,138.09 tok/s and the 512K → 1M step, which
-stages spilled rows, at 978.55 tok/s with 17.86 tok/s decode. Plain
-decode reached 17.45 tok/s at 64K on the earlier build.
-[Workload and plot](../benchmarks/performance.md#nemochonk-flash-preview-hvq)
+At `68a3b46d` the 64K incremental frontier on one GB10 processed
+32K new tokens at 1,542.16 tok/s with 3 MTP proposals and
+generated 64 greedy tokens at 37.03 tok/s. At the native allocation the
+256K → 512K step ran at 1,361.69 tok/s and the 512K → 1M step, which
+stages spilled rows, at 1,109.67 tok/s with 17.73 tok/s decode. Plain
+decode reached 17.45 tok/s at 64K on an earlier build.
+[Workload and plot](../benchmarks/performance.md#nemochonk-flash-preview-hvq) ·
+mechanisms: [fused GDP recurrence](../knowledge/recurrent/gdn.md),
+[producer-written Q4_K inputs](../knowledge/kernels/fused-dequant.md)
 
 ## Diagnostics
 

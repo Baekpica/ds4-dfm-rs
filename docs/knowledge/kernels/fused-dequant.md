@@ -12,12 +12,25 @@ For wide GEMMs, overlap unpacking with compute across stages. GLM uses this path
 
 On NemoChonk the 5,632-column GDP key projection used 90 of 108 FP16
 TFLOP/s. E4M3 per input row reduced total Q4_K preparation and projection
-time by 26% and lifted 4K–16K prefill by 9.9–11.4%. Retain FP16 after
-squared ReLU. The largest story KL exceeded the chunk control. Over
-285 teacher positions the absolute NLL change averaged 0.132 versus
-0.148 for that control. See `nemo_lin`, the 15,360-row case in
-`tests/test_glm_vq_q4f8.cu` and the
+time by 26% and lifted 4K–16K prefill by 9.9–11.4%. The largest story
+KL exceeded the chunk control. Over 285 teacher positions the absolute
+NLL change averaged 0.132 versus 0.148 for that control. See `nemo_lin`,
+the 15,360-row case in `tests/test_glm_vq_q4f8.cu` and the
 [GB10 record](../../evidence/campaigns/2026-12/nemochonk-optimization.md#q4_k-body-projections).
+Its squared-ReLU down products later took E4M3 too: 2.4–4.0% from 2,048
+rows, frontier KL 8.9e-7 against 2.7e-6 for 96-row chunks
+([record](../../evidence/campaigns/2026-12/nemochonk-optimization.md#squared-relu-inputs)).
+Below 128 rows keep MMQ: E4M3 lost 4.6% at 96 rows and 21.8% at 8.
+
+Let the producer of a Q4_K input write its E4M3 bytes, sub-block sums and
+row scale, and fold an elementwise activation into the preparation that
+remains. On NemoChonk the stream reads, routed norm and GDP output norm
+now write 204 of the 216 inputs prepared per 4,096-row chunk. With the
+folded squared ReLU, prefill gained 5.2–6.2% from 2,048 rows with
+identical logits. Where the reader rounds a product's rows to BF16
+first, write BF16: 0.8–1.5% from 512 rows. The CUDA tests compare each
+with the two-pass bytes. See `norm_out`, `gdp_out8`, `nemo_rows16` and
+the [record](../../evidence/campaigns/2026-12/nemochonk-optimization.md#producers-write-the-inputs).
 
 For GLM's 8,192 × 4,096 × 4,096 projection, the packed FP16 path reduced time from 4.48 to 3.37 ms. The MMQ baseline spent 74% of its instructions on per-k32 scales. A fourth pipeline stage ran 3–5% slower than three. Prefetching raw rows two stages ahead cost 2% relative to one ahead.
 

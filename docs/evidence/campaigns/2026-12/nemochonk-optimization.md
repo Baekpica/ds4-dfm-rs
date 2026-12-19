@@ -665,3 +665,231 @@ peaked at 1.43%.
 [64K–1M CSV](../../../../speed-bench/gb10_spark_nemochonk_hvq_8c63abb3_mtp3_long.csv) · [Run details](../../../../speed-bench/gb10_spark_nemochonk_hvq_8c63abb3_mtp3_long.meta.txt) ·
 [`11d6eec0` 64K–256K CSV](../../../../speed-bench/gb10_spark_nemochonk_hvq_11d6eec0_mtp3_long.csv) · [Run details](../../../../speed-bench/gb10_spark_nemochonk_hvq_11d6eec0_mtp3_long.meta.txt) ·
 [Plot](../../../../speed-bench/gb10_spark_nemochonk_hvq_8c63abb3_ts.svg)
+
+## Prefill passes and projection inputs
+
+These rounds start from `a776e267`, whose prefill path is that of
+`8c63abb3`. Its 4,096-row chunk spent 3,182 kernel ms, 188 of them
+preparing Q4_K inputs and 450 in GDP layers ([kernel time](#kernel-time)).
+Boot, driver, clock service and guard are those of the published sweep.
+Each switch restores the earlier path in the final tree, `68a3b46d`.
+
+Build `make tests/nemochonk_prefill`. One process prefills two cold
+prompts of each size, then a 16,384- and a 65,536-token prefix, restoring
+each prefix twice before every append:
+
+```sh
+tests/nemochonk_prefill "$MODEL" "$STORY" 70000 2 64,128,512,2048,4096 16384,65536 32,128,512,2048
+```
+
+`STORY` is the four-copy story. An arm takes two processes, ordered on,
+off, off, on or the reverse. Gain in mean prefill tok/s over four samples:
+
+| Rows | GDP fusion | Row passes | Act fold | E4M3 reads | BF16 queries | E4M3 squared ReLU | GDP output | BF16 rows |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Cold 512 | +6.72% | +1.43% | +0.46% | +2.12% | +0.37% | +1.44% | +0.00% | +1.14% |
+| Cold 4,096 | +10.62% | +0.78% | +1.81% | +3.72% | +0.41% | +3.97% | +0.46% | +1.16% |
+| 16K prefix | +10.73% | +0.73% | +1.66% | +3.77% | +0.56% | +3.75% | +0.68% | +1.35% |
+| 512 after 16K | +6.51% | +0.35% | +0.55% | +1.98% | +0.37% | +1.62% | +0.19% | +1.31% |
+| 2,048 after 64K | +9.09% | +0.15% | +1.07% | +3.39% | +0.08% | +2.79% | +0.68% | +0.77% |
+
+Below 128 rows the gains, −1.5% to +2.3%, stayed within the spread of
+the samples. There every Q4_K product runs on MMQ and the experts on
+`mw_kernel`, both streaming weights.
+
+The same suite from `a776e267` to the final tree, mean tok/s:
+
+| Rows | `a776e267` | Final | Gain |
+|---|---:|---:|---:|
+| Cold 64 | 253.4 | 263.8 | +4.1% |
+| Cold 128 | 365.3 | 379.3 | +3.8% |
+| Cold 512 | 829.8 | 930.8 | +12.2% |
+| Cold 2,048 | 1,192.8 | 1,451.0 | +21.6% |
+| Cold 4,096 | 1,281.4 | 1,603.0 | +25.1% |
+| 16K prefix | 1,270.8 | 1,588.9 | +25.0% |
+| 64K prefix | 1,251.1 | 1,556.9 | +24.4% |
+| 32 after 64K | 164.8 | 168.6 | +2.3% |
+| 128 after 64K | 345.9 | 355.2 | +2.7% |
+| 512 after 64K | 788.8 | 882.1 | +11.8% |
+| 2,048 after 64K | 1,152.6 | 1,392.1 | +20.8% |
+
+Busy SM clocks stayed at 2,184 MHz with a few 2,190 samples.
+
+### Fused GDP recurrence
+
+`gdp_prep` wrote a chunk's convolved q, k and v rows as F32 (461 MB at
+4,096 rows) for `gdp_pair` to read back: 10.4 ms per GDP layer. `gdp_fused`
+convolves a head's next 16 rows in four warps while eight warps run the
+current ones. The isolated layer took 3.10 ms (0.435 ms at 512 rows) with
+equal bits. The 2K–64K sweep rose from 1,048.95–1,267.96 to
+1,125.13–1,402.32 tok/s. Logits, IDs and cycles were identical
+(`DS4_NEMOCHONK_GDP_FUSE=0`).
+
+### Narrow Q4_K products
+
+Below 128 rows the Q4_K body runs on MMQ. Starting E4M3 at eight rows lost
+21.8% at 8 cold rows, 8.5% at 64 and 4.6% at 96. Keeping MMQ to 255 rows
+lost 3.1–6.6% at 160–224 rows. The threshold stays at 128.
+
+### Row passes
+
+Stream reads and writes used 256 threads with two- and four-byte accesses.
+A 128-thread block now owns a row: 16-byte F32 and 8-byte BF16 accesses.
+The RMS sum adds the squares in another order.
+
+### Squared-ReLU inputs
+
+The shared-expert and dense down products read `act(x)`, written by an
+extra pass over the F32 rows. Their input preparation now applies it,
+with identical logits (`DS4_NEMOCHONK_FFN_ACT=0`). These products kept
+FP16 inputs when the body moved to E4M3. With one E4M3 scale per row like
+the rest of the body, prefill gained 2.4–4.0% from 2,048 rows and
+1.3–1.6% at 512 (`DS4_NEMOCHONK_RELU_FP8=0`).
+
+### Producers write the inputs
+
+Before every Q4_K product, `glmvq_q4f8_prep` turned F32 rows into E4M3
+bytes, sub-block sums and a row scale: 216 passes per chunk. The stream
+reads, the routed norm and the GDP output norm now write 204 of them
+(`DS4_NEMOCHONK_NORM_FP8=0`, `DS4_NEMOCHONK_GDP_OUT8=0`). F32 rows stay
+where a later pass reads them, such as the sparse index norm. Products
+whose reader rounds to BF16 first write BF16: the sparse query
+(`DS4_NEMOCHONK_DSA_BF16=0`), the mixer and dense updates and the FFN
+gate rows (`DS4_NEMOCHONK_ROWS_BF16=0`). CUDA tests compare each with
+the two-pass bytes. All keep the logits.
+
+### Numerical checks
+
+Frontier logits come from the 2K–16K sweep with three proposals and 64
+greedy tokens per frontier. KL is full-vocabulary KL(off ‖ on). Controls
+change chunk rows on one build:
+
+| Change | Mean KL | Max KL | Top choice | Equal IDs |
+|---|---:|---:|---:|---:|
+| Row passes | 1.21e-6 | 3.39e-6 | 4 of 4 | 3 of 4 |
+| E4M3 squared ReLU | 8.94e-7 | 1.52e-6 | 4 of 4 | 3 of 4 |
+| `a776e267` to final | 5.55e-7 | 1.58e-6 | 4 of 4 | 2 of 4 |
+| Control: 2,048-row chunks at `a776e267` | 9.29e-8 | 3.57e-7 | 4 of 4 | 4 of 4 |
+| Control: 96-row chunks at the final tree | 2.70e-6 | 8.20e-6 | 4 of 4 | 4 of 4 |
+
+Teacher-forced NLL uses the [decode quality](#decode-quality-and-acceptance)
+cases at depth 0. Each change is compared with the build before it, each
+control (`DS4_NEMOCHONK_PREFILL_CHUNK=96`, `DS4_NEMOCHONK_EXACT=1`) with
+the final tree:
+
+| Change | Mean NLL | Mean absolute change | Equal top choices | Correct next token |
+|---|---:|---:|---:|---:|
+| `a776e267` | 4.05770 | — | — | 126/228 |
+| Row passes | 4.05032 | 0.26010 | 219/228 | 125/228 |
+| E4M3 squared ReLU | 4.08117 | 0.10097 | 223/228 | 125/228 |
+| Control: 96-row chunks | 4.10166 | 0.15912 | 222/228 | 126/228 |
+| Control: BF16 projections | 4.07218 | 0.21483 | 214/228 | 126/228 |
+
+The row passes perturb every row, decode included. Their drift matches the
+BF16 projection control: median absolute change 0.030 against 0.032, 90th
+percentile 0.56 against 0.61. One position moved 13.3. Only
+`tool_roundtrip` prefills 128 or more rows, so E4M3 squared ReLU moved
+that case alone: 0.262 mean absolute change against 0.235 for 96-row
+chunks there.
+
+### Kernel time
+
+Systems traces of the suite's cold 4,096-row prompt, kernel ms per
+chunk. The final tree ran it at 1,604.95 tok/s under the trace:
+
+| Kernels | `a776e267` | Final |
+|---|---:|---:|
+| Routed experts (`mw_kernel`, routing, norm) | 1,119.0 | 1,108.0 |
+| Q4_K products | 976.9 | 883.8 |
+| Q4_K input passes | 187.5 | 33.9 |
+| GDP recurrence and output | 450.4 | 138.9 |
+| Stream write and read | 267.2 | 202.9 |
+| Sparse attention and index | 132.0 | 131.6 |
+| BF16 GEMMs and other | 48.9 | 48.7 |
+| Chunk | 3,181.9 | 2,547.8 |
+
+The 52 remaining input passes fold the shared and dense squared ReLU
+and prepare the sparse output projection. Routed experts and E4M3
+products now take 77% of a chunk.
+
+### Tool turns
+
+`ds4-server` ran with the serving flags (three proposals, native
+context, no disk KV) on a loopback port. A fixed agent transcript sent
+one chat request per turn with six tools, `max_tokens` 1 and reasoning
+off. The system prompt held the first 12,000 characters of
+`docs/architecture/runtime.md`. Each turn appended one tool call and its
+result: a directory listing, short grep or log text, or up to 16,000
+characters of a NemoChonk source file at `a776e267`. Time to first token
+is therefore the prefill of one exchange over the reused history. Two
+sessions per build, each with its own system prompt. Mean TTFT ms:
+
+| Result | New tokens | Cached | `a776e267` | Final | Change |
+|---|---:|---:|---:|---:|---:|
+| Listing | 508 | 2,233 | 645.5 | 575.3 | −10.9% |
+| File | 2,634 | 2,742 | 2,280.9 | 1,868.5 | −18.1% |
+| Text | 69 | 5,376 | 324.8 | 315.5 | −2.9% |
+| File | 3,818 | 5,446 | 3,123.1 | 2,526.4 | −19.1% |
+| Text | 54 | 9,265 | 295.9 | 287.2 | −2.9% |
+| File | 2,071 | 9,319 | 1,915.6 | 1,602.6 | −16.3% |
+| Text | 37 | 11,391 | 252.9 | 250.0 | −1.1% |
+| File | 5,310 | 11,429 | 4,566.2 | 3,738.1 | −18.1% |
+| Eight turns | | | 13,404.8 | 11,163.6 | −16.7% |
+
+After the first turn the two sessions differed by at most 23 ms. The
+first, a cold 2,233-token prompt, depended on the process's first
+prefill (3,945 and 1,982 ms before, 2,956 and 1,621 after). Short results
+stay bound by weight streaming: 37 new tokens still took 250 ms.
+
+### Gates
+
+At `68a3b46d`, `make gate-nemochonk` passed. With the 4,588-token prompt
+and three proposals, `ds4 --serving-check` passed all 11 [serving
+checks](#serving-checks). The continuation kept 4,604 rows with 17/17
+top choices and a maximum absolute logit difference of 3.110.
+
+### Published sweep at 68a3b46d
+
+Engine `68a3b46d`, the published 2K–64K command, three proposals, two
+fresh processes. Prefill tok/s:
+
+| Context | Added | `8c63abb3` | Run 1 | Repeat | MTP 3 decode, run 1 |
+|---:|---:|---:|---:|---:|---:|
+| 2K | 2K | 916.71 | 1,232.17 | 1,232.99 | 35.25 |
+| 4K | 2K | 1,179.29 | 1,435.72 | 1,433.79 | 37.74 |
+| 8K | 4K | 1,266.21 | 1,581.15 | 1,586.55 | 38.77 |
+| 16K | 8K | 1,262.42 | 1,578.56 | 1,577.97 | 38.17 |
+| 32K | 16K | 1,245.69 | 1,552.06 | 1,551.33 | 38.83 |
+| 64K | 32K | 1,239.86 | 1,542.16 | 1,544.81 | 37.03 |
+
+Six-frontier means were 1,486.97 and 1,487.91 prefill and 37.63 and
+37.65 decode tok/s, against 1,185.03 and 37.72. Both runs gave equal
+logits and IDs. Against `a776e267` the frontier KL averaged 4.1e-7
+(maximum 1.6e-6) with the same top choice at all six. Decode took 18
+cycles at 2K and 17 at 64K, one more than before at each; a cycle took
+97–102 ms against 98–104.
+
+The long run allocates the native 1,048,576 tokens, prefills 65,472 cold
+and doubles four times, as before:
+
+| Context | Added | `8c63abb3` | Final | MTP 3 decode | Cycles | ms per cycle |
+|---:|---:|---:|---:|---:|---:|---:|
+| 65,472 | 65,472 | 1,228.18 | 1,502.78 | 37.40 | 17 | 101 |
+| 130,944 | 65,472 | 1,218.60 | 1,520.20 | 34.82 | 18 | 102 |
+| 261,888 | 130,944 | 1,189.65 | 1,475.59 | 32.17 | 19 | 105 |
+| 523,776 | 261,888 | 1,138.09 | 1,361.69 | 26.10 | 23 | 107 |
+| 1,047,552 | 523,776 | 978.55 | 1,109.67 | 17.73 | 24 | 150 |
+
+The 1,047,552 tokens took 840 s of prefill, 1,248 tok/s overall, against
+982 s. The gain shrinks with context because index scoring and spill
+staging, unchanged here, grow with it. Busy clocks held 2,184 MHz
+through 128K, then averaged 2,137–2,166 MHz per minute at 78–80 °C and
+70–75 W. 187 of 769 busy samples fell below 2,171 MHz (minimum 1,898),
+against 5 of 457 in the previous long run, so the last two steps
+understate the build slightly. Available memory stayed above 4.28 GiB.
+Full PSI peaked at 5.49%.
+
+[MTP 3 CSV](../../../../speed-bench/gb10_spark_nemochonk_hvq_68a3b46d_mtp3.csv) · [Run details](../../../../speed-bench/gb10_spark_nemochonk_hvq_68a3b46d_mtp3.meta.txt) ·
+[Repeat CSV](../../../../speed-bench/gb10_spark_nemochonk_hvq_68a3b46d_mtp3_repeat.csv) · [Run details](../../../../speed-bench/gb10_spark_nemochonk_hvq_68a3b46d_mtp3_repeat.meta.txt) ·
+[64K–1M CSV](../../../../speed-bench/gb10_spark_nemochonk_hvq_68a3b46d_mtp3_long.csv) · [Run details](../../../../speed-bench/gb10_spark_nemochonk_hvq_68a3b46d_mtp3_long.meta.txt) ·
+[Plot](../../../../speed-bench/gb10_spark_nemochonk_hvq_68a3b46d_ts.svg)
