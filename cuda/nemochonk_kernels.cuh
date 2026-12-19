@@ -393,6 +393,242 @@ gdp_pair(float *state, float *out, const float *__restrict__ prep, const float *
     slot[GDP_K / 4] = b;
 }
 
+/* gdp_prep and gdp_pair in one pass, equal bit for bit. A block owns a
+ * head. Four maker warps convolve its q, k and v channels of the next
+ * GDP_TILE rows into shared memory while the walker warps run the
+ * recurrence over the current tile, so the [n, 28,160] F32 prep rows
+ * (461 MB at 4,096 rows) are neither written nor read back.
+ *
+ * A walker lane holds two rows' columns of GDP_PART lanes of gdp_pair's
+ * view (lane c: lanes c, c + 8, c + 16, c + 24), so the xor-16 and xor-8
+ * levels of warp_sum add in registers and three shuffle, and a warp reads
+ * each operand once for eight rows, not two. Walkers alone take 2.9 of the
+ * 3.1 ms at 4,096 rows (prep + pair: 10.4 ms). */
+enum {
+    GDP_TILE = 16, GDP_WROWS = 2, GDP_LANES = 8, GDP_PART = 32 / GDP_LANES,
+    GDP_WALKERS = GDP_V / (32 / GDP_LANES * GDP_WROWS), GDP_MAKERS = 4,
+    GDP_FUSED_THREADS = (GDP_WALKERS + GDP_MAKERS) * 32
+};
+
+struct gdp_tile {
+    float q[GDP_TILE][GDP_K];
+    float k[GDP_TILE][GDP_STEPS][GDP_K];
+    float v[GDP_TILE][GDP_STEPS][GDP_V];
+    float4 g[GDP_TILE];   // decay, beta 0..2
+};
+
+// Makers and walkers meet once per tile, from their own call sites.
+__device__ __forceinline__ void gdp_barrier() {
+    asm volatile("bar.sync 1, %0;" :: "r"((unsigned)GDP_FUSED_THREADS) : "memory");
+}
+
+// gdp_pair's per-lane partials and warp_sum tree: xor 16 .. GDP_LANES in registers, the rest shuffled.
+__device__ __forceinline__ float gdp_dot(const float4 (&s)[GDP_PART], const float4 (&k)[GDP_PART]) {
+    float p[GDP_PART];
+    #pragma unroll
+    for (unsigned i = 0; i < GDP_PART; i++) { p[i] = s[i].x * k[i].x + s[i].y * k[i].y + s[i].z * k[i].z + s[i].w * k[i].w; }
+    #pragma unroll
+    for (unsigned h = GDP_PART / 2; h; h >>= 1) {
+        #pragma unroll
+        for (unsigned i = 0; i < h; i++) { p[i] = p[i] + p[i + h]; }
+    }
+    float d = p[0];
+    #pragma unroll
+    for (unsigned m = GDP_LANES / 2; m; m >>= 1) { d += __shfl_xor_sync(0xffffffffu, d, m); }
+    return d;
+}
+
+// W projection values from index i, as proj_value reads them.
+template <proj_type TYPE, unsigned W>
+__device__ __forceinline__ void proj_values(const void *rows, size_t i, float (&x)[W]) {
+    if constexpr (TYPE == PROJ_BF16) {
+        const __nv_bfloat162 *h = (const __nv_bfloat162 *)((const bf *)rows + i);
+        __nv_bfloat162 u[W / 2];
+        if constexpr (W == 4) { *(uint2 *)u = *(const uint2 *)h; }
+        else { *(uint32_t *)u = *(const uint32_t *)h; }
+        #pragma unroll
+        for (unsigned j = 0; j < W / 2; j++) {
+            x[2 * j] = __low2float(u[j]);
+            x[2 * j + 1] = __high2float(u[j]);
+        }
+    } else {
+        #pragma unroll
+        for (unsigned j = 0; j < W; j++) { x[j] = round_bf(((const float *)rows)[i + j]); }
+    }
+}
+
+/* Maker lane state: channels `col` .. `col + W - 1` of one projection part,
+ * the three rows before the tile, the tile's raw rows and the taps. A tile's
+ * loads are all in flight before its first row is convolved: one row at a
+ * time left the makers a DRAM latency behind every row. */
+template <unsigned W>
+struct gdp_maker {
+    float hist[GDP_TAPS - 1][W], tap[W][GDP_TAPS], raw[GDP_TILE][W];
+    const void *y;
+    unsigned col, width, channel;
+
+    __device__ void init(const gdp_in &in, const float *tail, unsigned part, unsigned c) {
+        y = in.y[part];
+        width = gdp_width(part);
+        col = c;
+        channel = gdp_first(part) + c;
+        #pragma unroll
+        for (unsigned i = 0; i < W; i++) {
+            #pragma unroll
+            for (unsigned w = 0; w < GDP_TAPS; w++) { tap[i][w] = float(in.tap[part][(col + i) * GDP_TAPS + w]); }
+            #pragma unroll
+            for (unsigned r = 0; r < GDP_TAPS - 1; r++) { hist[r][i] = round_bf(tail[(size_t)r * GDP_IN + channel + i]); }
+        }
+    }
+
+    // The next tile's rows head for L2 while this one is convolved: the loads
+    // below wait on L2, not DRAM. `bytes` lanes per row, W values each.
+    template <proj_type TYPE>
+    __device__ void prefetch(size_t t0, unsigned rows, unsigned lane) {
+        constexpr unsigned LINE = 128, ROW = 32 * W * (TYPE == PROJ_BF16 ? 2 : 4), LINES = ROW / LINE;
+        const unsigned tt = lane / LINES;
+        const size_t at = ((t0 + tt) * width + col - (lane % 32) * W) * (TYPE == PROJ_BF16 ? 2 : 4) + lane % LINES * LINE;
+        if (tt < rows) { asm volatile("prefetch.global.L2 [%0];" :: "l"((const char *)y + at)); }
+    }
+
+    template <proj_type TYPE>
+    __device__ void load(size_t t0, unsigned rows) {
+        #pragma unroll
+        for (unsigned tt = 0; tt < GDP_TILE; tt++) {
+            if (tt < rows) { proj_values<TYPE>(y, (t0 + tt) * width + col, raw[tt]); }
+        }
+    }
+
+    // Tile row tt convolved and SiLU-activated; its raw row joins the history.
+    __device__ void next(unsigned tt, float (&v)[W]) {
+        #pragma unroll
+        for (unsigned i = 0; i < W; i++) {
+            const float x = raw[tt][i];
+            float acc = 0.f;
+            #pragma unroll
+            for (unsigned w = 0; w < GDP_TAPS; w++) { acc = fmaf(w < GDP_TAPS - 1 ? hist[w][i] : x, tap[i][w], acc); }
+            v[i] = silu(acc);
+            #pragma unroll
+            for (unsigned r = 0; r + 1 < GDP_TAPS - 1; r++) { hist[r][i] = hist[r + 1][i]; }
+            hist[GDP_TAPS - 2][i] = x;
+        }
+    }
+};
+
+__global__ void __launch_bounds__(GDP_FUSED_THREADS)
+gdp_fused(float *state, float *out, gdp_in in, const float *tail, const float *gates, unsigned n) {
+    extern __shared__ __align__(16) uint8_t gdp_memory[];
+    gdp_tile *tiles = (gdp_tile *)gdp_memory;
+    const unsigned head = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const unsigned count = (n + GDP_TILE - 1) / GDP_TILE;
+    if (warp >= GDP_WALKERS) {
+        // Maker m: vector m (q, then k 0..2) and, for m < 3, v of step m; maker 3 also copies the gates.
+        const unsigned m = warp - GDP_WALKERS;
+        gdp_maker<4> vec;
+        gdp_maker<2> val;
+        vec.init(in, tail, m ? 1u : 0u, m ? (head * GDP_STEPS + m - 1) * GDP_K + lane * 4 : head * GDP_K + lane * 4);
+        if (m < GDP_STEPS) { val.init(in, tail, 2u, (head * GDP_STEPS + m) * GDP_V + lane * 2); }
+        for (unsigned i = 0; i < count; i++) {
+            gdp_tile &T = tiles[i & 1];
+            const unsigned t0 = i * GDP_TILE, rows = min(GDP_TILE, n - t0);
+            if (in.type == PROJ_BF16) {
+                if (i + 1 < count) {
+                    const unsigned next = min(GDP_TILE, n - t0 - GDP_TILE);
+                    vec.prefetch<PROJ_BF16>(t0 + GDP_TILE, next, lane);
+                    if (m < GDP_STEPS) { val.prefetch<PROJ_BF16>(t0 + GDP_TILE, next, lane); }
+                }
+                vec.load<PROJ_BF16>(t0, rows);
+                if (m < GDP_STEPS) { val.load<PROJ_BF16>(t0, rows); }
+            } else {
+                vec.load<PROJ_F32>(t0, rows);
+                if (m < GDP_STEPS) { val.load<PROJ_F32>(t0, rows); }
+            }
+            #pragma unroll
+            for (unsigned tt = 0; tt < GDP_TILE; tt++) {
+                if (tt >= rows) { break; }
+                float v[4], ss = 0.f;
+                vec.next(tt, v);
+                #pragma unroll
+                for (unsigned c = 0; c < 4; c++) { ss = fmaf(v[c], v[c], ss); }
+                const float scale = rsqrtf(warp_sum(ss) + L2_EPS) * (m ? 1.f : 0.08838834764831845f);
+                const float4 o = make_float4(v[0] * scale, v[1] * scale, v[2] * scale, v[3] * scale);
+                *(float4 *)(m ? &T.k[tt][m - 1][lane * 4] : &T.q[tt][lane * 4]) = o;
+                if (m < GDP_STEPS) {
+                    float u[2];
+                    val.next(tt, u);
+                    *(float2 *)&T.v[tt][m][lane * 2] = make_float2(u[0] * 1.f, u[1] * 1.f);
+                }
+            }
+            if (m == GDP_STEPS && lane < rows) {
+                const float *g = gates + (size_t)(t0 + lane) * GDP_GATES;
+                const unsigned b = GDP_HEADS + head * GDP_STEPS;
+                T.g[lane] = make_float4(g[head], g[b], g[b + 1], g[b + 2]);
+            }
+            // Tile i is ready; tile i + 1 overwrites tile i - 1, which the walkers left.
+            gdp_barrier();
+        }
+        return;
+    }
+    constexpr unsigned R = GDP_WROWS;
+    const unsigned g = lane / GDP_LANES, c = lane % GDP_LANES, row = (32 / GDP_LANES) * R * warp + R * g;
+    float4 *slot = (float4 *)(state + ((size_t)head * GDP_V + row) * GDP_K);
+    float4 s[R][GDP_PART];
+    #pragma unroll
+    for (unsigned r = 0; r < R; r++) {
+        #pragma unroll
+        for (unsigned i = 0; i < GDP_PART; i++) { s[r][i] = slot[r * (GDP_K / 4) + c + GDP_LANES * i]; }
+    }
+    for (unsigned i = 0; i < count; i++) {
+        gdp_barrier();
+        const gdp_tile &T = tiles[i & 1];
+        const unsigned t0 = i * GDP_TILE, rows = min(GDP_TILE, n - t0);
+        #pragma unroll 1
+        for (unsigned tt = 0; tt < rows; tt++) {
+            const float4 gt = T.g[tt];
+            const float beta[GDP_STEPS] = {gt.y, gt.z, gt.w};
+            #pragma unroll
+            for (unsigned r = 0; r < R; r++) {
+                #pragma unroll
+                for (unsigned i = 0; i < GDP_PART; i++) {
+                    s[r][i] = make_float4(s[r][i].x * gt.x, s[r][i].y * gt.x, s[r][i].z * gt.x, s[r][i].w * gt.x);
+                }
+            }
+            #pragma unroll
+            for (unsigned j = 0; j < GDP_STEPS; j++) {
+                float4 k[GDP_PART];
+                #pragma unroll
+                for (unsigned i = 0; i < GDP_PART; i++) { k[i] = ((const float4 *)T.k[tt][j])[c + GDP_LANES * i]; }
+                float x[R];
+                #pragma unroll
+                for (unsigned r = 0; r < R; r++) { x[r] = (T.v[tt][j][row + r] - gdp_dot(s[r], k)) * beta[j]; }
+                #pragma unroll
+                for (unsigned r = 0; r < R; r++) {
+                    #pragma unroll
+                    for (unsigned i = 0; i < GDP_PART; i++) {
+                        s[r][i] = make_float4(fmaf(x[r], k[i].x, s[r][i].x), fmaf(x[r], k[i].y, s[r][i].y),
+                                              fmaf(x[r], k[i].z, s[r][i].z), fmaf(x[r], k[i].w, s[r][i].w));
+                    }
+                }
+            }
+            float4 q[GDP_PART];
+            #pragma unroll
+            for (unsigned i = 0; i < GDP_PART; i++) { q[i] = ((const float4 *)T.q[tt])[c + GDP_LANES * i]; }
+            float o[R];
+            #pragma unroll
+            for (unsigned r = 0; r < R; r++) { o[r] = gdp_dot(s[r], q); }
+            if (!c) {
+                #pragma unroll
+                for (unsigned r = 0; r < R; r++) { out[(size_t)(t0 + tt) * GDP_O + head * GDP_V + row + r] = o[r]; }
+            }
+        }
+    }
+    #pragma unroll
+    for (unsigned r = 0; r < R; r++) {
+        #pragma unroll
+        for (unsigned i = 0; i < GDP_PART; i++) { slot[r * (GDP_K / 4) + c + GDP_LANES * i] = s[r][i]; }
+    }
+}
+
 // o = RMSNorm_64(out * silu(gate)) * o_norm, a warp per head.
 __global__ void gdp_out(float *o, const void *gate, proj_type type, const bf *weight, unsigned n) {
     const size_t warp = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) / 32, t = warp / GDP_HEADS;

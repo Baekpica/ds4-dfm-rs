@@ -426,8 +426,17 @@ static bool nemo_gdp(const nemo_run &r, const nemo_gpu_layer &l, unsigned index)
     auto *state = (float *)r.g->gdp->ptr + (size_t)index * NEMO_GDP_FLOATS, *tail = state + GDP_HEADS * GDP_V * GDP_K;
     const gdp_in in{{yq, yk, yv}, {(const bf *)l.cq, (const bf *)l.ck, (const bf *)l.cv}, type};
     gdp_gates<<<nemo_blocks((uint64_t)n * GDP_GATES), 256, 0, r.st>>>(gates, (const bf *)l.ga, (const bf *)l.gt, n);
-    gdp_prep<<<nemo_blocks((uint64_t)n * GDP_BLOCKS * 32), 256, 0, r.st>>>(prep, in, tail, n);
     float *cuts = r.g->trial_n ? (float *)r.g->cuts->ptr + (size_t)index * NEMO_GDP_FLOATS : nullptr;
+    // A tile or more without verify cuts: convolution and recurrence in one kernel, before the tail moves.
+    static const bool fuse = !ax_env_off("DS4_NEMOCHONK_GDP_FUSE") &&
+        cudaFuncSetAttribute(gdp_fused, cudaFuncAttributeMaxDynamicSharedMemorySize, 2 * sizeof(gdp_tile)) == cudaSuccess;
+    if (fuse && n >= GDP_TILE && !cuts) {
+        gdp_fused<<<GDP_HEADS, GDP_FUSED_THREADS, 2 * sizeof(gdp_tile), r.st>>>(state, o, in, tail, gates, n);
+        gdp_tail<<<nemo_blocks(GDP_IN), 256, 0, r.st>>>(tail, in, n, nullptr);
+        gdp_out<<<nemo_blocks((uint64_t)n * GDP_HEADS * 32), 256, 0, r.st>>>(o, gate, type, (const bf *)l.gn, n);
+        return nemo_lin1(r, l.go, (float *)r.v.update, H, NEMO_Q4_K, o, GDP_O);
+    }
+    gdp_prep<<<nemo_blocks((uint64_t)n * GDP_BLOCKS * 32), 256, 0, r.st>>>(prep, in, tail, n);
     gdp_tail<<<nemo_blocks(GDP_IN), 256, 0, r.st>>>(tail, in, n, cuts ? cuts + GDP_O * GDP_K : nullptr);
     static const bool pair = !ax_env_off("DS4_NEMOCHONK_GDP_PAIR");
     if (pair && n >= 128 && !cuts) {

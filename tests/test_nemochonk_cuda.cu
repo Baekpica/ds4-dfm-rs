@@ -76,6 +76,45 @@ static void recurrence() {
     for (auto *p : {x, w, a, b, u, v, cuts, tail}) { cudaFree(p); }
 }
 
+// gdp_fused equals gdp_prep + gdp_pair bit for bit, from BF16 or F32 projections.
+static void fused() {
+    constexpr unsigned rows = 257, state = GDP_O * GDP_K;
+    std::mt19937 rng(11);
+    auto uni = [&](float a) { return (int(rng() % 2048) - 1024) / 1024.f * a; };
+    auto *y32 = managed<float>(rows * GDP_IN), *tail = managed<float>(3 * GDP_IN);
+    auto *y16 = managed<bf>(rows * GDP_IN), *tap = managed<bf>(GDP_IN * GDP_TAPS);
+    auto *gates = managed<float>(rows * GDP_GATES), *prep = managed<float>(rows * GDP_IN), *init = managed<float>(state);
+    auto *a = managed<float>(state), *b = managed<float>(state);
+    auto *u = managed<float>(rows * GDP_O), *v = managed<float>(rows * GDP_O);
+    for (unsigned i = 0; i < rows * GDP_IN; i++) {
+        y32[i] = uni(2.f);
+        y16[i] = __float2bfloat16(y32[i]);
+    }
+    for (unsigned i = 0; i < GDP_IN * GDP_TAPS; i++) { tap[i] = __float2bfloat16(uni(.6f)); }
+    for (unsigned i = 0; i < 3 * GDP_IN; i++) { tail[i] = __bfloat162float(__float2bfloat16(uni(2.f))); }
+    for (unsigned i = 0; i < rows * GDP_GATES; i++) { gates[i] = i % GDP_GATES < GDP_HEADS ? .9f + uni(.09f) : .5f + uni(.45f); }
+    for (unsigned i = 0; i < state; i++) { init[i] = uni(.1f); }
+    const size_t smem = 2 * sizeof(gdp_tile);
+    if (cudaFuncSetAttribute(gdp_fused, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem) != cudaSuccess) { std::abort(); }
+    for (const proj_type type : {PROJ_BF16, PROJ_F32}) {
+        const size_t e = type == PROJ_BF16 ? sizeof(bf) : sizeof(float);
+        const char *y = type == PROJ_BF16 ? (const char *)y16 : (const char *)y32;
+        const gdp_in in{{y, y + rows * GDP_Q * e, y + rows * (GDP_Q + GDP_KD) * e},
+                        {tap, tap + GDP_Q * GDP_TAPS, tap + (GDP_Q + GDP_KD) * GDP_TAPS}, type};
+        std::copy_n(init, state, a);
+        std::copy_n(init, state, b);
+        gdp_prep<<<(rows * GDP_BLOCKS * 32 + 255) / 256, 256>>>(prep, in, tail, rows);
+        gdp_pair<<<dim3(GDP_HEADS, GDP_V / (2 * GDP_PAIR_WARPS)), GDP_PAIR_WARPS * 32>>>(a, u, prep, gates, rows);
+        gdp_fused<<<GDP_HEADS, GDP_FUSED_THREADS, smem>>>(b, v, in, tail, gates, rows);
+        sync_gpu();
+        assert(std::equal(a, a + state, b));
+        assert(std::equal(u, u + rows * GDP_O, v));
+    }
+    for (auto *p : {y32, tail, gates, prep, init, a, b, u, v}) { cudaFree(p); }
+    cudaFree(y16);
+    cudaFree(tap);
+}
+
 static void sparse() {
     constexpr unsigned keys = 2 * TOPK, splits = 4;
     auto *cache = managed<uint8_t>(keys * KV_ROW);
@@ -207,6 +246,7 @@ static void selection() {
 
 int main() {
     recurrence();
+    fused();
     sparse();
     selection();
     puts("NemoChonk CUDA checks passed");
