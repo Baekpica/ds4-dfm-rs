@@ -898,11 +898,11 @@ extern "C" bool ds4_gpu_nemochonk_rows(nemo_gpu_graph *g, const nemo_gpu_weights
     struct {
         const mix *keep, *gain;
         const float *add;
-        bool half;  // BF16 update rows (nemo_rows16)
+        proj_type rows;  // the update rows' type (nemo_rows16)
     } wait{};
-    const auto write = [&](const mix &keep, const mix &gain, const float *add, bool half = false) {
+    const auto write = [&](const mix &keep, const mix &gain, const float *add, proj_type rows = PROJ_F32) {
         if (fuse) {
-            wait = {&keep, &gain, add, half};
+            wait = {&keep, &gain, add, rows};
             return;
         }
         if (add) { add_rows<<<nemo_blocks((uint64_t)n * H), 256, 0, st>>>(update, add, (size_t)n * H); }
@@ -921,7 +921,7 @@ extern "C" bool ds4_gpu_nemochonk_rows(nemo_gpu_graph *g, const nemo_gpu_weights
                 write_read<1><<<n, ROW_THREADS, 0, st>>>(streams, u, wait.add, *wait.keep, *wait.gain, {{a}});
             }
         };
-        if (wait.half) {
+        if (wait.rows == PROJ_BF16) {
             pass((const bf *)update);
         } else {
             pass((const float *)update);
@@ -939,6 +939,7 @@ extern "C" bool ds4_gpu_nemochonk_rows(nemo_gpu_graph *g, const nemo_gpu_weights
         es = e8 ? glmvq_q4f8_layout((uint8_t *)r.v.q4p + (glmvq_q4f8_bytes(n, H) + 255) / 256 * 256, n, H) : none;
     const glmvq_q4f8_input *rx = e8 ? &ex : nullptr, *rs = e8 ? &es : nullptr;
     float *const fx = e8 ? nullptr : x;
+    const auto update_rows = [&](uint32_t quant) { return nemo_rows16(r, quant) ? PROJ_BF16 : PROJ_F32; };
 
     unsigned gdp = 0, dsa = 0;
     for (unsigned i = 0; i < NEMO_SUBLAYERS; i++) {
@@ -948,7 +949,7 @@ extern "C" bool ds4_gpu_nemochonk_rows(nemo_gpu_graph *g, const nemo_gpu_weights
         if (kind == '-') {
             read({fx, nullptr, l.ffn_read, (const bf *)l.fn, ex});
             if (!nemo_dense(r, l, rx)) { return false; }
-            write(l.ffn_keep, l.ffn_gain, nullptr, nemo_rows16(r, NEMO_Q4_K));
+            write(l.ffn_keep, l.ffn_gain, nullptr, update_rows(NEMO_Q4_K));
             continue;
         }
         const bool moe = nemo_has_moe(i);
@@ -958,7 +959,7 @@ extern "C" bool ds4_gpu_nemochonk_rows(nemo_gpu_graph *g, const nemo_gpu_weights
         read(mixer, moe ? &shortcut : nullptr);
         if (moe && !nemo_route(r, l, update, (const bf *)r.v.big, rs)) { return false; }
         if (!(kind == 'M' ? nemo_gdp(r, l, gdp++, rx) : nemo_dsa(r, l, dsa++, rx))) { return false; }
-        write(l.keep, l.gain, nullptr, nemo_rows16(r, kind == 'M' ? NEMO_Q4_K : l.dq_type));
+        write(l.keep, l.gain, nullptr, update_rows(kind == 'M' ? NEMO_Q4_K : l.dq_type));
         if (!moe) { continue; }
         read({fx, nullptr, l.ffn_read, (const bf *)l.fn, ex});
         if (!nemo_moe(r, l, rx)) { return false; }
