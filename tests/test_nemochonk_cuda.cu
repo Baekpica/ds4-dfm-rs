@@ -14,6 +14,7 @@
 #include <cassert>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <numeric>
 #include <random>
 #include <vector>
@@ -113,6 +114,201 @@ static void fused() {
     for (auto *p : {y32, tail, gates, prep, init, a, b, u, v}) { cudaFree(p); }
     cudaFree(y16);
     cudaFree(tap);
+}
+
+// write_read equals write_streams + read_norm bit for bit, their E4M3 rows
+// equal glmvq_q4f8_prepare's of their F32 rows, and the formula holds in
+// double to a BF16 step (the RMS sum's order is the kernels' own).
+static void rows() {
+    constexpr unsigned n = 33;
+    constexpr size_t cols = (size_t)n * H;
+    std::mt19937 rng(12);
+    auto uni = [&](float a) { return (int(rng() % 2048) - 1024) / 1024.f * a; };
+    auto *st = managed<bf>(STREAMS * cols), *ref = managed<bf>(STREAMS * cols), *wt = managed<bf>(2 * H);
+    auto *xb = managed<bf>(2 * cols), *rb = managed<bf>(2 * cols);
+    auto *update = managed<float>(cols), *add = managed<float>(cols), *sum = managed<float>(cols);
+    auto *x = managed<float>(2 * cols), *rx = managed<float>(2 * cols);
+    for (size_t i = 0; i < STREAMS * cols; i++) { st[i] = ref[i] = __float2bfloat16(uni(4.f)); }
+    for (size_t i = 0; i < cols; i++) {
+        update[i] = sum[i] = uni(3.f);
+        add[i] = uni(1.f);
+    }
+    for (unsigned i = 0; i < 2 * H; i++) { wt[i] = __float2bfloat16(uni(2.f)); }
+    const mix keep{{.9f, 1.f, .5f}}, gain{{1.f, -.5f, .25f}}, f[] = {{{.3f, .3f, .4f}}, {{1.f, 0.f, -.2f}}};
+    uint8_t *e8[6];   // write_read's, read_norm's and prepare's, two reads each
+    for (auto *&p : e8) { p = managed<uint8_t>(glmvq_q4f8_bytes(n, H)); }
+    const auto in = [&](unsigned i) { return glmvq_q4f8_layout(e8[i], n, H); };
+    const stream_reads<2> out{{{x, xb, f[0], wt, in(0)}, {x + cols, xb + cols, f[1], wt + H, in(1)}}};
+    write_read<2><<<n, ROW_THREADS>>>(st, update, add, keep, gain, out);
+    add_rows<<<(cols + 255) / 256, 256>>>(sum, add, cols);
+    write_streams<<<n, 256>>>(ref, sum, keep, gain);
+    for (unsigned i = 0; i < 2; i++) {
+        read_norm<<<n, ROW_THREADS>>>(ref, {rx + i * cols, rb + i * cols, f[i], wt + i * H, in(2 + i)});
+        if (glmvq_q4f8_prepare(in(4 + i), x + i * cols, n, H, nullptr) != cudaSuccess) { std::abort(); }
+    }
+    sync_gpu();
+    assert(std::equal(x, x + 2 * cols, rx));
+    for (unsigned i = 0; i < 4; i++) {
+        const auto a = in(i), b = in(4 + i % 2);
+        assert(!memcmp(a.xe, b.xe, cols) && !memcmp(a.xsum, b.xsum, cols / 32 * sizeof(__half)) &&
+               !memcmp(a.xscale, b.xscale, n * sizeof(float)));
+    }
+    for (size_t i = 0; i < STREAMS * cols; i++) { assert(__bfloat162float(st[i]) == __bfloat162float(ref[i])); }
+    for (size_t i = 0; i < 2 * cols; i++) { assert(__bfloat162float(xb[i]) == x[i] && __bfloat162float(rb[i]) == rx[i]); }
+    for (unsigned i = 0; i < 2; i++) {
+        for (unsigned t = 0; t < n; t++) {
+            std::vector<double> a(H);
+            double ss = 0;
+            for (unsigned d = 0; d < H; d++) {
+                for (unsigned s = 0; s < STREAMS; s++) { a[d] += (double)__bfloat162float(st[(t * STREAMS + s) * H + d]) * f[i].f[s]; }
+                ss += a[d] * a[d];
+            }
+            const double inv = 1 / std::sqrt(ss / H + EPS);
+            for (unsigned d = 0; d < H; d++) {
+                const double y = a[d] * inv * __bfloat162float(wt[i * H + d]);
+                assert(std::fabs(x[i * cols + t * H + d] - y) <= std::fabs(y) / 128 + 1e-6);
+            }
+        }
+    }
+    for (auto *p : {update, add, sum, x, rx}) { cudaFree(p); }
+    for (auto *p : {st, ref, wt, xb, rb}) { cudaFree(p); }
+    for (auto *p : e8) { cudaFree(p); }
+}
+
+// routed_norm's E4M3 rows equal glmvq_q4f8_prepare's of its F32 rows, with or without them.
+static void routed() {
+    constexpr unsigned n = 37, pairs = n * USED;
+    std::mt19937 rng(13);
+    auto *down = managed<bf>((size_t)pairs * LATENT), *norm = managed<bf>(LATENT);
+    auto *inverse = managed<uint32_t>(pairs);
+    auto *weights = managed<float>(pairs), *latent = managed<float>((size_t)n * LATENT);
+    for (size_t i = 0; i < (size_t)pairs * LATENT; i++) { down[i] = __float2bfloat16((int(rng() % 2048) - 1024) / 256.f); }
+    for (unsigned i = 0; i < LATENT; i++) { norm[i] = __float2bfloat16((int(rng() % 512) + 64) / 256.f); }
+    std::iota(inverse, inverse + pairs, 0u);
+    std::shuffle(inverse, inverse + pairs, rng);
+    for (unsigned i = 0; i < pairs; i++) { weights[i] = (rng() % 1000 + 1) / 1000.f; }
+    uint8_t *e8[3];
+    for (auto *&p : e8) { p = managed<uint8_t>(glmvq_q4f8_bytes(n, LATENT)); }
+    const auto in = [&](unsigned i) { return glmvq_q4f8_layout(e8[i], n, LATENT); };
+    routed_norm<<<n, 256>>>(latent, in(0), down, inverse, weights, norm);
+    routed_norm<<<n, 256>>>(nullptr, in(1), down, inverse, weights, norm);
+    if (glmvq_q4f8_prepare(in(2), latent, n, LATENT, nullptr) != cudaSuccess) { std::abort(); }
+    sync_gpu();
+    for (unsigned i = 0; i < 2; i++) {
+        const auto a = in(i), b = in(2);
+        assert(!memcmp(a.xe, b.xe, (size_t)n * LATENT) && !memcmp(a.xscale, b.xscale, n * sizeof(float)) &&
+               !memcmp(a.xsum, b.xsum, (size_t)n * LATENT / 32 * sizeof(__half)));
+    }
+    for (auto *p : e8) { cudaFree(p); }
+    cudaFree(down);
+    cudaFree(norm);
+    cudaFree(inverse);
+    cudaFree(weights);
+    cudaFree(latent);
+}
+
+// gdp_out8 writes the E4M3 rows glmvq_q4f8_prepare makes from gdp_out's, for F32 and BF16 gates.
+static void gated() {
+    constexpr unsigned n = 23;
+    std::mt19937 rng(15);
+    auto *o = managed<float>((size_t)n * GDP_O), *ref = managed<float>((size_t)n * GDP_O);
+    auto *g32 = managed<float>((size_t)n * GDP_O);
+    auto *g16 = managed<bf>((size_t)n * GDP_O), *norm = managed<bf>(GDP_O);
+    for (size_t i = 0; i < (size_t)n * GDP_O; i++) {
+        o[i] = (int(rng() % 4096) - 2048) / 512.f;
+        g32[i] = (int(rng() % 4096) - 2048) / 256.f;
+        g16[i] = __float2bfloat16(g32[i]);
+    }
+    for (unsigned i = 0; i < GDP_O; i++) { norm[i] = __float2bfloat16((int(rng() % 512) + 64) / 256.f); }
+    uint8_t *e8[2];
+    for (auto *&p : e8) { p = managed<uint8_t>(glmvq_q4f8_bytes(n, GDP_O)); }
+    const auto in = [&](unsigned i) { return glmvq_q4f8_layout(e8[i], n, GDP_O); };
+    const void *gates[] = {g32, g16};
+    for (unsigned k = 0; k < 2; k++) {
+        const proj_type type = k ? PROJ_BF16 : PROJ_F32;
+        memcpy(ref, o, (size_t)n * GDP_O * sizeof(float));
+        gdp_out<<<(n * GDP_HEADS * 32 + 255) / 256, 256>>>(ref, gates[k], type, norm, n);
+        if (glmvq_q4f8_prepare(in(1), ref, n, GDP_O, nullptr) != cudaSuccess) { std::abort(); }
+        gdp_out8<<<n, ROW_THREADS>>>(in(0), o, gates[k], type, norm);
+        sync_gpu();
+        const auto a = in(0), b = in(1);
+        assert(!memcmp(a.xe, b.xe, (size_t)n * GDP_O) && !memcmp(a.xscale, b.xscale, n * sizeof(float)) &&
+               !memcmp(a.xsum, b.xsum, (size_t)n * GDP_O / 32 * sizeof(__half)));
+    }
+    for (auto *p : e8) { cudaFree(p); }
+    cudaFree(o);
+    cudaFree(ref);
+    cudaFree(g32);
+    cudaFree(g16);
+    cudaFree(norm);
+}
+
+// Both wide preparations of act_row rows, and of the same rows as act_bf, equal those of act_rows' output.
+static void activation() {
+    constexpr unsigned n = 19, k = FFN;
+    std::mt19937 rng(14);
+    auto *mid = managed<float>((size_t)n * k), *ref = managed<float>((size_t)n * k);
+    auto *m16 = managed<bf>((size_t)n * k);
+    for (size_t i = 0; i < (size_t)n * k; i++) {
+        mid[i] = ref[i] = (int(rng() % 4096) - 2048) / 256.f + (int(rng() % 64) - 32) / 65536.f;
+        m16[i] = __float2bfloat16(mid[i]);
+    }
+    act_rows<<<(n * k + 255) / 256, 256>>>(ref, (size_t)n * k);
+    uint8_t *buf[3];
+    for (auto *&p : buf) { p = managed<uint8_t>(glmvq_q4p_bytes(n, k) + glmvq_q4f8_bytes(n, k)); }
+    const auto *a = (const act_row *)mid;
+    const auto *b = (const act_bf *)m16;
+    for (unsigned i = 0; i < 3; i++) {
+        const auto h = glmvq_q4p_layout(buf[i], n, k);
+        const auto e = glmvq_q4f8_layout(buf[i] + glmvq_q4p_bytes(n, k), n, k);
+        const cudaError_t rc = i == 0   ? glmvq_q4p_prepare(h, ref, n, k, nullptr)
+                               : i == 1 ? glmvq_q4p_prepare(h, a, n, k, nullptr)
+                                        : glmvq_q4p_prepare(h, b, n, k, nullptr);
+        const cudaError_t rc8 = i == 0   ? glmvq_q4f8_prepare(e, ref, n, k, nullptr)
+                                : i == 1 ? glmvq_q4f8_prepare(e, a, n, k, nullptr)
+                                         : glmvq_q4f8_prepare(e, b, n, k, nullptr);
+        if (rc != cudaSuccess || rc8 != cudaSuccess) { std::abort(); }
+    }
+    sync_gpu();
+    for (unsigned i = 1; i < 3; i++) {
+        const auto h0 = glmvq_q4p_layout(buf[0], n, k), h1 = glmvq_q4p_layout(buf[i], n, k);
+        const auto e0 = glmvq_q4f8_layout(buf[0] + glmvq_q4p_bytes(n, k), n, k);
+        const auto e1 = glmvq_q4f8_layout(buf[i] + glmvq_q4p_bytes(n, k), n, k);
+        assert(!memcmp(h0.xh, h1.xh, (size_t)n * k * sizeof(__half)) && !memcmp(h0.xscale, h1.xscale, n * sizeof(float)));
+        assert(!memcmp(e0.xe, e1.xe, (size_t)n * k) && !memcmp(e0.xsum, e1.xsum, (size_t)n * k / 32 * sizeof(__half)) &&
+               !memcmp(e0.xscale, e1.xscale, n * sizeof(float)));
+    }
+    for (auto *p : buf) { cudaFree(p); }
+    cudaFree(mid);
+    cudaFree(ref);
+    cudaFree(m16);
+}
+
+// write_read takes BF16 update rows as the F32 rows they round from.
+static void rows16() {
+    constexpr unsigned n = 9;
+    constexpr size_t cols = (size_t)n * H;
+    std::mt19937 rng(16);
+    auto uni = [&](float a) { return (int(rng() % 2048) - 1024) / 1024.f * a; };
+    auto *st = managed<bf>(2 * STREAMS * cols), *wt = managed<bf>(H), *xb = managed<bf>(2 * cols);
+    auto *u16 = managed<bf>(cols);
+    auto *u32 = managed<float>(cols), *x = managed<float>(2 * cols);
+    for (size_t i = 0; i < STREAMS * cols; i++) { st[i] = st[STREAMS * cols + i] = __float2bfloat16(uni(4.f)); }
+    for (size_t i = 0; i < cols; i++) {
+        u32[i] = uni(3.f) + uni(1.f) / 4096;  // off the BF16 grid
+        u16[i] = __float2bfloat16(u32[i]);
+    }
+    for (unsigned i = 0; i < H; i++) { wt[i] = __float2bfloat16(uni(2.f)); }
+    const mix keep{{.9f, 1.f, .5f}}, gain{{1.f, -.5f, .25f}}, f{{.3f, .3f, .4f}};
+    const stream_reads<1> a{{{x, xb, f, wt, {}}}}, b{{{x + cols, xb + cols, f, wt, {}}}};
+    write_read<1><<<n, ROW_THREADS>>>(st, u32, nullptr, keep, gain, a);
+    write_read<1><<<n, ROW_THREADS>>>(st + STREAMS * cols, u16, nullptr, keep, gain, b);
+    sync_gpu();
+    assert(!memcmp(st, st + STREAMS * cols, STREAMS * cols * sizeof(bf)) && !memcmp(x, x + cols, cols * sizeof(float)) &&
+           !memcmp(xb, xb + cols, cols * sizeof(bf)));
+    for (auto *p : {st, wt, xb, u16}) { cudaFree(p); }
+    cudaFree(u32);
+    cudaFree(x);
 }
 
 static void sparse() {
@@ -247,6 +443,11 @@ static void selection() {
 int main() {
     recurrence();
     fused();
+    rows();
+    routed();
+    activation();
+    rows16();
+    gated();
     sparse();
     selection();
     puts("NemoChonk CUDA checks passed");
