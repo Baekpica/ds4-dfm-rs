@@ -4,8 +4,8 @@
 #include "axk2_topk.cuh"
 #include <algorithm>
 
-/* DeepSeek V4 Flash's key index over a long run of one sequence: each token
- * keeps the 512 compressed rows of the highest
+/* DeepSeek V4 Flash's key index over a long run of one sequence, or for one
+ * decoded token: each keeps the 512 compressed rows of the highest
  *
  *   score(key) = sum over 64 heads of weight[head] * relu(query[head] . key)
  *
@@ -31,7 +31,12 @@ enum : uint32_t {
     TOKENS = 16, GROUPS = 6, KEYS = GROUPS * 8,    // of a warp's tile
     STEP = 32, RANK = 56,                          // of the sample
     KEY_BITS = 18,
+    CAP = 4096, CAP_MIN = 3072,                    // pairs a token, of 1,800 expected: a floor outside is not to be met
     RANKERS = 8, BINS = 256,                       // of select: a warp per token
+    FEW = 8,                                       // decoded tokens, one by one:
+    ONE_WARPS = 8, ONE_KEYS = 8,                   // of a lone token's score,
+    PICKERS = 16, READ = 16,                       // and of its picks: warps, scores a thread loads at once
+    ONE_MOST = (1u << KEY_BITS) + 32,              // keys it may have
 };
 
 struct shared {
@@ -67,6 +72,11 @@ enum mode { ROWS, SAMPLE, PICK };
 
 __device__ __forceinline__ uint64_t rank_word(float score, uint32_t key) {
     return (uint64_t)axk2_topk_key(score) << 32 | (uint32_t)~key;
+}
+
+__device__ __forceinline__ float score_of(uint64_t word) {
+    const uint32_t v = word >> 32;
+    return __uint_as_float(v & 0x80000000u ? v ^ 0x80000000u : ~v);
 }
 
 // A sampled column's key: one per STEP keys, offset by a hash so that periodic text does not alias.
@@ -245,46 +255,72 @@ struct direct_words {
     }
 };
 
-/* The word that exactly `need` of a warp's n >= need words reach. Each pass
- * counts the words between lo and hi in 256 bins and narrows to the bin that
- * holds the need-th; words differ, so a bin comes to be taken whole. */
-template <typename WORDS>
-__device__ __forceinline__ uint64_t least_of(const WORDS &at, uint32_t n, uint32_t need, uint32_t *bins, uint32_t lane) {
+// Threads that rank one token's words: a warp in a run, a block for a lone token.
+template <uint32_t SIZE>
+__device__ __forceinline__ void meet() {
+    if (SIZE == 32) {
+        __syncwarp();
+    } else {
+        __syncthreads();
+    }
+}
+
+/* The word that exactly `need` of n >= need words reach. Each pass counts the
+ * words between lo and hi in 256 bins and narrows to the bin that holds the
+ * need-th; words differ, so a bin comes to be taken whole. */
+template <uint32_t SIZE, typename WORDS>
+__device__ __forceinline__ uint64_t least_of(const WORDS &at, uint32_t n, uint32_t need, uint32_t *bins, uint32_t id) {
+    const uint32_t lane = id & 31u;
     uint64_t lo = ~0ull, hi = 0;
+    const auto widest = [&] {
+        for (uint32_t s = 16; s; s >>= 1) {
+            lo = min(lo, __shfl_xor_sync(~0u, lo, s));
+            hi = max(hi, __shfl_xor_sync(~0u, hi, s));
+        }
+    };
     #pragma unroll 4
-    for (uint32_t i = lane; i < n; i += 32) {
+    for (uint32_t i = id; i < n; i += SIZE) {
         const uint64_t v = at[i];
         lo = min(lo, v);
         hi = max(hi, v);
     }
-    for (uint32_t s = 16; s; s >>= 1) {
-        lo = min(lo, __shfl_xor_sync(~0u, lo, s));
-        hi = max(hi, __shfl_xor_sync(~0u, hi, s));
+    widest();
+    if (SIZE > 32) {
+        auto *edge = (uint64_t (*)[2])bins;
+        if (!lane) {
+            edge[id / 32][0] = lo;
+            edge[id / 32][1] = hi;
+        }
+        meet<SIZE>();
+        lo = edge[lane % (SIZE / 32)][0];
+        hi = edge[lane % (SIZE / 32)][1];
+        meet<SIZE>();
+        widest();
     }
 
     while (true) {
         const uint32_t width = 64 - __clzll(hi - lo), shift = width > 8 ? width - 8 : 0;
-        for (uint32_t i = lane; i < BINS; i += 32) { bins[i] = 0; }
-        __syncwarp();
+        for (uint32_t i = id; i < BINS; i += SIZE) { bins[i] = 0; }
+        meet<SIZE>();
         #pragma unroll 4
-        for (uint32_t i = lane; i < n; i += 32) {
+        for (uint32_t i = id; i < n; i += SIZE) {
             const uint64_t v = at[i];
             if (v >= lo && v <= hi) { atomicAdd(&bins[(v - lo) >> shift], 1u); }
         }
-        __syncwarp();
+        meet<SIZE>();
 
         // From the top bin down, eight a lane.
-        uint32_t local = 0;
+        uint32_t count[8], local = 0;
         #pragma unroll
-        for (uint32_t i = 0; i < 8; i++) { local += bins[BINS - 1 - lane * 8 - i]; }
-        uint32_t above = axk2_warp_scan(local, lane) - local, bin = 0, in = 0;
+        for (uint32_t i = 0; i < 8; i++) { local += count[i] = bins[BINS - 1 - lane * 8 - i]; }
+        uint32_t above = axk2_warp_scan(local, lane) - local, bin = BINS - 1 - lane * 8, in = count[0];
         const bool mine = above < need && above + local >= need;
-        if (mine) {
-            for (uint32_t i = 0; ; i++) {
-                bin = BINS - 1 - lane * 8 - i;
-                in = bins[bin];
-                if (above + in >= need) { break; }
+        #pragma unroll
+        for (uint32_t i = 1; i < 8; i++) {
+            if (above + in < need) {
                 above += in;
+                in = count[i];
+                bin--;
             }
         }
         const uint32_t owner = __ffs(__ballot_sync(~0u, mine)) - 1;
@@ -292,6 +328,7 @@ __device__ __forceinline__ uint64_t least_of(const WORDS &at, uint32_t n, uint32
         in = __shfl_sync(~0u, in, owner);
         lo += (uint64_t)__shfl_sync(~0u, bin, owner) << shift;
         hi = min(hi, lo + ((uint64_t)1 << shift) - 1);
+        meet<SIZE>();
         if (in == need) { return lo; }
     }
 }
@@ -301,9 +338,8 @@ __global__ void __launch_bounds__(RANKERS * 32) sample_floor(floor_at *floors, c
     __shared__ uint32_t bins[RANKERS][BINS];
     const uint32_t lane = threadIdx.x & 31u, warp = threadIdx.x >> 5, token = blockIdx.x * RANKERS + warp;
     if (token >= tokens) { return; }
-    const uint64_t w = least_of(row_words{rows + (uint64_t)token * columns}, columns, RANK, bins[warp], lane);
-    const uint32_t score = w >> 32;
-    if (!lane) { floors[token] = {__uint_as_float(score & 0x80000000u ? score ^ 0x80000000u : ~score), key_of<SAMPLE>(~(uint32_t)w)}; }
+    const uint64_t w = least_of<32>(row_words{rows + (uint64_t)token * columns}, columns, RANK, bins[warp], lane);
+    if (!lane) { floors[token] = {score_of(w), key_of<SAMPLE>(~(uint32_t)w)}; }
 }
 
 // picks[TOP]: the keys of the best of n >= TOP words, ascending.
@@ -312,7 +348,7 @@ __device__ __forceinline__ void best_of(int32_t *picks, const WORDS &at, uint32_
         uint32_t lane) {
     enum : uint32_t { DIGIT = 6, DIGITS = 1 << DIGIT };
     const uint32_t below = (1u << lane) - 1;
-    const uint64_t least = least_of(at, n, TOP, bins, lane);
+    const uint64_t least = least_of<32>(at, n, TOP, bins, lane);
 
     uint32_t *from = work[0], *to = work[1], filled = 0;
     #pragma unroll 4
@@ -367,10 +403,167 @@ __global__ void __launch_bounds__(RANKERS * 32) select(int32_t *picks, const flo
     best_of(out, direct_words{q, k, token}, k.n, bins[warp], work[warp], lane);
 }
 
+/* What a lone token sees, as the launch finds it: a captured one outlasts k.n. */
+struct lone {
+    const uint32_t *live;                  // the layer's count, or null: k.n
+    const int32_t *position, *sequence;    // of a bank's token, or null
+    uint32_t cap;                          // keys a bank
+    __device__ uint32_t count(keys k) const {
+        const uint32_t n = live ? *live : k.n;
+        return position ? min(*position / k.ratio, n) : n;
+    }
+};
+
+/* A lone token over every key, unscaled: its 64 heads are the rows of four
+ * MMAs and stay in registers while the keys stream past. */
+__global__ void __launch_bounds__(ONE_WARPS * 32) score_one(float *scores, queries q, keys k, lone at) {
+    const uint32_t lane = threadIdx.x & 31u, warp = threadIdx.x >> 5, r = lane >> 2, quad = lane & 3u;
+    const uint32_t n = at.count(k);
+    const uint64_t bank = at.sequence ? (uint64_t)*at.sequence * at.cap : 0;
+    uint4 a[HEADS / 16][2];
+    uint32_t sa[HEADS / 16];
+    float w[HEADS / 16][2];
+    #pragma unroll
+    for (uint32_t h = 0; h < HEADS / 16; h++) {
+        const uint32_t head = h * 16 + r;
+        #pragma unroll
+        for (uint32_t half = 0; half < 2; half++) {
+            const auto *lo = (const uint32_t *)(q.codes + head * CODES + half * CODES / 2) + quad, *hi = lo + 8 * CODES / 4;
+            a[h][half] = make_uint4(lo[0], hi[0], lo[4], hi[4]);
+        }
+        sa[h] = exponents(q.scales + (head + 8 * (lane & 1u)) * SCALES);
+        w[h][0] = q.weights[head];
+        w[h][1] = q.weights[head + 8];
+    }
+
+    for (uint32_t base = (blockIdx.x * ONE_WARPS + warp) * ONE_KEYS; base < n; base += gridDim.x * ONE_WARPS * ONE_KEYS) {
+        const uint64_t row = bank + min(base + r, n - 1);
+        const auto *code = (const uint32_t *)(k.codes + row * CODES) + quad;
+        uint32_t b[4];
+        #pragma unroll
+        for (uint32_t i = 0; i < 4; i++) { b[i] = code[i * 4]; }
+        const uint32_t sb = exponents(k.scales + row * SCALES);
+        float sum[2] = {};
+        #pragma unroll
+        for (uint32_t h = 0; h < HEADS / 16; h++) {
+            float d[4] = {};
+            mma<0>(d, a[h][0], b[0], b[1], sa[h], sb);
+            mma<1>(d, a[h][1], b[2], b[3], sa[h], sb);
+            sum[0] += fmaxf(d[0], 0.f) * w[h][0] + fmaxf(d[2], 0.f) * w[h][1];
+            sum[1] += fmaxf(d[1], 0.f) * w[h][0] + fmaxf(d[3], 0.f) * w[h][1];
+        }
+        #pragma unroll
+        for (uint32_t i = 16; i > 2; i >>= 1) {
+            sum[0] += __shfl_xor_sync(~0u, sum[0], i);
+            sum[1] += __shfl_xor_sync(~0u, sum[1], i);
+        }
+        const uint32_t key = base + quad * 2;
+        if (!r && key < n) { scores[key] = sum[0]; }
+        if (!r && key + 1 < n) { scores[key + 1] = sum[1]; }
+    }
+}
+
+/* picks[TOP] of a lone token's scores, ascending, by one block. Past
+ * CAP keys it ranks those that reach a sampled score, or all where equal
+ * scores make them too many. Marks in a bitmap put the picks in order. It
+ * reads whole groups of READ: up to READ - 1 scores past the last. */
+struct pick_room {
+    uint64_t word[CAP];
+    uint32_t bins[BINS], mark[ONE_MOST / 32], first[PICKERS], filled;   // least_of also writes words to its bins
+};
+static_assert(sizeof(pick_room) <= 101376);
+
+__global__ void __launch_bounds__(PICKERS * 32, 1) pick_one(int32_t *picks, const float *scores, keys k, lone at) {
+    enum : uint32_t { SIZE = PICKERS * 32 };
+    extern __shared__ __align__(16) uint8_t bytes[];
+    pick_room &s = *reinterpret_cast<pick_room *>(bytes);
+    const uint32_t id = threadIdx.x, lane = id & 31u, n = at.count(k), marks = (n + 31) / 32;
+    static_assert(SIZE == TOP);
+    if (n <= TOP) { picks[id] = id; return; }   // all of them, and rows the token does not see
+    const auto mark = [&](uint64_t w) {
+        const uint32_t key = ~(uint32_t)w;
+        atomicOr(&s.mark[key / 32], 1u << key % 32);
+    };
+
+    for (uint32_t i = id; i < marks; i += SIZE) { s.mark[i] = 0; }
+    uint32_t found = n;
+    if (n <= CAP) {
+        #pragma unroll 4
+        for (uint32_t i = id; i < n; i += SIZE) { s.word[i] = rank_word(scores[i], i); }
+        __syncthreads();
+    } else {
+        // Every STEP-th key fills `word` up to 128K keys; beyond, every second of those.
+        const uint32_t thin = n > CAP * STEP, step = STEP << thin, columns = n / step;
+        #pragma unroll 4
+        for (uint32_t i = id; i < columns; i += SIZE) {
+            const uint32_t key = i * step + (i * 0x9E3779B1u >> 27 - thin);
+            s.word[i] = rank_word(scores[key], key);
+        }
+        __syncthreads();
+        const float least = score_of(least_of<SIZE>(pair_words{s.word}, columns, RANK >> thin, s.bins, id));
+        if (!id) { s.filled = 0; }
+        __syncthreads();
+        for (uint32_t base = (id - lane) * READ; base < n; base += SIZE * READ) {
+            const uint32_t i = base + lane * READ;
+            float4 v[READ / 4] = {};
+            uint32_t hits = 0;
+            if (i < n) {
+                #pragma unroll
+                for (uint32_t j = 0; j < READ / 4; j++) { v[j] = ((const float4 *)(scores + i))[j]; }
+                #pragma unroll
+                for (uint32_t j = 0; j < READ / 4; j++) {
+                    hits |= ((uint32_t)(v[j].x >= least) | (uint32_t)(v[j].y >= least) << 1 |
+                        (uint32_t)(v[j].z >= least) << 2 | (uint32_t)(v[j].w >= least) << 3) << 4 * j;
+                }
+                if (n - i < READ) { hits &= (1u << n - i) - 1; }
+            }
+            const uint32_t upto = axk2_warp_scan(__popc(hits), lane);
+            uint32_t slot = lane == 31 ? atomicAdd(&s.filled, upto) : 0;
+            slot = __shfl_sync(~0u, slot, 31) + upto - __popc(hits);
+            if (!hits) { continue; }
+            #pragma unroll
+            for (uint32_t j = 0; j < READ; j++) {
+                if (!(hits >> j & 1u)) { continue; }
+                const float4 x = v[j / 4];
+                if (slot < CAP) { s.word[slot] = rank_word(j % 4 < 2 ? (j % 2 ? x.y : x.x) : (j % 2 ? x.w : x.z), i + j); }
+                slot++;
+            }
+        }
+        __syncthreads();
+        found = s.filled;
+        __syncthreads();
+    }
+
+    if (found >= TOP && found <= CAP) {
+        const uint64_t least = least_of<SIZE>(pair_words{s.word}, found, TOP, s.bins, id);
+        for (uint32_t i = id; i < found; i += SIZE) {
+            if (s.word[i] >= least) { mark(s.word[i]); }
+        }
+    } else {
+        const row_words all{scores};
+        const uint64_t least = least_of<SIZE>(all, n, TOP, s.bins, id);
+        for (uint32_t i = id; i < n; i += SIZE) {
+            if (all[i] >= least) { mark(all[i]); }
+        }
+    }
+    __syncthreads();
+
+    const uint32_t each = (marks + SIZE - 1) / SIZE, from = min(id * each, marks), end = min(from + each, marks);
+    uint32_t count = 0;
+    for (uint32_t i = from; i < end; i++) { count += __popc(s.mark[i]); }
+    const uint32_t upto = axk2_warp_scan(count, lane);
+    if (lane == 31) { s.first[id / 32] = upto; }
+    __syncthreads();
+    uint32_t next = upto - count;
+    for (uint32_t w = 0; w < id / 32; w++) { next += s.first[w]; }
+    for (uint32_t i = from; i < end; i++) {
+        for (uint32_t m = s.mark[i]; m; m &= m - 1) { picks[next++] = i * 32 + __ffs(m) - 1; }
+    }
+}
+
 /* Scratch of a run: rows, or pairs with the sample's rows behind them. */
 struct layout {
-    enum : uint32_t { CAP = 4096, CAP_MIN = 3072 };   // of 1,800 pairs expected; a floor outside is not to be met
-    uint32_t cap, columns;                            // cap 0: rows
+    uint32_t cap, columns;   // cap 0: rows
     bool fits;
 
     layout(uint64_t bytes, uint32_t tokens, uint32_t n) : cap(0), columns((n + STEP - 1) / STEP), fits(true) {
@@ -380,7 +573,7 @@ struct layout {
             return;
         }
         const uint64_t rest = columns * sizeof(float) + sizeof(floor_at) + sizeof(uint32_t);
-        cap = each > rest ? std::min<uint64_t>((each - rest) / sizeof(uint64_t), CAP) : 0;
+        cap = each > rest ? std::min<uint64_t>((each - rest) / sizeof(uint64_t), (uint32_t)CAP) : 0;
         fits = cap >= CAP_MIN;
     }
 };
@@ -430,6 +623,23 @@ static bool run(int32_t *picks, void *work, uint64_t bytes, queries q, keys k, u
     (void)cudaMemsetAsync(found.count, 0, q.tokens * sizeof(uint32_t), st);
     score<PICK><<<grid, THREADS, sizeof(shared), st>>>(nullptr, floors, found, q, k, k.n);
     select<<<rankers, RANKERS * 32, 0, st>>>(picks, nullptr, found, q, k);
+    return true;
+}
+
+/* picks[token][TOP] of a few tokens, each on its own. `most` bounds their keys
+ * for as long as a captured launch lives; false where they or the `bytes` for
+ * one token's scores do not suit. */
+static bool few(int32_t *picks, float *scores, uint64_t bytes, queries q, keys k, lone at, uint32_t most, uint32_t sms, cudaStream_t st) {
+    static const bool sized = cudaFuncSetAttribute(pick_one, cudaFuncAttributeMaxDynamicSharedMemorySize, sizeof(pick_room)) == cudaSuccess;
+    if (!sized || most > ONE_MOST || bytes < (most + READ) * sizeof(float) || q.tokens > FEW || (q.tokens > 1 && !at.position)) {
+        return false;
+    }
+    for (uint32_t t = 0; t < q.tokens; t++) {
+        const queries one{q.codes + t * HEADS * CODES, q.scales + t * HEADS * SCALES, q.weights + t * HEADS, 1};
+        const lone its{at.live, at.position ? at.position + t : nullptr, at.sequence ? at.sequence + t : nullptr, at.cap};
+        score_one<<<sms, ONE_WARPS * 32, 0, st>>>(scores, one, k, its);
+        pick_one<<<1, PICKERS * 32, sizeof(pick_room), st>>>(picks + t * TOP, scores, k, its);
+    }
     return true;
 }
 

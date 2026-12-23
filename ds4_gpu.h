@@ -403,6 +403,8 @@ struct ds4_layer_graph_key {
      * is off. */
     void    *comp_cache_fp8;
     void    *comp_scale;
+    void    *indexer_qc;       /* the index query as codes, */
+    void    *indexer_q_scale;  /* and their scales */
 };
 
 /* Returns 1 unless DS4_CUDA_LAYER_GRAPHS is set to a disable value
@@ -2718,6 +2720,25 @@ int ds4_gpu_attention_output_q8_batch_inverse_rope_tensor(
         float                   attn_factor,
         float                   beta_fast,
         float                   beta_slow);
+
+/* The top-512 index rows of up to eight decoded tokens, in row order. Several
+ * tokens need positions; il, where valid, reads that layer's live row count.
+ * 0: not done here, and nothing written but scores. */
+int ds4_gpu_flash_index_few_tensor(
+        ds4_gpu_tensor       *selected,
+        ds4_gpu_tensor       *scores,
+        const ds4_gpu_tensor *q_codes,
+        const ds4_gpu_tensor *q_scale,
+        const ds4_gpu_tensor *weights,
+        const ds4_gpu_tensor *index_fp4,
+        const ds4_gpu_tensor *index_scale,
+        uint32_t                n_comp,
+        uint32_t                comp_cap,
+        uint32_t                ratio,
+        uint32_t                n_tokens,
+        const ds4_gpu_tensor *positions,
+        const ds4_gpu_tensor *seq_id,
+        uint32_t                il);
 
 int ds4_gpu_flash_attn_ready(uint32_t n_tokens);
 

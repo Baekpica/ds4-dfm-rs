@@ -21,6 +21,7 @@
 | 5. Queries, heads and out_a in 8 bits | 2,204.4 / 2,200.0 | 19.10 / 18.91 | 0.0342 / 0.0056 | 277 | 0.9148 | 0.0325 |
 | 6. Gate and up in one S8 pass | 2,414.3 / 2,400.0 | 19.14 / 19.14 | 0.0584 / 0.0058 | 276 | 0.9302 | 0.0342 |
 | 7. Index picks without score rows | 2,504.8 / 2,487.8 | 19.11 / 19.16 | 0.0337 / 0.0062 | 278 | 0.9091 | 0.0333 |
+| 8. A decoded token's rows in spans | 2,508.4 / 2,506.1 | 21.64 / 21.61 | prefill unchanged | | | |
 
 KL, tokens and NLL are of the 256-token steps. No round moves the engine away from the source beyond what a chunk size does.
 
@@ -202,3 +203,24 @@ These are replays of a 256K prompt's queries and keys; every token got the set o
 The path takes runs of 64 tokens and more of one sequence. `tests/test_flash_index` compares it with a plain selection, floors that keep too few and too many pairs included. `DS4_FLASH_INDEX=0` restores the score rows: 2,371.8 tok/s over 2K–8K against 2,424.9 and 2,404.8.
 
 Rejected: warp tiles of other shapes than 16 tokens by 48 keys on twelve warps (2 to 42% slower at 65,536 keys), and, before this round, `DS4_METAL_PREFILL_CHUNK=7936`, the longest chunk the raw ring holds. That gained 2% at 64K and lost 17% at 8K, 4% over the sweep.
+
+## 8. A decoded token's rows in spans
+
+Decode had kept V4's shared kernels, whose cost grows with the context: 21.9 tok/s after 2K, 17.2 after 64K, 13.0 after 256K. In a sparse layer one token took 217 µs to attend to its 640 rows, 25–39 µs to score 2,048 keys and 23 to select from them. Dense matrices, by contrast, already run at the memory's speed.
+
+`flash_attn::decode` splits a token's rows over twelve spans and its heads over four groups. A block turns 64 rows at a time to F16 once, for both products, and each warp owns 64 channels; `merge` puts the spans under one softmax with the sink. `flash_index::few` scores with the 64 heads as MMA rows, held in registers while the keys stream past, and one block selects, on the floor of round 7. A thread loads 16 values at once there: with one token the wait for memory is the cost, not the arithmetic.
+
+| One token, a layer | Before | After |
+|---|---:|---:|
+| Attention, window and 512 picks | 217 µs | 14.5 µs |
+| Attention, window and every row after 8K / 64K / 256K | 17 / 48 / 150 µs | 9.7 / 14.7 / 26.6 µs |
+| Score 2,048 / 16,384 keys | 25–39 / 267 µs | 2.1 / 4.4 µs |
+| Select from them | 23 / 74–94 µs | 5.3 / 10.6 µs |
+
+These are launches inside a captured graph, the keys in L2; from memory 16,384 keys take 5.4 µs and 262,144 take 87. The same traces as in round 7 now decode at 21.1, 21.0 and 20.8 tok/s after 64K, 128K and 256K, against 16.9, 15.5 and 13.0.
+
+Read the counts where a captured graph finds them, not from its arguments. `ds4-bench` runs one session's lane and `ds4-server` the banks', also with one bank: each needed its own call, and a trace of the bench alone showed the server's half of the gain as done.
+
+`DS4_FLASH_ATTN=0` and `DS4_FLASH_INDEX=0` cover these kernels too: over 2K–8K 20.47 and 21.57 tok/s against 21.86. `tests/test_flash_attn` compares them with F64, `tests/test_flash_index` with a plain selection, banks and stale launch counts included.
+
+Rejected: six and eight spans (faster for the window alone, 5 to 60% slower from 512 rows up) and sixteen warps for the scores (faster only past 8,192 keys, 0.9 µs slower below).

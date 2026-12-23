@@ -45,9 +45,9 @@ The GGUF stores Prime Intellect's recommended sampling, temperature 1.0 and top-
 |---|---|
 | `DS4_FLASH_HVQ_TILES` | A batch groups its token/expert pairs by expert and runs them on 8-bit tensor-core tiles. `0` runs the batch token by token. |
 | `DS4_FLASH_HVQ_ROW` | One token runs on the persistent decode kernels, which read each selected expert row once. `0` runs it through the tiles. |
-| `DS4_FLASH_ATTN` | A run of 128 or more rows in one bank attends on E4M3 tiles, one block per token. `0` uses V4 Flash's shared kernels. |
+| `DS4_FLASH_ATTN` | A run of 128 or more rows in one bank attends on E4M3 tiles, one block per token, and up to eight decoded tokens split their rows over the GPU. `0` uses V4 Flash's shared kernels. The latter part is shared with DeepSeek V4 Flash. |
 | `DS4_FLASH_DENSE` | The dense matrices the source keeps in E4M3 return to it at load, and `attn_output_a` goes to S8. `0` keeps their Q8_0 blocks, with 5.7 GiB more device memory, and turns the next two paths off. |
 | `DS4_FLASH_HC` | Such a run keeps its hyper-connection state in BF16, as the source does, and visits it once between blocks. `0` keeps it in F32. Takes effect with `DS4_FLASH_HVQ_TILES`, `DS4_FLASH_ATTN` and `DS4_FLASH_DENSE` on. |
-| `DS4_FLASH_INDEX` | A run of 64 or more rows picks its compressed rows on MXF4 tiles and writes no scores. `0` writes them and selects from them. Shared with DeepSeek V4 Flash. |
+| `DS4_FLASH_INDEX` | A run of 64 or more rows picks its compressed rows on MXF4 tiles and writes no scores; up to eight decoded tokens score and pick one by one. `0` uses V4 Flash's shared kernels. Shared with DeepSeek V4 Flash. |
 
 The other switches are DeepSeek V4 Flash's. [CUDA variables](../../misc/cuda-env-vars.md)

@@ -14,15 +14,16 @@ The sections below describe the CUDA defaults and link family-specific controls.
   Default On groups them by expert on FP8 tensor-core tiles.
 - `DS4_FLASH_HVQ_ROW=0` runs a single token's experts through the tiles.
   Default On uses the persistent decode kernels.
-- `DS4_FLASH_ATTN=0` returns prefill runs of 128 rows or more to V4 Flash's
-  shared attention kernels. Default On runs them on E4M3 tensor-core tiles.
+- `DS4_FLASH_ATTN=0` returns prefill runs of 128 rows or more, and for every
+  V4 Flash artifact decoded tokens, to the shared attention kernels. Default On
+  runs the former on E4M3 tiles and splits the latter's rows over the GPU.
 - `DS4_FLASH_DENSE=0` keeps the dense matrices in Q8_0. Default On moves
   q_a, q_b, kv, out_b and the shared expert to E4M3 and out_a to S8 at load.
 - `DS4_FLASH_HC=0` keeps the hyper-connection state of those runs in F32,
   a kernel per step. Default On keeps it in BF16, one kernel per block.
-- `DS4_FLASH_INDEX=0` writes the key index's scores and selects from them.
-  Default On picks from runs of 64 rows or more without score rows, for
-  every V4 Flash artifact.
+- `DS4_FLASH_INDEX=0` returns the key index to V4 Flash's shared kernels.
+  Default On picks from runs of 64 rows or more without score rows, and
+  decoded tokens on two kernels of their own, for every V4 Flash artifact.
 
 ## Xing4.1 VQ
 

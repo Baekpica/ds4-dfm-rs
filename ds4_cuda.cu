@@ -23362,9 +23362,11 @@ struct ds4_layer_graph_key {
     void    *index_state_score;
     void    *comp_cache_fp8;   /* Opp C Phase 1A FP8 mirror; NULL when off */
     void    *comp_scale;       /* Opp C Phase 1A per-block scales; NULL when off */
+    void    *indexer_qc;
+    void    *indexer_q_scale;
 };
-static_assert(sizeof(struct ds4_layer_graph_key) == 176u,
-              "ds4_layer_graph_key must match ds4_gpu.h decl (16 B header + 20 ptrs)");
+static_assert(sizeof(struct ds4_layer_graph_key) == 192u,
+              "ds4_layer_graph_key must match ds4_gpu.h decl (16 B header + 22 ptrs)");
 
 struct layer_graph_entry {
     struct ds4_layer_graph_key key;
@@ -31477,6 +31479,22 @@ extern "C" int ds4_gpu_compressor_prefill_state_ratio4_tensor(
             0, 0, ratio);
     return cuda_ok(cudaGetLastError(), "compressor state set launch");
 }
+/* Up to eight decoded tokens on cuda/flash_attn.cuh, over their picks or, where
+ * topk is null, every compressed row they see. True: launched, result in *rc. */
+static bool flash_attention_few(
+        ds4_gpu_tensor *heads, const float *sinks,
+        const ds4_gpu_tensor *q, const ds4_gpu_tensor *raw_kv,
+        const int32_t *topk, uint32_t top_k,
+        uint32_t n_tokens, uint32_t pos0,
+        uint32_t n_raw, uint32_t raw_cap, uint32_t raw_start,
+        uint32_t n_comp, uint32_t comp_cap, uint32_t window, uint32_t ratio,
+        uint32_t n_head, uint32_t head_dim,
+        const int32_t *pos_dev, const int32_t *seq_dev,
+        const struct ds4_decode_scalars *s_override,
+        const struct ds4_layer_scalars *ls_override,
+        const unsigned char *fp8_codes, const float *fp8_sc,
+        int *rc);
+
 /* v0.6.3 Inc 4 (audit Finding 1): the HG flash-decode tier, factored so the
  * deep dispatch can try it BEFORE the fixed-score-buffer paths.  HG reads
  * live n_raw/raw_start/n_comp from the scalar substrate and has no fixed
@@ -31501,6 +31519,12 @@ static int attention_decode_try_hg(
         const unsigned char *fp8_codes, const float *fp8_sc,
         const char *what_partial, const char *what_combine,
         int *rc) {
+    if (flash_attention_few(heads, sinks, q, raw_kv, NULL, 0u, n_tokens, pos0,
+                            n_raw, raw_cap, raw_start, n_comp, comp_cap,
+                            window, ratio, n_head, head_dim, pos_dev, seq_dev,
+                            s_override, ls_override, fp8_codes, fp8_sc, rc)) {
+        return 1;
+    }
     if (!(head_dim == 512u && (n_head % DS4_ATTN_HG_HEADS) == 0u &&
           g_attn_split_partials != NULL &&
           getenv("DS4_CUDA_NO_ATTN_HG") == NULL))
@@ -32340,6 +32364,14 @@ extern "C" int ds4_gpu_attention_indexed_mixed_batch_heads_tensor(
     const unsigned char *fp8_codes = (comp_fp8  != NULL) ? (const unsigned char *)comp_fp8->ptr  : NULL;
     const float         *fp8_sc    = (comp_scale != NULL) ? (const float        *)comp_scale->ptr : NULL;
     const int32_t *topk_ptr = (const int32_t *)topk->ptr;
+    int few_rc = 0;
+    if (flash_attention_few(heads, sinks, q, raw_kv, topk_ptr, top_k, n_tokens, pos0,
+                            n_raw, raw_cap, raw_start, n_comp, comp_cap,
+                            window, ratio, n_head, head_dim, pos_dev, seq_dev,
+                            (const struct ds4_decode_scalars *)scalars, ls_override,
+                            fp8_codes, fp8_sc, &few_rc)) {
+        return few_rc;
+    }
     /* v0.4 indexed-HG gather (see kernel comment): the cont serving path
      * (per-seq, decode/verify widths <= 8) leaves the predecode+main pair
      * below for the HG skeleton -- and needs neither the tslot predecode
@@ -49903,6 +49935,57 @@ static constexpr uint32_t FLASH_RUN_MIN = 128u;
 extern "C" int ds4_gpu_flash_attn_ready(uint32_t n_tokens) {
     static const bool on = !ax_env_off("DS4_FLASH_ATTN");
     return on && g_cuda_sm121 && !g_quality_mode && g_dense_fp8_count != 0 && n_tokens >= FLASH_RUN_MIN;
+}
+
+static bool flash_attention_few(ds4_gpu_tensor *heads, const float *sinks, const ds4_gpu_tensor *q, const ds4_gpu_tensor *raw_kv,
+        const int32_t *topk, uint32_t top_k, uint32_t n_tokens, uint32_t pos0, uint32_t n_raw, uint32_t raw_cap,
+        uint32_t raw_start, uint32_t n_comp, uint32_t comp_cap, uint32_t window, uint32_t ratio, uint32_t n_head,
+        uint32_t head_dim, const int32_t *pos_dev, const int32_t *seq_dev, const struct ds4_decode_scalars *s_override,
+        const struct ds4_layer_scalars *ls_override, const unsigned char *fp8_codes, const float *fp8_sc, int *rc) {
+    using namespace flash_attn;
+    static const bool on = !ax_env_off("DS4_FLASH_ATTN");
+    static_assert(offsetof(ds4_decode_scalars, n_raw) == offsetof(ds4_decode_scalars, raw_start) + sizeof(uint32_t));
+    const bool packed = fp8_codes && fp8_sc;
+    if (!on || !g_cuda_sm121 || g_quality_mode || head_dim != DIM || (topk && top_k != TOP) || (n_comp && !packed) ||
+        (pos_dev && window != WINDOW)) {
+        return false;
+    }
+    if (!pos_dev && ratio) { n_comp = std::min(n_comp, (pos0 + 1) / ratio); }
+    const few_rows kv{(const float *)raw_kv->ptr, fp8_codes, fp8_sc, topk, pos_dev, seq_dev,
+        s_override && !pos_dev ? &s_override->raw_start : nullptr, ls_override && packed ? &ls_override->n_comp : nullptr,
+        raw_start, n_raw, n_comp, raw_cap, comp_cap, ratio};
+    if (!decode((float *)heads->ptr, (const float *)q->ptr, sinks, n_head, n_tokens, kv, g_attn_split_partials,
+            g_attn_split_partials ? g_attn_split_partials_bytes : 0, (uint32_t)g_cuda_sm_count, ds4_current_stream())) {
+        return false;
+    }
+    *rc = cuda_ok(cudaGetLastError(), "flash attention of decoded tokens");
+    return true;
+}
+
+extern "C" int ds4_gpu_flash_index_few_tensor(ds4_gpu_tensor *selected, ds4_gpu_tensor *scores, const ds4_gpu_tensor *q_codes,
+        const ds4_gpu_tensor *q_scale, const ds4_gpu_tensor *weights, const ds4_gpu_tensor *index_fp4,
+        const ds4_gpu_tensor *index_scale, uint32_t n_comp, uint32_t comp_cap, uint32_t ratio, uint32_t n_tokens,
+        const ds4_gpu_tensor *positions, const ds4_gpu_tensor *seq_id, uint32_t il) {
+#ifdef DS4_CUDA_HAVE_MXF4
+    using namespace flash_index;
+    static const bool on = !ax_env_off("DS4_FLASH_INDEX");
+    const bool live = il < DS4_LAYER_SCALARS_COUNT;
+    if (!on || g_quality_mode || !q_codes || !q_scale || !index_fp4 || !index_scale || (live && !g_layer_dev) ||
+        selected->bytes < (uint64_t)n_tokens * TOP * sizeof(int32_t)) {
+        return 0;
+    }
+    const queries q{(const uint8_t *)q_codes->ptr, (const float *)q_scale->ptr, (const float *)weights->ptr, n_tokens};
+    const keys k{(const uint8_t *)index_fp4->ptr, (const float *)index_scale->ptr, n_comp, ratio, 0};
+    const lone at{live ? &g_layer_dev[il].n_index_comp : nullptr, positions ? (const int32_t *)positions->ptr : nullptr,
+        seq_id ? (const int32_t *)seq_id->ptr : nullptr, comp_cap};
+    return few((int32_t *)selected->ptr, (float *)scores->ptr, scores->bytes, q, k, at, comp_cap, (uint32_t)g_cuda_sm_count,
+               ds4_current_stream()) &&
+        cuda_ok(cudaGetLastError(), "flash index of decoded tokens");
+#else
+    (void)selected; (void)scores; (void)q_codes; (void)q_scale; (void)weights; (void)index_fp4; (void)index_scale;
+    (void)n_comp; (void)comp_cap; (void)ratio; (void)n_tokens; (void)positions; (void)seq_id; (void)il;
+    return 0;
+#endif
 }
 
 extern "C" int ds4_gpu_flash_q_tensor(ds4_gpu_tensor *q, const void *model_map, uint64_t q_b_offset, const ds4_gpu_tensor *x,

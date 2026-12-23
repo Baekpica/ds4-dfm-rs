@@ -20827,8 +20827,8 @@ static bool metal_graph_encode_decode_layer_impl(
                 if (ok) ok = ds4_gpu_dsv4_indexer_qat_tensor(g->indexer_q,
                                                               DS4_N_INDEXER_HEAD,
                                                               DS4_N_INDEXER_HEAD_DIM,
-                                                              /* indexer-Q QAT, not the comp cache: no mirror. */
-                                                              NULL, NULL) != 0;
+                                                              g->batch_indexer_qc,
+                                                              g->batch_indexer_q_scale) != 0;
                 if (ok) ok = ds4_gpu_matmul_f16_tensor(g->indexer_weights, model->map, model->size,
                                                          layer->indexer_proj->abs_offset,
                                                          DS4_N_EMBD, DS4_N_INDEXER_HEAD,
@@ -20842,7 +20842,13 @@ static bool metal_graph_encode_decode_layer_impl(
                                                                     g->layer_n_index_comp[il],
                                                                     &decode_index_stage_t0);
                 }
-                if (ok) ok = ds4_gpu_indexer_score_one_tensor(g->indexer_scores,
+                const bool picked = ok &&
+                    ds4_gpu_flash_index_few_tensor(g->comp_selected, g->indexer_scores,
+                                                   g->batch_indexer_qc, g->batch_indexer_q_scale, g->indexer_weights,
+                                                   g->layer_index_comp_cache_fp4[il], g->layer_index_comp_scale[il],
+                                                   g->layer_n_index_comp[il], g->layer_comp_cap[il], ratio,
+                                                   1, NULL, NULL, il) != 0;
+                if (ok && !picked) ok = ds4_gpu_indexer_score_one_tensor(g->indexer_scores,
                                                                 g->indexer_q,
                                                                 g->indexer_weights,
                                                                 g->layer_index_comp_cache[il],
@@ -20862,7 +20868,7 @@ static bool metal_graph_encode_decode_layer_impl(
                                                                     g->layer_n_index_comp[il],
                                                                     &decode_index_stage_t0);
                 }
-                if (ok) ok = ds4_gpu_indexer_topk_tensor(g->comp_selected,
+                if (ok && !picked) ok = ds4_gpu_indexer_topk_tensor(g->comp_selected,
                                                            g->indexer_scores,
                                                            g->layer_n_index_comp[il],
                                                            1,
@@ -30602,6 +30608,8 @@ static bool metal_graph_encode_token_raw_swa(
              * captured-graph cache) byte-identical to today. */
             key.comp_cache_fp8    = (void *)ds4_gpu_tensor_ptr(g->layer_comp_cache_fp8[il]);
             key.comp_scale        = (void *)ds4_gpu_tensor_ptr(g->layer_comp_scale[il]);
+            key.indexer_qc        = (void *)ds4_gpu_tensor_ptr(g->batch_indexer_qc);
+            key.indexer_q_scale   = (void *)ds4_gpu_tensor_ptr(g->batch_indexer_q_scale);
             rc = ds4_cuda_layer_graph_begin_or_replay(il, &key);
         }
 
@@ -34110,6 +34118,16 @@ static bool metal_graph_encode_layer_attention_batch(
                              g->batch_indexer_qc,
                              g->batch_indexer_q_scale,
                              &rr_engaged) != 0;
+                }
+                if (ok && !rr_engaged && seq_positions) {
+                    rr_engaged = ds4_gpu_flash_index_few_tensor(g->comp_selected, g->indexer_scores,
+                                                                g->batch_indexer_qc, g->batch_indexer_q_scale,
+                                                                g->batch_indexer_weights,
+                                                                g->layer_index_comp_cache_fp4[il],
+                                                                g->layer_index_comp_scale[il],
+                                                                n_comp, g->layer_comp_cap[il], ratio, n_tokens,
+                                                                seq_positions, seq_id,
+                                                                g->batch_capture_step ? il : UINT32_MAX);
                 }
                 if (ok && !rr_engaged && n_tokens > g->score_rows) {
                     ok = metal_graph_index_tiles(g, il, n_comp, n_tokens,

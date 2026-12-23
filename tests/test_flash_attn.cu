@@ -14,6 +14,7 @@
 using namespace flash_attn;
 
 static constexpr double ERROR = 0.03;  // relative RMS of a head's 512 channels, over a token
+static constexpr double FEW_ERROR = 0.002;  // and over the worst head of a decoded one, in F16
 static constexpr uint32_t CAP = 4352;
 static constexpr float UNIT = 0.0625f, EPS = 1e-6f, Q_SCALE = 16.0f;  // code of a Q value of 1
 
@@ -216,9 +217,107 @@ static int check(const char *name, const scene &at) {
     return !ok;
 }
 
+/* Decoded tokens: one of a sequence whose counts lie on the device, or one of
+ * each of several sequences in their banks. */
+static int check_few(const char *name, uint32_t tokens, uint32_t pos, uint32_t n_comp, uint32_t ratio, bool picks, bool live) {
+    static constexpr uint32_t STEP = 777;  // between the sequences' positions
+    const uint32_t last = pos + (tokens - 1) * STEP;
+    const latents raw(CAP * tokens), comp(std::max(n_comp, 1u) * tokens);
+    std::normal_distribution<float> normal;
+    std::vector<float> q((size_t)tokens * HEADS * DIM), sinks(HEADS);
+    std::vector<int32_t> top, position(tokens), sequence(tokens);
+    std::vector<uint32_t> visible(tokens);
+    for (auto &v : q) { v = normal(rng); }
+    for (uint32_t h = 0; h < HEADS; h++) { sinks[h] = normal(rng) * 3; }
+    for (uint32_t t = 0; t < tokens; t++) {
+        position[t] = (int32_t)(pos + t * STEP);
+        sequence[t] = (int32_t)(tokens - 1 - t);
+        visible[t] = !ratio ? 0 : live ? n_comp : std::min((pos + t * STEP) / ratio, n_comp);
+        for (uint32_t h = 0; h < HEADS; h += 2) {
+            const uint32_t back = (uint32_t)(rng() % (std::min((uint32_t)position[t], WINDOW - 1) + 1));
+            const float *key = &raw.wide[((size_t)sequence[t] * CAP + (position[t] - back) % CAP) * DIM];
+            for (uint32_t d = 0; d < DIM; d++) { q[((size_t)t * HEADS + h) * DIM + d] += 3 * key[d]; }
+        }
+        for (uint32_t i = 0; picks && i < TOP; i++) { top.push_back(i % 37 == 5 ? -1 : (int32_t)(rng() % (n_comp + 9))); }
+    }
+
+    const uint32_t n_raw = std::min<uint32_t>(pos + 1, WINDOW);
+    std::vector<uint32_t> counts{(pos + 1 - n_raw) % CAP, n_raw, n_comp};
+    auto *heads = device<float>(q.size());
+    const uint64_t bytes = (uint64_t)tokens * HEADS * SPANS * (DIM + 2) * sizeof(float);
+    auto *work = device<float>(bytes / sizeof(float));
+    auto *q_d = upload(q), *sinks_d = upload(sinks), *raw_d = upload(raw.wide), *scales_d = upload(comp.scales);
+    auto *codes_d = upload(comp.codes);
+    auto *top_d = picks ? upload(top) : nullptr;
+    auto *position_d = upload(position), *sequence_d = upload(sequence);
+    auto *counts_d = upload(counts);
+    few_rows kv{raw_d, codes_d, scales_d, top_d, position_d, sequence_d, nullptr, nullptr, 0, 0, n_comp, CAP, std::max(n_comp, 1u), ratio};
+    if (live) {
+        kv.position = kv.sequence = nullptr;
+        kv.live_ring = counts_d;
+        kv.live_comp = counts_d + 2;
+        kv.n_comp = 0;
+    }
+    bool ran = true;
+    auto run = [&] { ran = decode(heads, q_d, sinks_d, HEADS, tokens, kv, work, bytes, 48, 0) && ran; };
+    run();
+    CK(cudaGetLastError());
+    CK(cudaDeviceSynchronize());
+
+    std::vector<float> got(q.size());
+    CK(cudaMemcpy(got.data(), heads, got.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    double worst = 0;
+    for (uint32_t t = 0; t < tokens; t++) {
+        std::vector<const float *> seen;
+        for (uint32_t back = 0; back < WINDOW && back <= (uint32_t)position[t]; back++) {
+            seen.push_back(&raw.wide[((size_t)sequence[t] * CAP + (position[t] - back) % CAP) * DIM]);
+        }
+        for (uint32_t i = 0; i < (picks ? TOP : visible[t]); i++) {
+            const uint32_t c = picks ? (uint32_t)top[(size_t)t * TOP + i] : i;
+            if (c < visible[t]) { seen.push_back(&comp.wide[((size_t)sequence[t] * n_comp + c) * DIM]); }
+        }
+        for (uint32_t h = 0; h < HEADS; h++) {
+            const float *v = &q[((size_t)t * HEADS + h) * DIM];
+            std::vector<double> out(DIM), score(seen.size());
+            double peak = sinks[h], diff = 0, norm = 0;
+            for (size_t k = 0; k < seen.size(); k++) {
+                for (uint32_t d = 0; d < DIM; d++) { score[k] += (double)v[d] * seen[k][d]; }
+                score[k] /= sqrt((double)DIM);
+                peak = std::max(peak, score[k]);
+            }
+            double total = exp(sinks[h] - peak);
+            for (size_t k = 0; k < seen.size(); k++) {
+                const double p = exp(score[k] - peak);
+                total += p;
+                for (uint32_t d = 0; d < DIM; d++) { out[d] += p * seen[k][d]; }
+            }
+            for (uint32_t d = 0; d < DIM; d++) {
+                const double want = out[d] / total, have = got[((size_t)t * HEADS + h) * DIM + d];
+                diff += (have - want) * (have - want);
+                norm += want * want;
+            }
+            worst = std::max(worst, sqrt(diff / norm));
+        }
+    }
+    const bool ok = ran && worst < FEW_ERROR;
+    printf("%-28s %4u tokens at %6u, %5u compressed: error %.6f, %.1f us%s\n", name, tokens, last, n_comp, worst,
+        milliseconds(run) * 1000, ok ? "" : "  FAILED");
+    for (void *p : {(void *)heads, (void *)work, (void *)q_d, (void *)sinks_d, (void *)raw_d, (void *)scales_d, (void *)codes_d,
+            (void *)top_d, (void *)position_d, (void *)sequence_d, (void *)counts_d}) { CK(cudaFree(p)); }
+    return !ok;
+}
+
 int main() {
     const uint32_t rows = env("DS4_FA_ROWS", 256), comp = env("DS4_FA_COMP", 16384);
     int failed = 0;
+    failed += check_few("one, first token", 1, 0, 0, 0, false, true);
+    failed += check_few("one, window only", 1, 3 * CAP - 100, 0, 0, false, true);
+    failed += check_few("one, few rows", 1, 1000, 7, 128, false, true);
+    failed += check_few("one, every row", 1, 65536, 512, 128, false, true);
+    failed += check_few("one, every row, deep", 1, 1040000, 8125, 128, false, true);
+    failed += check_few("one, picks", 1, comp * 4, comp, 4, true, true);
+    failed += check_few("banks, every row", 5, 4000, 60, 128, false, false);
+    failed += check_few("banks, picks", 8, 3000, 2100, 4, true, false);
     failed += check("window only, from zero", {rows, 0, 0, 0, 1, false});
     failed += check("window only, ring wrapped", {rows, 3 * CAP - 100, 0, 0, 1, false});
     failed += check("every row, from zero", {rows, 0, rows / 4, 4, 1, false});

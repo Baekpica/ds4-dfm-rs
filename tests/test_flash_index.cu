@@ -1,7 +1,7 @@
-/* DeepSeek V4 Flash's key index over a run (cuda/flash_index.cuh): every token
- * gets the best 512 keys a plain evaluation finds, whether all scores are
- * written or only the pairs above a sampled floor, also where every key ties
- * and where a floor kept too few pairs or too many; no model.
+/* DeepSeek V4 Flash's key index (cuda/flash_index.cuh): every token of a run,
+ * and each decoded one, gets the best 512 keys a plain evaluation finds, whether all
+ * scores are ranked or only those above a sampled floor, also where every key
+ * ties and where a floor kept too few pairs or too many; no model.
  * DS4_FI_ROWS and DS4_FI_KEYS set the timed run. */
 #include "cuda/flash_index.cuh"
 #include <chrono>
@@ -119,7 +119,7 @@ static std::vector<int32_t> fetch(const int32_t *p, uint64_t n) {
 
 // Scratch for the whole of a run's pairs.
 static uint64_t room(uint32_t tokens, uint32_t n) {
-    return (uint64_t)tokens * (layout::CAP * sizeof(uint64_t) + n / STEP * sizeof(float) + 64);
+    return (uint64_t)tokens * (CAP * sizeof(uint64_t) + n / STEP * sizeof(float) + 64);
 }
 
 enum content { TEXT, ONE_TOKEN };
@@ -134,10 +134,10 @@ static uint32_t check(const char *what, uint32_t tokens, uint32_t n, uint32_t se
     CK(cudaMalloc(&work, bytes));
     bool ok = run(picks, work, bytes, x.dq, x.dk, 48, nullptr);
     if (f != SAMPLED) {   // run once more from counts such a floor would leave
-        const std::vector<uint32_t> count(tokens, f == TOO_HIGH ? TOP - 1 : layout::CAP + 1);
+        const std::vector<uint32_t> count(tokens, f == TOO_HIGH ? TOP - 1 : CAP + 1);
         uint32_t *left = upload(count);
         CK(cudaMemset(picks, 0xff, (uint64_t)tokens * TOP * sizeof(int32_t)));
-        select<<<(tokens + RANKERS - 1) / RANKERS, RANKERS * 32>>>(picks, nullptr, pairs{(uint64_t *)work, left, layout::CAP}, x.dq, x.dk);
+        select<<<(tokens + RANKERS - 1) / RANKERS, RANKERS * 32>>>(picks, nullptr, pairs{(uint64_t *)work, left, CAP}, x.dq, x.dk);
         CK(cudaGetLastError());
         CK(cudaDeviceSynchronize());
         CK(cudaFree(left));
@@ -146,6 +146,44 @@ static uint32_t check(const char *what, uint32_t tokens, uint32_t n, uint32_t se
     CK(cudaFree(work));
     CK(cudaFree(picks));
     printf("%-34s %4u tokens %6u keys: %u wrong%s\n", what, tokens, n, bad, bad ? "  FAILED" : "");
+    return bad;
+}
+
+// Decoded tokens, one or each in a bank of its own; their counts lie on the device, and the one at the launch is stale.
+static uint32_t check_few(const char *what, uint32_t tokens, uint32_t n, content c) {
+    const fixture x(tokens, n, n * 4, c == ONE_TOKEN);
+    const uint32_t cap = n + 3;
+    const uint64_t bytes = (cap + READ) * sizeof(float);
+    std::vector<uint8_t> codes((uint64_t)tokens * cap * CODES, 0x77);
+    std::vector<float> scales((uint64_t)tokens * cap * SCALES, 1.0f);
+    std::vector<int32_t> position, sequence;
+    for (uint32_t t = 0; t < tokens; t++) {   // the last token's bank comes first
+        position.push_back(n * 4 + t);
+        sequence.push_back(tokens - 1 - t);
+        std::copy(x.k.codes.begin(), x.k.codes.end(), &codes[(uint64_t)sequence[t] * cap * CODES]);
+        std::copy(x.k.scales.begin(), x.k.scales.end(), &scales[(uint64_t)sequence[t] * cap * SCALES]);
+    }
+    int32_t *picks;
+    float *scores;
+    CK(cudaMalloc(&picks, tokens * TOP * sizeof(int32_t)));
+    CK(cudaMalloc(&scores, bytes));
+    const keys k{upload(codes), upload(scales), TOP + 1, 4, 0};
+    const lone at{upload(std::vector<uint32_t>{tokens > 1 ? n + 2 : n}), tokens > 1 ? upload(position) : nullptr,
+        tokens > 1 ? upload(sequence) : nullptr, cap};
+    const bool ok = few(picks, scores, bytes, x.dq, k, at, cap, 48, nullptr);
+    CK(cudaGetLastError());
+    const uint32_t bad = ok ? x.wrong(fetch(picks, tokens * TOP)) : tokens;
+    double best = 1e9;
+    for (int i = 0; ok && i < 9; i++) {
+        CK(cudaDeviceSynchronize());
+        const auto start = std::chrono::steady_clock::now();
+        few(picks, scores, bytes, x.dq, k, at, cap, 48, nullptr);
+        CK(cudaDeviceSynchronize());
+        best = std::min(best, std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count());
+    }
+    for (const void *p : {(const void *)picks, (const void *)scores, (const void *)k.codes, (const void *)k.scales,
+            (const void *)at.live, (const void *)at.position, (const void *)at.sequence}) { CK(cudaFree((void *)p)); }
+    printf("%-34s %4u tokens %6u keys: %u wrong, %.1f us%s\n", what, tokens, n, bad, best, bad ? "  FAILED" : "");
     return bad;
 }
 
@@ -175,6 +213,9 @@ int main() {
     bad += check("pairs, one repeated token", 20, 6000, 6000 * 4 - 19, ONE_TOKEN);
     bad += check("a floor too high", 9, 4200, 4200 * 4 - 8, TEXT, TOO_HIGH);
     bad += check("a floor too low", 9, 4200, 4200 * 4 - 8, TEXT, TOO_LOW);
+    for (uint32_t n : {513u, 4096u, 4097u, 60001u, 200003u}) { bad += check_few("decoded", 1, n, TEXT); }
+    bad += check_few("decoded, one repeated token", 1, 9000, ONE_TOKEN);
+    for (uint32_t n : {0u, 300u, 5000u}) { bad += check_few("decoded in banks", 3, n, TEXT); }
     const char *rows = getenv("DS4_FI_ROWS"), *n = getenv("DS4_FI_KEYS");
     timed(rows ? atoi(rows) : 256, n ? atoi(n) : 16384);
     printf("test_flash_index: %s\n", bad ? "FAILED" : "OK");

@@ -51,6 +51,15 @@ the products alone. Picks come out in key order. The path serves every V4
 Flash artifact with packed index rows. [INTELLECT-4 round 7](../../evidence/campaigns/2026-12/intellect4-optimization.md#7-index-picks-without-score-rows)
 · [Kernels](../../../cuda/flash_index.cuh) · [Test](../../../tests/test_flash_index.cu) · `DS4_FLASH_INDEX=0`
 
+A decoded token's score and selection wait for memory, not for arithmetic.
+Hold the query's heads in registers as MMA rows and stream the keys past
+them; load 16 scores a thread at once where the selection compares them with
+a sampled floor, and take slots with one atomic a warp. One block then ranks
+what is left and a bitmap puts the picks in key order. On V4 Flash 2,048 keys
+fell from 48–62 to 7.4 µs a layer, 16,384 from about 350 to 15. The first
+version loaded one value a thread and lost to the radix kernel it replaced.
+[INTELLECT-4 round 8](../../evidence/campaigns/2026-12/intellect4-optimization.md#8-a-decoded-tokens-rows-in-spans)
+
 Index selection has little recency bias: 26% of a 131K–262K append's
 choices fell outside a 131,072-row ring. Reading each chosen spilled row
 held that append at 247 tok/s. For a wide append, read the layer's whole

@@ -39,6 +39,13 @@ equalled the chunk-size floor. See `cuda/flash_attn.cuh` and
 `tests/test_flash_attn.cu`.
 [INTELLECT-4 round 1](../../evidence/campaigns/2026-12/intellect4-optimization.md#1-one-attention-block-per-token)
 
+One decoded token splits the same rows over twelve spans and its heads over
+groups of 16, a warp per 64 channels: `flash_attn::decode`. Rows become F16
+once for both products. A sparse layer's token fell from 217 to 14.5 µs, and
+with round 8's index decode after 256K rose from 13.0 to 20.8 tok/s.
+[INTELLECT-4 round 8](../../evidence/campaigns/2026-12/intellect4-optimization.md#8-a-decoded-tokens-rows-in-spans)
+· [General rule](../kernels/split-k.md)
+
 ## Numerical constraints and performance bound
 
 The scalar prefill replay hit L2 on 99.3% of requests yet issued 686 million global-load sectors. Estimate traffic at the cache level supplying the kernel. The BF16 probability/value tile with FP32 normalization showed relative RMS 0.0021–0.0043 on synthetic rows. The later fused inverse-RoPE and head-mix kernel exceeded its reference mean absolute NLL change at 32K and 64K even though mean NLL improved. Carry that measured cost when considering it for another family.
