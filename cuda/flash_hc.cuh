@@ -36,7 +36,7 @@ enum : uint32_t {
     SUMS = MIXES + PAIRS,
     RUN = 8,                          // channels per lane and step
     SPAN = 4 * RUN,                   // per warp and step
-    BLOCK = GLMVQ_MMA8_K,             // channels under one E4M3 scale
+    BLOCK = 128,                      // channels a warp of pass 2 takes at a time
     USED = 6,                         // experts per token
 };
 
@@ -63,10 +63,10 @@ struct block_in {
     uint32_t sinkhorn;
     float hc_eps, eps;
     __half *half;                     // rows x 4096, or null
-    uint8_t *code;                    // rows x 4096 E4M3 in mw_quant's order, or null
-    float *code_scale;                // rows x 32
-    uint8_t *flat;                    // rows x 4096 E4M3 at one scale for cuBLASLt, or null
-    float flat_scale;
+    uint8_t *codes;                   // rows x 4096 E4M3 for cuBLASLt
+    uint8_t *tiles;                   // the same in the expert tiles' channel order, or null
+    float *tiles_scale;               // rows
+    float scale8;                     // code value over x
 };
 
 enum stage { OPEN, STEP, CLOSE };     // F32 state in; between blocks; F32 state out
@@ -292,7 +292,6 @@ __global__ void __launch_bounds__(THREADS, 1) step(
     #pragma unroll
     for (uint32_t h = 0; h < HC; h++) { gain[h] = s.gain[n][h]; }
     for (uint32_t b = warp; b < DIM / BLOCK; b += WARPS) {
-        float x[BLOCK / SPAN][RUN], top = 0.0f;
         uint4 v[BLOCK / SPAN][HC];
         #pragma unroll
         for (uint32_t t = 0; t < BLOCK / SPAN; t++) {
@@ -302,6 +301,7 @@ __global__ void __launch_bounds__(THREADS, 1) step(
         #pragma unroll
         for (uint32_t t = 0; t < BLOCK / SPAN; t++) {
             const uint32_t c = b * BLOCK + t * SPAN + q * RUN;
+            float x[RUN];
             uint4 word;
             #pragma unroll
             for (uint32_t i = 0; i < RUN; i += 2) {
@@ -313,30 +313,21 @@ __global__ void __launch_bounds__(THREADS, 1) step(
                     a.y = fmaf(gain[h], u.y, a.y);
                 }
                 const float2 w = *(const float2 *)(in.norm + c + i);
-                x[t][i] = a.x * w.x;
-                x[t][i + 1] = a.y * w.y;
-                top = fmaxf(top, fmaxf(fabsf(x[t][i]), fabsf(x[t][i + 1])));
-                const __half2 y = __floats2half2_rn(x[t][i], x[t][i + 1]);
+                x[i] = a.x * w.x;
+                x[i + 1] = a.y * w.y;
+                const __half2 y = __floats2half2_rn(x[i], x[i + 1]);
                 ((uint32_t *)&word)[i / 2] = *(const uint32_t *)&y;
             }
             if (in.half) { *(uint4 *)(in.half + row * DIM + c) = word; }
-            if (in.flat) {
-                *(uint2 *)(in.flat + row * DIM + c) = make_uint2(code4(x[t], in.flat_scale), code4(x[t] + 4, in.flat_scale));
+            const uint32_t lo = code4(x, in.scale8), hi = code4(x + 4, in.scale8);
+            *(uint2 *)(in.codes + row * DIM + c) = make_uint2(lo, hi);
+            if (in.tiles) {
+                *(uint32_t *)(in.tiles + row * DIM + beam_w_perm(c)) = lo;
+                *(uint32_t *)(in.tiles + row * DIM + beam_w_perm(c + 4)) = hi;
             }
         }
-        if (!in.code) { continue; }
-        top = fmaxf(top, __shfl_xor_sync(~0u, top, 1));
-        top = fmaxf(top, __shfl_xor_sync(~0u, top, 2));
-        const float scale = top / GLMVQ_E4M3_MAX, inv = top > 0.0f ? 1.0f / scale : 0.0f;
-        #pragma unroll
-        for (uint32_t t = 0; t < BLOCK / SPAN; t++) {
-            #pragma unroll
-            for (uint32_t i = 0; i < RUN; i += 4) {
-                *(uint32_t *)(in.code + row * DIM + b * BLOCK + beam_w_perm(t * SPAN + q * RUN + i)) = code4(x[t] + i, inv);
-            }
-        }
-        if (q == 0) { in.code_scale[row * (DIM / BLOCK) + b] = scale; }
     }
+    if (in.tiles && q == 0 && warp == 0) { in.tiles_scale[row] = 1.0f / in.scale8; }
 }
 
 }  // namespace flash_hc

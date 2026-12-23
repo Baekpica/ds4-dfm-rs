@@ -86,14 +86,14 @@ struct __align__(16) mw_item {
     uint64_t pad;
 };
 
-// Group token/top-k pairs by expert while retaining their inverse order for reduction.
+// Group token/top-k pairs by expert, BT to an item, while retaining their inverse order for reduction.
 // `experts[e].slot[m]` is expert e's matrix m: a device table, or a rule over one tensor.
 struct mw_device_count {
     const uint32_t *value;
     __device__ operator uint32_t() const { return *value; }
 };
 
-template<unsigned EXPERTS, unsigned USED, unsigned H, unsigned F, class Experts>
+template<unsigned EXPERTS, unsigned USED, unsigned H, unsigned F, unsigned BT = MW_BT, class Experts>
 __global__ void mw_routed_items(mw_item *items, uint32_t capacity, uint32_t *nitems, uint32_t *tokens,
                                 uint32_t *inverse, const int *ids, Experts experts, int pairs) {
     __shared__ uint2 offsets[EXPERTS];
@@ -107,7 +107,7 @@ __global__ void mw_routed_items(mw_item *items, uint32_t capacity, uint32_t *nit
         atomicAdd(cursors + expert(i), 1u);
     }
     __syncthreads();
-    unsigned count = cursors[e], tiles = (count + MW_BT - 1) / MW_BT;
+    unsigned count = cursors[e], tiles = (count + BT - 1) / BT;
     offsets[e] = make_uint2(count, tiles);
     for (unsigned step = 1; step < EXPERTS; step <<= 1) {
         __syncthreads();
@@ -125,8 +125,8 @@ __global__ void mw_routed_items(mw_item *items, uint32_t capacity, uint32_t *nit
         for (int m = 0; m < 3; m++) {
             const uint8_t *w = experts[e].slot[m];
             const uint8_t *low = w + 128 + 2 * (m == 2 ? H : F);
-            items[m * capacity + first_item + j] = {first_pair + j * MW_BT,
-                                                    min((unsigned)MW_BT, count - j * MW_BT),
+            items[m * capacity + first_item + j] = {first_pair + j * BT,
+                                                    min(BT, count - j * BT),
                                                     (const __half *)(w + 128),
                                                     low,
                                                     low + H * F * 3 / 16,

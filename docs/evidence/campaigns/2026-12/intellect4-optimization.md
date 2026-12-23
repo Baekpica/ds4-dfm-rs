@@ -4,19 +4,20 @@
 
 **Speed.** `ds4-bench --cuda -m "$MODEL" --prompt-file "$STORY" --ctx-alloc 65664 --warmup-prefill 2048 --ctx-start 2048 --ctx-max 65536 --step-mul 2 --gen-tokens 64`: six incremental frontiers, means below. `$STORY` is four copies of `tests/long_context_story_prompt.txt`, SHA-256 `4db3453fb18ec777708d140a22609e47398ff9b811524fcf6d107f0122dccb15`.
 
-**Output.** Prefill 21 held-out rows (79,784 tokens) in steps of 256 and of 1,024 tokens and keep the logits after every step: 298 and 64 positions. The reference is the source model's logits at the same positions, from the PyTorch run that made the conversion. The floor is the starting commit with `DS4_METAL_PREFILL_CHUNK=128`. A few positions of one row swing by whole nats under any change, the floor's included, so read the median beside the mean.
+**Output.** Prefill 21 held-out rows (79,784 tokens) in steps of 256 and of 1,024 tokens and keep the logits after every step: 298 and 64 positions. The reference is the source model's logits at the same positions, from the PyTorch run that made the conversion. The floor is the starting commit with `DS4_METAL_PREFILL_CHUNK=128`. A few positions of one row swing by whole nats under any change, the floor's included; the last KL column leaves that row out.
 
 ## Rounds
 
-| Round | Prefill tok/s | Decode tok/s | KL to the source, mean / median | Same next token | NLL |
-|---|---:|---:|---:|---:|---:|
-| Source | | | | | 0.8895 |
-| The conversion in PyTorch | | | 0.0426 / 0.0050 | 273 of 298 | 0.9261 |
-| Start, `8543c2cc` | 1,077.2 / 1,080.1 | 18.59 / 18.59 | 0.0406 / 0.0044 | 274 | 0.9130 |
-| Floor, 128-token chunks | | | 0.0384 / 0.0057 | 275 | 0.9045 |
-| 1. Attention tile | 1,309.6 / 1,308.9 | 18.59 / 18.58 | 0.0368 / 0.0049 | 277 | 0.9202 |
-| 2. Dense matrices in E4M3 | 1,396.7 / 1,402.0 | 19.09 / 19.02 | 0.0536 / 0.0042 | 275 | 0.9397 |
-| 3. Hyper-connections in one visit | 1,730.8 / 1,730.8 | 19.02 / 18.98 | 0.0397 / 0.0054 | 279 | 0.9260 |
+| Round | Prefill tok/s | Decode tok/s | KL to the source, mean / median | Same next token | NLL | Mean KL, 20 rows |
+|---|---:|---:|---:|---:|---:|---:|
+| Source | | | | | 0.8895 | |
+| The conversion in PyTorch | | | 0.0426 / 0.0050 | 273 of 298 | 0.9261 | 0.0315 |
+| Start, `8543c2cc` | 1,077.2 / 1,080.1 | 18.59 / 18.59 | 0.0406 / 0.0044 | 274 | 0.9130 | 0.0372 |
+| Floor, 128-token chunks | | | 0.0384 / 0.0057 | 275 | 0.9045 | 0.0332 |
+| 1. Attention tile | 1,309.6 / 1,308.9 | 18.59 / 18.58 | 0.0368 / 0.0049 | 277 | 0.9202 | 0.0317 |
+| 2. Dense matrices in E4M3 | 1,396.7 / 1,402.0 | 19.09 / 19.02 | 0.0536 / 0.0042 | 275 | 0.9397 | 0.0316 |
+| 3. Hyper-connections in one visit | 1,730.8 / 1,730.8 | 19.02 / 18.98 | 0.0397 / 0.0054 | 279 | 0.9260 | 0.0293 |
+| 4. Experts by input step | 1,912.7 / 1,914.6 | 19.02 / 18.97 | 0.0743 / 0.0058 | 273 | 0.9523 | 0.0352 |
 
 KL, tokens and NLL are of the 256-token steps. No round moves the engine away from the source beyond what a chunk size does.
 
@@ -74,3 +75,36 @@ After round 1 a 4,096-token chunk spent 645 of 3,014 ms around the hyper-connect
 | Whole chunk | 3,014 ms | 2,232 ms |
 
 Every layer has to take these paths, so the graph checks them all before a chunk and otherwise runs round 2's kernels: the last layer closes the state into F32 for the output head. Banks admit prompts the same way. `tests/test_flash_hc` compares a chain of visits with an F64 evaluation. `DS4_FLASH_HC=0` returns round 2's logits bit for bit.
+
+## 4. Experts by input step
+
+The routed experts were 1,016 of a 4,096-token chunk's 2,232 ms, and SwiGLU's pass between their products another 43. Both the products (4.1 ms a projection at the tensor cores' peak) and the weights (234 experts, 2.7 ms at 241 GB/s) leave room under 7.8 ms.
+
+**The products waited for their inputs.** Weights were asked for in L2 ahead of their copies, input rows were not: 17 MB for gate and up, 50 MB for down, every line a DRAM wait. One `prefetch.global.L2` per row and 128 channels, two stages ahead, repairs that.
+
+**Weights of crowded experts streamed twice.** 18 to 27 experts of a layer take more than 256 of its 24,576 pairs and hold half of them, and an item ended at 64 pairs because a stage's codewords had to stay in registers. `flash_tiles::project` runs the input channels outermost: a step of 32 channels goes over all pairs, then its codewords die. An item holds 128 pairs and eight warps multiply.
+
+Replay of six layers' routes at 4,096 tokens, a layer's three projections with SwiGLU:
+
+| Kernel | Time |
+|---|---:|
+| Before | 23.9 ms |
+| Before, input rows prefetched: same bytes out | 22.9 ms |
+| Input channels outermost | 23.2 ms |
+| Both | 19.8 ms |
+| Both, SwiGLU and its rounding inside up | 18.9 ms |
+
+The order alone gains little and was rejected as even before the prefetch existed. Two stages ahead is the best distance; sixteen lose 1.6 ms.
+
+Down's input now has one E4M3 scale instead of one per 128 channels, which lets every product add straight into its sum. The source model over 27,346 held-out positions, with only the experts' activations rounded, says what that costs:
+
+| Experts' inputs, down's inputs | NLL | KL to unrounded | Same top token |
+|---|---:|---:|---:|
+| Unrounded | 1.1004 | 0 | 100% |
+| A scale per 128 channels, both | 1.0995 | 0.0089 | 97.6% |
+| One scale; a scale per item and 128 channels | 1.1000 | 0.0093 | 97.6% |
+| One scale, both | 1.1002 | 0.0089 | 97.6% |
+
+Rejected: a scale per 128 channels of down's input, found in up's epilogue and multiplied over in down's sums (+0.8 ms a layer); weights two or three units ahead instead of one (+5.4 and +7.7 ms, they push each other out of L2); an item order that mixes small and crowded experts (even).
+
+`tests/test_flash_hvq` checks every token of a 640-token batch, with items of every size, against the one-token kernels. Twenty runs of each replay gave the same bytes. `DS4_FLASH_HVQ_TILES=0` runs a batch token by token.

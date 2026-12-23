@@ -148,15 +148,14 @@ static int check(uint32_t rows) {
     auto *open = upload(first), *close = device<float>(first.size()), *split = device<float>((size_t)rows * MIXES);
     auto *state = device<__nv_bfloat16>(first.size());
     auto *half = device<__half>((size_t)rows * DIM);
-    auto *code = device<uint8_t>((size_t)rows * DIM);
-    auto *code_scale = device<float>((size_t)rows * DIM / BLOCK);
-    auto *flat = device<uint8_t>((size_t)rows * DIM);
-    constexpr float FLAT = 64.0f;
+    auto *codes = device<uint8_t>((size_t)rows * DIM), *tiles = device<uint8_t>((size_t)rows * DIM);
+    auto *tiles_scale = device<float>(rows);
+    constexpr float SCALE = 64.0f;
 
     int failed = 0;
     for (uint32_t i = 0; i < 4; i++) {
         const mixer w;
-        const block_in in{upload(w.fn), upload(w.scale), upload(w.base), upload(w.norm), SINKHORN, HC_EPS, EPS, half, i & 1 ? nullptr : code, code_scale, flat, FLAT};
+        const block_in in{upload(w.fn), upload(w.scale), upload(w.base), upload(w.norm), SINKHORN, HC_EPS, EPS, half, codes, i & 1 ? nullptr : tiles, tiles_scale, SCALE};
         block_out out{};
         const std::vector<float> weights = noise((size_t)rows * USED, 0.5f);
         std::vector<__nv_bfloat16> f((size_t)rows * DIM);
@@ -185,7 +184,8 @@ static int check(uint32_t rows) {
         else { launch<CLOSE>(state, nullptr, close, out, in, split, rows); }
         CK(cudaDeviceSynchronize());
 
-        error se, me, xe, ce, fe;
+        error se, me, xe, ce;
+        bool same = true;
         if (i == 3) {
             const auto got = fetch(close, first.size());
             for (size_t k = 0; k < got.size(); k++) { se.add(got[k], want[k / (HC * DIM)].state[k % (HC * DIM)]); }
@@ -193,29 +193,26 @@ static int check(uint32_t rows) {
             const auto got = fetch(state, first.size());
             const auto mix = fetch(split, (size_t)rows * MIXES);
             const auto x = fetch(half, (size_t)rows * DIM);
-            const auto c8 = fetch(code, (size_t)rows * DIM);
-            const auto cs = fetch(code_scale, (size_t)rows * DIM / BLOCK);
-            const auto f8 = fetch(flat, (size_t)rows * DIM);
+            const auto c8 = fetch(codes, (size_t)rows * DIM), t8 = fetch(tiles, (size_t)rows * DIM);
+            const auto ts = fetch(tiles_scale, rows);
             for (size_t k = 0; k < got.size(); k++) { se.add(__bfloat162float(got[k]), want[k / (HC * DIM)].state[k % (HC * DIM)]); }
             for (size_t k = 0; k < mix.size(); k++) { me.add(mix[k], want[k / MIXES].mix[k % MIXES]); }
             for (size_t k = 0; k < x.size(); k++) {
                 const double v = want[k / DIM].x[k % DIM];
                 xe.add(__half2float(x[k]), v);
                 __nv_fp8_e4m3 e;
-                e.__x = c8[k / DIM * DIM + beam_w_perm((uint32_t)(k % DIM))];
-                if (in.code) { ce.add((float)e * cs[k / BLOCK], v); }
-                e.__x = f8[k];
-                fe.add((float)e / FLAT, v);
+                e.__x = c8[k];
+                ce.add((float)e / SCALE, v);
+                if (in.tiles) { same &= t8[k / DIM * DIM + beam_w_perm((uint32_t)(k % DIM))] == c8[k] && ts[k / DIM] == 1 / SCALE; }
             }
         }
-        const bool ok = se.rel() < 0.004 && (i == 3 || (me.rel() < 0.002 && xe.rel() < 0.004 && fe.rel() < 0.03 && (!in.code || ce.rel() < 0.03)));
+        const bool ok = se.rel() < 0.004 && (i == 3 || (me.rel() < 0.002 && xe.rel() < 0.004 && ce.rel() < 0.03 && same));
         printf("%4u tokens, %-22s state %.5f", rows, i == 0 ? "F32 state in" : i == 1 ? "after attention" : i == 2 ? "after routed experts" : "F32 state out", se.rel());
-        if (i < 3) { printf("  mixes %.5f  x %.5f  E4M3 %.5f", me.rel(), xe.rel(), fe.rel()); }
-        if (i < 3 && in.code) { printf(", per block %.5f", ce.rel()); }
+        if (i < 3) { printf("  mixes %.5f  x %.5f  E4M3 %.5f", me.rel(), xe.rel(), ce.rel()); }
         printf("%s\n", ok ? "" : "  FAILED");
         failed += !ok;
     }
-    for (void *p : {(void *)open, (void *)close, (void *)split, (void *)state, (void *)half, (void *)code, (void *)code_scale, (void *)flat}) { CK(cudaFree(p)); }
+    for (void *p : {(void *)open, (void *)close, (void *)split, (void *)state, (void *)half, (void *)codes, (void *)tiles, (void *)tiles_scale}) { CK(cudaFree(p)); }
     return failed;
 }
 
@@ -235,7 +232,7 @@ static void timing(uint32_t rows) {
     for (size_t k = 0; k < place.size(); k++) { place[k] = (uint32_t)k; }
     std::shuffle(place.begin(), place.end(), rng);
     const block_in in{upload(w.fn), upload(w.scale), upload(w.base), upload(w.norm), SINKHORN, HC_EPS, EPS, device<__half>((size_t)rows * DIM),
-        device<uint8_t>((size_t)rows * DIM), device<float>((size_t)rows * DIM / BLOCK), device<uint8_t>((size_t)rows * DIM), 64.0f};
+        device<uint8_t>((size_t)rows * DIM), device<uint8_t>((size_t)rows * DIM), device<float>(rows), 64.0f};
     const block_out plain{f}, experts{f, routed, upload(place), weights};
     printf("%u tokens: F32 in %.2f ms, after attention %.2f, after routed experts %.2f, F32 out %.2f\n", rows,
         milliseconds([&] { launch<OPEN>(state, wide, nullptr, {}, in, split, rows); }),

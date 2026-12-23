@@ -2,7 +2,7 @@
 #define DS4_FLASH_HVQ_CUH
 
 #include "glm_vq_decode.cuh"
-#include "minimax_mma8w.cuh"
+#include "flash_tiles.cuh"
 
 /* DeepSeek V4 Flash's routed experts as R13+8 vectors (tensor type GVE8,
  * INTELLECT-4-VQ): eight weights of row r are gain[r] * (C1[i] + C2[j]).
@@ -22,8 +22,6 @@ enum {
     FHVQ_WEIGHTS = FHVQ_HIDDEN * FHVQ_FFN,
     FHVQ_BOOKS = MW_BOOK + MW_RBOOK,
     FHVQ_RES = FHVQ_HEADER + FHVQ_WEIGHTS / GLMVQ_VECTOR,
-    FHVQ_ACT_BLOCKS = FHVQ_HIDDEN / GLMVQ_MMA8_K,
-    FHVQ_MID_BLOCKS = FHVQ_FFN / GLMVQ_MMA8_K,
 };
 
 struct flash_hvq_expert { const uint8_t *slot[6]; };  // gate, up, down, then their residuals
@@ -66,7 +64,7 @@ struct flash_hvq_step {
 
 struct flash_hvq_scratch {
     void *work;          // tiles: flash_hvq_work_bytes(rows); one token: its six items
-    __nv_bfloat16 *mid;  // rows x 6 x 2 x 2048
+    __nv_bfloat16 *mid;  // rows x 6 x 2048
     void *down;          // rows x 6 x 4096: BF16 from tiles, F32 from one token
 };
 
@@ -129,16 +127,15 @@ struct flash_hvq_space {
     uint32_t pairs, capacity;
     mw_item *items;
     uint8_t *act, *mid;
-    float *act_scale, *mid_scale;
+    float *act_scale;
     uint32_t *tokens, *place, *count;
 
-    flash_hvq_space(void *work, uint32_t rows) : pairs(rows * FHVQ_USED), capacity(FHVQ_EXPERTS + pairs / MW_BT) {
+    flash_hvq_space(void *work, uint32_t rows) : pairs(rows * FHVQ_USED), capacity(FHVQ_EXPERTS + pairs / flash_tiles::PAIRS) {
         items = (mw_item *)work;
         act = (uint8_t *)(items + 3 * capacity);
         mid = act + (uint64_t)rows * FHVQ_HIDDEN;
         act_scale = (float *)(mid + (uint64_t)pairs * FHVQ_FFN);
-        mid_scale = act_scale + rows * FHVQ_ACT_BLOCKS;
-        tokens = (uint32_t *)(mid_scale + pairs * FHVQ_MID_BLOCKS);
+        tokens = (uint32_t *)(act_scale + rows);
         place = tokens + pairs;
         count = place + pairs;
     }
@@ -146,40 +143,43 @@ struct flash_hvq_space {
 
 static constexpr uint64_t flash_hvq_work_bytes(uint32_t rows) {
     const uint64_t pairs = (uint64_t)rows * FHVQ_USED;
-    return 3 * (FHVQ_EXPERTS + pairs / MW_BT) * sizeof(mw_item) +
-        rows * (FHVQ_HIDDEN + FHVQ_ACT_BLOCKS * sizeof(float)) +
-        pairs * (FHVQ_FFN + FHVQ_MID_BLOCKS * sizeof(float) + 2 * sizeof(uint32_t)) + sizeof(uint32_t);
+    return 3 * (FHVQ_EXPERTS + pairs / flash_tiles::PAIRS) * sizeof(mw_item) + rows * (FHVQ_HIDDEN + sizeof(float)) +
+        pairs * (FHVQ_FFN + 2 * sizeof(uint32_t)) + sizeof(uint32_t);
 }
 
-// Many tokens: pairs grouped by expert, MiniMax's tensor-core tiles, E4M3 activations.
+// Many tokens: pairs grouped by expert, tensor-core tiles, E4M3 activations.
 static cudaError_t flash_hvq_tiles(const flash_hvq_experts &w, const flash_hvq_step &s, uint32_t rows,
         const flash_hvq_scratch &to, uint32_t sms, cudaStream_t st) {
-    constexpr uint32_t shared = mw_bytes<true>();
-    const auto gate_up = mw_kernel<GLMVQ_MMA_GATE, true, mw_device_count>;
-    const auto down = mw_kernel<GLMVQ_MMA_DOWN, true, mw_device_count>;
-    static const cudaError_t ready = [&] {
-        const cudaError_t err = cudaFuncSetAttribute(gate_up, cudaFuncAttributeMaxDynamicSharedMemorySize, shared);
-        return err != cudaSuccess ? err
-            : cudaFuncSetAttribute(down, cudaFuncAttributeMaxDynamicSharedMemorySize, shared);
+    using namespace flash_tiles;
+    const auto launch = [&](void (*kernel)(job), const job &j) {
+        kernel<<<sms, THREADS, ring::BYTES, st>>>(j);
+        return cudaGetLastError();
+    };
+    static const cudaError_t ready = [] {
+        cudaError_t err = cudaSuccess;
+        for (const auto kernel : {project<GATE>, project<UP>, project<DOWN>}) {
+            if (err == cudaSuccess) { err = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, ring::BYTES); }
+        }
+        return err;
     }();
     if (ready != cudaSuccess) { return ready; }
 
     const flash_hvq_space at(to.work, rows);
-    auto *gate = to.mid, *up = gate + (uint64_t)at.pairs * FHVQ_FFN, *out = (__nv_bfloat16 *)to.down;
-
-    mw_routed_items<FHVQ_EXPERTS, FHVQ_USED, FHVQ_HIDDEN, FHVQ_FFN><<<1, FHVQ_EXPERTS, 0, st>>>(
+    auto *out = (__nv_bfloat16 *)to.down;
+    mw_routed_items<FHVQ_EXPERTS, FHVQ_USED, FHVQ_HIDDEN, FHVQ_FFN, PAIRS><<<1, FHVQ_EXPERTS, 0, st>>>(
         at.items, at.capacity, at.count, at.tokens, at.place, s.ids, w, at.pairs);
-    if (s.x) {
-        mw_quant<<<rows * FHVQ_ACT_BLOCKS / 8, 256, 0, st>>>(at.act, at.act_scale, s.x, rows * FHVQ_ACT_BLOCKS);
-    }
-    for (uint32_t m = 0; m < 2; m++) {
-        gate_up<<<sms, MW_THREADS, shared, st>>>(at.items + m * at.capacity, {at.count}, w.book(m), w.residual_book(m),
-            at.act, at.act_scale, at.tokens, m ? up : gate, nullptr, FHVQ_FFN, FHVQ_HIDDEN, nullptr, nullptr);
-    }
-    mw_swiglu_quant<GLMVQ_CLAMP_BOTH><<<at.pairs * FHVQ_MID_BLOCKS / 8, 256, 0, st>>>(at.mid, at.mid_scale, gate, up,
-        FHVQ_FFN, at.pairs, s.clamp);
-    down<<<sms, MW_THREADS, shared, st>>>(at.items + 2 * at.capacity, {at.count}, w.book(2), w.residual_book(2), at.mid,
-        at.mid_scale, at.tokens, nullptr, out, FHVQ_HIDDEN, FHVQ_FFN, nullptr, nullptr);
+    if (s.x) { encode<<<rows, ENCODERS, 0, st>>>(at.act, at.act_scale, s.x, FHVQ_HIDDEN); }
+
+    const float mid_scale = GLMVQ_E4M3_MAX / (s.clamp * s.clamp);  // SwiGLU's bound
+    const job gate{at.items, at.count, w.book(0), w.residual_book(0), at.act, at.act_scale, at.tokens, to.mid};
+    const job up{at.items + at.capacity, at.count, w.book(1), w.residual_book(1), at.act, at.act_scale, at.tokens, to.mid,
+        at.mid, mid_scale, s.clamp};
+    const job down{at.items + 2 * at.capacity, at.count, w.book(2), w.residual_book(2), at.mid, nullptr, nullptr, out,
+        nullptr, mid_scale};
+    cudaError_t err = launch(project<GATE>, gate);
+    if (err == cudaSuccess) { err = launch(project<UP>, up); }
+    if (err == cudaSuccess) { err = launch(project<DOWN>, down); }
+    if (err != cudaSuccess) { return err; }
     if (s.out) {
         flash_hvq_sum<__nv_bfloat16><<<dim3(FHVQ_HIDDEN / 256, rows), 256, 0, st>>>(s.out, out, at.place, s.weights);
     }

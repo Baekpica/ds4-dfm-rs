@@ -22,6 +22,8 @@ reduce during gather. `ernie_latent_norm` raised GB10 plain decode
 eight widths against the separate operations.
 [Expert latent measurements](../../evidence/campaigns/2026-12/ernie55-long-context.md#reduce-and-normalize-the-expert-latent)
 
+Ask L2 for the input rows too. `mw_kernel` prefetches weights but leaves each `cp.async` of an activation row to wait for DRAM, and the products for the copy. One `prefetch.global.L2` per row and 128-byte line, two stages ahead, took 4% off INTELLECT-4's three projections with identical bytes. With that wait gone, running the input channels outermost pays: a step's codewords die with it, so an item holds 128 pairs instead of 64, a crowded expert's weights stream half as often, and products add straight into sums under one scale per row. Together 23.9 → 18.9 ms a layer at 4,096 tokens, +10.6% prefill over 2K–64K. Without the prefetch the same order gained 3%, and earlier trials had called it even. Families on `mw_kernel` (MiniMax, ERNIE 5.5, Xing 4.1, NemoChonk) have not been measured with either. [Round 4](../../evidence/campaigns/2026-12/intellect4-optimization.md#4-experts-by-input-step) · [Kernel](../../../cuda/flash_tiles.cuh) · [Test](../../../tests/test_flash_hvq.cu)
+
 ## Numerical constraints and performance bound
 
 The 1.739 GB of ERNIE selected codes and gains per one-row decode step have a 7.4 ms streaming floor at 235 GB/s. The persistent layout reached 195 GB/s with unchanged frontier logits and greedy IDs. The prefill MMA path changes arithmetic. Use real route traces, branch-specific gates and held-out NLL to distinguish those two changes. [Initial held-out comparison](../../evidence/campaigns/2026-11/ernie55-optimization-2026-11-30.md)

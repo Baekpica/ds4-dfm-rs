@@ -1,8 +1,9 @@
 /* DeepSeek V4 Flash's R13+8 routed experts (cuda/flash_hvq.cuh) against a
  * plain F32 evaluation of the same tensors: random books, indices, gains and
  * routes at full shape, SwiGLU limits reached; no model. One token at a time
- * and tiles must both land within their activations' rounding (BF16, E4M3).
- * DS4_FHVQ_ROWS sets the tile rows (default 96); the times are printed. */
+ * and tiles must both land within their activations' rounding (BF16, E4M3),
+ * for every token and every number of pairs an item may hold.
+ * DS4_FHVQ_ROWS sets the tile rows (default 640); the times are printed. */
 #include "cuda/flash_hvq.cuh"
 #include <algorithm>
 #include <cmath>
@@ -130,7 +131,7 @@ template <typename F> static float milliseconds(F run) {
 
 int main() {
     const char *asked = getenv("DS4_FHVQ_ROWS");
-    const uint32_t rows = asked ? (uint32_t)atoi(asked) : 96;
+    const uint32_t rows = asked ? (uint32_t)std::max(2, atoi(asked)) : 640;
     int sms = 0;
     CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0));
 
@@ -143,18 +144,23 @@ int main() {
 
     std::normal_distribution<float> normal(0.0f, 1.0f);
     std::vector<float> x((size_t)rows * FHVQ_HIDDEN), weights(rows * FHVQ_USED);
-    std::vector<int32_t> ids(rows * FHVQ_USED), order(FHVQ_EXPERTS);
+    std::vector<int32_t> ids(rows * FHVQ_USED);
+    std::vector<uint32_t> crowd(FHVQ_EXPERTS);
     for (auto &v : x) { v = normal(rng); }
-    for (uint32_t e = 0; e < FHVQ_EXPERTS; e++) { order[e] = (int32_t)e; }
-    for (uint32_t t = 0; t < rows; t++) {
-        // Odd tokens crowd eight experts, so some experts span several tiles.
-        std::shuffle(order.begin(), order.end(), rng);
-        std::vector<int32_t> pick(order);
-        if (t & 1) { pick.erase(std::remove_if(pick.begin(), pick.end(), [](int32_t e) { return e >= 8; }), pick.end()); }
-        for (uint32_t k = 0; k < FHVQ_USED; k++) {
-            ids[t * FHVQ_USED + k] = pick[k];
-            weights[t * FHVQ_USED + k] = 0.05f + fabsf(normal(rng)) * 0.2f;
-        }
+    // Expert e is asked for in proportion to 1 / (e + 1): several items for the first, a pair or two for the last.
+    std::vector<double> chance(FHVQ_EXPERTS);
+    for (uint32_t e = 0; e < FHVQ_EXPERTS; e++) { chance[e] = 1.0 / (e + 1); }
+    std::discrete_distribution<int32_t> popular(chance.begin(), chance.end());
+    for (uint32_t i = 0; i < ids.size(); i++) {
+        const auto token = ids.begin() + i / FHVQ_USED * FHVQ_USED;
+        do { ids[i] = popular(rng); } while (std::find(token, ids.begin() + i, ids[i]) != ids.begin() + i);
+        crowd[ids[i]]++;
+        weights[i] = 0.05f + fabsf(normal(rng)) * 0.2f;
+    }
+    uint32_t sizes = 0;
+    for (uint32_t n : crowd) {
+        if (n >= flash_tiles::PAIRS) { sizes |= 1u << (flash_tiles::TILES - 1); }
+        if (n % flash_tiles::PAIRS) { sizes |= 1u << (n % flash_tiles::PAIRS - 1) / flash_tiles::TILE; }
     }
     auto *xd = device<float>(x.size()), *weight_d = device<float>(weights.size()), *out = device<float>(x.size());
     auto *ids_d = device<int32_t>(ids.size());
@@ -163,7 +169,7 @@ int main() {
     upload(ids_d, ids);
     const uint64_t pairs = (uint64_t)rows * FHVQ_USED;
     const flash_hvq_scratch scratch{device<uint8_t>(flash_hvq_work_bytes(rows)),
-        device<__nv_bfloat16>(pairs * 2 * FHVQ_FFN), device<float>(pairs * FHVQ_HIDDEN)};
+        device<__nv_bfloat16>(pairs * FHVQ_FFN), device<float>(pairs * FHVQ_HIDDEN)};
 
     auto step = [&](uint32_t t) {
         return flash_hvq_step{xd + (size_t)t * FHVQ_HIDDEN, ids_d + t * FHVQ_USED, weight_d + t * FHVQ_USED,
@@ -185,6 +191,20 @@ int main() {
             rows, ok ? "" : "  FAILED");
         failed += !ok;
     }
+    // The rest of the run against the path just checked.
+    std::vector<float> tiled(x.size());
+    CK(flash_hvq_tiles(w, step(0), rows, scratch, sms, 0));
+    CK(cudaMemcpy(tiled.data(), out, tiled.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    double worst = 0;
+    for (uint32_t t = 0; t < rows; t++) {
+        CK(flash_hvq_row(w, step(t), scratch, sms, 0));
+        const auto from = tiled.begin() + (size_t)t * FHVQ_HIDDEN;
+        worst = std::max(worst, error(std::vector<float>(from, from + FHVQ_HIDDEN), step(t).out));
+    }
+    const bool whole = worst < TILE_ERROR && (rows != 640 || sizes + 1 == 1u << flash_tiles::TILES);
+    printf("%u tokens in tiles against rows: worst relative error %.5f, item sizes %#x%s\n", rows, worst, sizes, whole ? "" : "  FAILED");
+    failed += !whole;
+
     // NaN logits leave a token expert -1 at weight 0: it adds nothing, and the next token keeps its experts.
     std::fill_n(ids.begin(), FHVQ_USED, -1);
     std::fill_n(weights.begin(), FHVQ_USED, 0.0f);

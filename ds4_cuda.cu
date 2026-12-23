@@ -50005,14 +50005,14 @@ extern "C" int ds4_gpu_flash_hc_tensor(const void *model_map, uint64_t model_siz
         in.hc_eps = hc->hc_eps;
         in.eps = hc->eps;
         in.half = (__half *)hc->half->ptr;
-        in.flat = (uint8_t *)hc->codes->ptr;
-        in.flat_scale = reader->x_scale;
+        in.codes = (uint8_t *)hc->codes->ptr;
+        in.scale8 = reader->x_scale;
     }
     if (hc->next) {
         if (hc->next->work->bytes < flash_hvq_work_bytes(rows)) { return 0; }
         const flash_hvq_space at(hc->next->work->ptr, rows);
-        in.code = at.act;
-        in.code_scale = at.act_scale;
+        in.tiles = at.act;
+        in.tiles_scale = at.act_scale;
     }
 
     const auto kernel = hc->open ? step<OPEN> : hc->close ? step<CLOSE> : step<STEP>;
@@ -50097,7 +50097,7 @@ extern "C" int ds4_gpu_flash_experts_tensor(const ds4_gpu_flash_experts *x, cons
         const uint64_t offset[3], float clamp, uint32_t n_tokens) {
     const uint64_t pairs = (uint64_t)n_tokens * FHVQ_USED;
     flash_hvq_experts w;
-    if (x->work->bytes < flash_hvq_work_bytes(n_tokens) || x->mid->bytes < pairs * 2 * FHVQ_FFN * sizeof(__nv_bfloat16) ||
+    if (x->work->bytes < flash_hvq_work_bytes(n_tokens) || x->mid->bytes < pairs * FHVQ_FFN * sizeof(__nv_bfloat16) ||
         x->rows->bytes < pairs * FHVQ_HIDDEN * sizeof(__nv_bfloat16) || !flash_hvq_weights(w, model_map, model_size, offset)) {
         return 0;
     }
