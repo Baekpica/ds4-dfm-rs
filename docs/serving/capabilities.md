@@ -22,7 +22,7 @@ The request's effective and qualified plan remains authoritative.
 | Model | Banks | Prefix reuse | Disk KV | Snapshot | MTP kind / lane / support |
 |---|---|---|---|---|---|
 | DeepSeek V4 Flash | persistent / qualified | exact / qualified | qualified | qualified | DeepSeek / bank / qualified |
-| INTELLECT-4 | persistent / qualified | exact / qualified | qualified | qualified | None / none / none |
+| INTELLECT-4 | persistent / qualified | partial / qualified | qualified | qualified | None / none / none |
 | DeepSeek V4 Pro | persistent / qualified | exact / qualified | qualified | qualified | DeepSeek / bank / qualified |
 | DeepSeek V4.1 Flash | serial / none | exact / qualified | qualified | none | Embedded / serial / qualified |
 | Solar Open2 250B | persistent / qualified | partial / qualified | qualified | qualified | None / none / none |

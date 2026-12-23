@@ -1114,7 +1114,7 @@ gate-ernie55: tests/test_ernie55_routes tests/test_ernie55_group tests/test_erni
 # INTELLECT-4: expert kernels against F32, then the host's vocabulary,
 # prompt, tensor type and output protocol.
 .PHONY: gate-intellect4
-gate-intellect4: test-flash-hvq
+gate-intellect4: test-flash-hvq test-v4-rewind
 	cargo test -p ds4-core --lib intellect4
 	cargo test -p ds4-core --lib gve8
 	cargo test -p ds4-server --lib intellect4
@@ -2619,8 +2619,13 @@ test-glm53-vision: tests/test_glm53_vision
 test-glm53-dsa: tests/test_glm53_dsa
 	./tests/test_glm53_dsa
 
-tests/test_k2_rewind: tests/test_k2_rewind.c ds4.c ds4.h ds4_gpu.h
+tests/test_k2_rewind tests/test_v4_rewind: tests/%: tests/%.c ds4.c ds4.h ds4_gpu.h
 	$(CC) $(CFLAGS) -O0 -ffunction-sections -fdata-sections -I. -Wl,--gc-sections -o $@ $< -lm
+
+# Where a DeepSeek V4 state resumes inside a changed prompt (no model).
+.PHONY: test-v4-rewind
+test-v4-rewind: tests/test_v4_rewind
+	./tests/test_v4_rewind
 
 tests/test_deepseek_budget: tests/test_deepseek_budget.c ds4_server.c ds4.h
 	$(CC) $(CFLAGS) -O0 -ffunction-sections -fdata-sections -I. -Wl,--gc-sections -o $@ $< -lm -pthread
@@ -2978,7 +2983,7 @@ BUILD_PROGRAMS := \
     tests/test_inkling_moe tests/test_inkling_mtp tests/test_inkling_mtp_shared \
     tests/test_inkling_norm tests/test_inkling_payload tests/test_inkling_q8_batch \
     tests/test_inkling_session tests/test_iquest_dispatch tests/test_iquest_prefix \
-    tests/test_gemma4_primitives tests/test_iquest_primitives tests/test_k2_lifecycle tests/test_k2_rewind \
+    tests/test_gemma4_primitives tests/test_iquest_primitives tests/test_k2_lifecycle tests/test_k2_rewind tests/test_v4_rewind \
     tests/test_ling31_flash tests/test_ling31_prefill_attn tests/test_ling31_residual tests/test_ling31_mlp tests/test_glm_vq_index_walk tests/test_axk2_topk tests/test_axk2_flash tests/test_axk2_q8 tests/test_axk2_decode tests/test_axk2_norm tests/test_k2h_attn tests/test_flash_hvq \
     tests/test_ling31_stop tests/test_ling3vl_matmul tests/test_ling3vl_media tests/test_ling3vl_mla \
     tests/test_ling3vl_mla_expand tests/test_ling3vl_moefuse tests/test_ling3vl_primitives \

@@ -759,7 +759,7 @@ pub fn serving_caps(family: ModelFamily, variant: Variant) -> ServingCaps {
             variant,
             banks: BankLane::Persistent,
             bank_support: Support::Qualified,
-            reuse: ReuseKind::Exact,
+            reuse: ReuseKind::Partial,
             reuse_support: Support::Qualified,
             disk: Support::Qualified,
             snapshot: Support::Qualified,

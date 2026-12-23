@@ -18175,6 +18175,11 @@ typedef struct {
      * keep after exactly one emit per layer, so the rule self-deactivates.
      * 0 = no suppression (every non-partial admit). */
     uint32_t        ms_emit_keep[DS4_MULTISEQ_MAX_SEQ];
+    /* What a bank's raw ring lost (ring_holds): the frontier before its last
+     * cut, whose rows displaced older ones, and the restored frontier, which
+     * brought back only the window under it. */
+    uint32_t        raw_high[DS4_MULTISEQ_MAX_SEQ];
+    uint32_t        raw_restored[DS4_MULTISEQ_MAX_SEQ];
     ds4_gpu_tensor *emit_stash_comp;   /* max_seq x N_LAYER x DS4_N_HEAD_DIM f32 */
     ds4_gpu_tensor *emit_stash_index;  /* max_seq x N_LAYER x DS4_N_INDEXER_HEAD_DIM f32 */
     /* P2 Inc3b (fp4-primary): the boundary-row stash in CODES space.  The index
@@ -18323,6 +18328,10 @@ static void metal_graph_free(ds4_gpu_graph *g) {
     ds4_gpu_tensor_free(g->index_emit_scratch);    /* P2 Inc3b: fp4-primary index emit/dequant scratch */
     g->index_emit_scratch = NULL;
     g->index_emit_scratch_rows = 0;
+    ds4_gpu_tensor_free(g->emit_stash_index_scale);
+    ds4_gpu_tensor_free(g->emit_stash_index_fp4);
+    ds4_gpu_tensor_free(g->emit_stash_index);
+    ds4_gpu_tensor_free(g->emit_stash_comp);
     ds4_gpu_tensor_free(g->directional_steering_dirs);
     ds4_gpu_tensor_free(g->batch_ffn_out);
     ds4_gpu_tensor_free(g->batch_routed_out);
@@ -31098,6 +31107,67 @@ static bool metal_graph_q_stage_profile_boundary(
     return ds4_gpu_begin_commands() != 0;
 }
 
+/* Room for one kept row per (bank, layer): see ms_emit_keep. Tiny beside the
+ * caches; a serial graph maps it at its first cut. */
+static bool emit_stash_alloc(ds4_gpu_graph *g, uint32_t seqs) {
+    const struct { ds4_gpu_tensor **stash; uint64_t row_bytes; } parts[] = {
+        {&g->emit_stash_comp, (uint64_t)DS4_N_HEAD_DIM * sizeof(float)},
+        {&g->emit_stash_index, (uint64_t)DS4_N_INDEXER_HEAD_DIM * sizeof(float)},
+        {&g->emit_stash_index_fp4, (uint64_t)DS4_INDEXER_FP4_ROW_BYTES},
+        {&g->emit_stash_index_scale, (uint64_t)DS4_INDEXER_FP4_SCALE_BYTES},
+    };
+    for (size_t i = 0; i < sizeof(parts) / sizeof(parts[0]); i++) {
+        if (*parts[i].stash) { continue; }
+        *parts[i].stash = ds4_gpu_tensor_alloc((uint64_t)seqs * DS4_N_LAYER * parts[i].row_bytes);
+        if (!*parts[i].stash) { return false; }
+    }
+    return true;
+}
+
+/* Keeps ratio-4 compressed row `row` of a cache for bank seq. P2 Inc2b: with a
+ * packed cache (fp8, scale) the F32 rows are unwritten, so the codes expand to
+ * the exact values they store. ms_emit_keep_restore packs those again: the
+ * same values, though a block may take half the scale and the next exponent. */
+static bool emit_stash_comp_row(ds4_gpu_graph *g, uint32_t il, uint32_t seq, uint64_t row,
+                                ds4_gpu_tensor *f32, ds4_gpu_tensor *fp8, ds4_gpu_tensor *scale) {
+    const uint64_t bytes = (uint64_t)DS4_N_HEAD_DIM * sizeof(float);
+    const uint64_t at = ((uint64_t)seq * DS4_N_LAYER + il) * bytes;
+    if (!fp8) {
+        return ds4_gpu_tensor_copy(g->emit_stash_comp, at, f32, row * bytes, bytes) != 0;
+    }
+
+    ds4_gpu_tensor *kept = ds4_gpu_tensor_view(g->emit_stash_comp, at, bytes);
+    ds4_gpu_tensor *codes = ds4_gpu_tensor_view(fp8, row * DS4_OPP_C_FP8_ROW_BYTES,
+                                                (uint64_t)DS4_OPP_C_FP8_ROW_BYTES);
+    ds4_gpu_tensor *scales = ds4_gpu_tensor_view(scale, row * DS4_OPP_C_FP8_SCALE_BYTES,
+                                                 (uint64_t)DS4_OPP_C_FP8_SCALE_BYTES);
+    const bool ok = kept && codes && scales &&
+        ds4_gpu_dsv4_fp8_kv_dequant_tensor(kept, codes, scales, 1u, DS4_N_HEAD_DIM) != 0;
+    ds4_gpu_tensor_free(scales);
+    ds4_gpu_tensor_free(codes);
+    ds4_gpu_tensor_free(kept);
+    return ok;
+}
+
+/* The index-key row beside it. P2 Inc3b: the index QAT applies a Hadamard
+ * transform and is NOT idempotent on a committed row, so packed rows are kept
+ * and restored byte for byte. */
+static bool emit_stash_index_row(ds4_gpu_graph *g, uint32_t il, uint32_t seq, uint64_t row,
+                                 ds4_gpu_tensor *f32, ds4_gpu_tensor *fp4, ds4_gpu_tensor *scale) {
+    const uint64_t slot = (uint64_t)seq * DS4_N_LAYER + il;
+    if (!fp4) {
+        const uint64_t bytes = (uint64_t)DS4_N_INDEXER_HEAD_DIM * sizeof(float);
+        return ds4_gpu_tensor_copy(g->emit_stash_index, slot * bytes, f32, row * bytes, bytes) != 0;
+    }
+
+    return ds4_gpu_tensor_copy(g->emit_stash_index_fp4, slot * DS4_INDEXER_FP4_ROW_BYTES,
+                               fp4, row * DS4_INDEXER_FP4_ROW_BYTES,
+                               (uint64_t)DS4_INDEXER_FP4_ROW_BYTES) != 0 &&
+           ds4_gpu_tensor_copy(g->emit_stash_index_scale, slot * DS4_INDEXER_FP4_SCALE_BYTES,
+                               scale, row * DS4_INDEXER_FP4_SCALE_BYTES,
+                               (uint64_t)DS4_INDEXER_FP4_SCALE_BYTES) != 0;
+}
+
 /* P1 (partial-prefix fork): undo the replay's recomputation of the pre-copied
  * ratio-4 boundary row.  A partial fork rewinds bank seq's ratio-4 counters
  * to R/4 but leaves the byte-valid row R/4 in the cache; the suffix's first
@@ -32863,6 +32933,7 @@ static bool metal_graph_encode_layer_attention_batch(
                                                   il,
                                                   pos0);
                 }
+                if (ok) { ok = ms_emit_keep_restore(g, il, 0u, ratio, comp_before, comp_chunk, false); }
                 ds4_gpu_tensor_free(comp_fp8_view);
                 ds4_gpu_tensor_free(comp_scale_view);
                 metal_graph_attn_comp_prefill_target_free(attn_comp_target);
@@ -32967,6 +33038,7 @@ static bool metal_graph_encode_layer_attention_batch(
                         if (ok) ok = metal_graph_commit_attn_comp_stage(g, il, comp_row, 1);
                     }
                     if (ok && emit) g->layer_n_comp[il]++;
+                    if (ok && emit) { ok = ms_emit_keep_restore(g, il, 0u, ratio, comp_row, 1u, false); }
                     if (comp_counts) comp_counts[t] = g->layer_n_comp[il];
                     if (ok && t == 0) ok = metal_graph_capture_prefix_attn_state(g, il, 1);
                     if (ok && t == 1) ok = metal_graph_capture_prefix_attn_state(g, il, 2);
@@ -33674,6 +33746,7 @@ static bool metal_graph_encode_layer_attention_batch(
                                                       il,
                                                       pos0);
                     }
+                    if (ok) { ok = ms_emit_keep_restore(g, il, 0u, ratio, index_before, index_chunk, true); }
                     ds4_gpu_tensor_free(index_view);
                 } else {
                     for (uint32_t t = 0; ok && t < n_tokens; t++) {
@@ -33768,6 +33841,7 @@ static bool metal_graph_encode_layer_attention_batch(
                             }
                         }
                         if (ok && emit) g->layer_n_index_comp[il]++;
+                        if (ok && emit) { ok = ms_emit_keep_restore(g, il, 0u, ratio, index_row, 1u, true); }
                         if (index_counts) index_counts[t] = g->layer_n_index_comp[il];
                         if (ok && t == 0) ok = metal_graph_capture_prefix_index_state(g, il, 1);
                         if (ok && t == 1) ok = metal_graph_capture_prefix_index_state(g, il, 2);
@@ -45000,6 +45074,7 @@ static bool bg_reset_bank(ds4_batch_slabs *sl, ds4_gpu_graph *g, uint32_t b) {
         g->ms_n_index_comp[b][il] = 0u;
     }
     g->ms_emit_keep[b] = 0u;          /* P1: cold state has no pre-copied boundary row */
+    g->raw_high[b] = g->raw_restored[b] = 0u;
     return true;
 }
 
@@ -58192,6 +58267,8 @@ int ds4_session_load_payload(ds4_session *s, FILE *fp, uint64_t payload_bytes, c
         g->layer_n_comp[il] = n_comp[il];
         g->layer_n_index_comp[il] = n_index_comp[il];
     }
+    g->raw_high[0] = 0;
+    g->raw_restored[0] = saved_tokens;
     s->checkpoint_valid = true;
     s->mtp_draft_valid = false;
     g->mtp_n_raw = 0;
@@ -60875,6 +60952,8 @@ int ds4_cont_bank_restore_payload(ds4_batch_ctx *ctx, uint32_t bank,
         g->ms_n_index_comp[bank][il] = n_index_comp[il];
     }
     g->ms_emit_keep[bank] = 0;   /* no partial-fork suppression on a restore */
+    g->raw_high[bank] = 0;
+    g->raw_restored[bank] = saved_tokens;
     ctx->bank_gen[bank]++;   /* Inc 5a: restored content is a new lineage */
     ctx->bank_hist_len[bank] = saved_tokens;
     ctx->bank_hist_valid[bank] = 1;
@@ -64605,18 +64684,7 @@ static int ds4_batch_ctx_create_impl(ds4_engine *e, int ctx_size, int max_seq, i
      * (max_seq x n_layer x head_dim floats); allocated unconditionally so the
      * emit-site restore never depends on admission history. */
     memset(ctx->g.ms_emit_keep, 0, sizeof(ctx->g.ms_emit_keep));
-    ctx->g.emit_stash_comp = ds4_gpu_tensor_alloc(
-        (uint64_t)ctx->max_seq * DS4_N_LAYER * DS4_N_HEAD_DIM * sizeof(float));
-    ctx->g.emit_stash_index = ds4_gpu_tensor_alloc(
-        (uint64_t)ctx->max_seq * DS4_N_LAYER * DS4_N_INDEXER_HEAD_DIM * sizeof(float));
-    /* P2 Inc3b: codes-space boundary stash (tiny; allocated unconditionally so
-     * the fp4-primary restore never depends on admission history). */
-    ctx->g.emit_stash_index_fp4 = ds4_gpu_tensor_alloc(
-        (uint64_t)ctx->max_seq * DS4_N_LAYER * DS4_INDEXER_FP4_ROW_BYTES);
-    ctx->g.emit_stash_index_scale = ds4_gpu_tensor_alloc(
-        (uint64_t)ctx->max_seq * DS4_N_LAYER * DS4_INDEXER_FP4_SCALE_BYTES);
-    if (!ctx->g.emit_stash_comp || !ctx->g.emit_stash_index ||
-        !ctx->g.emit_stash_index_fp4 || !ctx->g.emit_stash_index_scale) {
+    if (!emit_stash_alloc(&ctx->g, ctx->max_seq)) {
         BC_ERR("batch ctx: emit-stash alloc failed");
         ds4_batch_ctx_destroy(ctx);
         return 1;
@@ -64754,10 +64822,6 @@ void ds4_batch_ctx_destroy(ds4_batch_ctx *ctx) {
     ds4_dspark_slabs_free(&ctx->dsl, &ctx->g); /* restores g->dspark_raw_cache before metal_graph_free; no-op if zeroed */
     ds4_mtp_slabs_free(&ctx->msl, &ctx->g);   /* restores g->mtp_* before metal_graph_free; no-op if !mtp */
     ds4_batch_slabs_free(&ctx->sl, &ctx->g);
-    if (ctx->g.emit_stash_comp)  { ds4_gpu_tensor_free(ctx->g.emit_stash_comp);  ctx->g.emit_stash_comp = NULL; }
-    if (ctx->g.emit_stash_index) { ds4_gpu_tensor_free(ctx->g.emit_stash_index); ctx->g.emit_stash_index = NULL; }
-    if (ctx->g.emit_stash_index_fp4)   { ds4_gpu_tensor_free(ctx->g.emit_stash_index_fp4);   ctx->g.emit_stash_index_fp4 = NULL; }
-    if (ctx->g.emit_stash_index_scale) { ds4_gpu_tensor_free(ctx->g.emit_stash_index_scale); ctx->g.emit_stash_index_scale = NULL; }
     metal_graph_free(&ctx->g);
     free(ctx->bank_hist);
     free(ctx->bank_hist_len);
@@ -64921,6 +64985,8 @@ static bool bank_fork_copy(ds4_batch_ctx *ctx, uint32_t src, uint32_t dst) {
     /* v0.6.2 Inc 3: both sides are hot -- the copy touched src's content. */
     ctx->bank_last_use[dst] = ++ctx->use_clock;
     ctx->bank_last_use[src] = ++ctx->use_clock;
+    g->raw_high[dst] = g->raw_high[src];
+    g->raw_restored[dst] = g->raw_restored[src];
     /* v0.5.5 (task #14): the boundary-row suppression travels with the
      * CONTENT, never with the bank.  dst's prior life may have left a stale
      * ms_emit_keep (set by the partial-fork rewind, cleared only by cold
@@ -64980,6 +65046,19 @@ static uint32_t ds4_partial_fork_base_align(void) {
         a = m;
     }
     return a;
+}
+
+/* Where a prompt that shares `common` of bank seq's `live` rows (serial state:
+ * seq 0) resumes; 0 rebuilds. The base sits on a group boundary with a whole
+ * shared ratio-4 group after it, and the raw ring must still hold the window
+ * under it. */
+static uint32_t v4_cut_base(const ds4_gpu_graph *g, uint32_t seq, uint32_t common, uint32_t live) {
+    const uint32_t align = ds4_partial_fork_base_align();
+    if (common < align + 4u) { return 0; }
+
+    const uint32_t base = (common - 4u) / align * align;
+    const uint32_t high = g->raw_high[seq] > live ? g->raw_high[seq] : live;
+    return ring_holds(g->raw_cap, g->raw_window, high, g->raw_restored[seq], base) ? base : 0;
 }
 
 /* P1: prefix-cut fork.  Clone bank src's committed state below a replay base
@@ -65108,37 +65187,9 @@ static bool bank_fork_copy_cut(ds4_batch_ctx *ctx, uint32_t src, uint32_t dst, u
         /* Counters at frontier R + the ratio-4 boundary-row stash. */
         if (sl->multi_comp[il] && ratio != 0u) {
             if (ratio == 4u) {
-                if (sl->multi_comp_fp8[il]) {
-                    /* P2 Inc2b: fp8-primary -- the F32 slab is unwritten, so
-                     * the stash expands the boundary row from dst's codes
-                     * (copied just above).  The expansion is the exact value
-                     * the trunk's F32 row carried (bit-lossless storage), so
-                     * the keep_restore re-encode reproduces the trunk's
-                     * codes byte-for-byte, as before. */
-                    ds4_gpu_tensor *srow = ds4_gpu_tensor_view(g->emit_stash_comp,
-                            ((uint64_t)dst * DS4_N_LAYER + il) * DS4_N_HEAD_DIM * sizeof(float),
-                            (uint64_t)DS4_N_HEAD_DIM * sizeof(float));
-                    ds4_gpu_tensor *codes = ds4_gpu_tensor_view(sl->multi_comp_fp8[il],
-                            (uint64_t)dst * g->layer_comp_cap[il] * DS4_OPP_C_FP8_ROW_BYTES +
-                                (uint64_t)keep4 * DS4_OPP_C_FP8_ROW_BYTES,
-                            (uint64_t)DS4_OPP_C_FP8_ROW_BYTES);
-                    ds4_gpu_tensor *scale = ds4_gpu_tensor_view(sl->multi_comp_scale[il],
-                            (uint64_t)dst * g->layer_comp_cap[il] * DS4_OPP_C_FP8_SCALE_BYTES +
-                                (uint64_t)keep4 * DS4_OPP_C_FP8_SCALE_BYTES,
-                            (uint64_t)DS4_OPP_C_FP8_SCALE_BYTES);
-                    const bool sok = srow && codes && scale &&
-                        ds4_gpu_dsv4_fp8_kv_dequant_tensor(srow, codes, scale,
-                                                           1u, DS4_N_HEAD_DIM) != 0;
-                    ds4_gpu_tensor_free(scale);
-                    ds4_gpu_tensor_free(codes);
-                    ds4_gpu_tensor_free(srow);
-                    if (!sok) return false;
-                } else if (ds4_gpu_tensor_copy(g->emit_stash_comp,
-                                        ((uint64_t)dst * DS4_N_LAYER + il) * DS4_N_HEAD_DIM * sizeof(float),
-                                        sl->multi_comp[il],
-                                        (uint64_t)dst * sl->comp_bank_bytes[il] +
-                                            (uint64_t)keep4 * DS4_N_HEAD_DIM * sizeof(float),
-                                        (uint64_t)DS4_N_HEAD_DIM * sizeof(float)) == 0) return false;
+                if (!emit_stash_comp_row(g, il, dst, (uint64_t)dst * g->layer_comp_cap[il] + keep4,
+                                         sl->multi_comp[il], sl->multi_comp_fp8[il],
+                                         sl->multi_comp_scale[il])) { return false; }
                 g->ms_n_comp[dst][il] = keep4;
             } else {
                 g->ms_n_comp[dst][il] = R / ratio;
@@ -65147,30 +65198,9 @@ static bool bank_fork_copy_cut(ds4_batch_ctx *ctx, uint32_t src, uint32_t dst, u
             g->ms_n_comp[dst][il] = 0u;
         }
         if (sl->multi_index[il]) {
-            if (sl->multi_index_fp4[il]) {
-                /* P2 Inc3b: fp4-primary -- the F32 slab is unwritten; stash the
-                 * keep4 boundary row's packed codes+scales from dst's mirror
-                 * (copied above).  The index QAT applies a Hadamard transform and
-                 * is NOT idempotent on a committed row, so ms_emit_keep_restore
-                 * copies these codes back byte-for-byte rather than re-encoding. */
-                const uint64_t f4src = (uint64_t)dst * g->layer_comp_cap[il] * DS4_INDEXER_FP4_ROW_BYTES +
-                                       (uint64_t)keep4 * DS4_INDEXER_FP4_ROW_BYTES;
-                const uint64_t s4src = (uint64_t)dst * g->layer_comp_cap[il] * DS4_INDEXER_FP4_SCALE_BYTES +
-                                       (uint64_t)keep4 * DS4_INDEXER_FP4_SCALE_BYTES;
-                const uint64_t f4dst = ((uint64_t)dst * DS4_N_LAYER + il) * DS4_INDEXER_FP4_ROW_BYTES;
-                const uint64_t s4dst = ((uint64_t)dst * DS4_N_LAYER + il) * DS4_INDEXER_FP4_SCALE_BYTES;
-                if (ds4_gpu_tensor_copy(g->emit_stash_index_fp4, f4dst,
-                                        sl->multi_index_fp4[il], f4src,
-                                        (uint64_t)DS4_INDEXER_FP4_ROW_BYTES) == 0 ||
-                    ds4_gpu_tensor_copy(g->emit_stash_index_scale, s4dst,
-                                        sl->multi_index_scale[il], s4src,
-                                        (uint64_t)DS4_INDEXER_FP4_SCALE_BYTES) == 0) return false;
-            } else if (ds4_gpu_tensor_copy(g->emit_stash_index,
-                                    ((uint64_t)dst * DS4_N_LAYER + il) * DS4_N_INDEXER_HEAD_DIM * sizeof(float),
-                                    sl->multi_index[il],
-                                    (uint64_t)dst * sl->index_bank_bytes[il] +
-                                        (uint64_t)keep4 * DS4_N_INDEXER_HEAD_DIM * sizeof(float),
-                                    (uint64_t)DS4_N_INDEXER_HEAD_DIM * sizeof(float)) == 0) return false;
+            if (!emit_stash_index_row(g, il, dst, (uint64_t)dst * g->layer_comp_cap[il] + keep4,
+                                      sl->multi_index[il], sl->multi_index_fp4[il],
+                                      sl->multi_index_scale[il])) { return false; }
             g->ms_n_index_comp[dst][il] = keep4;
         } else {
             g->ms_n_index_comp[dst][il] = 0u;
@@ -65188,6 +65218,8 @@ static bool bank_fork_copy_cut(ds4_batch_ctx *ctx, uint32_t src, uint32_t dst, u
     ctx->bank_last_use[dst] = ++ctx->use_clock;
     ctx->bank_last_use[src] = ++ctx->use_clock;
     g->ms_emit_keep[dst] = R / 4u + 1u;            /* ratio-4 row threshold only */
+    g->raw_high[dst] = g->raw_high[src] > hl ? g->raw_high[src] : (uint32_t)hl;
+    g->raw_restored[dst] = g->raw_restored[src];
     return true;
 }
 
@@ -68961,9 +68993,8 @@ static int ds4_engine_continuous_generate_impl(ds4_batch_ctx *ctx,
                  * down to the largest compress ratio (the boundary where every
                  * layer's in-progress pooling group is rebuildable -- see
                  * bank_fork_copy_cut / ms_emit_keep), clones rows below R and
-                 * re-prefills from there.  A wrapped trunk additionally
-                 * requires the replay's raw-window reads to still be inside
-                 * the ring.  src == target is in-place truncate-reuse. */
+                 * re-prefills from there (v4_cut_base).  src == target is
+                 * in-place truncate-reuse. */
                 const int fs = req.fork_bank - 1;
                 const bool src_ok = fs >= 0 && fs < (int)MS && !live[fs] &&
                                     !pflen[fs] && ctx->bank_hist_valid[fs];
@@ -68975,14 +69006,8 @@ static int ds4_engine_continuous_generate_impl(ds4_batch_ctx *ctx,
                                   (size_t)nc * sizeof(int)) == 0;
                     if (fork && (uint32_t)fs == b) { fork = false; warm = true; }
                 } else if (src_ok && nc < hl) {
-                    const uint32_t align = ds4_partial_fork_base_align();
-                    uint32_t R = nc >= 4u ? ((nc - 4u) / align) * align : 0u;
-                    if (R >= align && hl > ctx->raw_cap) {
-                        const uint32_t W = g->raw_window ? g->raw_window : DS4_N_SWA;
-                        const uint32_t oldest = hl - ctx->raw_cap;
-                        if ((uint64_t)R < (uint64_t)W + oldest) R = 0u;
-                    }
-                    if (R >= align && L > R + 4u &&
+                    const uint32_t R = v4_cut_base(g, (uint32_t)fs, nc, hl);
+                    if (R != 0u && L > R + 4u &&
                         memcmp(req.tokens, ctx->bank_hist + (size_t)fs * seq_cap,
                                (size_t)(R + 4u) * sizeof(int)) == 0) {
                         partial = true;
@@ -79096,6 +79121,46 @@ static void session_rewound(ds4_session *s, uint32_t keep) {
     }
 }
 
+/* DeepSeek V4: compressed rows keep every position; the pooling lanes exist only
+ * at the frontier, so the tail replays from a group boundary (v4_cut_base). A
+ * drafter's rows cannot be cut, nor F16 compressed rows kept: rebuild. */
+static uint32_t v4_sync_keep(ds4_session *s, const ds4_tokens *prompt) {
+    const uint32_t live = (uint32_t)s->checkpoint.len;
+    const uint32_t common = (uint32_t)ds4_session_common_prefix(s, prompt);
+    if (common && common == live) { return live; }
+    if (DS4_GPU_ATTN_COMP_CACHE_F16 || s->engine->mtp_ready || s->engine->dspark_ready) { return 0; }
+    return v4_cut_base(&s->graph, 0u, common, live);
+}
+
+/* The live state cut to `keep` rows, as bank_fork_copy_cut leaves a bank cut in
+ * place: counters rewind, and the replay's first ratio-4 emit restores the row
+ * kept here. */
+static bool v4_rewind(ds4_session *s, uint32_t keep) {
+    ds4_gpu_graph *g = &s->graph;
+    const uint32_t live = (uint32_t)s->checkpoint.len;
+    const uint32_t row = keep / 4u;
+    if (!ds4_gpu_synchronize() || !emit_stash_alloc(g, 1u)) { return false; }
+
+    for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
+        const uint32_t ratio = ds4_layer_compress_ratio(il);
+        if (ratio == 0u) { continue; }
+        g->layer_n_comp[il] = keep / ratio;
+        if (ratio != 4u) { continue; }
+        g->layer_n_index_comp[il] = row;
+        if (!emit_stash_comp_row(g, il, 0u, row, g->layer_attn_comp_cache[il],
+                                 g->layer_comp_cache_fp8[il], g->layer_comp_scale[il]) ||
+            !emit_stash_index_row(g, il, 0u, row, g->layer_index_comp_cache[il],
+                                  g->layer_index_comp_cache_fp4[il],
+                                  g->layer_index_comp_scale[il])) { return false; }
+    }
+    if (!ds4_gpu_synchronize()) { return false; }
+
+    g->ms_emit_keep[0] = row + 1u;
+    if (g->raw_high[0] < live) { g->raw_high[0] = live; }
+    session_rewound(s, keep);
+    return true;
+}
+
 /* GLM-5.3: DSA latent and pool rows keep every position; the KDA state, the
  * pools' incomplete groups and the MTP cursors resume from a copy at or below
  * the common prefix. */
@@ -80188,6 +80253,9 @@ int ds4_session_sync_keep(ds4_session *s, const int *tokens, int n_tokens) {
     if (ds4_session_is_ling31(s)) { return s->ling31_graph_ready ? (int)ling31_sync_keep(s, &prompt) : 0; }
     if (ds4_session_is_gemma4(s)) { return s->gemma4_graph_ready ? (int)gemma4_sync_keep(s, &prompt) : 0; }
     if (ds4_session_is_qwen4exp(s)) { return (int)qwen4exp_sync_keep(s, &prompt); }
+    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_DEEPSEEK4 && !s->distributed && !ds4_session_is_cpu(s)) {
+        return (int)v4_sync_keep(s, &prompt);
+    }
 #endif
     return -1;
 }
@@ -80659,6 +80727,12 @@ int ds4_session_sync(ds4_session *s, const ds4_tokens *prompt, char *err, size_t
         return 0;
     }
 
+    const uint32_t keep = v4_sync_keep(s, prompt);
+    if (keep && keep < (uint32_t)s->checkpoint.len && !v4_rewind(s, keep)) {
+        snprintf(err, errlen, "%s prefix rewind failed", backend_name);
+        s->checkpoint_valid = false;
+        return 1;
+    }
     if (s->checkpoint_valid &&
         prompt->len >= s->checkpoint.len &&
         ds4_tokens_starts_with(prompt, &s->checkpoint))
@@ -80666,7 +80740,8 @@ int ds4_session_sync(ds4_session *s, const ds4_tokens *prompt, char *err, size_t
         s->mtp_draft_valid = false;
         const int suffix = prompt->len - s->checkpoint.len;
         const uint32_t resume_min = metal_graph_resume_prefill_min_tokens();
-        if (suffix > 0 && (uint32_t)suffix >= resume_min) {
+        /* Only a chunk restores the row a rewind kept. */
+        if (suffix > 0 && ((uint32_t)suffix >= resume_min || s->graph.ms_emit_keep[0] != 0u)) {
             ds4_sync_progress progress = {
                 .session = s,
                 .prompt = prompt,
@@ -80688,6 +80763,7 @@ int ds4_session_sync(ds4_session *s, const ds4_tokens *prompt, char *err, size_t
                                                         s->display_progress,
                                                         s->display_progress_ud,
                                                         NULL);
+            s->graph.ms_emit_keep[0] = 0;   /* the replay passed the kept row */
             if (!ok) {
                 snprintf(err, errlen, "%s resumed prefill failed while extending checkpoint", backend_name);
                 s->checkpoint_valid = false;
@@ -80743,6 +80819,7 @@ int ds4_session_sync(ds4_session *s, const ds4_tokens *prompt, char *err, size_t
         snprintf(err, errlen, "%s prefill state reset failed", backend_name);
         return 1;
     }
+    s->graph.raw_high[0] = s->graph.raw_restored[0] = 0;
     if (s->prefill_cap < (uint32_t)prompt->len) {
         ds4_sync_progress progress = {
             .session = s,

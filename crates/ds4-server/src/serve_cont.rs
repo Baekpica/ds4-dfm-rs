@@ -2413,7 +2413,10 @@ mod native {
             let partial_requested =
                 std::env::var_os("DS4_SERVER_FORK_PARTIAL").is_none_or(|value| value != "0");
             let warm_fork_partial = partial_requested && batch.supports_partial_reuse();
+            // A V4 record holds only the raw window under its end: no cut
+            // inside it resumes, so reading one would be wasted.
             let warm_disk_partial = warm_fork_partial
+                && syntax_for_model_id(model_id) != ModelSyntax::Intellect4
                 && std::env::var_os("DS4_SERVER_DISK_PARTIAL").is_none_or(|value| value != "0");
             let warm_partial_min =
                 crate::serve::env_i32_bound("DS4_SERVER_FORK_PARTIAL_MIN", 192).max(136);

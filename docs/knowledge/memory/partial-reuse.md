@@ -14,6 +14,10 @@ Motif-3 stored only the 39 SWA layers' 128-row windows (5.48 MiB per slot) and c
 
 Xing's DSA index keys retain every position. A fork copies the retained key prefix and the corresponding 656-byte latent rows. If the destination's hot window begins earlier than the source's, it refills those rows from the source spill file. A two-bank scalar gate kept 21 rows and reproduced 16 of 16 cold tokens on warm, fork and partial-fork admissions. [Bank implementation](../../../ds4_xing41_batch.inc) · [GB10 run](../../evidence/campaigns/2026-12/xing41-gb10.md)
 
+DeepSeek V4 keeps every compressed row, but the groups its compressors are still filling exist only at the newest position. A cut replays from the last multiple of 128 that leaves four shared tokens. The first replayed chunk builds the ratio-4 row that straddles the cut from stale inputs, so the engine keeps that row and writes it back. [Rewind test](../../../tests/test_v4_rewind.c) · [INTELLECT-4 on GB10](../../evidence/campaigns/2026-12/intellect4-gb10.md#prefix-reuse)
+
+A wrapped raw ring holds the window under a cut only until later rows displace it. V4's bank check compared the cut with the branch's current length. It missed the rows of a longer branch abandoned earlier, and banks restored from disk with only their last 128 raw rows. `ring_holds` takes the newest row ever written and the restored position. A record that keeps only that window cannot serve a cut, so the server does not read one for a changed prompt.
+
 ## Numerical constraints and performance bound
 
 Compare reused and cold next-token results, restore payloads and cached/computed token counts. Test identical resends and actual client continuations. A recurrent snapshot containing only its final state can accelerate a prompt extending that history. Bound net TTFT savings by skipped prefill minus restore, copy and replay time.

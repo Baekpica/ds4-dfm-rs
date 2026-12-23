@@ -96,6 +96,7 @@
 /tests/test_glm53_vision_norm
 /tests/test_k2_lifecycle
 /tests/test_k2_rewind
+/tests/test_v4_rewind
 /tests/test_deepseek_budget
 /tests/test_solar_kda
 /tests/test_solar_kda_prefill
