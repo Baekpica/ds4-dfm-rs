@@ -30819,76 +30819,6 @@ static bool metal_graph_batch_positions_forced(void) {
     return cached != 0;
 }
 
-/* Rebuild ratio-4 compressor state after chunked prefill so a following decode
- * token sees the same rolling compression window. */
-static bool metal_graph_refresh_ratio4_compressor_state(
-        ds4_gpu_graph  *g,
-        const ds4_model  *model,
-        ds4_gpu_tensor *state_kv,
-        ds4_gpu_tensor *state_score,
-        const ds4_tensor *kv_weight,
-        const ds4_tensor *score_weight,
-        const ds4_tensor *ape,
-        uint32_t          head_dim,
-        uint32_t          width,
-        uint32_t          pos0,
-        uint32_t          n_tokens) {
-    if (n_tokens < 4) {
-        return true;
-    }
-    if (!g || !model || !state_kv || !state_score || !kv_weight || !score_weight || !ape ||
-        head_dim == 0 || width == 0) {
-        return false;
-    }
-
-    /*
-     * The recurrent ratio-4 state is intentionally rebuilt from the last
-     * four tokens using the small-batch projection kernel. The full-chunk
-     * projection is already available, but it uses the matrix-matrix path;
-     * mixing those two accumulation orders changes a few FP8 rounding
-     * decisions in later chunks.
-     */
-    ds4_gpu_tensor *tail_hc = ds4_gpu_tensor_view(
-            g->batch_attn_norm,
-            (uint64_t)(n_tokens - 4u) * DS4_N_EMBD * sizeof(float),
-            4ull * DS4_N_EMBD * sizeof(float));
-    bool ok = tail_hc != NULL;
-    if (ok) {
-        ok = ds4_gpu_matmul_f16_tensor(g->batch_comp_kv,
-                                         model->map,
-                                         model->size,
-                                         kv_weight->abs_offset,
-                                         DS4_N_EMBD,
-                                         width,
-                                         tail_hc,
-                                         4) != 0;
-    }
-    if (ok) {
-        ok = ds4_gpu_matmul_f16_tensor(g->batch_comp_sc,
-                                         model->map,
-                                         model->size,
-                                         score_weight->abs_offset,
-                                         DS4_N_EMBD,
-                                         width,
-                                         tail_hc,
-                                         4) != 0;
-    }
-    if (ok) {
-        ok = ds4_gpu_compressor_prefill_state_ratio4_tensor(state_kv,
-                                                              state_score,
-                                                              g->batch_comp_kv,
-                                                              g->batch_comp_sc,
-                                                              model->map,
-                                                              model->size,
-                                                              ape->abs_offset,
-                                                              ape->type,
-                                                              head_dim,
-                                                              pos0 + n_tokens - 4u) != 0;
-    }
-    ds4_gpu_tensor_free(tail_hc);
-    return ok;
-}
-
 /* CPU fallback for seeding batched HC state from token embeddings.  On Metal
  * it serves every small batch (a separate GPU embedding command buffer costs
  * more than the host write); on CUDA (C3-Inc5) it is only the degrade path
@@ -32615,19 +32545,6 @@ static bool metal_graph_encode_layer_attention_batch(
                                 DS4_RMS_EPS,
                                 fp8_rows, sc8_rows) != 0;
                     }
-                    if (ok && ratio == 4u) {
-                        ok = metal_graph_refresh_ratio4_compressor_state(g,
-                                model,
-                                bst_kv,
-                                bst_sc,
-                                layer->attn_compressor_kv,
-                                layer->attn_compressor_gate,
-                                layer->attn_compressor_ape,
-                                DS4_N_HEAD_DIM,
-                                comp_width,
-                                (uint32_t)g->ms_positions[0],
-                                f2_head + f2_mid);
-                    }
                     if (ok) g->ms_n_comp[seq][il] = comp_before + comp_chunk;
                     if (ok) ok = ms_emit_keep_restore(g, il, seq, ratio, comp_before, comp_chunk, false);
                     ds4_gpu_tensor_free(sc8_rows);
@@ -32938,19 +32855,6 @@ static bool metal_graph_encode_layer_attention_batch(
                 if (ok && n_comp != 0) {
                     ok = metal_graph_commit_attn_comp_stage(g, il, 0, n_comp);
                 }
-                if (ok && ratio == 4) {
-                    ok = metal_graph_refresh_ratio4_compressor_state(g,
-                                                                     model,
-                                                                     g->layer_attn_state_kv[il],
-                                                                     g->layer_attn_state_score[il],
-                                                                     layer->attn_compressor_kv,
-                                                                     layer->attn_compressor_gate,
-                                                                     layer->attn_compressor_ape,
-                                                                     DS4_N_HEAD_DIM,
-                                                                     comp_width,
-                                                                     pos0,
-                                                                     n_tokens);
-                }
             }
             if (ok) {
                 g->layer_n_comp[il] = n_comp;
@@ -33078,19 +32982,6 @@ static bool metal_graph_encode_layer_attention_batch(
                 }
                 if (ok && comp_chunk != 0) {
                     ok = metal_graph_commit_attn_comp_stage(g, il, comp_before, comp_chunk);
-                }
-                if (ok && ratio == 4) {
-                    ok = metal_graph_refresh_ratio4_compressor_state(g,
-                                                                     model,
-                                                                     g->layer_attn_state_kv[il],
-                                                                     g->layer_attn_state_score[il],
-                                                                     layer->attn_compressor_kv,
-                                                                     layer->attn_compressor_gate,
-                                                                     layer->attn_compressor_ape,
-                                                                     DS4_N_HEAD_DIM,
-                                                                     comp_width,
-                                                                     pos0,
-                                                                     n_tokens);
                 }
                 if (ok) {
                     g->layer_n_comp[il] = comp_before + comp_chunk;
@@ -33481,19 +33372,6 @@ static bool metal_graph_encode_layer_attention_batch(
                             if (fp4_rows) ds4_gpu_tensor_free(fp4_rows);
                             if (sc4_rows) ds4_gpu_tensor_free(sc4_rows);
                         }
-                        if (ok) {
-                            ok = metal_graph_refresh_ratio4_compressor_state(g,
-                                    model,
-                                    ist_kv,
-                                    ist_sc,
-                                    layer->indexer_compressor_kv,
-                                    layer->indexer_compressor_gate,
-                                    layer->indexer_compressor_ape,
-                                    DS4_N_INDEXER_HEAD_DIM,
-                                    index_width,
-                                    (uint32_t)g->ms_positions[0],
-                                    f2_head + f2_mid);
-                        }
                         if (ok) g->ms_n_index_comp[seq][il] = index_before + index_chunk;
                         if (ok) ok = ms_emit_keep_restore(g, il, seq, ratio, index_before, index_chunk, true);
                         ds4_gpu_tensor_free(sc_rows);
@@ -33761,19 +33639,6 @@ static bool metal_graph_encode_layer_attention_batch(
                                                           g->layer_index_comp_scale[il]) != 0;
                 }
                 if (ok) {
-                    ok = metal_graph_refresh_ratio4_compressor_state(g,
-                                                                     model,
-                                                                     g->layer_index_state_kv[il],
-                                                                     g->layer_index_state_score[il],
-                                                                     layer->indexer_compressor_kv,
-                                                                     layer->indexer_compressor_gate,
-                                                                     layer->indexer_compressor_ape,
-                                                                     DS4_N_INDEXER_HEAD_DIM,
-                                                                     index_width,
-                                                                     pos0,
-                                                                     n_tokens);
-                }
-                if (ok) {
                     g->layer_n_index_comp[il] = n_comp;
                     for (uint32_t t = 0; t < n_tokens; t++) {
                         index_counts[t] = (pos0 + t + 1u) / ratio;
@@ -33891,19 +33756,6 @@ static bool metal_graph_encode_layer_attention_batch(
                         }
                         if (fp4_rows) ds4_gpu_tensor_free(fp4_rows);
                         if (sc4_rows) ds4_gpu_tensor_free(sc4_rows);
-                    }
-                    if (ok) {
-                        ok = metal_graph_refresh_ratio4_compressor_state(g,
-                                                                         model,
-                                                                         g->layer_index_state_kv[il],
-                                                                         g->layer_index_state_score[il],
-                                                                         layer->indexer_compressor_kv,
-                                                                         layer->indexer_compressor_gate,
-                                                                         layer->indexer_compressor_ape,
-                                                                         DS4_N_INDEXER_HEAD_DIM,
-                                                                         index_width,
-                                                                         pos0,
-                                                                         n_tokens);
                     }
                     if (ok) {
                         g->layer_n_index_comp[il] = index_before + index_chunk;

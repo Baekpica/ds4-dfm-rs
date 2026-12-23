@@ -2428,18 +2428,6 @@ int ds4_gpu_compressor_prefill_ratio4_replay_tensor(
         ds4_gpu_tensor       *comp_cache_fp8,
         ds4_gpu_tensor       *comp_scale);
 
-int ds4_gpu_compressor_prefill_state_ratio4_tensor(
-        ds4_gpu_tensor       *state_kv,
-        ds4_gpu_tensor       *state_score,
-        const ds4_gpu_tensor *kv_tail,
-        const ds4_gpu_tensor *sc_tail,
-        const void             *model_map,
-        uint64_t                model_size,
-        uint64_t                ape_offset,
-        uint32_t                ape_type,
-        uint32_t                head_dim,
-        uint32_t                pos0);
-
 /* Decode-time attention shim (n_tok=1).  `scalars` is the opaque device-side
  * decode_scalars pointer from ds4_gpu_decode_scalars_device_ptr(); when
  * non-NULL the kernel reads n_raw, raw_start, n_comp from the struct at

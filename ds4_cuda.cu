@@ -31437,48 +31437,6 @@ extern "C" int ds4_gpu_compressor_prefill_ratio4_replay_tensor(
             prev_start, 0, ratio);
     return cuda_ok(cudaGetLastError(), "compressor replay state launch");
 }
-extern "C" int ds4_gpu_compressor_prefill_state_ratio4_tensor(
-        ds4_gpu_tensor       *state_kv,
-        ds4_gpu_tensor       *state_score,
-        const ds4_gpu_tensor *kv_tail,
-        const ds4_gpu_tensor *sc_tail,
-        const void             *model_map,
-        uint64_t                model_size,
-        uint64_t                ape_offset,
-        uint32_t                ape_type,
-        uint32_t                head_dim,
-        uint32_t                pos0) {
-    if (!state_kv || !state_score || !kv_tail || !sc_tail || !model_map ||
-        head_dim == 0 || (ape_type != 0u && ape_type != 1u)) {
-        return 0;
-    }
-    const uint32_t ratio = 4u;
-    const uint32_t width = 2u * head_dim;
-    const uint32_t state_rows = 8u;
-    const uint64_t elem_ape = ape_type == 1u ? 2u : 4u;
-    const uint64_t tail_bytes = (uint64_t)ratio * width * sizeof(float);
-    const uint64_t state_bytes = (uint64_t)state_rows * width * sizeof(float);
-    const uint64_t ape_bytes = (uint64_t)ratio * width * elem_ape;
-    if (ape_offset > model_size || ape_bytes > model_size - ape_offset ||
-        kv_tail->bytes < tail_bytes || sc_tail->bytes < tail_bytes ||
-        state_kv->bytes < state_bytes || state_score->bytes < state_bytes) {
-        return 0;
-    }
-    const char *ape = cuda_model_range_ptr(model_map, ape_offset, ape_bytes, "compressor_ape");
-    if (!ape) return 0;
-    uint64_t state_n = (uint64_t)state_rows * width;
-    if (!cuda_ok(cudaMemsetAsync(state_kv->ptr, 0, (size_t)(state_n * sizeof(float)), ds4_current_stream()),
-                 "compressor state kv zero")) return 0;
-    fill_f32_kernel<<<(state_n + 255) / 256, 256, 0, ds4_current_stream()>>>((float *)state_score->ptr, state_n, -INFINITY);
-    if (!cuda_ok(cudaGetLastError(), "compressor state score fill launch")) return 0;
-    uint64_t n = (uint64_t)ratio * width;
-    compressor_set_rows_kernel<<<(n + 255) / 256, 256, 0, ds4_current_stream()>>>(
-            (float *)state_kv->ptr, (float *)state_score->ptr,
-            (const float *)kv_tail->ptr, (const float *)sc_tail->ptr,
-            ape, 0, ape_type, width, ratio, pos0,
-            0, 0, ratio);
-    return cuda_ok(cudaGetLastError(), "compressor state set launch");
-}
 /* Up to eight decoded tokens on cuda/flash_attn.cuh, over their picks or, where
  * topk is null, every compressed row they see. True: launched, result in *rc. */
 static bool flash_attention_few(

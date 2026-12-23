@@ -22,6 +22,7 @@
 | 6. Gate and up in one S8 pass | 2,414.3 / 2,400.0 | 19.14 / 19.14 | 0.0584 / 0.0058 | 276 | 0.9302 | 0.0342 |
 | 7. Index picks without score rows | 2,504.8 / 2,487.8 | 19.11 / 19.16 | 0.0337 / 0.0062 | 278 | 0.9091 | 0.0333 |
 | 8. A decoded token's rows in spans | 2,508.4 / 2,506.1 | 21.64 / 21.61 | prefill unchanged | | | |
+| State fix | 2,508.4 / 2,512.8 | 21.63 / 21.64 | 0.0434 / 0.0056 | 277 | 0.9137 | 0.0316 |
 
 KL, tokens and NLL are of the 256-token steps. No round moves the engine away from the source beyond what a chunk size does.
 
@@ -224,3 +225,20 @@ Read the counts where a captured graph finds them, not from its arguments. `ds4-
 `DS4_FLASH_ATTN=0` and `DS4_FLASH_INDEX=0` cover these kernels too: over 2K–8K 20.47 and 21.57 tok/s against 21.86. `tests/test_flash_attn` compares them with F64, `tests/test_flash_index` with a plain selection, banks and stale launch counts included.
 
 Rejected: six and eight spans (faster for the window alone, 5 to 60% slower from 512 rows up) and sixteen warps for the scores (faster only past 8,192 keys, 0.9 µs slower below).
+
+## State fix: a wrong compressed row after every chunk
+
+Two faults in one helper, found while round 9 moved its inputs. After a prefill chunk `metal_graph_refresh_ratio4_compressor_state` rebuilt the ratio-4 compressors' eight-row state from the chunk's last four tokens. The next compressed row pools that state, in all 21 sparse layers, for keys and values and for the index.
+
+- Since round 3 a chunk's attention input is E4M3 codes. The helper still read F32 rows there, so the state came from memory that held something else.
+- Since `d997b56c`, for every V4 artifact, a prompt whose length is no multiple of four had its last four tokens put into the rows of a finished window, and the open window's tokens were dropped.
+
+The chunk's own kernels had already left the right state, so the helper, its six calls and its GPU entry are gone. The relative distance of that one row to the same text prefilled in one piece, median of the 21 layers:
+
+| Text, tokens | Keys and values, before | After | Index, before | After |
+|---|---:|---:|---:|---:|
+| 101 / 102 / 103 prefilled, 12 decoded | 0.34 / 0.50 / 1.02 | 0.08 / 0.07 / 0.09 | 0.28 / 0.40 / 0.83 | 0.11 / 0.10 / 0.12 |
+| 1,000 to 1,003 prefilled, 12 decoded | 1.00 to 1.11 | 0.01 to 0.02 | 0.84 to 0.98 | 0.00 to 0.04 |
+| 2,048 in chunks of 1,024 | 0.85 | 0 | 0.79 | 0 |
+
+Its neighbours lie at 0.05 to 0.12 where decode meets prefill, and at 0 between chunks. One row in 64 of a 256-token step did not show in the KL column of rounds 3 to 8, whose logits were measured with the fault. Compare cache rows across a chunk's end, not only logits, and search every reader of a tensor before its format changes.
