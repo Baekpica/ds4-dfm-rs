@@ -18,11 +18,11 @@ use crate::Backend;
 const GIB: u64 = 1 << 30;
 const MIB: u64 = 1 << 20;
 const MIMO_CHECKPOINT_SLOTS: u64 = 8;
-/// INTELLECT-4's Q8_0 weights in q_a, kv, q_b, out_b and the shared expert,
-/// whose blocks the engine replaces by E4M3 codes.
-const INTELLECT4_RECODED: u64 = 43 * 4096 * (1024 + 512 + 2 * 8192 + 3 * 2048);
-/// Those in out_a and the head, which only get an aligned copy.
-const INTELLECT4_COPIED: u64 = 4096 * (43 * 8192 + 129_280);
+/// INTELLECT-4's Q8_0 weights in the attention and the shared expert, whose
+/// blocks the engine replaces by a byte a weight.
+const INTELLECT4_RECODED: u64 = 43 * 4096 * (1024 + 512 + 3 * 8192 + 3 * 2048);
+/// Those in the head, which only gets an aligned copy.
+const INTELLECT4_COPIED: u64 = 4096 * 129_280;
 /// Weights and bytes of a Q8_0 block.
 const Q8_0_WEIGHTS: u64 = 32;
 const Q8_0_BYTES: u64 = 34;

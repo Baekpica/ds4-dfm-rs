@@ -15,7 +15,7 @@ using namespace flash_attn;
 
 static constexpr double ERROR = 0.03;  // relative RMS of a head's 512 channels, over a token
 static constexpr uint32_t CAP = 4352;
-static constexpr float UNIT = 0.0625f, EPS = 1e-6f;
+static constexpr float UNIT = 0.0625f, EPS = 1e-6f, Q_SCALE = 16.0f;  // code of a Q value of 1
 
 #define CK(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) { \
     printf("CUDA %s at line %d\n", cudaGetErrorString(e_), __LINE__); exit(2); } } while (0)
@@ -62,7 +62,7 @@ struct latents {
             for (uint32_t b = 0; b < PACKED_SCALES; b++) {
                 float top = 0;
                 for (uint32_t d = 0; d < 64; d++) { top = std::max(top, fabsf(row[b * 64 + d])); }
-                const float scale = exp2f(ceilf(log2f(top / E4M3_MAX)));
+                const float scale = exp2f(ceilf(log2f(top / flash_dense::E4M3_TOP)));
                 scales[(size_t)r * PACKED_SCALES + b] = scale;
                 for (uint32_t d = b * 64; d < b * 64 + 64; d++) {
                     const uint8_t code = code_of(row[d] / scale);
@@ -132,8 +132,12 @@ static int check(const char *name, const scene &at) {
     }
 
     auto *raw_out = device<uint8_t>((size_t)mirror * KV_ROW), *comp_out = device<uint8_t>((size_t)comp.scales.size() / PACKED_SCALES * KV_ROW);
-    auto *heads = device<__half>(q.size());
-    auto *q_d = upload(q), *sinks_d = upload(sinks), *ring_d = upload(raw.wide), *scales_d = upload(comp.scales);
+    std::vector<uint8_t> q8(q.size());
+    for (size_t i = 0; i < q.size(); i++) { q8[i] = code_of(q[i] * Q_SCALE); }
+    auto *heads = device<int8_t>(q.size());
+    auto *values = device<uint16_t>(q.size() / BLOCK);
+    auto *q_d = upload(q8);
+    auto *sinks_d = upload(sinks), *ring_d = upload(raw.wide), *scales_d = upload(comp.scales);
     auto *codes_d = upload(comp.codes);
     auto *turn_d = upload(turn);
     auto *top_d = at.picks ? upload(top) : nullptr;
@@ -143,16 +147,18 @@ static int check(const char *name, const scene &at) {
         pack_raw<<<(mirror + 7) / 8, 256>>>(raw_out, ring_d, CAP, at.pos0, mirror, first_raw, UNIT);
         if (at.n_comp) { pack_comp<<<(at.n_comp + 7) / 8, 256>>>(comp_out, codes_d, scales_d, at.n_comp, UNIT); }
     };
-    auto run = [&] { tile<<<at.rows, THREADS, sizeof(shared)>>>(heads, q_d, sinks_d, turn_d, kv, at.pos0, UNIT, EPS); };
+    auto run = [&] { tile<<<at.rows, THREADS, sizeof(shared)>>>(heads, values, q_d, sinks_d, turn_d, kv, at.pos0, UNIT, EPS * Q_SCALE * Q_SCALE); };
     pack();
     run();
     CK(cudaGetLastError());
     CK(cudaDeviceSynchronize());
 
-    std::vector<__half> got((size_t)HEADS * DIM);
+    std::vector<int8_t> got((size_t)HEADS * DIM);
+    std::vector<uint16_t> value((size_t)HEADS * DIM / BLOCK);
     double worst = 0;
     for (uint32_t t : {0u, 1u, at.rows / 3, at.rows / 2, at.rows - 1}) {
-        CK(cudaMemcpy(got.data(), heads + (size_t)t * HEADS * DIM, got.size() * sizeof(__half), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(got.data(), heads + (size_t)t * got.size(), got.size(), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(value.data(), values + (size_t)t * value.size(), value.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
         const uint32_t pos = at.pos0 + t, visible = at.ratio ? std::min((pos + at.seen) / at.ratio, at.n_comp) : 0;
         std::vector<const float *> seen;
         for (uint32_t back = 0; back < WINDOW && back <= pos; back++) { seen.push_back(&raw.wide[(size_t)((pos - back) % CAP) * DIM]); }
@@ -191,7 +197,11 @@ static int check(const char *name, const scene &at) {
                 out[NOPE + 2 * j + 1] = b * c - a * n;
             }
             for (uint32_t d = 0; d < DIM; d++) {
-                const double want = out[d] / total, have = __half2float(got[(size_t)h * DIM + d]);
+                const size_t i = (size_t)h * DIM + d;
+                const uint32_t bits = (uint32_t)value[i / BLOCK] << 16;
+                float unit;
+                memcpy(&unit, &bits, sizeof unit);
+                const double want = out[d] / total, have = (double)got[i] * unit;
                 diff += (have - want) * (have - want);
                 norm += want * want;
             }
@@ -201,7 +211,7 @@ static int check(const char *name, const scene &at) {
     const bool ok = worst < ERROR;
     printf("%-28s %4u tokens at %6u, %5u compressed: error %.5f, pack %.2f ms, tile %.2f ms%s\n", name, at.rows, at.pos0,
         at.n_comp, worst, milliseconds(pack), milliseconds(run), ok ? "" : "  FAILED");
-    for (void *p : {(void *)raw_out, (void *)comp_out, (void *)heads, (void *)q_d, (void *)sinks_d, (void *)ring_d,
+    for (void *p : {(void *)raw_out, (void *)comp_out, (void *)heads, (void *)values, (void *)q_d, (void *)sinks_d, (void *)ring_d,
             (void *)scales_d, (void *)codes_d, (void *)turn_d, (void *)top_d}) { CK(cudaFree(p)); }
     return !ok;
 }

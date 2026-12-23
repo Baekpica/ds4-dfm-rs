@@ -1,7 +1,7 @@
 /* DeepSeek V4 Flash's dense matrices in E4M3 (cuda/flash_dense.cuh): Q8_0
  * blocks of E4M3 values give nine codes in ten back, one to eight tokens match
- * F64, cuBLASLt's product matches F64 over the same codes, and an activation
- * lands within half a code; no model.
+ * F64, cuBLASLt's product matches F64 over the same codes, also as codes, and
+ * an activation lands within half a code; no model.
  * DS4_FD_ROWS sets the timed length. */
 #include "cuda/flash_dense.cuh"
 #include <cmath>
@@ -92,12 +92,12 @@ template <uint32_t T> static int check_few(const std::vector<float> &w, const st
     };
     int failed = 0;
     char name[64];
-    few(T, {code, y, n}, {code2, y2, n2}, x_d, cols, {}, 0);
+    few(T, {code, y, n}, {code2, y2, n2}, x_d, cols, 1, {}, 0);
     CK(cudaGetLastError());
     const auto want = product_of(w, n);
     snprintf(name, sizeof name, "%u tokens, two matrices", T);
     failed += report(name, fmax(relative(fetch(y, (size_t)T * n), want), relative(fetch(y2, (size_t)T * n2), product_of(w2, n2))), 1e-5);
-    few(T, {code, y, n}, {}, x_d, cols, {state, upload(was), upload(mixes), upload(add)}, 0);
+    few(T, {code, y, n}, {}, x_d, cols, 1, {state, upload(was), upload(mixes), upload(add)}, 0);
     CK(cudaGetLastError());
     std::vector<double> hc(was.size());
     for (uint32_t t = 0; t < T; t++) {
@@ -147,18 +147,26 @@ static int check() {
     }
     for (auto &v : w2) { v = (float)__nv_fp8_e4m3(normal(rng) * 0.05f * SCALE) / SCALE; }
     auto *code = device<uint8_t>(w.size()), *code_2 = device<uint8_t>(w2.size());
-    auto *miss = device<float>(2);
+    auto *seen = device<sums>(1);
     auto run = [&](uint8_t *to, const std::vector<float> &v) {
-        CK(cudaMemset(miss, 0, 8));
-        recode<<<(v.size() / 32 + ROWS - 1) / ROWS, THREADS>>>(to, upload(q8_0(v)), v.size() / 32, miss);
+        CK(cudaMemset(seen, 0, sizeof(sums)));
+        recode<<<v.size() / SPAN, THREADS>>>(to, upload(q8_0(v)), seen);
         CK(cudaGetLastError());
-        const auto m = fetch(miss, 2);
-        return sqrt((double)m[0] / m[1]);
+        return fetch(seen, 1)[0];
     };
+    const auto distance = [](const sums &s) { return sqrt((double)s.far / s.all); };
     int failed = 0;
-    failed += report("Q8_0 of other values, distance", 0.02 - run(code, wide), 0);
+    failed += report("Q8_0 of other values, distance", 0.02 - distance(run(code, wide)), 0);
     run(code_2, w2);
-    failed += report("Q8_0 of E4M3 values, distance", run(code, w), 0.01);
+    const sums same = run(code, w);
+    failed += report("Q8_0 of E4M3 values, distance", distance(same), 0.01);
+    double longest = 0;
+    for (uint32_t r = 0; r < n; r++) {
+        double own = 0;
+        for (uint32_t c = 0; c < cols; c++) { own += (double)w[(size_t)r * cols + c] * w[(size_t)r * cols + c]; }
+        longest = fmax(longest, own);
+    }
+    failed += report("longest row not seen", fabs(same.span / longest - 1), 1e-3);  // Q8_0's own error
     auto value = [](uint8_t b) { __nv_fp8_e4m3 e; e.__x = b; return (float)e / SCALE; };
     const auto got = fetch(code, w.size());
     size_t off = 0;
@@ -200,6 +208,20 @@ static int check() {
     std::vector<float> back(want.size());
     for (size_t i = 0; i < back.size(); i++) { back[i] = __bfloat162float(short_y[i]); }
     failed += report("200 tokens, BF16 out", relative(back, want), 3e-3);
+
+    auto *y8 = device<uint8_t>(want.size());
+    const float y_scale = 32.0f;
+    if (!math.mul(y8, CUDA_R_8F_E4M3, code, x8, x_scale, tokens, cols, n, 0, y_scale)) {
+        printf("cuBLASLt refused E4M3 out  FAILED\n");
+        return failed + 1;
+    }
+    const auto codes_y = fetch(y8, want.size());
+    size_t wrong = 0;
+    for (size_t i = 0; i < want.size(); i++) {
+        const double v = want[i] * y_scale;
+        wrong += !(fabs(value(codes_y[i]) * SCALE - v) <= fmax(fabs(v), 1.0 / 64) * (1.0 / 16 + 1e-4));
+    }
+    failed += report("200 tokens, E4M3 out, codes wrong", wrong, 0);
     return failed + check_swiglu();
 }
 
@@ -221,7 +243,7 @@ static void timing(uint32_t tokens) {
         uint32_t i = 0;
         const float a = milliseconds([&] { math.mul(y, CUDA_R_16BF, w + bytes * (i++ % copies), x, 1, tokens, m.cols, m.rows, 0); });
         const float b = milliseconds([&] { math.mul(y, CUDA_R_32F, w + bytes * (i++ % copies), x, 1, tokens, m.cols, m.rows, 0); });
-        const float d = milliseconds([&] { rows<1><<<(m.rows + ROWS - 1) / ROWS, THREADS>>>({w + bytes * (i++ % copies), y, m.rows}, {}, one, m.cols, {}); }, 64);
+        const float d = milliseconds([&] { rows<1, E4M3><<<(m.rows + ROWS - 1) / ROWS, THREADS>>>({w + bytes * (i++ % copies), y, m.rows}, {}, one, m.cols, 1, {}); }, 64);
         CK(cudaGetLastError());
         const double flop = 2e-9 * tokens * m.cols * m.rows;
         printf("%-12s %u tokens: BF16 %.3f ms (%.0f TFLOPS), F32 %.3f ms; one token %.1f us (%.0f GB/s)\n", m.name, tokens, a, flop / a, b, d * 1e3, bytes / d * 1e-6);

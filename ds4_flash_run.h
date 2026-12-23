@@ -11,7 +11,7 @@ typedef enum { DS4_FLASH_F32, DS4_FLASH_BF16 } ds4_flash_float;
 
 /* Its attention (cuda/flash_attn.cuh). */
 typedef struct {
-    uint64_t sinks_offset;
+    uint64_t sinks_offset, q_b_offset;
     uint32_t n_tokens;
     uint32_t pos0;                /* absolute position of its first token */
     uint32_t before;              /* raw rows kept ahead of it, below the window */

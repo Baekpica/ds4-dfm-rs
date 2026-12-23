@@ -22,6 +22,15 @@ compute_89 PTX path. See [issue #164](https://github.com/Baekpica/ds4-dfm-rs/iss
 
 cuBLASLt multiplies dense E4M3 matrices by E4M3 activations on GB10, with F32 or BF16 out and one factor per product. That suits a matrix whose source was E4M3, whatever the GGUF stores: INTELLECT-4's Q8_0 projections return to E4M3 at load, nine codes in ten exactly, and end closer to the source. One power of two serves all 301 matrices, and a norm's weights bound the activations without a pass over them. Prefill rose from 1,309 to 1,399 tok/s, decode from 18.59 to 19.05, and 4.45 GiB of device memory came free. The coarser activation grid costs KL 0.008 against BF16 with NLL unchanged. The first product of a new length spends 5 ms on planning, later ones under 0.2 ms. DeepSeek V4 Flash and V4.1 share these matrices and were not measured. [INTELLECT-4 round 2](../../evidence/campaigns/2026-12/intellect4-optimization.md#2-dense-matrices-in-e4m3) · [Kernels](../../../cuda/flash_dense.cuh) · [Test](../../../tests/test_flash_dense.cu)
 
+S8 products run at the E4M3 rate and round less where a scale can follow the data: a peak scale per 128 values against E4M3's three mantissa bits. INTELLECT-4 multiplies attention heads by out_a that way. Four findings carry over:
+
+- **Sums stay in S32 registers read as F32.** Start an accumulator from the bits of 12582912.0 (1.5·2²³); read as F32 it is that bias plus the sum while the sum is below 2²². One FMA then moves a sum into the next stage's units: `v = fma(v, turn, fma(-BIAS, turn, BIAS))`. Code norms of at most 2,000 on both sides bound the sum.
+- **F32 work after a product takes tensor time.** With eight warps an E4M3 or S8 product costs 16.0 clocks in a chain; one F32 operation a value after every fourth product makes it 17.0, two make it 19.7, and a subtraction and an FMA after every product 25.4. Lengthen the chain, not the tail.
+- **A burst of `cp.async` holds its warp until the memory pipe took it all.** Twelve copies of a stage at once: 3.2 ms for out_a; one after every fourth product: 2.0.
+- **Blocks that walk several items**, load the next one during the last stage of this one and gather codes for whole-line stores: 1.89 to 1.68–1.78 ms.
+
+cuBLASLt also writes E4M3 (`CUDA_R_8F_E4M3` for D, BF16 for C with a null pointer and beta 0), with the scale in alpha: 1.78 ms against 3.05 in F32 for 4,096 × 1,024 × 32,768. [INTELLECT-4 round 5](../../evidence/campaigns/2026-12/intellect4-optimization.md#5-queries-heads-and-out_a-in-8-bits) · [Kernel](../../../cuda/flash_out.cuh) · [Test](../../../tests/test_flash_out.cu)
+
 ## Numerical constraints and performance bound
 
 Gemma's grouped 13-bit hVQ prefill can feed decoded BF16 tiles to WMMA

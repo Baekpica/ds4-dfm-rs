@@ -16882,29 +16882,6 @@ int ds4_gpu_attention_output_q8_batch_inverse_rope_tensor(
     return 0;
 }
 
-/* CUDA only: Metal keeps the kernels it has. */
-int ds4_gpu_flash_attn_ready(uint32_t n_tokens) {
-    (void)n_tokens;
-    return 0;
-}
-
-int ds4_gpu_flash_attn_tensor(ds4_gpu_tensor *heads, const ds4_gpu_tensor *q,
-        const ds4_gpu_tensor *raw_kv, const ds4_gpu_tensor *comp_fp8, const ds4_gpu_tensor *comp_scale,
-        const ds4_gpu_tensor *picks, const void *model_map, uint64_t model_size,
-        const ds4_gpu_flash_attn_run *run) {
-    (void)heads; (void)q; (void)raw_kv; (void)comp_fp8; (void)comp_scale; (void)picks;
-    (void)model_map; (void)model_size; (void)run;
-    return 0;
-}
-
-int ds4_gpu_flash_attn_output_tensor(ds4_gpu_tensor *out, ds4_gpu_tensor *low, const void *model_map,
-        uint64_t model_size, uint64_t out_a_offset, uint64_t out_b_offset, uint32_t out_dim,
-        const ds4_gpu_tensor *heads, uint32_t n_tokens) {
-    (void)out; (void)low; (void)model_map; (void)model_size; (void)out_a_offset;
-    (void)out_b_offset; (void)out_dim; (void)heads; (void)n_tokens;
-    return 0;
-}
-
 int ds4_gpu_head_rms_norm_rope_tail_scalars_tensor(
         ds4_gpu_tensor *x, uint32_t n_tok, uint32_t n_head, uint32_t head_dim,
         uint32_t n_rot, const void *scalars, int32_t pos_offset, uint32_t pos_stride,

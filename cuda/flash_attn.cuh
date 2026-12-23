@@ -2,6 +2,7 @@
 #define DS4_FLASH_ATTN_CUH
 
 #include "xing41_fa8.cuh"
+#include "flash_dense.cuh"
 
 /* DeepSeek V4 Flash attention over a long run of one sequence.
  *
@@ -21,11 +22,16 @@
  * picks differ. Q is normalised and turned here, O is turned back, so neither
  * makes another round trip through memory.
  *
+ * Q comes and O leaves in 8 bits: as F32 and F16 they were 805 MB for 4,096
+ * tokens, 3.3 ms at DRAM's rate, more than the products take.
+ *
  * Arithmetic: `pack_*` moves the cache's codes to one scale per layer, exact
- * for all but the smallest codes (scales are powers of two). Q rounds to E4M3
- * at one scale per (head, half), the softmax's P at 1/256; the 448 channels
- * divide by the sum of the rounded P, the rotary ones, F16 throughout, by the
- * exact sum. Scores, softmax and O accumulate in F32. */
+ * for all but the smallest codes (scales are powers of two). Q's E4M3 codes
+ * have one scale for the run, which its RMS norm cancels; its rotary channels
+ * widen to turn. The softmax's P rounds at 1/256; the 448 channels divide by
+ * the sum of the rounded P, the rotary ones, F16 throughout, by the exact sum.
+ * Scores, softmax and O accumulate in F32. O rounds to S8, a scale per 128
+ * channels, for flash_out::project. */
 namespace flash_attn {
 
 using xing_fa8::e4m3x4;
@@ -41,6 +47,7 @@ enum : uint32_t {
     WINDOW = 128,
     TOP = 512,
     KEYS = 32,  // per tile
+    BLOCK = 128,  // channels of O under one scale
     WARPS = 8,
     THREADS = WARPS * 32,
     STEPS = NOPE / 2 / 32,                  // k32 products over a warp's codes
@@ -53,13 +60,14 @@ enum : uint32_t {
 };
 static_assert(TAIL_ROW == uint32_t(L31_FA_PE_ROW) && KEYS == uint32_t(GLMVQ_FA_KEYS) && WINDOW % KEYS == 0);
 
-static constexpr float P_RANGE = 256.0f, E4M3_MAX = 448.0f;
+static constexpr float P_RANGE = 256.0f;
+static constexpr float BIAS = 12582912.0f;  // 1.5 x 2^23: added to it, a float rounds to a whole number in the low bits
 static constexpr uint32_t E4M3_ONES = 0x38383838u;
 
 struct shared {
     uint8_t code[2][KEYS * CODE_ROW], tail[2][KEYS * TAIL_ROW];
     float part[WARPS][16 * KEYS];
-    float square[WARPS][16];
+    float square[WARPS][16], peak[WARPS][16][DIM / BLOCK];
     uint32_t top[TOP], key[2][KEYS];
 };
 static_assert(sizeof(shared) <= 101376, "one block per SM");
@@ -92,8 +100,17 @@ __device__ __forceinline__ uint32_t half2_bits(float a, float b) {
     return *(const uint32_t *)&v;
 }
 
+/* The value of a code of 1 for a block of channels with this peak, in a group
+ * of heads with this sum of squares: a BF16 number, rounded up. */
+__device__ __forceinline__ float s8_unit(float peak, float squares) {
+    const float v = fmaxf(fmaxf(peak / flash_dense::S8_TOP, sqrtf(squares) / flash_dense::S8_NORM), 1e-20f);
+    return __uint_as_float((__float_as_uint(v) + 0xffffu) & 0xffff0000u);
+}
+
+/* heads: S8 [token][head][channel]; scales: BF16 [token][head][block], the
+ * value of a code of 1. q: E4M3 codes; eps in their units. */
 __global__ void __launch_bounds__(THREADS, 1) tile(
-        __half *heads, const float *q, const float *sinks, const float2 *turn, keys kv,
+        int8_t *heads, uint16_t *scales, const uint8_t *q, const float *sinks, const float2 *turn, keys kv,
         uint32_t pos0, float unit, float eps) {
     extern __shared__ __align__(16) uint8_t bytes[];
     shared &s = *reinterpret_cast<shared *>(bytes);
@@ -109,40 +126,30 @@ __global__ void __launch_bounds__(THREADS, 1) tile(
 
     auto meet = [&] { asm volatile("bar.sync %0, %1;" :: "r"(1 + group), "r"(64) : "memory"); };
 
-    // Q: this warp's channels of heads r and r + 8, as A fragments.
-    const float *src = q + ((uint64_t)row * HEADS + head0 + r) * DIM;
+    /* Q: this warp's channels of heads r and r + 8. Its codes are A fragments
+     * as they lie, and B ones of heads 8h..8h+7: the diagonal of that product
+     * is the heads' squares. */
+    const uint8_t *src = q + ((uint64_t)row * HEADS + head0 + r) * DIM;
     uint32_t qa[STEPS][4], qt[2][4];
     float gain[2];  // code products to scores, base 2
     {
-        float4 wide[STEPS][4];
-        float2 tail[2][4];
-        float top[2] = {}, square[2] = {};
+        float square[2][4] = {};
         #pragma unroll
-        for (uint32_t k = 0; k < STEPS; k++) {
+        for (uint32_t k = 0; k <= STEPS; k++) {
+            const uint32_t from = k < STEPS ? (half * STEPS + k) * 32 : NOPE + half * 32;
+            uint32_t a[4];
             #pragma unroll
             for (uint32_t f = 0; f < 4; f++) {
-                const uint32_t h = f & 1u;
-                const float4 v = *(const float4 *)(src + h * 8 * DIM + (half * STEPS + k) * 32 + 16 * (f >> 1) + 4 * q4);
-                wide[k][f] = v;
-                top[h] = fmaxf(fmaxf(fmaxf(top[h], fabsf(v.x)), fmaxf(fabsf(v.y), fabsf(v.z))), fabsf(v.w));
-                square[h] = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, fmaf(v.w, v.w, square[h]))));
+                a[f] = *(const uint32_t *)(src + (f & 1u) * 8 * DIM + from + 16 * (f >> 1) + 4 * q4);
+                if (k < STEPS) { qa[k][f] = a[f]; }
             }
-        }
-        #pragma unroll
-        for (uint32_t k = 0; k < 2; k++) {
-            #pragma unroll
-            for (uint32_t f = 0; f < 4; f++) {
-                const float2 v = *(const float2 *)(src + (f & 1u) * 8 * DIM + NOPE + (half * 2 + k) * 16 +
-                    8 * (f >> 1) + 2 * q4);
-                tail[k][f] = v;
-                square[f & 1u] = fmaf(v.x, v.x, fmaf(v.y, v.y, square[f & 1u]));
-            }
+            mma8(square[0], a, a[0], a[2]);
+            mma8(square[1], a, a[1], a[3]);
         }
         #pragma unroll
         for (uint32_t h = 0; h < 2; h++) {
-            quad_max(top[h]);
-            quad_sum(square[h]);
-            if (!q4) { s.square[warp][r + 8 * h] = square[h]; }
+            const float v = __shfl_sync(~0u, square[h][2 * h + (r & 1u)], (lane & ~3u) | r >> 1);
+            if (!q4) { s.square[warp][r + 8 * h] = v; }
         }
         meet();
 
@@ -151,36 +158,28 @@ __global__ void __launch_bounds__(THREADS, 1) tile(
         #pragma unroll
         for (uint32_t h = 0; h < 2; h++) {
             const float norm = rsqrtf((s.square[warp][r + 8 * h] + s.square[other][r + 8 * h]) / DIM + eps) * root;
-            const float inv = top[h] > 0.0f ? E4M3_MAX / top[h] : 0.0f;
-            gain[h] = norm * unit * top[h] / E4M3_MAX;
-            #pragma unroll
-            for (uint32_t k = 0; k < STEPS; k++) {
-                #pragma unroll
-                for (uint32_t f = h; f < 4; f += 2) {
-                    const float4 v = wide[k][f];
-                    qa[k][f] = e4m3x4(v.x * inv, v.y * inv, v.z * inv, v.w * inv);
-                }
-            }
+            gain[h] = norm * unit;
             #pragma unroll
             for (uint32_t k = 0; k < 2; k++) {
                 #pragma unroll
                 for (uint32_t f = h; f < 4; f += 2) {
+                    const float2 v = flash_dense::wide2(*(const uint16_t *)(src + h * 8 * DIM + NOPE + (half * 2 + k) * 16 +
+                        8 * (f >> 1) + 2 * q4));
                     const float2 c = cs[(half * 2 + k) * 8 + 4 * (f >> 1) + q4];
-                    const float a = tail[k][f].x * norm, b = tail[k][f].y * norm;
+                    const float a = v.x * norm, b = v.y * norm;
                     qt[k][f] = half2_bits(a * c.x + b * c.y, b * c.x - a * c.y);
                 }
             }
         }
     }
 
-    // Warp w brings a tile's keys 4w..4w+3.
-    auto issue = [&](uint32_t t, uint32_t buf) {
-        constexpr uint32_t mine = KEYS / WARPS;
-        const bool raw = t < WINDOW / KEYS;
+    // Warp w brings a tile's keys 4w..4w+3; lane i names the i-th, and all copy it.
+    constexpr uint32_t mine = KEYS / WARPS;
+    const auto name = [&](uint32_t t, uint32_t buf) {
         uint32_t id = NONE;
         if (lane < mine) {
             const uint32_t slot = t * KEYS + warp * mine + lane;
-            if (raw) {
+            if (t < WINDOW / KEYS) {
                 id = row + slot >= kv.first_raw ? row + slot : NONE;
             } else {
                 id = kv.top ? s.top[slot - WINDOW] : slot - WINDOW;
@@ -188,20 +187,19 @@ __global__ void __launch_bounds__(THREADS, 1) tile(
             }
             s.key[buf][warp * mine + lane] = id;
         }
-        #pragma unroll
-        for (uint32_t i = 0; i < mine; i++) {
-            const uint32_t slot = warp * mine + i, k = __shfl_sync(~0u, id, i);
-            const uint32_t size = k == NONE ? 0 : 16;
-            const uint8_t *from = (raw ? kv.raw : kv.comp) + (uint64_t)(k == NONE ? 0 : k) * KV_ROW;
-            if (lane < NOPE / 16) { glmvq_fa_copy(s.code[buf] + code_at(slot, lane), from + lane * 16, size); }
-            if (lane < TAIL_ROW / 16) {
-                glmvq_fa_copy(s.tail[buf] + l31_fa_pe_swz(slot, lane), from + NOPE + lane * 16, size);
-            }
-        }
+        return id;
+    };
+    const auto copy = [&](uint32_t t, uint32_t buf, uint32_t id, uint32_t i) {
+        const uint32_t slot = warp * mine + i, k = __shfl_sync(~0u, id, i);
+        const uint32_t size = k == NONE ? 0 : 16;
+        const uint8_t *from = (t < WINDOW / KEYS ? kv.raw : kv.comp) + (uint64_t)(k == NONE ? 0 : k) * KV_ROW;
+        if (lane < NOPE / 16) { glmvq_fa_copy(s.code[buf] + code_at(slot, lane), from + lane * 16, size); }
+        if (lane < TAIL_ROW / 16) { glmvq_fa_copy(s.tail[buf] + l31_fa_pe_swz(slot, lane), from + NOPE + lane * 16, size); }
     };
 
     // The sink is the first key: weight 1, no value.
-    float o8[2 * STEPS * 2][4] = {}, ot[4][4] = {}, sum8[4] = {P_RANGE, P_RANGE, P_RANGE, P_RANGE};
+    float o[4 * STEPS + 4][4] = {}, sum8[4] = {P_RANGE, P_RANGE, P_RANGE, P_RANGE};
+    float (*ot)[4] = o + 4 * STEPS;                      // rotary channels
     float m[2], l[2];
     #pragma unroll
     for (uint32_t h = 0; h < 2; h++) {
@@ -211,14 +209,16 @@ __global__ void __launch_bounds__(THREADS, 1) tile(
 
     // Picks land with the first tile; the first compressed tile is issued after it.
     if (kv.top && tid < TOP / 4) { glmvq_fa_copy(s.top + 4 * tid, kv.top + (uint64_t)row * TOP + 4 * tid, 16); }
-    issue(first, 0);
+    const uint32_t opening = name(first, 0);
+    #pragma unroll
+    for (uint32_t i = 0; i < mine; i++) { copy(first, 0, opening, i); }
     asm volatile("cp.async.commit_group;" ::: "memory");
     for (uint32_t t = first; t < tiles; t++) {
         const uint32_t buf = (t - first) & 1u, mat = lane >> 3;
         asm volatile("cp.async.wait_group 0;" ::: "memory");
         __syncthreads();
-        if (t + 1 < tiles) { issue(t + 1, buf ^ 1u); }
-        asm volatile("cp.async.commit_group;" ::: "memory");
+        const bool more = t + 1 < tiles;
+        const uint32_t next = more ? name(t + 1, buf ^ 1u) : NONE;
         const uint8_t *code = s.code[buf], *tail = s.tail[buf];
 
         float x[4][4] = {};
@@ -231,6 +231,8 @@ __global__ void __launch_bounds__(THREADS, 1) tile(
                 mma8(x[j], qa[k], b[0], b[1]);
                 mma8(x[j + 1], qa[k], b[2], b[3]);
             }
+            // All at once, the copies would hold the warp until the memory pipe took them.
+            if (more && k % 2) { copy(t + 1, buf ^ 1u, next, k / 2); }
         }
         #pragma unroll
         for (uint32_t j = 0; j < 4; j++) {
@@ -287,9 +289,7 @@ __global__ void __launch_bounds__(THREADS, 1) tile(
                 acc[0] *= shrink[0]; acc[1] *= shrink[0]; acc[2] *= shrink[1]; acc[3] *= shrink[1];
             };
             #pragma unroll
-            for (uint32_t u = 0; u < 4 * STEPS; u++) { scale(o8[u]); }
-            #pragma unroll
-            for (uint32_t u = 0; u < 4; u++) { scale(ot[u]); }
+            for (uint32_t u = 0; u < 4 * STEPS + 4; u++) { scale(o[u]); }
             scale(sum8);
         }
 
@@ -307,8 +307,9 @@ __global__ void __launch_bounds__(THREADS, 1) tile(
         for (uint32_t c = 0; c < 2 * STEPS; c++) {
             uint32_t v[4];
             ldsm8t(v, code + code_at(key, half * 2 * STEPS + c));
-            mma8(o8[2 * c], p8, v[0], v[2]);
-            mma8(o8[2 * c + 1], p8, v[1], v[3]);
+            mma8(o[2 * c], p8, v[0], v[2]);
+            mma8(o[2 * c + 1], p8, v[1], v[3]);
+            if (more && c == 1) { copy(t + 1, buf ^ 1u, next, mine - 1); }
         }
         mma8(sum8, p8, E4M3_ONES, E4M3_ONES);
         #pragma unroll
@@ -323,22 +324,65 @@ __global__ void __launch_bounds__(THREADS, 1) tile(
                 tail_elem::mma(ot[u + 1], pt, v[2], v[3]);
             }
         }
+        asm volatile("cp.async.commit_group;" ::: "memory");
     }
 
+    /* O: divided and turned back, then S8. A block of channels has parts in
+     * both halves: the chunks of eight a half owns, by part, and each part's
+     * block, a hex digit from the right. */
+    const auto part_of = [](uint32_t u) { return u < 4 ? 0u : u < 16 ? 1u : u < 20 ? 2u : u < 28 ? 3u : 4u; };
+    const uint32_t blocks = half ? 0x33221u : 0x31100u;
+    float top[2][5] = {}, square[2] = {};
     #pragma unroll
     for (uint32_t h = 0; h < 2; h++) {
         quad_sum(l[h]);
-        __half *dst = heads + ((uint64_t)row * HEADS + head0 + r + 8 * h) * DIM + 2 * q4;
         const float inv8 = unit / sum8[2 * h], inv = 1.0f / l[h];
         #pragma unroll
-        for (uint32_t u = 0; u < 4 * STEPS; u++) {
-            *(uint32_t *)(dst + half * (NOPE / 2) + 8 * u) = half2_bits(o8[u][2 * h] * inv8, o8[u][2 * h + 1] * inv8);
+        for (uint32_t u = 0; u < 4 * STEPS + 4; u++) {
+            float &a = o[u][2 * h], &b = o[u][2 * h + 1], &most = top[h][part_of(u)];
+            if (u < 4 * STEPS) {
+                a *= inv8;
+                b *= inv8;
+            } else {
+                const float2 c = cs[half * (ROPE / 4) + 4 * (u - 4 * STEPS) + q4];
+                const float x = a * inv, y = b * inv;
+                a = x * c.x - y * c.y;
+                b = x * c.y + y * c.x;
+            }
+            most = fmaxf(most, fmaxf(fabsf(a), fabsf(b)));
+            square[h] = fmaf(a, a, fmaf(b, b, square[h]));
         }
         #pragma unroll
-        for (uint32_t u = 0; u < 4; u++) {
-            const float2 c = cs[half * (ROPE / 4) + 4 * u + q4];
-            const float a = ot[u][2 * h] * inv, b = ot[u][2 * h + 1] * inv;
-            *(uint32_t *)(dst + NOPE + half * (ROPE / 2) + 8 * u) = half2_bits(a * c.x - b * c.y, a * c.y + b * c.x);
+        for (uint32_t i = 16; i; i >>= 1) { square[h] += __shfl_xor_sync(~0u, square[h], i); }
+        if (!lane) { s.square[warp][h] = square[h]; }
+        #pragma unroll
+        for (uint32_t p = 0; p < 5; p++) { quad_max(top[h][p]); }
+        #pragma unroll
+        for (uint32_t b = 0; b < DIM / BLOCK; b++) {
+            float most = 0.0f;
+            #pragma unroll
+            for (uint32_t p = 0; p < 5; p++) { most = fmaxf(most, (blocks >> 4 * p & 15u) == b ? top[h][p] : 0.0f); }
+            if (!q4) { s.peak[warp][r + 8 * h][b] = most; }
+        }
+    }
+    meet();
+    #pragma unroll
+    for (uint32_t h = 0; h < 2; h++) {
+        const uint32_t i = r + 8 * h;
+        const float squares = s.square[warp][h] + s.square[other][h];
+        const auto value = [&](uint32_t b) { return s8_unit(fmaxf(s.peak[warp][i][b], s.peak[other][i][b]), squares); };
+        const uint64_t head = (uint64_t)row * HEADS + head0 + i;
+        if (q4 < 2) { scales[head * (DIM / BLOCK) + 2 * half + q4] = (uint16_t)(__float_as_uint(value(2 * half + q4)) >> 16); }
+
+        float inv[5];
+        #pragma unroll
+        for (uint32_t p = 0; p < 5; p++) { inv[p] = 1.0f / value(blocks >> 4 * p & 15u); }
+        #pragma unroll
+        for (uint32_t u = 0; u < 4 * STEPS + 4; u++) {
+            const uint32_t channel = u < 4 * STEPS ? half * (NOPE / 2) + 8 * u : NOPE + half * (ROPE / 2) + 8 * (u - 4 * STEPS);
+            const uint32_t x = __float_as_uint(fmaf(o[u][2 * h], inv[part_of(u)], BIAS));
+            const uint32_t y = __float_as_uint(fmaf(o[u][2 * h + 1], inv[part_of(u)], BIAS));
+            *(uint16_t *)(heads + head * DIM + channel + 2 * q4) = (uint16_t)((x & 255u) | y << 8);
         }
     }
 }

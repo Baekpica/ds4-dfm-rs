@@ -973,6 +973,8 @@ enum cuda_derived_kind {
     /* A dense Q8_0 matrix as E4M3 codes (cuda/flash_dense.cuh). REPLACE: the
      * blocks stay cold, so consumers look for the codes first. */
     CUDA_DERIVED_Q8_0_E4M3 = 9,
+    /* One as S8 rows, their F32 scales behind them. Comes with the former. */
+    CUDA_DERIVED_Q8_0_ROW_S8 = 10,
 };
 
 struct cuda_derived_range {
@@ -994,7 +996,7 @@ struct cuda_derived_range {
                                    unit span covers source_offset/_bytes */
     int unit_lo;
     int unit_hi;
-    float x_scale;              /* E4M3 kind: the activations' scale */
+    float x_scale, y_scale;     /* E4M3 kind: codes of a value of 1, in and out */
 };
 
 /* memgov D1a-1: the exact-hit indexes key on (source map, offset) -- a
@@ -1037,13 +1039,13 @@ static cuda_range_index g_q8_f16_by_offset;
 static std::vector<cuda_q8_f32_range> g_q8_f32_ranges;
 static cuda_range_index g_q8_f32_by_offset;
 static std::vector<cuda_derived_range> g_derived_ranges;
-static uint32_t g_dense_fp8_count;      /* CUDA_DERIVED_Q8_0_E4M3 entries */
+static uint32_t g_dense_fp8_count;      /* dense matrices in 8 bits: all the engine marked, or none */
 
-/* The E4M3 codes that replaced a dense Q8_0 matrix, or null. */
-static const cuda_derived_range *cuda_dense_fp8(const void *map, uint64_t offset) {
+/* The codes that replaced a dense Q8_0 matrix, or null. */
+static const cuda_derived_range *cuda_dense_fp8(const void *map, uint64_t offset, uint32_t kind = CUDA_DERIVED_Q8_0_E4M3) {
     if (g_dense_fp8_count == 0) { return nullptr; }
     for (const cuda_derived_range &r : g_derived_ranges) {
-        if (r.kind == CUDA_DERIVED_Q8_0_E4M3 && r.source_offset == offset && r.host_base == map) { return &r; }
+        if (r.kind == kind && r.source_offset == offset && r.host_base == map) { return &r; }
     }
     return nullptr;
 }
@@ -6993,7 +6995,7 @@ static int cuda_build_derived_artifacts_from_catalog(
         built_bytes += part;
     }
     if (ok && build_e4m3) {
-        ok = ds4_repack_build_q8_e4m3(a, arts, &part);
+        ok = ds4_repack_build_dense8(a, arts, &part);
         built_bytes += part;
     }
     if (ok && build_q8) {
@@ -7051,8 +7053,9 @@ static int cuda_build_derived_artifacts_from_catalog(
         cuda_mem_note_alloc_src(DS4_MEMC_WEIGHT_ARTIFACT, DS4_MEMD_UNIFIED_DEVICE,
                                 art.bytes, art.bytes, model_map);
         published++;
-        if (art.kind == CUDA_DERIVED_Q8_0_E4M3) {
+        if (art.t->x_bound > 0.0f) {
             g_derived_ranges.back().x_scale = flash_dense::fit(art.t->x_bound);
+            g_derived_ranges.back().y_scale = flash_dense::fit(art.t->x_bound * art.longest);
             g_dense_fp8_count++;
         }
     }
@@ -7165,7 +7168,7 @@ extern "C" int ds4_gpu_model_range_replaced(
         uint64_t offset,
         uint64_t bytes) {
     if (bytes == 0) return 0;
-    if (cuda_dense_fp8(model_map, offset)) return 1;
+    if (cuda_dense_fp8(model_map, offset) || cuda_dense_fp8(model_map, offset, CUDA_DERIVED_Q8_0_ROW_S8)) return 1;
     if (!cuda_model_map_replaces_complete(model_map)) return 0;
     for (const cuda_derived_range &r : g_derived_ranges) {
         if (r.host_base == model_map &&
@@ -13308,15 +13311,10 @@ __global__ static void attention_outa_rope_cs_table_kernel(
  * law).  Q8 dequant is the byte-trick (biased byte ORed into a f16
  * mantissa, bias subtracted exactly, single-rounded __hmul2) --
  * bit-identical to round_f16(d*q), no F32 pipe in the staging loop. */
-/* The heads out_a reads: F32 to turn back on the way in, or F16 that
- * flash_attn::tile already turned. */
-enum outa_heads { OUTA_TURN, OUTA_HALF };
-
-template <outa_heads HEADS>
 __global__ static void __launch_bounds__(kOAWarps * 32u, 2)
 attention_outa_fused_own_kernel(
         float *low,                       /* [n_tokens][kOALow] interleaved */
-        const void *heads,                /* [n_tokens][kOAGroups][kOAK]    */
+        const float *heads,               /* [n_tokens][kOAGroups][kOAK]    */
         const float2 *tab,                /* [n_tokens][kOANRot/2]          */
         const __half *a_sc,               /* aligned q8: scales plane       */
         const int8_t *a_qs,               /* aligned q8: qs plane           */
@@ -13327,8 +13325,6 @@ attention_outa_fused_own_kernel(
          * to quantize_mmq_q8_1<D4> (amax is order-insensitive; d_inv and
          * d replicate the reference's exact division expressions). */
         char *y_q8,
-        uint8_t *codes,                   /* E4M3 in place of `low`, or NULL */
-        float code_scale,
         uint32_t n_tokens) {
     namespace wmma = nvcuda::wmma;
     extern __shared__ __half oa_smem[];
@@ -13360,24 +13356,13 @@ attention_outa_fused_own_kernel(
 #pragma unroll
         for (uint32_t s = 0; s < XSTEPS; s++) {
             const uint32_t t = row0 + xlr + s * XRSTEP;
-            const uint64_t at = ((uint64_t)t * kOAGroups + g) * kOAK + k0 + xlc;
-            vx[s] = make_int4(0, 0, 0, 0);
-            if (t >= n_tokens) continue;
-            if constexpr (HEADS == OUTA_HALF) {
-                const int2 v = *(const int2 *)((const __half *)heads + at);
-                vx[s].x = v.x;
-                vx[s].y = v.y;
-            } else {
-                vx[s] = *(const int4 *)((const float *)heads + at);
-            }
+            vx[s] = (t < n_tokens)
+                ? *(const int4 *)(heads + ((uint64_t)t * kOAGroups + g) * kOAK + k0 + xlc)
+                : make_int4(0, 0, 0, 0);
         }
 #pragma unroll
         for (uint32_t s = 0; s < XSTEPS; s++) {
             __half *dst = xs + buf * XS + (xlr + s * XRSTEP) * (kOATileK + kOAPad) + xlc;
-            if constexpr (HEADS == OUTA_HALF) {
-                *(int2 *)dst = make_int2(vx[s].x, vx[s].y);
-                continue;
-            }
             float f0 = ((const float *)&vx[s])[0];
             float f1 = ((const float *)&vx[s])[1];
             float f2 = ((const float *)&vx[s])[2];
@@ -13450,30 +13435,6 @@ attention_outa_fused_own_kernel(
                     wmma::mma_sync(acc[i][j], fa[i], fb[j], acc[i][j]);
         }
         __syncthreads();
-    }
-
-    if (codes) {
-        /* The staging buffers are free: a fragment passes through one, and
-         * each lane codes eight of its 256 values. */
-        float *box = (float *)oa_smem + warp * 256u;
-        const uint32_t lane = tid & 31u, r = lane >> 1, c = (lane & 1u) * 8u;
-        for (int i = 0; i < 2; i++) {
-            for (int j = 0; j < 4; j++) {
-                const uint32_t gt = row0 + wr0 + (uint32_t)i * 16u + r;
-                const uint32_t gc = g * kOARank + col0 + wc0 + (uint32_t)j * 16u + c;
-                __syncwarp();
-                wmma::store_matrix_sync(box, acc[i][j], 16, wmma::mem_row_major);
-                __syncwarp();
-                if (gt >= n_tokens) { continue; }
-                const float4 a = *(const float4 *)(box + r * 16u + c), b = *(const float4 *)(box + r * 16u + c + 4u);
-                *(uint2 *)(codes + (uint64_t)gt * kOALow + gc) = make_uint2(
-                    flash_dense::code2(a.x * code_scale, a.y * code_scale) |
-                        flash_dense::code2(a.z * code_scale, a.w * code_scale) << 16,
-                    flash_dense::code2(b.x * code_scale, b.y * code_scale) |
-                        flash_dense::code2(b.z * code_scale, b.w * code_scale) << 16);
-            }
-        }
-        return;
     }
 
     for (int i = 0; i < 2; i++) {
@@ -25459,18 +25420,19 @@ static int cuda_matmul_q8_0_tensor_labeled(ds4_gpu_tensor *out, const void *mode
     return rc;
 }
 
-/* Dense matrices that moved to E4M3 (cuda/flash_dense.cuh). */
+/* Dense matrices that moved to 8 bits (cuda/flash_dense.cuh). */
 struct dense_fp8 {
     const cuda_derived_range *w;
     float *y;
 };
 static flash_dense::lt g_dense_lt;
 
-/* tokens x in codes at the matrix's activation scale, on the FP8 tensor cores. */
+/* tokens x in codes at the matrix's activation scale, on the FP8 tensor cores;
+ * E4M3 out has the matrix's y_scale. */
 static int cuda_dense_fp8_codes(const cuda_derived_range *w, void *y, cudaDataType_t type, const uint8_t *codes,
                                 uint32_t tokens) {
     if (g_dense_lt.mul(y, type, (const uint8_t *)w->device_ptr, codes, w->x_scale, tokens, (uint32_t)w->in_dim,
-                       (uint32_t)w->out_dim, ds4_current_stream())) {
+                       (uint32_t)w->out_dim, ds4_current_stream(), type == CUDA_R_8F_E4M3 ? w->y_scale : 1.0f)) {
         return 1;
     }
     fprintf(stderr, "ds4: cuBLASLt refused %u x %u x %u\n", tokens, (uint32_t)w->in_dim, (uint32_t)w->out_dim);
@@ -25482,32 +25444,52 @@ static flash_dense::product cuda_fp8_product(const dense_fp8 &m) {
     return {(const uint8_t *)m.w->device_ptr, m.y, (uint32_t)m.w->out_dim};
 }
 
+/* F32 activations as a matrix's codes, in the temporary; null on failure. */
+static const uint8_t *cuda_dense_fp8_encode(const cuda_derived_range *w, const float *x, uint32_t tokens) {
+    using namespace flash_dense;
+    uint8_t *codes = (uint8_t *)cuda_tmp_alloc(tokens * w->in_dim, "E4M3 activations");
+    if (!codes) { return nullptr; }
+    const uint64_t quads = tokens * w->in_dim / 4u;
+    encode<<<(quads + THREADS - 1u) / THREADS, THREADS, 0, ds4_current_stream()>>>(codes, x, quads, w->x_scale);
+    return cuda_ok(cudaGetLastError(), "E4M3 encode launch") ? codes : nullptr;
+}
+
 /* One matrix or two under the same activations. Few tokens keep F32
  * activations; more take the FP8 tensor cores. */
 static int cuda_dense_fp8_mul(dense_fp8 a, dense_fp8 b, const float *x, uint64_t n_tok) {
     using namespace flash_dense;
-    const uint32_t cols = (uint32_t)a.w->in_dim, tokens = (uint32_t)n_tok;
-    const cudaStream_t st = ds4_current_stream();
+    const uint32_t tokens = (uint32_t)n_tok;
     if (tokens <= FEW) {
-        few(tokens, cuda_fp8_product(a), cuda_fp8_product(b), x, cols, {}, st);
+        few(tokens, cuda_fp8_product(a), cuda_fp8_product(b), x, (uint32_t)a.w->in_dim, 1u, {}, ds4_current_stream());
         return cuda_ok(cudaGetLastError(), "E4M3 rows launch");
     }
-
-    uint8_t *codes = (uint8_t *)cuda_tmp_alloc((uint64_t)tokens * cols, "E4M3 activations");
-    if (!codes) { return 0; }
-    const uint64_t quads = (uint64_t)tokens * cols / 4u;
-    encode<<<(quads + THREADS - 1u) / THREADS, THREADS, 0, st>>>(codes, x, quads, a.w->x_scale);
-    if (!cuda_ok(cudaGetLastError(), "E4M3 encode launch")) { return 0; }
-
-    return cuda_dense_fp8_codes(a.w, a.y, CUDA_R_32F, codes, tokens) &&
+    const uint8_t *codes = cuda_dense_fp8_encode(a.w, x, tokens);
+    return codes && cuda_dense_fp8_codes(a.w, a.y, CUDA_R_32F, codes, tokens) &&
         (!b.w || cuda_dense_fp8_codes(b.w, b.y, CUDA_R_32F, codes, tokens));
 }
 
 /* One token's product that also lands in the hyper-connection state. */
 static int cuda_dense_fp8_place(dense_fp8 a, const float *x, flash_dense::place to) {
-    flash_dense::few(1u, cuda_fp8_product(a), {}, x, (uint32_t)a.w->in_dim, to, ds4_current_stream());
+    flash_dense::few(1u, cuda_fp8_product(a), {}, x, (uint32_t)a.w->in_dim, 1u, to, ds4_current_stream());
     return cuda_ok(cudaGetLastError(), "E4M3 expand launch");
 }
+
+/* Output projection A in S8 rows for few tokens, F32 in and out: a group's
+ * rows read its own heads. */
+static int cuda_out_a_rows(const cuda_derived_range *a, ds4_gpu_tensor *low, const ds4_gpu_tensor *heads,
+                           uint64_t groups, uint32_t n_tokens) {
+    using namespace flash_dense;
+    if (n_tokens > FEW) { return 0; }
+    const uint8_t *codes = (const uint8_t *)a->device_ptr;
+    const auto *scales = (const float *)(codes + a->in_dim * a->out_dim);
+    few<S8>(n_tokens, {codes, (float *)low->ptr, (uint32_t)a->out_dim, scales}, {}, (const float *)heads->ptr,
+            (uint32_t)a->in_dim, (uint32_t)groups, {}, ds4_current_stream());
+    return cuda_ok(cudaGetLastError(), "S8 rows launch");
+}
+
+/* The same for more, and E4M3 `low` out: cuda/flash_out.cuh. */
+static int cuda_out_a_run(const cuda_derived_range *a, float low_scale, ds4_gpu_tensor *low, const ds4_gpu_tensor *heads,
+                          uint32_t n_tokens);
 
 static int cuda_matmul_q8_0_tensor_labeled_impl(ds4_gpu_tensor *out, const void *model_map, uint64_t model_size, uint64_t weight_offset, uint64_t in_dim, uint64_t out_dim, const ds4_gpu_tensor *x, uint64_t n_tok, const char *label) {
     if (!out || !x || !model_map) return 0;
@@ -33167,13 +33149,21 @@ static int cuda_attention_output_q8_batch_impl(
         out->bytes < (uint64_t)n_tokens * out_dim * sizeof(float)) {
         return 0;
     }
+    if (const cuda_derived_range *a = cuda_dense_fp8(model_map, out_a_offset, CUDA_DERIVED_Q8_0_ROW_S8)) {
+        const cuda_derived_range *b = cuda_dense_fp8(model_map, out_b_offset);
+        if (!b || fuse_inverse_rope) { return 0; }
+        if (n_tokens <= flash_dense::FEW) {
+            return cuda_out_a_rows(a, low, heads, n_groups, n_tokens) &&
+                cuda_dense_fp8_mul({b, (float *)out->ptr}, {}, (const float *)low->ptr, n_tokens);
+        }
+        return cuda_out_a_run(a, b->x_scale, low, heads, n_tokens) &&
+            cuda_dense_fp8_codes(b, out->ptr, CUDA_R_32F, (const uint8_t *)low->ptr, n_tokens);
+    }
     const unsigned char *out_a = reinterpret_cast<const unsigned char *>(
             cuda_model_range_ptr(model_map, out_a_offset, out_a_bytes, "attn_out_a"));
-    /* E4M3 out_b: the generic product below finds the codes by itself. */
-    const bool out_b_fp8 = cuda_dense_fp8(model_map, out_b_offset) != nullptr;
-    const unsigned char *out_b = out_b_fp8 ? NULL : reinterpret_cast<const unsigned char *>(
+    const unsigned char *out_b = reinterpret_cast<const unsigned char *>(
             cuda_model_range_ptr(model_map, out_b_offset, out_b_bytes, "attn_out_b"));
-    if (!out_a || (!out_b && !out_b_fp8)) return 0;
+    if (!out_a || !out_b) return 0;
 
     const __half *out_a_f16 = NULL;
     uint32_t out_a_cublas_min_tokens = 2u;
@@ -33219,7 +33209,7 @@ static int cuda_attention_output_q8_batch_impl(
              * 256-block tail slack the preq consumer zeroes. */
             static int oa_q8emit_off = -1;
             if (oa_q8emit_off < 0) oa_q8emit_off = getenv("DS4_CUDA_NO_OUTA_Q8EMIT") != NULL;
-            const int oa_emit = !oa_q8emit_off && !out_b_fp8 && ds4_cuda_use_mmq() &&
+            const int oa_emit = !oa_q8emit_off && ds4_cuda_use_mmq() &&
                                 n_tokens > cuda_mmvq_decode_max_tokens();
             const uint64_t tab_pad = (tab_bytes + 255u) & ~255ull;
             const uint64_t y_data = (uint64_t)n_tokens * (low_dim / 128u) * 144u;
@@ -33238,14 +33228,13 @@ static int cuda_attention_output_q8_batch_impl(
                 dim3 oa_grid(kOARank / kOATileN, (n_tokens + kOATileM - 1u) / kOATileM, kOAGroups);
                 const int oa_smem_bytes = (int)((2u * kOATileM + 2u * kOATileN) *
                                                 (kOATileK + kOAPad) * sizeof(__half));
-                attention_outa_fused_own_kernel<OUTA_TURN><<<oa_grid, kOAWarps * 32u, oa_smem_bytes,
+                attention_outa_fused_own_kernel<<<oa_grid, kOAWarps * 32u, oa_smem_bytes,
                         ds4_current_stream()>>>((float *)low->ptr,
-                                                heads->ptr,
+                                                (const float *)heads->ptr,
                                                 (const float2 *)tab,
                                                 (const __half *)oa_al,
                                                 (const int8_t *)(oa_al + dq_bytes),
                                                 oa_y_q8,
-                                                NULL, 0.0f,
                                                 n_tokens);
                 if (!cuda_ok(cudaGetLastError(), "attention outa fused own launch")) return 0;
                 static int logged_outa_own = 0;
@@ -33536,6 +33525,9 @@ static int cuda_attention_output_low_q8_impl(
         low->bytes < low_dim * sizeof(float)) {
         return 0;
     }
+    if (const cuda_derived_range *a = cuda_dense_fp8(model_map, out_a_offset, CUDA_DERIVED_Q8_0_ROW_S8)) {
+        return cuda_out_a_rows(a, low, heads, n_groups, 1u);
+    }
     const unsigned char *out_a = reinterpret_cast<const unsigned char *>(
             cuda_model_range_ptr(model_map, out_a_offset, out_a_bytes, "attn_out_a"));
     if (!out_a) return 0;
@@ -33608,6 +33600,9 @@ extern "C" int ds4_gpu_attention_output_low_q8_batch_tensor(
         heads->bytes < (uint64_t)n_tokens * n_groups * group_dim * sizeof(float) ||
         low->bytes < (uint64_t)n_tokens * low_dim * sizeof(float)) {
         return 0;
+    }
+    if (const cuda_derived_range *a = cuda_dense_fp8(model_map, out_a_offset, CUDA_DERIVED_Q8_0_ROW_S8)) {
+        return cuda_out_a_rows(a, low, heads, n_groups, n_tokens);
     }
     const unsigned char *out_a = reinterpret_cast<const unsigned char *>(
             cuda_model_range_ptr(model_map, out_a_offset, out_a_bytes, "attn_out_a_batch_exact"));
@@ -49880,7 +49875,7 @@ static int ds4_gpu_glm53_matmul_bf16(
 #include "ds4_hy4_gpu.cuh"
 #include "ds4_k2h_gpu.cuh"
 #include "cuda/flash_hvq.cuh"
-#include "cuda/flash_attn.cuh"
+#include "cuda/flash_out.cuh"
 #include "cuda/flash_hc.cuh"
 
 // Rows below which the token-tile kernels keep the run.
@@ -49888,18 +49883,37 @@ static constexpr uint32_t FLASH_RUN_MIN = 128u;
 
 extern "C" int ds4_gpu_flash_attn_ready(uint32_t n_tokens) {
     static const bool on = !ax_env_off("DS4_FLASH_ATTN");
-    return on && g_cuda_sm121 && !g_quality_mode && n_tokens >= FLASH_RUN_MIN;
+    return on && g_cuda_sm121 && !g_quality_mode && g_dense_fp8_count != 0 && n_tokens >= FLASH_RUN_MIN;
 }
+
+extern "C" int ds4_gpu_flash_q_tensor(ds4_gpu_tensor *q, const void *model_map, uint64_t q_b_offset, const ds4_gpu_tensor *x,
+        uint32_t n_tokens) {
+    const cuda_derived_range *w = cuda_dense_fp8(model_map, q_b_offset);
+    if (!w || x->bytes < n_tokens * w->in_dim * sizeof(float) || q->bytes < n_tokens * w->out_dim) { return 0; }
+    const uint8_t *codes = cuda_dense_fp8_encode(w, (const float *)x->ptr, n_tokens);
+    return codes && cuda_dense_fp8_codes(w, q->ptr, CUDA_R_8F_E4M3, codes, n_tokens);
+}
+
+// S8 heads, and behind them the BF16 scales of their blocks.
+struct flash_heads {
+    int8_t *codes;
+    uint16_t *scales;
+    static uint64_t bytes(uint32_t n_tokens) {
+        return (uint64_t)n_tokens * flash_attn::HEADS * (flash_attn::DIM + flash_attn::DIM / flash_attn::BLOCK * sizeof(uint16_t));
+    }
+    flash_heads(void *at, uint32_t n_tokens) : codes((int8_t *)at),
+        scales((uint16_t *)(codes + (uint64_t)n_tokens * flash_attn::HEADS * flash_attn::DIM)) {}
+};
 
 extern "C" int ds4_gpu_flash_attn_tensor(ds4_gpu_tensor *heads, const ds4_gpu_tensor *q,
         const ds4_gpu_tensor *raw_kv, const ds4_gpu_tensor *comp_fp8, const ds4_gpu_tensor *comp_scale,
         const ds4_gpu_tensor *picks, const void *model_map, uint64_t model_size,
         const ds4_gpu_flash_attn_run *run) {
     using namespace flash_attn;
-    const uint64_t cells = (uint64_t)run->n_tokens * HEADS * DIM;
+    const cuda_derived_range *q_b = cuda_dense_fp8(model_map, run->q_b_offset);
     const uint64_t raw_base = (uint64_t)run->bank * run->raw_cap, comp_base = (uint64_t)run->bank * run->comp_cap;
-    if (run->n_tokens + WINDOW - 1 > run->raw_cap || run->before >= WINDOW ||
-        heads->bytes < cells * sizeof(__half) || q->bytes < cells * sizeof(float) ||
+    if (!q_b || run->n_tokens + WINDOW - 1 > run->raw_cap || run->before >= WINDOW ||
+        heads->bytes < flash_heads::bytes(run->n_tokens) || q->bytes < (uint64_t)run->n_tokens * HEADS * DIM ||
         raw_kv->bytes < (raw_base + run->raw_cap) * DIM * sizeof(float) ||
         (run->n_comp && (comp_fp8->bytes < (comp_base + run->n_comp) * PACKED_ROW ||
             comp_scale->bytes < (comp_base + run->n_comp) * PACKED_SCALES * sizeof(float))) ||
@@ -49930,32 +49944,43 @@ extern "C" int ds4_gpu_flash_attn_tensor(ds4_gpu_tensor *heads, const ds4_gpu_te
     }
     const keys kv{work, work + raw_bytes, picks ? (const int32_t *)picks->ptr : nullptr, first_raw, run->n_comp,
         run->ratio, run->seen};
-    tile<<<run->n_tokens, THREADS, sizeof(shared), st>>>((__half *)heads->ptr, (const float *)q->ptr, sinks, turn, kv,
-        run->pos0, run->unit, run->eps);
+    const flash_heads o(heads->ptr, run->n_tokens);
+    tile<<<run->n_tokens, THREADS, sizeof(shared), st>>>(o.codes, o.scales, (const uint8_t *)q->ptr, sinks, turn, kv,
+        run->pos0, run->unit, run->eps * q_b->y_scale * q_b->y_scale);
     return cuda_ok(cudaGetLastError(), "flash attention");
 }
 
-extern "C" int ds4_gpu_flash_attn_output_tensor(ds4_gpu_tensor *out, ds4_flash_float type, ds4_gpu_tensor *low,
-        const void *model_map, uint64_t model_size, uint64_t out_a_offset, uint64_t out_b_offset, uint32_t out_dim,
-        const ds4_gpu_tensor *heads, uint32_t n_tokens) {
-    const uint64_t blocks = (uint64_t)kOALow * (kOAK / 32u), cells = (uint64_t)n_tokens * kOALow;
-    if (heads->bytes < (uint64_t)n_tokens * kOAGroups * kOAK * sizeof(__half) || low->bytes < cells * sizeof(float) ||
-        out->bytes < (uint64_t)n_tokens * out_dim * sizeof(float)) {
+static int flash_project(const cuda_derived_range *a, float low_scale, ds4_gpu_tensor *low, const flash_heads &heads, uint32_t n_tokens) {
+    using namespace flash_out;
+    static const cudaError_t sized = cudaFuncSetAttribute(project, cudaFuncAttributeMaxDynamicSharedMemorySize, sizeof(ring));
+    if (a->in_dim != COLS || a->out_dim != LOW || low->bytes < (uint64_t)n_tokens * LOW ||
+        !cuda_ok(sized, "flash output shared memory")) {
         return 0;
     }
-    const char *a = cuda_grouped_out_a_aligned_probe(model_map, out_a_offset, blocks * 34u, kOAK, kOALow);
-    const cuda_derived_range *b = cuda_dense_fp8(model_map, out_b_offset);
-    if (!a || (!b && type != DS4_FLASH_F32)) { return 0; }
+    const auto *w = (const int8_t *)a->device_ptr;
+    const run j{heads.codes, heads.scales, w, (const float *)(w + (uint64_t)LOW * COLS), (uint8_t *)low->ptr, low_scale, n_tokens};
+    project<<<std::min(j.items(), (uint32_t)g_cuda_sm_count), THREADS, sizeof(ring), ds4_current_stream()>>>(j);
+    return cuda_ok(cudaGetLastError(), "flash output projection");
+}
 
-    const dim3 grid(kOARank / kOATileN, (n_tokens + kOATileM - 1u) / kOATileM, kOAGroups);
-    constexpr uint32_t shared = 2u * (kOATileM + kOATileN) * (kOATileK + kOAPad) * sizeof(__half);
-    attention_outa_fused_own_kernel<OUTA_HALF><<<grid, kOAWarps * 32u, shared, ds4_current_stream()>>>(
-        (float *)low->ptr, heads->ptr, nullptr, (const __half *)a, (const int8_t *)a + ((blocks * 2u + 63u) & ~63ull),
-        nullptr, b ? (uint8_t *)low->ptr : nullptr, b ? b->x_scale : 0.0f, n_tokens);
-    if (!cuda_ok(cudaGetLastError(), "flash attention output")) { return 0; }
-    if (!b) { return ds4_gpu_matmul_q8_0_tensor(out, model_map, model_size, out_b_offset, kOALow, out_dim, low, n_tokens); }
-    return cuda_dense_fp8_codes(b, out->ptr, type == DS4_FLASH_BF16 ? CUDA_R_16BF : CUDA_R_32F, (const uint8_t *)low->ptr,
-                                n_tokens);
+static int cuda_out_a_run(const cuda_derived_range *a, float low_scale, ds4_gpu_tensor *low, const ds4_gpu_tensor *heads,
+        uint32_t n_tokens) {
+    void *work = cuda_tmp_alloc(flash_heads::bytes(n_tokens), "S8 heads");
+    if (!work) { return 0; }
+    const flash_heads o(work, n_tokens);
+    flash_out::encode<<<n_tokens * flash_out::GROUPS, flash_out::THREADS, 0, ds4_current_stream()>>>(o.codes, o.scales,
+        (const float *)heads->ptr);
+    return cuda_ok(cudaGetLastError(), "S8 heads launch") && flash_project(a, low_scale, low, o, n_tokens);
+}
+
+extern "C" int ds4_gpu_flash_attn_output_tensor(ds4_gpu_tensor *out, ds4_flash_float type, ds4_gpu_tensor *low,
+        const void *model_map, uint64_t out_a_offset, uint64_t out_b_offset, const ds4_gpu_tensor *heads, uint32_t n_tokens) {
+    const cuda_derived_range *a = cuda_dense_fp8(model_map, out_a_offset, CUDA_DERIVED_Q8_0_ROW_S8);
+    const cuda_derived_range *b = cuda_dense_fp8(model_map, out_b_offset);
+    const uint64_t cell = type == DS4_FLASH_BF16 ? sizeof(__nv_bfloat16) : sizeof(float);
+    if (!a || !b || heads->bytes < flash_heads::bytes(n_tokens) || out->bytes < n_tokens * b->out_dim * cell) { return 0; }
+    return flash_project(a, b->x_scale, low, flash_heads(heads->ptr, n_tokens), n_tokens) &&
+        cuda_dense_fp8_codes(b, out->ptr, type == DS4_FLASH_BF16 ? CUDA_R_16BF : CUDA_R_32F, (const uint8_t *)low->ptr, n_tokens);
 }
 
 static bool flash_hvq_tiles_on(void) {

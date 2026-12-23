@@ -587,8 +587,9 @@ typedef struct {
     uint64_t dims[8];
     uint64_t offset;
     uint64_t bytes;
-    /* Above 0, this Q8_0 matrix runs on E4M3 codes that replace its blocks:
-     * the largest activation the graph feeds it. */
+    /* Above 0, this Q8_0 matrix runs on 8-bit codes that replace its blocks:
+     * the largest activation the graph feeds it, or INFINITY where those bring
+     * scales of their own. */
     float x_bound;
 } ds4_gpu_tensor_record;
 
@@ -2720,7 +2721,15 @@ int ds4_gpu_attention_output_q8_batch_inverse_rope_tensor(
 
 int ds4_gpu_flash_attn_ready(uint32_t n_tokens);
 
-/* q: the projection, not normalised or turned. heads: F16 rows, turned back.
+/* Q as E4M3 codes, from the F32 input of the matrix at that offset. */
+int ds4_gpu_flash_q_tensor(
+        ds4_gpu_tensor       *q,
+        const void             *model_map,
+        uint64_t                q_b_offset,
+        const ds4_gpu_tensor *x,
+        uint32_t                n_tokens);
+
+/* q: those codes, not normalised or turned. heads: turned back, in S8.
  * picks: 512 compressed rows a token, or NULL for all it may see. */
 int ds4_gpu_flash_attn_tensor(
         ds4_gpu_tensor       *heads,
@@ -2739,10 +2748,8 @@ int ds4_gpu_flash_attn_output_tensor(
         ds4_flash_float         type,
         ds4_gpu_tensor       *low,
         const void             *model_map,
-        uint64_t                model_size,
         uint64_t                out_a_offset,
         uint64_t                out_b_offset,
-        uint32_t                out_dim,
         const ds4_gpu_tensor *heads,
         uint32_t                n_tokens);
 

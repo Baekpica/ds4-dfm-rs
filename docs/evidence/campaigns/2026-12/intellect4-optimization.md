@@ -18,6 +18,7 @@
 | 2. Dense matrices in E4M3 | 1,396.7 / 1,402.0 | 19.09 / 19.02 | 0.0536 / 0.0042 | 275 | 0.9397 | 0.0316 |
 | 3. Hyper-connections in one visit | 1,730.8 / 1,730.8 | 19.02 / 18.98 | 0.0397 / 0.0054 | 279 | 0.9260 | 0.0293 |
 | 4. Experts by input step | 1,912.7 / 1,914.6 | 19.02 / 18.97 | 0.0743 / 0.0058 | 273 | 0.9523 | 0.0352 |
+| 5. Queries, heads and out_a in 8 bits | 2,204.4 / 2,200.0 | 19.10 / 18.91 | 0.0342 / 0.0056 | 277 | 0.9148 | 0.0325 |
 
 KL, tokens and NLL are of the 256-token steps. No round moves the engine away from the source beyond what a chunk size does.
 
@@ -60,7 +61,7 @@ One scale for all activations is coarser than the 32-column blocks it replaces. 
 
 The conversion itself stands at 0.055. NLL does not move. Up to eight tokens keep F32 activations and read E4M3 weights, a warp per output row.
 
-The codes replace the raw blocks and their aligned copies: 301 matrices, 3.95 GiB, and 4.45 GiB less device memory (99.19 to 94.74 GiB). A matrix whose codes land more than 1% away keeps its blocks. `tests/test_flash_dense` checks codes, products and the expand step. `DS4_FLASH_DENSE=0` restores the blocks and their kernels.
+The codes replace the raw blocks and their aligned copies: 301 matrices, 3.95 GiB, and 4.45 GiB less device memory (99.19 to 94.74 GiB). One matrix more than 1% away keeps them all in blocks. `tests/test_flash_dense` checks codes, products and the expand step. `DS4_FLASH_DENSE=0` restores the blocks and their kernels.
 
 ## 3. Hyper-connections in one visit
 
@@ -108,3 +109,31 @@ Down's input now has one E4M3 scale instead of one per 128 channels, which lets 
 Rejected: a scale per 128 channels of down's input, found in up's epilogue and multiplied over in down's sums (+0.8 ms a layer); weights two or three units ahead instead of one (+5.4 and +7.7 ms, they push each other out of L2); an item order that mixes small and crowded experts (even).
 
 `tests/test_flash_hvq` checks every token of a 640-token batch, with items of every size, against the one-token kernels. Twenty runs of each replay gave the same bytes. `DS4_FLASH_HVQ_TILES=0` runs a batch token by token.
+
+## 5. Queries, heads and out_a in 8 bits
+
+Between q_b, the attention tile and out_a, 4,096 tokens carried 537 MB of F32 queries and 268 MB of F16 heads: 3.3 ms a layer at the DRAM rate. out_a itself ran in F16, at half the 8-bit rate: 5.6 ms.
+
+- q_b's product leaves cuBLASLt as E4M3 codes, one power of two for the layer from the same kind of bound as in round 2. Alone on the GPU that takes 1.78 ms; F32 out takes 3.05.
+- The tile leaves heads in S8 with a BF16 scale per 128 channels.
+- out_a is BF16 in the source and heads have no bound, so E4M3 rounds both more than S8 does: KL 0.0115 against 0.0087. S8 with a scale per row is 1.0 to 1.4% away from the source's out_a, Q8_0 0.5 to 0.6%. `flash_out::project` multiplies heads by it in S8 and writes the E4M3 codes out_b reads.
+
+| 4,096 tokens, a layer | Round 4 | Round 5 |
+|---|---:|---:|
+| q_b | 3.34 ms | 1.75 ms |
+| Attention tile, first chunk | 4.37 ms | 2.97 ms |
+| out_a | 5.64 ms | 1.86 ms |
+| Whole chunk | 2,009 ms | 1,727 ms |
+
+The source model over 27,346 held-out positions, against its unrounded self; every row also rounds what rounds 2 to 4 round:
+
+| Rounded besides | NLL | KL | Same top token |
+|---|---:|---:|---:|
+| Nothing | 1.1004 | 0.0074 | 97.9% |
+| Heads and out_a in S8 | 1.1005 | 0.0085 | 97.7% |
+| Queries in E4M3 | 1.0991 | 0.0091 | 97.7% |
+| Both, as shipped | 1.0970 | 0.0104 | 97.6% |
+
+Now 344 matrices, 5.29 GiB, are in 8 bits, and device weights fall from 94.74 to 93.52 GiB. Rejected: a scale per row and 128 channels for out_a (0.7% away, but every sum would need a multiplication per stage and row) and the tile's outputs gathered in shared memory for whole-line stores (even).
+
+`tests/test_flash_out` compares the product with an F64 evaluation, `tests/test_flash_attn` the tile's codes. Runs under 128 rows encode F32 heads first; up to eight tokens read the S8 rows directly.

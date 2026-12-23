@@ -273,6 +273,7 @@ tests/naive_banks
 /tests/test_flash_hvq
 /tests/test_flash_attn
 /tests/test_flash_dense
+/tests/test_flash_out
 /tests/test_flash_hc
 /tests/test_minimax_rows
 /tests/test_minimax_reduce

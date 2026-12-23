@@ -6358,9 +6358,10 @@ static DS4_MAYBE_UNUSED float normed_bound(const ds4_model *m, const ds4_tensor 
     return top * sqrtf((float)norm->elements);
 }
 
-/* INTELLECT-4's dense matrices were released in E4M3 and run in it
- * (cuda/flash_dense.cuh): the largest activation the graph can feed `t`, or 0
- * for a tensor that keeps its blocks. DS4_FLASH_DENSE=0 keeps them all. */
+/* INTELLECT-4's dense matrices run in 8 bits (cuda/flash_dense.cuh): the
+ * largest activation the graph can feed `t`, INFINITY for out_a, whose heads
+ * come with scales, or 0 for a tensor that keeps its blocks.
+ * DS4_FLASH_DENSE=0 keeps them all. */
 static DS4_MAYBE_UNUSED float dense_bound(const ds4_model *m, const ds4_weights *w, const ds4_tensor *t) {
     // out_a's longest row (3.04) times the norm of eight heads (2.27 sqrt(8 x 512)).
     const float out_b_bound = 448.0f;
@@ -6371,6 +6372,7 @@ static DS4_MAYBE_UNUSED float dense_bound(const ds4_model *m, const ds4_weights 
         const ds4_layer_weights *l = &w->layer[il];
         if (t == l->attn_q_a || t == l->attn_kv) { return normed_bound(m, l->attn_norm); }
         if (t == l->attn_q_b) { return normed_bound(m, l->attn_q_a_norm); }
+        if (t == l->attn_output_a) { return INFINITY; }
         if (t == l->attn_output_b) { return out_b_bound; }
         if (t == l->ffn_gate_shexp || t == l->ffn_up_shexp) { return normed_bound(m, l->ffn_norm); }
         if (t == l->ffn_down_shexp) { return DS4_SWIGLU_CLAMP_EXP * DS4_SWIGLU_CLAMP_EXP; }
@@ -31583,7 +31585,8 @@ static void metal_graph_log_zero_prefix_attn_engage(uint32_t n_tokens) {
 
 /* INTELLECT-4's prefill: a long run of consecutive rows in one bank takes the
  * E4M3 attention tile (cuda/flash_attn.cuh), which reads Q as projected and
- * leaves turned F16 heads. Everything else keeps the shared V4 kernels. */
+ * leaves turned heads, both in 8 bits. Everything else keeps the shared V4
+ * kernels. */
 static bool metal_graph_flash_run(const ds4_gpu_graph *g, const ds4_layer_weights *layer, uint32_t il,
                                   uint32_t pos0, uint32_t n_tokens, bool one_run) {
     if (metal_graph_f32_experts(layer) || !one_run || !ds4_gpu_flash_attn_ready(n_tokens)) return false;
@@ -31591,7 +31594,7 @@ static bool metal_graph_flash_run(const ds4_gpu_graph *g, const ds4_layer_weight
         n_tokens + g->raw_window - 1u > g->raw_cap) return false;
     if (ds4_layer_compress_ratio(il) != 0 && (!g->layer_comp_cache_fp8[il] || !g->layer_comp_scale[il])) return false;
 
-    static const char *const skipped[] = {"Qnorm", "Qcur", "kqv_out", "kqv_back", "attn_low"};
+    static const char *const skipped[] = {"Qraw", "Qnorm", "Qcur", "kqv_out", "kqv_back", "attn_low"};
     for (size_t i = 0; i < sizeof(skipped) / sizeof(skipped[0]); i++) {
         if (metal_graph_debug_wants(skipped[i], il, pos0)) return false;
     }
@@ -31599,9 +31602,8 @@ static bool metal_graph_flash_run(const ds4_gpu_graph *g, const ds4_layer_weight
 }
 
 /* Whether a run may keep its hyper-connection state in BF16 through all layers:
- * each takes the path above, each dense matrix that reads or feeds the state
- * is in E4M3, and nothing looks at the F32 values in between. */
-static bool metal_graph_flash_hc_ready(const ds4_gpu_graph *g, const ds4_model *model, const ds4_weights *weights,
+ * each takes the path above, and nothing looks at the F32 values in between. */
+static bool metal_graph_flash_hc_ready(const ds4_gpu_graph *g, const ds4_weights *weights,
                                        uint32_t pos0, uint32_t n_tokens, bool one_run) {
     if (!ds4_gpu_flash_hc_ready() || !ds4_gpu_matmul_f16_preconv_ready(n_tokens)) return false;
     if (metal_graph_use_reference_hc_decode() || metal_graph_use_reference_qkv_norm() || g->materialize_ffn_out ||
@@ -31613,14 +31615,6 @@ static bool metal_graph_flash_hc_ready(const ds4_gpu_graph *g, const ds4_model *
         if (!metal_graph_flash_run(g, layer, il, pos0, n_tokens, one_run)) return false;
         if (layer->hc_attn_fn->type != DS4_TENSOR_F16 || layer->hc_ffn_fn->type != DS4_TENSOR_F16 ||
             layer->ffn_gate_inp->type != DS4_TENSOR_F16) return false;
-
-        const ds4_tensor *const dense[] = {
-            layer->attn_q_a, layer->attn_kv, layer->attn_output_b,
-            layer->ffn_gate_shexp, layer->ffn_up_shexp, layer->ffn_down_shexp,
-        };
-        for (size_t i = 0; i < sizeof(dense) / sizeof(dense[0]); i++) {
-            if (!ds4_gpu_model_range_replaced(model->map, dense[i]->abs_offset, dense[i]->bytes)) return false;
-        }
     }
     return true;
 }
@@ -32133,7 +32127,9 @@ static bool metal_graph_encode_layer_attention_batch(
                                       (uint64_t)n_tokens * DS4_N_HEAD_DIM, il, pos0);
     }
     DS4_METAL_PROFILE_Q_STAGE("q_a_norm");
-    if (ok) ok = metal_graph_matmul_q8_0_named_tensor("attn_q_b",
+    if (ok && flash_run) ok = ds4_gpu_flash_q_tensor(g->batch_q, model->map, layer->attn_q_b->abs_offset,
+                                                     g->batch_qr_norm, n_tokens) != 0;
+    else if (ok) ok = metal_graph_matmul_q8_0_named_tensor("attn_q_b",
                                                       il,
                                                       pos0,
                                                       g->batch_q,
@@ -34525,6 +34521,7 @@ static bool metal_graph_encode_layer_attention_batch(
         const uint32_t first = use_multiseq ? (uint32_t)g->ms_positions[0] : pos0;
         const ds4_gpu_flash_attn_run run = {
             .sinks_offset = layer->attn_sinks->abs_offset,
+            .q_b_offset = layer->attn_q_b->abs_offset,
             .n_tokens = n_tokens,
             .pos0 = first,
             .before = first < g->raw_window ? first : g->raw_window - 1u,
@@ -34750,9 +34747,8 @@ static bool metal_graph_encode_layer_attention_batch(
     bool out_rope_fused = flash_run;
     if (ok && flash_run) {
         ok = ds4_gpu_flash_attn_output_tensor(g->batch_attn_out, g->flash_hc ? DS4_FLASH_BF16 : DS4_FLASH_F32,
-                                              g->batch_attn_low, model->map, model->size,
-                                              layer->attn_output_a->abs_offset, layer->attn_output_b->abs_offset,
-                                              DS4_N_EMBD, g->batch_heads, n_tokens) != 0;
+                                              g->batch_attn_low, model->map, layer->attn_output_a->abs_offset,
+                                              layer->attn_output_b->abs_offset, g->batch_heads, n_tokens) != 0;
     }
     if (ok && !flash_run && !metal_graph_debug_wants("kqv_back", il, pos0)) {
         out_rope_fused = ds4_gpu_attention_output_q8_batch_inverse_rope_tensor(
@@ -36663,7 +36659,7 @@ static bool metal_graph_prefill_layer_major(
                                 n_tokens > 2048 || imatrix != NULL;
     const bool profile = getenv("DS4_METAL_GRAPH_PREFILL_PROFILE") != NULL || split_profile;
     const ds4_weights *flash_hc =
-        !imatrix && metal_graph_flash_hc_ready(g, model, weights, start, n_tokens, true) ? weights : NULL;
+        !imatrix && metal_graph_flash_hc_ready(g, weights, start, n_tokens, true) ? weights : NULL;
     const double t0 = profile ? now_sec() : 0.0;
     double encode_s = 0.0;
     double execute_s = 0.0;
@@ -56579,7 +56575,7 @@ static bool metal_graph_batch_eval_logits(
     const uint32_t sp_fwd = ds4_gpu_stage_prof_begin(DS4_SPROF_FWD);
     ok = ds4_gpu_begin_commands() != 0;
     if (pos0 != 0 && metal_graph_one_bank_run(g, n) &&
-        metal_graph_flash_hc_ready(g, model, weights, pos0, n, true)) {
+        metal_graph_flash_hc_ready(g, weights, pos0, n, true)) {
         g->flash_hc = weights;
     }
     for (uint32_t il = 0; ok && il < DS4_N_LAYER; il++) {
