@@ -28,7 +28,6 @@ typedef struct {
 /* Its routed experts (cuda/flash_hvq.cuh). */
 typedef struct {
     struct ds4_gpu_tensor *work;               /* also takes the input, as the tiles read it */
-    struct ds4_gpu_tensor *mid;
     struct ds4_gpu_tensor *rows;               /* BF16, six a token, not yet summed */
     const struct ds4_gpu_tensor *selected, *weights;
 } ds4_gpu_flash_experts;

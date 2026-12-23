@@ -51,6 +51,7 @@ struct flash_hvq_experts {
 
     const uint8_t *book(uint32_t m) const { return tensor[m]; }
     const uint8_t *residual_book(uint32_t m) const { return tensor[m] + MW_BOOK; }
+    const uint32_t *books(uint32_t m) const { return (const uint32_t *)tensor[m]; }
 };
 
 // A step's tokens: their inputs, routes and output rows.
@@ -64,7 +65,7 @@ struct flash_hvq_step {
 
 struct flash_hvq_scratch {
     void *work;          // tiles: flash_hvq_work_bytes(rows); one token: its six items
-    __nv_bfloat16 *mid;  // rows x 6 x 2048
+    __nv_bfloat16 *mid;  // one token's hidden values, 6 x 2048
     void *down;          // rows x 6 x 4096: BF16 from tiles, F32 from one token
 };
 
@@ -122,32 +123,36 @@ static cudaError_t flash_hvq_row(const flash_hvq_experts &w, const flash_hvq_ste
     return cudaGetLastError();
 }
 
-// The tiles' work space: who computes what, inputs and hidden values in E4M3.
+// The tiles' work space: who computes what, inputs and hidden values in S8.
 struct flash_hvq_space {
     uint32_t pairs, capacity;
     mw_item *items;
     uint8_t *act, *mid;
-    float *act_scale;
+    float *part_scale, *mid_scale, *act_scale;
     uint32_t *tokens, *place, *count;
 
     flash_hvq_space(void *work, uint32_t rows) : pairs(rows * FHVQ_USED), capacity(FHVQ_EXPERTS + pairs / flash_tiles::PAIRS) {
         items = (mw_item *)work;
         act = (uint8_t *)(items + 3 * capacity);
         mid = act + (uint64_t)rows * FHVQ_HIDDEN;
-        act_scale = (float *)(mid + (uint64_t)pairs * FHVQ_FFN);
+        part_scale = (float *)(mid + (uint64_t)pairs * FHVQ_FFN);
+        mid_scale = part_scale + (uint64_t)pairs * PARTS;
+        act_scale = mid_scale + pairs;
         tokens = (uint32_t *)(act_scale + rows);
         place = tokens + pairs;
         count = place + pairs;
     }
+
+    static constexpr uint32_t PARTS = flash_tiles::shape<flash_tiles::HIDDEN>::UNITS;    // scales of a pair's hidden row
 };
 
 static constexpr uint64_t flash_hvq_work_bytes(uint32_t rows) {
     const uint64_t pairs = (uint64_t)rows * FHVQ_USED;
     return 3 * (FHVQ_EXPERTS + pairs / flash_tiles::PAIRS) * sizeof(mw_item) + rows * (FHVQ_HIDDEN + sizeof(float)) +
-        pairs * (FHVQ_FFN + 2 * sizeof(uint32_t)) + sizeof(uint32_t);
+        pairs * (FHVQ_FFN + (flash_hvq_space::PARTS + 1) * sizeof(float) + 2 * sizeof(uint32_t)) + sizeof(uint32_t);
 }
 
-// Many tokens: pairs grouped by expert, tensor-core tiles, E4M3 activations.
+// Many tokens: pairs grouped by expert, tensor-core tiles, S8 activations.
 static cudaError_t flash_hvq_tiles(const flash_hvq_experts &w, const flash_hvq_step &s, uint32_t rows,
         const flash_hvq_scratch &to, uint32_t sms, cudaStream_t st) {
     using namespace flash_tiles;
@@ -156,11 +161,9 @@ static cudaError_t flash_hvq_tiles(const flash_hvq_experts &w, const flash_hvq_s
         return cudaGetLastError();
     };
     static const cudaError_t ready = [] {
-        cudaError_t err = cudaSuccess;
-        for (const auto kernel : {project<GATE>, project<UP>, project<DOWN>}) {
-            if (err == cudaSuccess) { err = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, ring::BYTES); }
-        }
-        return err;
+        const cudaError_t err = cudaFuncSetAttribute(project<HIDDEN>, cudaFuncAttributeMaxDynamicSharedMemorySize, ring::BYTES);
+        return err != cudaSuccess ? err
+            : cudaFuncSetAttribute(project<DOWN>, cudaFuncAttributeMaxDynamicSharedMemorySize, ring::BYTES);
     }();
     if (ready != cudaSuccess) { return ready; }
 
@@ -168,16 +171,13 @@ static cudaError_t flash_hvq_tiles(const flash_hvq_experts &w, const flash_hvq_s
     auto *out = (__nv_bfloat16 *)to.down;
     mw_routed_items<FHVQ_EXPERTS, FHVQ_USED, FHVQ_HIDDEN, FHVQ_FFN, PAIRS><<<1, FHVQ_EXPERTS, 0, st>>>(
         at.items, at.capacity, at.count, at.tokens, at.place, s.ids, w, at.pairs);
-    if (s.x) { encode<<<rows, ENCODERS, 0, st>>>(at.act, at.act_scale, s.x, FHVQ_HIDDEN); }
+    if (s.x) { encode<<<rows, ENCODERS, 0, st>>>(at.act, at.act_scale, s.x); }
 
-    const float mid_scale = GLMVQ_E4M3_MAX / (s.clamp * s.clamp);  // SwiGLU's bound
-    const job gate{at.items, at.count, w.book(0), w.residual_book(0), at.act, at.act_scale, at.tokens, to.mid};
-    const job up{at.items + at.capacity, at.count, w.book(1), w.residual_book(1), at.act, at.act_scale, at.tokens, to.mid,
-        at.mid, mid_scale, s.clamp};
-    const job down{at.items + 2 * at.capacity, at.count, w.book(2), w.residual_book(2), at.mid, nullptr, nullptr, out,
-        nullptr, mid_scale};
-    cudaError_t err = launch(project<GATE>, gate);
-    if (err == cudaSuccess) { err = launch(project<UP>, up); }
+    const job hidden{at.items, at.items + at.capacity, at.count, w.books(0), at.act, at.act_scale, at.tokens,
+        at.mid, at.mid_scale, at.part_scale, s.clamp};
+    const job down{at.items + 2 * at.capacity, nullptr, at.count, w.books(2), at.mid, at.mid_scale, nullptr,
+        nullptr, nullptr, nullptr, 0.0f, out};
+    cudaError_t err = launch(project<HIDDEN>, hidden);
     if (err == cudaSuccess) { err = launch(project<DOWN>, down); }
     if (err != cudaSuccess) { return err; }
     if (s.out) {

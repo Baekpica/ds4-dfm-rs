@@ -132,7 +132,8 @@ template <typename F> static float milliseconds(F run) {
 }
 
 template <stage AT> static void launch(__nv_bfloat16 *state, const float *open, float *close, block_out out, block_in in, float *split, uint32_t rows) {
-    step<AT><<<(rows + TOKENS - 1) / TOKENS, THREADS>>>(state, open, close, out, in, split, rows);
+    CK(cudaFuncSetAttribute(step<AT>, cudaFuncAttributeMaxDynamicSharedMemorySize, sizeof(shared)));
+    step<AT><<<(rows + TOKENS - 1) / TOKENS, THREADS, sizeof(shared)>>>(state, open, close, out, in, split, rows);
     CK(cudaGetLastError());
 }
 
@@ -185,7 +186,7 @@ static int check(uint32_t rows) {
         CK(cudaDeviceSynchronize());
 
         error se, me, xe, ce;
-        bool same = true;
+        float off = 0;                 // of the expert tiles' S8 from x, in codes
         if (i == 3) {
             const auto got = fetch(close, first.size());
             for (size_t k = 0; k < got.size(); k++) { se.add(got[k], want[k / (HC * DIM)].state[k % (HC * DIM)]); }
@@ -203,12 +204,14 @@ static int check(uint32_t rows) {
                 __nv_fp8_e4m3 e;
                 e.__x = c8[k];
                 ce.add((float)e / SCALE, v);
-                if (in.tiles) { same &= t8[k / DIM * DIM + beam_w_perm((uint32_t)(k % DIM))] == c8[k] && ts[k / DIM] == 1 / SCALE; }
+                const int8_t code = (int8_t)t8[k / DIM * DIM + beam_w_perm((uint32_t)(k % DIM))];
+                if (in.tiles) { off = std::max(off, fabsf(__half2float(x[k]) / ts[k / DIM] - code)); }
             }
         }
-        const bool ok = se.rel() < 0.004 && (i == 3 || (me.rel() < 0.002 && xe.rel() < 0.004 && ce.rel() < 0.03 && same));
+        const bool ok = se.rel() < 0.004 && (i == 3 || (me.rel() < 0.002 && xe.rel() < 0.004 && ce.rel() < 0.03 && off < 0.51f));
         printf("%4u tokens, %-22s state %.5f", rows, i == 0 ? "F32 state in" : i == 1 ? "after attention" : i == 2 ? "after routed experts" : "F32 state out", se.rel());
         if (i < 3) { printf("  mixes %.5f  x %.5f  E4M3 %.5f", me.rel(), xe.rel(), ce.rel()); }
+        if (i < 3 && in.tiles) { printf("  S8 within %.3f codes", off); }
         printf("%s\n", ok ? "" : "  FAILED");
         failed += !ok;
     }

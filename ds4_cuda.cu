@@ -50040,8 +50040,16 @@ extern "C" int ds4_gpu_flash_hc_tensor(const void *model_map, uint64_t model_siz
         in.tiles_scale = at.act_scale;
     }
 
+    static const cudaError_t sized = [] {
+        cudaError_t err = cudaSuccess;
+        for (const auto kernel : {step<OPEN>, step<STEP>, step<CLOSE>}) {
+            if (err == cudaSuccess) { err = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, sizeof(shared)); }
+        }
+        return err;
+    }();
+    if (!cuda_ok(sized, "flash hyper-connection shared memory")) { return 0; }
     const auto kernel = hc->open ? step<OPEN> : hc->close ? step<CLOSE> : step<STEP>;
-    kernel<<<(rows + TOKENS - 1) / TOKENS, THREADS, 0, ds4_current_stream()>>>((__nv_bfloat16 *)hc->state->ptr,
+    kernel<<<(rows + TOKENS - 1) / TOKENS, THREADS, sizeof(shared), ds4_current_stream()>>>((__nv_bfloat16 *)hc->state->ptr,
         hc->open ? (const float *)hc->open->ptr : nullptr, hc->close ? (float *)hc->close->ptr : nullptr, out, in,
         (float *)hc->mixes->ptr, rows);
     return cuda_ok(cudaGetLastError(), "flash hyper-connections");
@@ -50085,7 +50093,7 @@ static bool flash_hvq_weights(flash_hvq_experts &w, const void *model_map, uint6
     return true;
 }
 
-/* Each path stands in for the other: a device without E4M3 tensor cores, or
+/* Each path stands in for the other: a device without 8-bit tensor cores, or
  * DS4_FLASH_HVQ_TILES=0, runs a batch token by token; DS4_FLASH_HVQ_ROW=0
  * runs a single token as a tile. */
 static int flash_hvq_moe(ds4_gpu_tensor *out, ds4_gpu_tensor *gate, ds4_gpu_tensor *mid, ds4_gpu_tensor *down,
@@ -50103,7 +50111,7 @@ static int flash_hvq_moe(ds4_gpu_tensor *out, ds4_gpu_tensor *gate, ds4_gpu_tens
     if (n_tokens > 1 ? flash_hvq_tiles_on() : g_cuda_sm121 && !row) {
         /* One token's `mid` is too small for the tiles' work space, and just
          * holds their BF16 output: the two trade places. */
-        const flash_hvq_scratch scratch{down->ptr, gate_up, mid->ptr};
+        const flash_hvq_scratch scratch{down->ptr, nullptr, mid->ptr};
         return down->bytes >= flash_hvq_work_bytes(n_tokens) &&
             cuda_ok(flash_hvq_tiles(w, step, n_tokens, scratch, sms, st), "hvq expert tiles");
     }
@@ -50122,12 +50130,12 @@ extern "C" int ds4_gpu_flash_experts_tensor(const ds4_gpu_flash_experts *x, cons
         const uint64_t offset[3], float clamp, uint32_t n_tokens) {
     const uint64_t pairs = (uint64_t)n_tokens * FHVQ_USED;
     flash_hvq_experts w;
-    if (x->work->bytes < flash_hvq_work_bytes(n_tokens) || x->mid->bytes < pairs * FHVQ_FFN * sizeof(__nv_bfloat16) ||
-        x->rows->bytes < pairs * FHVQ_HIDDEN * sizeof(__nv_bfloat16) || !flash_hvq_weights(w, model_map, model_size, offset)) {
+    if (x->work->bytes < flash_hvq_work_bytes(n_tokens) || x->rows->bytes < pairs * FHVQ_HIDDEN * sizeof(__nv_bfloat16) ||
+        !flash_hvq_weights(w, model_map, model_size, offset)) {
         return 0;
     }
     const flash_hvq_step step{nullptr, (const int32_t *)x->selected->ptr, (const float *)x->weights->ptr, nullptr, clamp};
-    const flash_hvq_scratch scratch{x->work->ptr, (__nv_bfloat16 *)x->mid->ptr, x->rows->ptr};
+    const flash_hvq_scratch scratch{x->work->ptr, nullptr, x->rows->ptr};
     return cuda_ok(flash_hvq_tiles(w, step, n_tokens, scratch, (uint32_t)g_cuda_sm_count, ds4_current_stream()),
                    "flash experts");
 }

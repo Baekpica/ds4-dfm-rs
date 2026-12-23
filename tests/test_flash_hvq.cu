@@ -1,7 +1,7 @@
 /* DeepSeek V4 Flash's R13+8 routed experts (cuda/flash_hvq.cuh) against a
  * plain F32 evaluation of the same tensors: random books, indices, gains and
  * routes at full shape, SwiGLU limits reached; no model. One token at a time
- * and tiles must both land within their activations' rounding (BF16, E4M3),
+ * and tiles must both land within their activations' rounding (BF16, S8),
  * for every token and every number of pairs an item may hold.
  * DS4_FHVQ_ROWS sets the tile rows (default 640); the times are printed. */
 #include "cuda/flash_hvq.cuh"

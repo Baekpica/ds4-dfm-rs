@@ -31631,7 +31631,6 @@ static bool metal_graph_one_bank_run(const ds4_gpu_graph *g, uint32_t n_tokens) 
 static ds4_gpu_flash_experts metal_graph_flash_experts(const ds4_gpu_graph *g) {
     return (ds4_gpu_flash_experts){
         .work = g->batch_routed_down,
-        .mid = g->batch_routed_gate,
         .rows = g->batch_routed_mid,
         .selected = g->batch_router_selected,
         .weights = g->batch_router_weights,

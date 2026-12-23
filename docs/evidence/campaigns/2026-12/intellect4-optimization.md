@@ -19,6 +19,7 @@
 | 3. Hyper-connections in one visit | 1,730.8 / 1,730.8 | 19.02 / 18.98 | 0.0397 / 0.0054 | 279 | 0.9260 | 0.0293 |
 | 4. Experts by input step | 1,912.7 / 1,914.6 | 19.02 / 18.97 | 0.0743 / 0.0058 | 273 | 0.9523 | 0.0352 |
 | 5. Queries, heads and out_a in 8 bits | 2,204.4 / 2,200.0 | 19.10 / 18.91 | 0.0342 / 0.0056 | 277 | 0.9148 | 0.0325 |
+| 6. Gate and up in one S8 pass | 2,414.3 / 2,400.0 | 19.14 / 19.14 | 0.0584 / 0.0058 | 276 | 0.9302 | 0.0342 |
 
 KL, tokens and NLL are of the 256-token steps. No round moves the engine away from the source beyond what a chunk size does.
 
@@ -137,3 +138,42 @@ The source model over 27,346 held-out positions, against its unrounded self; eve
 Now 344 matrices, 5.29 GiB, are in 8 bits, and device weights fall from 94.74 to 93.52 GiB. Rejected: a scale per row and 128 channels for out_a (0.7% away, but every sum would need a multiplication per stage and row) and the tile's outputs gathered in shared memory for whole-line stores (even).
 
 `tests/test_flash_out` compares the product with an F64 evaluation, `tests/test_flash_attn` the tile's codes. Runs under 128 rows encode F32 heads first; up to eight tokens read the S8 rows directly.
+
+## 6. Gate and up in one S8 pass
+
+The experts still held 846 of 1,727 ms: 19.2 ms a layer, where the products alone need 5.7 and the weights, streamed once per item, 9 to 11.
+
+- **One product per codeword pair.** A weight is C1[i] + C2[j], and round 4 multiplied both. In S8 the two codewords add in registers: both books sit in shared memory at one unit in which no sum passes 127, with biases that add to 128, so one 32-bit addition sums four values without a carry and an XOR with `0x80808080` takes the bias off. On the shipped books that rounds a weight by 0.0002 to 0.003 of its squared size.
+- **Gate and up together.** They share books, routes and input. A unit takes 64 rows of each, its epilogue applies SwiGLU and writes down's input, and gate's rows, 200 MB of BF16, no longer cross DRAM.
+- **One S8 scale per row.** Down's input gets its scale only once an item's last unit is done. Units write codes at their own scales; each later unit moves four pairs of the item two before it to the common one.
+
+| Replay of six layers' routes, a layer | 2,048 tokens | 4,096 | 8,192 |
+|---|---:|---:|---:|
+| Round 4 | 12.95 ms | 19.2 ms | 32.5 ms |
+| S8, gate and up apart | 12.83 ms | 17.7 ms | 28.7 ms |
+| S8, gate and up together | 11.2 ms | 15.9 ms | 25.9 ms |
+
+A chunk fell from 1,727 to 1,571 ms, its experts from 846 to 687.
+
+S8 follows the data with one scale per row where E4M3 had three mantissa bits. The source model over 27,346 held-out positions, only the experts' inputs rounded:
+
+| Experts' inputs, down's inputs | NLL | KL to unrounded | Same top token |
+|---|---:|---:|---:|
+| E4M3, as in rounds 4 and 5 | 1.1006 | 0.0094 | 97.6% |
+| S8, a scale per 128 channels | 1.1010 | 0.0080 | 97.8% |
+| S8, a scale per row, as shipped | 1.1017 | 0.0087 | 97.5% |
+
+**What bounds it now.** A unit of eight tiles takes 110,000 clocks where its products need 65,500. Taking one resource away at a time says why: without input copies 90,000, without index copies 100,300, without either 88,000. Table lookups, `ldmatrix` and barrier waits do not show.
+
+| Rejected | A layer, 4,096 tokens |
+|---|---:|
+| As shipped | 15.9 ms |
+| An item's last unit rescales all of it: the slowest block gets it every time | 18.3 ms |
+| Whole 128-byte input lines per tile, twice as fast to copy in a microbenchmark | 17.2 ms |
+| Input rows split between tiles of 16 channels, for conflict-free `ldmatrix` | 21.2 ms |
+| Eight warps that copy, look up and multiply | 22.5 ms |
+| `setmaxnreg` between producers and products | 1.7 to 3.4 times slower |
+| Rescale slices that never wait; one item of lag | 16.7 ms; 16.5 ms |
+| Spinning instead of sleeping on barriers; deeper input rings | even |
+
+`tests/test_flash_hvq` now lands at a relative error of 0.033 to 0.036 a token, from 0.049 to 0.051. `tests/test_flash_hc` checks that every S8 code is within half a step of the input it stands for.

@@ -1,8 +1,8 @@
 #ifndef DS4_FLASH_HC_CUH
 #define DS4_FLASH_HC_CUH
 
+#include "flash_tiles.cuh"
 #include "hc4_split.cuh"
-#include "minimax_mma8w.cuh"
 
 /* DeepSeek V4 Flash's hyper-connections over a long run, one visit per step.
  *
@@ -19,7 +19,8 @@
  *
  *   pass 1  S -> S', summing fn . S' on the tensor cores and the products
  *           G[j][k] = S'[j] . S'[k]; both norms follow from G
- *   pass 2  S' again, from L2, -> x in the formats its readers take
+ *   pass 2  S' again, from L2, -> x in the formats its readers take; the
+ *           expert tiles' S8 waits in shared memory for the row's peak
  *
  * A block takes eight tokens, the n of an m16n8k8 product: 48 blocks keep
  * 13 MB of state live, so pass 2 hits L2 (sixteen tokens overflow it). */
@@ -44,9 +45,12 @@ enum : uint32_t {
 static constexpr float FIT = 1.0f / 16.0f;
 
 struct shared {
+    uint4 x[TOKENS][DIM / RUN];       // F16, for the expert tiles
+    float peak[WARPS][TOKENS];        // of x
     float part[WARPS][TOKENS * SUMS];
     float gain[TOKENS][HC];           // pre[h] / rms(sum_h pre[h] S'[h])
 };
+static_assert(sizeof(shared) <= 101376, "one block per SM");
 
 // The block that ran; `routed` adds a token's experts, still apart.
 struct block_out {
@@ -64,8 +68,8 @@ struct block_in {
     float hc_eps, eps;
     __half *half;                     // rows x 4096, or null
     uint8_t *codes;                   // rows x 4096 E4M3 for cuBLASLt
-    uint8_t *tiles;                   // the same in the expert tiles' channel order, or null
-    float *tiles_scale;               // rows
+    uint8_t *tiles;                   // rows x 4096 S8 in the expert tiles' channel order, or null
+    float *tiles_scale;               // by row: value of a code of 1
     float scale8;                     // code value over x
 };
 
@@ -101,7 +105,8 @@ __device__ __forceinline__ uint32_t narrow(float a, float b) {
 template <stage AT>
 __global__ void __launch_bounds__(THREADS, 1) step(
         __nv_bfloat16 *state, const float *open, float *close, block_out out, block_in in, float *split, uint32_t rows) {
-    __shared__ shared s;
+    extern __shared__ __align__(16) uint8_t memory[];
+    shared &s = *reinterpret_cast<shared *>(memory);
 
     const uint32_t tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5;
     const uint32_t n = lane >> 2, q = lane & 3u;       // token of the block, quarter of a span
@@ -286,12 +291,11 @@ __global__ void __launch_bounds__(THREADS, 1) step(
         for (uint32_t h = 0; h < HC; h++) { s.gain[tid][h] = to[h] * unit; }
     }
     __syncthreads();
-    if (!live) { return; }
 
-    float gain[HC];
+    float gain[HC], peak = flash_tiles::TINY;
     #pragma unroll
     for (uint32_t h = 0; h < HC; h++) { gain[h] = s.gain[n][h]; }
-    for (uint32_t b = warp; b < DIM / BLOCK; b += WARPS) {
+    for (uint32_t b = warp; live && b < DIM / BLOCK; b += WARPS) {
         uint4 v[BLOCK / SPAN][HC];
         #pragma unroll
         for (uint32_t t = 0; t < BLOCK / SPAN; t++) {
@@ -319,15 +323,38 @@ __global__ void __launch_bounds__(THREADS, 1) step(
                 ((uint32_t *)&word)[i / 2] = *(const uint32_t *)&y;
             }
             if (in.half) { *(uint4 *)(in.half + row * DIM + c) = word; }
-            const uint32_t lo = code4(x, in.scale8), hi = code4(x + 4, in.scale8);
-            *(uint2 *)(in.codes + row * DIM + c) = make_uint2(lo, hi);
-            if (in.tiles) {
-                *(uint32_t *)(in.tiles + row * DIM + beam_w_perm(c)) = lo;
-                *(uint32_t *)(in.tiles + row * DIM + beam_w_perm(c + 4)) = hi;
-            }
+            *(uint2 *)(in.codes + row * DIM + c) = make_uint2(code4(x, in.scale8), code4(x + 4, in.scale8));
+            if (!in.tiles) { continue; }
+            s.x[n][c / RUN] = word;
+            #pragma unroll
+            for (uint32_t i = 0; i < RUN; i++) { peak = fmaxf(peak, fabsf(x[i])); }
         }
     }
-    if (in.tiles && q == 0 && warp == 0) { in.tiles_scale[row] = 1.0f / in.scale8; }
+    if (!in.tiles) { return; }
+
+    peak = fmaxf(peak, __shfl_xor_sync(~0u, peak, 1));
+    peak = fmaxf(peak, __shfl_xor_sync(~0u, peak, 2));
+    if (q == 0) { s.peak[warp][n] = peak; }
+    __syncthreads();
+    if (!live) { return; }
+    #pragma unroll
+    for (uint32_t w = 0; w < WARPS; w++) { peak = fmaxf(peak, s.peak[w][n]); }
+    const float inverse = flash_tiles::S8_MAX / peak;
+    for (uint32_t c = (warp * 4 + q) * RUN; c < DIM; c += WARPS * SPAN) {
+        const uint4 word = s.x[n][c / RUN];
+        float x[2][4];
+        #pragma unroll
+        for (uint32_t i = 0; i < RUN; i += 2) {
+            const float2 v = __half22float2(*((const __half2 *)&word + i / 2));
+            x[i / 4][i % 4] = v.x;
+            x[i / 4][i % 4 + 1] = v.y;
+        }
+        #pragma unroll
+        for (uint32_t i = 0; i < 2; i++) {
+            *(uint32_t *)(in.tiles + row * DIM + beam_w_perm(c + 4 * i)) = flash_tiles::code4(x[i], inverse);
+        }
+    }
+    if (q == 0 && warp == 0) { in.tiles_scale[row] = peak / flash_tiles::S8_MAX; }
 }
 
 }  // namespace flash_hc

@@ -43,7 +43,7 @@ The GGUF stores Prime Intellect's recommended sampling, temperature 1.0 and top-
 
 | Variable | Default and effect |
 |---|---|
-| `DS4_FLASH_HVQ_TILES` | A batch groups its token/expert pairs by expert and runs them on FP8 tensor-core tiles. `0` runs the batch token by token. |
+| `DS4_FLASH_HVQ_TILES` | A batch groups its token/expert pairs by expert and runs them on 8-bit tensor-core tiles. `0` runs the batch token by token. |
 | `DS4_FLASH_HVQ_ROW` | One token runs on the persistent decode kernels, which read each selected expert row once. `0` runs it through the tiles. |
 | `DS4_FLASH_ATTN` | A run of 128 or more rows in one bank attends on E4M3 tiles, one block per token. `0` uses V4 Flash's shared kernels. |
 | `DS4_FLASH_DENSE` | The dense matrices the source keeps in E4M3 return to it at load, and `attn_output_a` goes to S8. `0` keeps their Q8_0 blocks, with 5.7 GiB more device memory, and turns the next two paths off. |

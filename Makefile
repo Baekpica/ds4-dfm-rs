@@ -2372,7 +2372,7 @@ test-flash-dense: tests/test_flash_dense
 	./tests/test_flash_dense
 
 # DeepSeek V4 Flash's fused hyper-connection step vs a plain F64 evaluation (no model).
-tests/test_flash_hc: tests/test_flash_hc.cu cuda/flash_hc.cuh cuda/hc4_split.cuh cuda/minimax_mma8w.cuh cuda/beam_mma8w.cuh cuda/glm_vq_mma8.cuh cuda/glm_vq_mma.cuh cuda/glm_vq_linear.cuh cuda/glm_vq_ops.cuh cuda/glm_vq.cuh
+tests/test_flash_hc: tests/test_flash_hc.cu cuda/flash_hc.cuh cuda/flash_tiles.cuh cuda/hc4_split.cuh cuda/minimax_mma8w.cuh cuda/beam_mma8w.cuh cuda/glm_vq_mma8.cuh cuda/glm_vq_mma.cuh cuda/glm_vq_linear.cuh cuda/glm_vq_ops.cuh cuda/glm_vq.cuh
 	$(NVCC) $(NVCCFLAGS) -std=c++17 -I. -o $@ $< -lcublas
 
 .PHONY: test-flash-hc

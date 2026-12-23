@@ -29,6 +29,14 @@ S8 products run at the E4M3 rate and round less where a scale can follow the dat
 - **A burst of `cp.async` holds its warp until the memory pipe took it all.** Twelve copies of a stage at once: 3.2 ms for out_a; one after every fourth product: 2.0.
 - **Blocks that walk several items**, load the next one during the last stage of this one and gather codes for whole-line stores: 1.89 to 1.68–1.78 ms.
 
+Building `flash_tiles` added five more, all on GB10:
+
+- **Registers are a sub-core's.** Warps w and w + 4 share one of four; each gets 255 registers up to 8 warps, 168 up to 12, 127 up to 16. Producers cost the products their registers even while they sleep, and `setmaxnreg` to rebalance ran 1.7 to 3.4 times slower.
+- **Find the bound by removing one resource at a time.** Stall samples blamed barriers; dropping the input copies, then the index copies, then both, showed 20,000 and 10,000 of 110,000 clocks.
+- **Copies land by 32-byte sector, one wavefront each.** Eight warps move 4.8 B a clock when they take 16 bytes of a line, 10.7 at 32, 34 at 64 or more. Whole lines per tile still lost in the kernel (17.2 against 15.9 ms): test such a promise in place.
+- **`ldmatrix` on 32-byte rows hits every other bank half.** Swap the two halves of every other four rows: conflicts fell from 155 to 54 million. Keep copied sectors whole; a layout that split them took 21.2 ms.
+- **`ncu` raises clocks to boost unless told `--clock-control none`.** On this host that overrides the clock policy.
+
 cuBLASLt also writes E4M3 (`CUDA_R_8F_E4M3` for D, BF16 for C with a null pointer and beta 0), with the scale in alpha: 1.78 ms against 3.05 in F32 for 4,096 × 1,024 × 32,768. [INTELLECT-4 round 5](../../evidence/campaigns/2026-12/intellect4-optimization.md#5-queries-heads-and-out_a-in-8-bits) · [Kernel](../../../cuda/flash_out.cuh) · [Test](../../../tests/test_flash_out.cu)
 
 ## Numerical constraints and performance bound
