@@ -49,8 +49,6 @@ struct flash_hvq_experts {
         return x;
     }
 
-    const uint8_t *book(uint32_t m) const { return tensor[m]; }
-    const uint8_t *residual_book(uint32_t m) const { return tensor[m] + MW_BOOK; }
     const uint32_t *books(uint32_t m) const { return (const uint32_t *)tensor[m]; }
 };
 
@@ -64,62 +62,166 @@ struct flash_hvq_step {
 };
 
 struct flash_hvq_scratch {
-    void *work;          // tiles: flash_hvq_work_bytes(rows); one token: its six items
-    __nv_bfloat16 *mid;  // one token's hidden values, 6 x 2048
-    void *down;          // rows x 6 x 4096: BF16 from tiles, F32 from one token
+    void *work;          // tiles: flash_hvq_work_bytes(rows)
+    __nv_bfloat16 *mid;  // one token: its hidden values, 6 x 2048
+    void *down;          // tiles: rows x 6 x 4096 in BF16
 };
 
-__global__ void flash_hvq_items(glmvq_decode_item *items, flash_hvq_experts experts, const int32_t *ids) {
-    const uint32_t k = threadIdx.x;
+/* One token. Every SM keeps a projection's books in shared memory; its warps
+ * take 2,048 weights at a time, 672 bytes of indices, and ask for the next
+ * AHEAD blocks while they sum one: eight warps with a single block in flight
+ * wait for DRAM. BF16 activations, F32 sums, as glmvq_decode_dot has them. */
+namespace flash_row {
+
+enum { WARPS = 8, THREADS = WARPS * 32, BLOCK = 2048, SLOTS = 4, AHEAD = 3 };
+enum { DOWN_BLOCKS = 32 };  // at least, or a block's products outgrow its shared memory
+
+// 2,048 weights of a row, and that row's gain.
+struct piece { glmvq_decode_block index; __half gain; };
+
+struct hidden_room { uint8_t books[FHVQ_BOOKS]; __nv_bfloat16 x[FHVQ_HIDDEN]; uint32_t ids[FHVQ_USED]; };
+struct down_room { uint8_t books[FHVQ_BOOKS]; __nv_bfloat16 x[FHVQ_USED * FHVQ_FFN]; uint32_t ids[FHVQ_USED]; float y[]; };
+
+// Block b of expert e's projection m.
+__device__ __forceinline__ piece ask(const flash_hvq_experts &w, uint32_t m, uint32_t e, uint32_t b) {
+    const flash_hvq_expert expert = w[e];
+    const uint32_t rows = flash_hvq_experts::rows(m);
+    const uint8_t *gain = expert.slot[m] + FHVQ_HEADER, *low = gain + 2 * rows, *high = low + FHVQ_WEIGHTS / 16 * 3;
+    const uint8_t *res = expert.slot[m + 3] + FHVQ_HEADER;
+    return {glmvq_decode_load<13, 8, true>((const uint32_t *)low + b * 96, (const uint32_t *)high + b * 8, (const uint32_t *)res + b * 64),
+            ((const __half *)gain)[b / (FHVQ_WEIGHTS / BLOCK / rows)]};
+}
+
+// This lane's index at step k: 12 bits of the three lines, the 13th from the plane.
+__device__ __forceinline__ uint32_t index(const glmvq_decode_block &b, uint32_t k) {
+    const uint32_t lane = threadIdx.x & 31u, first = k * 12, offset = lane * 12 / 32;
+    const uint32_t lr = (first & 31u) > 20 ? (first + 31 - lane) / 32 : first / 32;
+    const uint32_t hr = ((first + 1) & 31u) > 20 ? (first + 32 - lane) / 32 : (first + 1) / 32;
+    const uint32_t lo = __shfl_sync(~0u, glmvq_decode_word(b, lr), first + offset);
+    const uint32_t hi = __shfl_sync(~0u, glmvq_decode_word(b, hr), first + offset + 1);
+    return (__funnelshift_r(lo, hi, lane * 12 % 32) & 4095u) | ((__shfl_sync(~0u, b.plane, k) >> lane) & 1u) << 12;
+}
+
+// sum += a block's weights . x, before the gain.
+__device__ __forceinline__ float dot(const glmvq_decode_block &b, const uint8_t *books, const __nv_bfloat16 *x, float sum) {
+    const auto *c1 = (const uint2 *)books, *c2 = (const uint2 *)(books + MW_BOOK);
+    #pragma unroll
+    for (uint32_t k = 0; k < BLOCK / 256; k++) {
+        const uint4 values = *(const uint4 *)(x + k * 256 + (threadIdx.x & 31u) * GLMVQ_VECTOR);
+        sum = glmvq_decode_word8_res<GLMVQ_GAIN_DOT>(c1[index(b, k)], c2[glmvq_decode_res(b, k)], values, 1.0f, sum);
+    }
+    return sum;
+}
+
+// A row's value from its lanes' sums.
+__device__ __forceinline__ float total(float sum, __half gain) {
+    #pragma unroll
+    for (uint32_t s = 16; s; s >>= 1) { sum += __shfl_xor_sync(~0u, sum, s); }
+    return glmvq_round(sum * __half2float(gain));
+}
+
+// `bytes` into shared memory, every thread's pieces in flight at once: a loop of loads and stores took 15 us for the books.
+__device__ __forceinline__ void fetch(void *to, const void *from, uint32_t bytes) {
+    for (uint32_t i = threadIdx.x * 16; i < bytes; i += THREADS * 16) {
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(beam_w_smem((uint8_t *)to + i)), "l"((const uint8_t *)from + i) : "memory");
+    }
+}
+
+// The token's experts; then all of the block's room is filled.
+__device__ __forceinline__ void name(uint32_t *names, const int32_t *ids) {
     // The router names expert -1, at weight 0, where a token's logits are NaN.
-    const flash_hvq_expert expert = experts[min((uint32_t)ids[k], FHVQ_EXPERTS - 1)];
-    glmvq_matrix m[3];
-    for (uint32_t i = 0; i < 3; i++) {
-        const uint32_t rows = flash_hvq_experts::rows(i);
-        const uint8_t *gain = expert.slot[i] + FHVQ_HEADER, *low = gain + 2 * rows;
-        m[i] = {low, low + FHVQ_WEIGHTS / 16 * 3, nullptr, (const __half *)gain, rows, FHVQ_WEIGHTS / rows,
-                GLMVQ_E4M3, expert.slot[i + 3] + FHVQ_HEADER, nullptr};
-    }
-    items[k] = {m[0], m[1], m[2], k};
+    if (threadIdx.x < FHVQ_USED) { names[threadIdx.x] = min((uint32_t)ids[threadIdx.x], FHVQ_EXPERTS - 1); }
+    asm volatile("cp.async.wait_all;" ::: "memory");
+    __syncthreads();
 }
 
-// A token's experts by router weight, in F32. `place` finds a pair's row once pairs are grouped by expert.
-template <typename T>
-__global__ void flash_hvq_sum(float *out, const T *down, const uint32_t *place, const float *weights) {
-    const uint32_t t = blockIdx.y, d = blockIdx.x * blockDim.x + threadIdx.x;
+// SwiGLU of gate and up: 6 x 2,048 hidden values.
+__global__ void __launch_bounds__(THREADS, 1) hidden(flash_hvq_experts w, flash_hvq_step s, __nv_bfloat16 *mid) {
+    extern __shared__ __align__(16) uint8_t room[];
+    auto &at = *(hidden_room *)room;
+    fetch(at.books, w.tensor[0], sizeof at.books);
+    constexpr uint32_t FOURS = FHVQ_HIDDEN / 4 / THREADS;
+    float4 v[FOURS];
+    #pragma unroll
+    for (uint32_t i = 0; i < FOURS; i++) { v[i] = ((const float4 *)s.x)[threadIdx.x + i * THREADS]; }
+    #pragma unroll
+    for (uint32_t i = 0; i < FOURS; i++) {
+        auto *to = (__nv_bfloat162 *)at.x + 2 * (threadIdx.x + i * THREADS);
+        to[0] = __floats2bfloat162_rn(v[i].x, v[i].y);
+        to[1] = __floats2bfloat162_rn(v[i].z, v[i].w);
+    }
+    name(at.ids, s.ids);
+
+    // A task is a row of gate, two blocks, then the same row of up.
+    constexpr uint32_t TASKS = FHVQ_USED * FHVQ_FFN;
+    const uint32_t stride = gridDim.x * WARPS;
+    const auto next = [&](uint32_t task, uint32_t i) { return ask(w, i / 2, at.ids[task / FHVQ_FFN], task % FHVQ_FFN * 2 + i % 2); };
+    uint32_t task = blockIdx.x * WARPS + (threadIdx.x >> 5);
+    piece slot[SLOTS];
+    #pragma unroll
+    for (uint32_t i = 0; i < AHEAD; i++) { slot[i] = next(task, i); }
+    for (; task < TASKS; task += stride) {
+        float y[2] = {};
+        #pragma unroll
+        for (uint32_t i = 0; i < SLOTS; i++) {
+            const uint32_t then = i + AHEAD, of = then < SLOTS ? task : task + stride;
+            if (of < TASKS) { slot[then % SLOTS] = next(of, then % SLOTS); }
+            y[i / 2] = dot(slot[i].index, at.books, at.x + i % 2 * BLOCK, y[i / 2]);
+            if (i % 2) { y[i / 2] = total(y[i / 2], slot[i].gain); }
+        }
+        if (!(threadIdx.x & 31u)) { mid[task] = __float2bfloat16_rn(glmvq_swiglu_value<GLMVQ_CLAMP_BOTH>(y[0], y[1], s.clamp)); }
+    }
+}
+
+/* The hidden values through down, summed by router weight. A block takes every
+ * gridDim.x-th row, its warps the rows' six products in turn: whole rows would
+ * give a warp ten or eleven, and the GPU would wait for the eleventh. */
+__global__ void __launch_bounds__(THREADS, 1) down(flash_hvq_experts w, flash_hvq_step s, const __nv_bfloat16 *mid) {
+    extern __shared__ __align__(16) uint8_t room[];
+    auto &at = *(down_room *)room;
+    fetch(at.books, w.tensor[2], sizeof at.books);
+    fetch(at.x, mid, sizeof at.x);
+    float weight[FHVQ_USED];
+    #pragma unroll
+    for (uint32_t k = 0; k < FHVQ_USED; k++) { weight[k] = s.weights[k]; }
+    name(at.ids, s.ids);
+
+    const uint32_t rows = (FHVQ_HIDDEN - 1 - blockIdx.x) / gridDim.x + 1, products = rows * FHVQ_USED;
+    const auto next = [&](uint32_t p) { return ask(w, 2, at.ids[p % FHVQ_USED], blockIdx.x + p / FHVQ_USED * gridDim.x); };
+    uint32_t p = threadIdx.x >> 5;
+    piece slot[SLOTS];
+    #pragma unroll
+    for (uint32_t i = 0; i < AHEAD; i++) { slot[i] = next(p + i * WARPS); }
+    while (p < products) {
+        #pragma unroll
+        for (uint32_t i = 0; i < SLOTS && p < products; i++, p += WARPS) {
+            if (p + AHEAD * WARPS < products) { slot[(i + AHEAD) % SLOTS] = next(p + AHEAD * WARPS); }
+            const float y = total(dot(slot[i].index, at.books, at.x + p % FHVQ_USED * FHVQ_FFN, 0.0f), slot[i].gain);
+            if (!(threadIdx.x & 31u)) { at.y[p] = y; }
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x >= rows) { return; }
     float sum = 0.0f;
-    for (uint32_t k = 0; k < FHVQ_USED; k++) {
-        const uint32_t pair = t * FHVQ_USED + k;
-        const uint64_t row = place ? place[pair] : pair;
-        sum = fmaf(weights[pair], (float)down[row * FHVQ_HIDDEN + d], sum);
-    }
-    out[(uint64_t)t * FHVQ_HIDDEN + d] = sum;
+    #pragma unroll
+    for (uint32_t k = 0; k < FHVQ_USED; k++) { sum = fmaf(weight[k], at.y[threadIdx.x * FHVQ_USED + k], sum); }
+    s.out[blockIdx.x + threadIdx.x * gridDim.x] = sum;
 }
 
-// One token: GLM's persistent decode kernels, BF16 activations.
+}  // namespace flash_row
+
 static cudaError_t flash_hvq_row(const flash_hvq_experts &w, const flash_hvq_step &s, const flash_hvq_scratch &to,
         uint32_t sms, cudaStream_t st) {
-    constexpr uint32_t warps = 8;
-    constexpr uint32_t gu_bytes = FHVQ_BOOKS + FHVQ_HIDDEN * sizeof(__nv_bfloat16);
-    constexpr uint32_t down_bytes = FHVQ_BOOKS + FHVQ_USED * FHVQ_FFN * sizeof(__nv_bfloat16);
-    const auto gu = glmvq_decode_gu<13, warps, GLMVQ_DEC_NORMAL, GLMVQ_GAIN_DOT, FHVQ_FFN, GLMVQ_CLAMP_BOTH, true,
-        FHVQ_HIDDEN, GLMVQ_DEC_FULL, FHVQ_USED>;
-    const auto down = glmvq_decode_down<13, warps, GLMVQ_GAIN_DOT, FHVQ_FFN, true, FHVQ_HIDDEN, FHVQ_USED, FHVQ_USED>;
+    using namespace flash_row;
+    const uint32_t blocks = sms > DOWN_BLOCKS ? sms : (uint32_t)DOWN_BLOCKS;
+    const uint32_t down_bytes = sizeof(down_room) + ((FHVQ_HIDDEN - 1) / blocks + 1) * FHVQ_USED * sizeof(float);
     static const cudaError_t ready = [&] {
-        const cudaError_t err = cudaFuncSetAttribute(gu, cudaFuncAttributeMaxDynamicSharedMemorySize, gu_bytes);
-        return err != cudaSuccess ? err
-            : cudaFuncSetAttribute(down, cudaFuncAttributeMaxDynamicSharedMemorySize, down_bytes);
+        const cudaError_t err = cudaFuncSetAttribute(hidden, cudaFuncAttributeMaxDynamicSharedMemorySize, sizeof(hidden_room));
+        return err != cudaSuccess ? err : cudaFuncSetAttribute(down, cudaFuncAttributeMaxDynamicSharedMemorySize, down_bytes);
     }();
     if (ready != cudaSuccess) { return ready; }
-
-    auto *items = (glmvq_decode_item *)to.work;
-    auto *rows = (float *)to.down;
-    flash_hvq_items<<<1, FHVQ_USED, 0, st>>>(items, w, s.ids);
-    gu<<<sms, warps * 32, gu_bytes, st>>>(items, (const uint4 *)w.book(0), s.x, to.mid, s.clamp, nullptr, nullptr,
-        (const uint4 *)w.residual_book(0));
-    down<<<sms, warps * 32, down_bytes, st>>>(items, (const uint4 *)w.book(2), to.mid, rows,
-        (const uint4 *)w.residual_book(2));
-    flash_hvq_sum<float><<<FHVQ_HIDDEN / 256, 256, 0, st>>>(s.out, rows, nullptr, s.weights);
+    hidden<<<sms, THREADS, sizeof(hidden_room), st>>>(w, s, to.mid);
+    down<<<blocks, THREADS, down_bytes, st>>>(w, s, to.mid);
     return cudaGetLastError();
 }
 
@@ -152,6 +254,17 @@ static constexpr uint64_t flash_hvq_work_bytes(uint32_t rows) {
         pairs * (FHVQ_FFN + (flash_hvq_space::PARTS + 1) * sizeof(float) + 2 * sizeof(uint32_t)) + sizeof(uint32_t);
 }
 
+// Every token's experts by router weight, in F32: a pair's row lies where `place` says, pairs being grouped by expert.
+__global__ void flash_hvq_sum(float *out, const __nv_bfloat16 *down, const uint32_t *place, const float *weights) {
+    const uint32_t t = blockIdx.y, d = blockIdx.x * blockDim.x + threadIdx.x;
+    float sum = 0.0f;
+    for (uint32_t k = 0; k < FHVQ_USED; k++) {
+        const uint32_t pair = t * FHVQ_USED + k;
+        sum = fmaf(weights[pair], (float)down[(uint64_t)place[pair] * FHVQ_HIDDEN + d], sum);
+    }
+    out[(uint64_t)t * FHVQ_HIDDEN + d] = sum;
+}
+
 // Many tokens: pairs grouped by expert, tensor-core tiles, S8 activations.
 static cudaError_t flash_hvq_tiles(const flash_hvq_experts &w, const flash_hvq_step &s, uint32_t rows,
         const flash_hvq_scratch &to, uint32_t sms, cudaStream_t st) {
@@ -181,7 +294,7 @@ static cudaError_t flash_hvq_tiles(const flash_hvq_experts &w, const flash_hvq_s
     if (err == cudaSuccess) { err = launch(project<DOWN>, down); }
     if (err != cudaSuccess) { return err; }
     if (s.out) {
-        flash_hvq_sum<__nv_bfloat16><<<dim3(FHVQ_HIDDEN / 256, rows), 256, 0, st>>>(s.out, out, at.place, s.weights);
+        flash_hvq_sum<<<dim3(FHVQ_HIDDEN / 256, rows), 256, 0, st>>>(s.out, out, at.place, s.weights);
     }
     return cudaGetLastError();
 }

@@ -24,6 +24,7 @@
 | 8. A decoded token's rows in spans | 2,508.4 / 2,506.1 | 21.64 / 21.61 | prefill unchanged | | | |
 | State fix | 2,508.4 / 2,512.8 | 21.63 / 21.64 | 0.0434 / 0.0056 | 277 | 0.9137 | 0.0316 |
 | 9. Compressors and the index query in E4M3 | 2,571.9 / 2,557.9 | 22.75 / 22.71 | 0.0440 / 0.0067 | 273 | 0.9191 | 0.0362 |
+| 10. One token's experts, rows and hyper-connections | 2,565.4 / 2,559.7 | 24.49 / 24.45 | prefill unchanged | | | |
 
 KL, tokens and NLL are of the 256-token steps. No round moves the engine away from the source beyond what a chunk size does.
 
@@ -258,3 +259,37 @@ The source model over 27,346 held-out positions, only these products rounded, we
 | Both, as shipped | 1.0989 | 0.0053 | 98.1% |
 
 Unrounded NLL is 1.1004. In one decoded token's sparse layer the compressors fell from 92 to 45 µs and the index query from 81 to 33. 489 matrices, 5.74 GiB, are now in 8 bits; device weights fall from 93.52 to 92.96 GiB. `DS4_FLASH_DENSE=0` covers them.
+
+## 10. One token's experts, rows and hyper-connections
+
+A decoded token now read 8.85 GB in 44 ms, 201 GB/s where the memory gives 245. Three kernels waited where they should have read.
+
+| One token, a layer | Round 9 | Round 10 |
+|---|---:|---:|
+| Experts, gate and up | 172 µs | 154 µs |
+| Experts, down and their sum | 96 µs | 86 µs |
+| out_a | 150 µs | 139 µs |
+| out_b, into the state | 149 µs | 133 µs |
+| Shared expert, gate and up | 71 µs | 66 µs |
+| Hyper-connections, twice | 14.4 µs | 8.8 µs |
+
+**Experts.** `glmvq_decode_*` copied 66 KB of codebooks into shared memory with a loop of loads and stores: 15 µs for gate and up, 9 for down. `cp.async` with every piece in flight takes 3. Each warp then summed 2,048 weights with only the next 2,048 asked for; now three such blocks are on their way. Down hands out single products, not a row's six, so that no warp ends with an eleventh row. Outputs are identical byte for byte.
+
+**Dense rows.** Rows of 2,048 columns and more are split over a block's warps. What a sum meets, a row's scale, the experts' sum and the state it lands on, is now loaded with the weights and not after them.
+
+**Hyper-connections.** One token's step ran as a cooperative grid that met three times. `hc4_decode::step` has 48 blocks post half a mix row each, and one more that holds the state in its registers, collects the posts and finishes. DeepSeek V4 Flash and Pro use it as well. [How it works](../../../knowledge/kernels/hyper-connections.md)
+
+`tests/test_flash_hvq`, `tests/test_flash_dense` and `tests/test_flash_hc` compare them with F64. `DS4_FLASH_HVQ_ROW=0`, `DS4_FLASH_DENSE=0` and `DS4_CUDA_NO_HC_STAGE_FUSED=1` turn them off.
+
+**Decoded output.** Rounds 8 to 10 together, held-out rows decoded a token at a time. Captured graphs and eager launches gave the same 12,291 values.
+
+| | Three long rows, 12,291 positions | 21 rows, 1,418 positions |
+|---|---:|---:|
+| NLL, source | 1.1505 | 0.9602 |
+| NLL, the conversion in PyTorch | 1.1806 | 0.9962 |
+| NLL after round 5 | 1.1787 | 1.0004 |
+| NLL after round 10 | 1.1785 | 0.9927 |
+| Same top token as the source, round 5 | 93.27% | 93.30% |
+| Same top token as the source, round 10 | 93.20% | 94.08% |
+
+Timing hid two of the three. A loop over four copies of a matrix keeps its pages mapped and ran the 33 MB products 10 µs faster than the engine did; buffers reused in every launch kept the second wait in L2. Rotate through tens of GB.

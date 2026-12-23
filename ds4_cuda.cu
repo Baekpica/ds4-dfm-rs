@@ -49939,7 +49939,7 @@ static int flash_hvq_moe(ds4_gpu_tensor *out, ds4_gpu_tensor *gate, ds4_gpu_tens
         return down->bytes >= flash_hvq_work_bytes(n_tokens) &&
             cuda_ok(flash_hvq_tiles(w, step, n_tokens, scratch, sms, st), "hvq expert tiles");
     }
-    const flash_hvq_scratch scratch{mid->ptr, gate_up, down->ptr};
+    const flash_hvq_scratch scratch{nullptr, gate_up, nullptr};
     for (uint32_t t = 0; t < n_tokens; t++) {
         if (!cuda_ok(flash_hvq_row(w, step, scratch, sms, st), "hvq expert row")) { return 0; }
         step.x += FHVQ_HIDDEN;

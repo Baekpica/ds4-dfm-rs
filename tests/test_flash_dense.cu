@@ -115,6 +115,22 @@ template <uint32_t T> static int check_few(const std::vector<float> &w, const st
     return failed;
 }
 
+// Rows that four or eight warps share.
+static int check_wide(uint32_t cols) {
+    const size_t first = (size_t)96 * cols, second = (size_t)32 * cols;
+    std::vector<uint8_t> codes(first + second);
+    std::vector<float> w(codes.size());
+    for (size_t i = 0; i < w.size(); i++) {
+        const __nv_fp8_e4m3 e(normal(rng) * 0.05f * SCALE);
+        codes[i] = e.__x;
+        w[i] = (float)e / SCALE;
+    }
+    const auto *code = upload(codes);
+    printf("%u columns:\n", cols);
+    return check_few<1>({w.begin(), w.begin() + first}, {w.begin() + first, w.end()}, code, code + first, cols, 96, 32) +
+        check_few<4>({w.begin(), w.begin() + first}, {w.begin() + first, w.end()}, code, code + first, cols, 96, 32);
+}
+
 // Every code within half a step of the clamped activation: 1/16 of it, or of the least normal value.
 static int check_swiglu() {
     const uint32_t cells = 4096;
@@ -253,7 +269,7 @@ static void timing(uint32_t tokens) {
         uint32_t i = 0;
         const float a = milliseconds([&] { math.mul(y, CUDA_R_16BF, w + bytes * (i++ % copies), x, 1, tokens, m.cols, m.rows, 0); });
         const float b = milliseconds([&] { math.mul(y, CUDA_R_32F, w + bytes * (i++ % copies), x, 1, tokens, m.cols, m.rows, 0); });
-        const float d = milliseconds([&] { rows<1, E4M3><<<(m.rows + ROWS - 1) / ROWS, THREADS>>>({w + bytes * (i++ % copies), y, m.rows}, {}, one, m.cols, 1, {}); }, 64);
+        const float d = milliseconds([&] { few(1, {w + bytes * (i++ % copies), y, m.rows}, {}, one, m.cols, 1, {}, 0); }, 64);
         CK(cudaGetLastError());
         const double flop = 2e-9 * tokens * m.cols * m.rows;
         printf("%-12s %u tokens: BF16 %.3f ms (%.0f TFLOPS), F32 %.3f ms; one token %.1f us (%.0f GB/s)\n", m.name, tokens, a, flop / a, b, d * 1e3, bytes / d * 1e-6);
@@ -265,7 +281,7 @@ static void timing(uint32_t tokens) {
 
 int main() {
     const char *v = getenv("DS4_FD_ROWS");
-    const int failed = check();
+    const int failed = check() + check_wide(2048) + check_wide(8192);
     timing(v ? (uint32_t)atoi(v) : 1024);
     return failed != 0;
 }

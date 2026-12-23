@@ -24,7 +24,7 @@
  * The compressors and the index query, BF16 there and F16 in the GGUF, take
  * E4M3 all the same: what they make is rounded to E4M3 or E2M1 next.
  *
- *   one to eight tokens   `rows`: a warp per output row, F32 activations
+ *   one to eight tokens   `rows`: up to eight warps per output row, F32 activations
  *   more                  cuBLASLt on the FP8 tensor cores, E4M3 activations;
  *                         out_a in cuda/flash_out.cuh */
 namespace flash_dense {
@@ -186,20 +186,42 @@ struct place {
     const float *add;         // the routed experts' sum, or null
 };
 
+// Warps to a row: the pages of a launch's weights are cold, and short pieces keep every SM busy to the end.
+static __host__ __device__ __forceinline__ uint32_t parts(uint32_t cols) {
+    const uint32_t steps = cols / (32 * STEP);
+    return steps <= 2 ? 1 : steps < ROWS ? steps : (uint32_t)ROWS;
+}
+
 /* y = W x for a few tokens, one or two matrices under one activation. A warp
- * reads a row in 512-byte steps and sums in F32; the weights stream once
- * whatever the number of tokens. Of `groups`, each takes its share of the rows
- * and cols activations of its own. */
+ * reads its part of a row in 512-byte steps and sums in F32; the weights
+ * stream once whatever the number of tokens. Of `groups`, each takes its share
+ * of the rows and cols activations of its own. */
 template <uint32_t TOKENS, code FORM>
 __global__ void __launch_bounds__(THREADS) rows(product a, product b, const float *x, uint32_t cols, uint32_t groups, place to) {
-    const uint32_t r = blockIdx.x * ROWS + (threadIdx.x >> 5), lane = threadIdx.x & 31u;
+    static __shared__ float part[TOKENS][ROWS];
+    const uint32_t warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+    const uint32_t split = parts(cols), span = cols / split, first = warp % split * span;
+    const uint32_t r = (blockIdx.x * ROWS + warp) / split;
     if (r >= a.rows + b.rows) { return; }
     const product &m = r < a.rows ? a : b;
     const uint32_t at = r < a.rows ? r : r - a.rows;
     const uint8_t *w = m.w + (uint64_t)at * cols;
     x += (uint64_t)(at / (m.rows / groups)) * cols;
+    // What the sums meet is as cold as the weights. Asked for afterwards, it costs a tenth of a launch.
+    const bool ends = !first && lane < 4;
+    float scale = 1.0f / SCALE, add[TOKENS] = {};
+    float4 was[TOKENS] = {};
+    if (ends && FORM == S8) { scale = m.scales[at]; }
+    if (ends && to.state) {
+        #pragma unroll
+        for (uint32_t t = 0; t < TOKENS; t++) {
+            const float *from = to.was + (uint64_t)t * 4 * m.rows + at;
+            was[t] = make_float4(from[0], from[m.rows], from[2 * m.rows], from[3 * m.rows]);
+            if (to.add) { add[t] = to.add[(uint64_t)t * m.rows + at]; }
+        }
+    }
     float sum[TOKENS] = {};
-    for (uint32_t c = lane * STEP; c < cols; c += 32 * STEP) {
+    for (uint32_t c = first + lane * STEP; c < first + span; c += 32 * STEP) {
         const uint4 code = *(const uint4 *)(w + c);
         float v[STEP];
         #pragma unroll
@@ -228,22 +250,26 @@ __global__ void __launch_bounds__(THREADS) rows(product a, product b, const floa
     }
     #pragma unroll
     for (uint32_t t = 0; t < TOKENS; t++) {
-        float v = sum[t] * (FORM == S8 ? m.scales[at] : 1.0f / SCALE);
         #pragma unroll
-        for (uint32_t s = 16; s; s >>= 1) { v += __shfl_xor_sync(~0u, v, s); }
-        if (lane) { continue; }
-        m.y[(uint64_t)t * m.rows + at] = v;
+        for (uint32_t s = 16; s; s >>= 1) { sum[t] += __shfl_xor_sync(~0u, sum[t], s); }
+        if (!lane) { part[t][warp] = sum[t]; }
+    }
+    if (split > 1) { __syncthreads(); }
+    else { __syncwarp(); }
+    if (!ends) { return; }
+    #pragma unroll
+    for (uint32_t t = 0; t < TOKENS; t++) {
+        float v = 0.0f;
+        for (uint32_t p = 0; p < split; p++) { v += part[t][warp + p]; }
+        v *= scale;
+        if (!lane) { m.y[(uint64_t)t * m.rows + at] = v; }
         if (!to.state) { continue; }
-        const uint64_t hc = (uint64_t)t * 4 * m.rows;
+        // A lane for each of the state's four rows.
         const float *mixes = to.mixes + t * 24;
-        if (to.add) { v += to.add[(uint64_t)t * m.rows + at]; }
+        v = (v + add[t]) * mixes[4 + lane];
         #pragma unroll
-        for (uint32_t k = 0; k < 4; k++) {
-            float s = v * mixes[4 + k];
-            #pragma unroll
-            for (uint32_t j = 0; j < 4; j++) { s = fmaf(mixes[8 + j * 4 + k], to.was[hc + j * m.rows + at], s); }
-            to.state[hc + k * m.rows + at] = s;
-        }
+        for (uint32_t j = 0; j < 4; j++) { v = fmaf(mixes[8 + j * 4 + lane], ((const float *)&was[t])[j], v); }
+        to.state[((uint64_t)t * 4 + lane) * m.rows + at] = v;
     }
 }
 
@@ -251,7 +277,7 @@ __global__ void __launch_bounds__(THREADS) rows(product a, product b, const floa
 template <code FORM = E4M3, uint32_t N = 1>
 static void few(uint32_t tokens, product a, product b, const float *x, uint32_t cols, uint32_t groups, place to, cudaStream_t st) {
     if (tokens == N) {
-        rows<N, FORM><<<(a.rows + b.rows + ROWS - 1) / ROWS, THREADS, 0, st>>>(a, b, x, cols, groups, to);
+        rows<N, FORM><<<((a.rows + b.rows) * parts(cols) + ROWS - 1) / ROWS, THREADS, 0, st>>>(a, b, x, cols, groups, to);
         return;
     }
     if constexpr (N < FEW) { few<FORM, N + 1>(tokens, a, b, x, cols, groups, to, st); }
