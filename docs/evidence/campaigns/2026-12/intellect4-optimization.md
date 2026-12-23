@@ -4,16 +4,21 @@
 
 **Speed.** `ds4-bench --cuda -m "$MODEL" --prompt-file "$STORY" --ctx-alloc 65664 --warmup-prefill 2048 --ctx-start 2048 --ctx-max 65536 --step-mul 2 --gen-tokens 64`: six incremental frontiers, means below. `$STORY` is four copies of `tests/long_context_story_prompt.txt`, SHA-256 `4db3453fb18ec777708d140a22609e47398ff9b811524fcf6d107f0122dccb15`.
 
-**Output.** Prefill 21 held-out rows (79,784 tokens) in steps of 256 and of 1,024 tokens and keep the logits after every step: 298 and 64 positions. The floor is the starting commit against itself with `DS4_METAL_PREFILL_CHUNK=128`. A few positions of one row swing by whole nats under any change, the floor's included, so read the median beside the mean.
+**Output.** Prefill 21 held-out rows (79,784 tokens) in steps of 256 and of 1,024 tokens and keep the logits after every step: 298 and 64 positions. The reference is the source model's logits at the same positions, from the PyTorch run that made the conversion. The floor is the starting commit with `DS4_METAL_PREFILL_CHUNK=128`. A few positions of one row swing by whole nats under any change, the floor's included, so read the median beside the mean.
 
 ## Rounds
 
-| Round | Prefill tok/s | Decode tok/s | KL mean / median, 256-token steps | Same next token |
-|---|---:|---:|---:|---:|
-| Start, `8543c2cc` | 1,077.2 / 1,080.1 | 18.59 / 18.59 | | |
-| Floor, 128-token chunks | | | 0.0322 / 0.0007 | 289 of 298 |
-| 1. Attention tile | 1,309.6 / 1,308.9 | 18.59 / 18.58 | 0.0316 / 0.0006 | 290 of 298 |
-| 2. Dense matrices in E4M3 | 1,396.7 / 1,402.0 | 19.09 / 19.02 | 0.0441 / 0.0010 | 287 of 298 |
+| Round | Prefill tok/s | Decode tok/s | KL to the source, mean / median | Same next token | NLL |
+|---|---:|---:|---:|---:|---:|
+| Source | | | | | 0.8895 |
+| The conversion in PyTorch | | | 0.0426 / 0.0050 | 273 of 298 | 0.9261 |
+| Start, `8543c2cc` | 1,077.2 / 1,080.1 | 18.59 / 18.59 | 0.0406 / 0.0044 | 274 | 0.9130 |
+| Floor, 128-token chunks | | | 0.0384 / 0.0057 | 275 | 0.9045 |
+| 1. Attention tile | 1,309.6 / 1,308.9 | 18.59 / 18.58 | 0.0368 / 0.0049 | 277 | 0.9202 |
+| 2. Dense matrices in E4M3 | 1,396.7 / 1,402.0 | 19.09 / 19.02 | 0.0536 / 0.0042 | 275 | 0.9397 |
+| 3. Hyper-connections in one visit | 1,730.8 / 1,730.8 | 19.02 / 18.98 | 0.0397 / 0.0054 | 279 | 0.9260 |
+
+KL, tokens and NLL are of the 256-token steps. No round moves the engine away from the source beyond what a chunk size does.
 
 ## 1. One attention block per token
 
@@ -55,3 +60,17 @@ One scale for all activations is coarser than the 32-column blocks it replaces. 
 The conversion itself stands at 0.055. NLL does not move. Up to eight tokens keep F32 activations and read E4M3 weights, a warp per output row.
 
 The codes replace the raw blocks and their aligned copies: 301 matrices, 3.95 GiB, and 4.45 GiB less device memory (99.19 to 94.74 GiB). A matrix whose codes land more than 1% away keeps its blocks. `tests/test_flash_dense` checks codes, products and the expand step. `DS4_FLASH_DENSE=0` restores the blocks and their kernels.
+
+## 3. Hyper-connections in one visit
+
+After round 1 a 4,096-token chunk spent 645 of 3,014 ms around the hyper-connection state: 309 on expanding it, 127 on mixing it into a block's input, 75 on norms, 69 on the mix products and the norms before them, 50 on summing the experts and 15 on quantising their input. The state is 16,384 values a token. It crossed DRAM five times a visit, three times as F32 and twice as an F16 copy.
+
+`flash_hc::step` takes all of that in two passes over a BF16 state, which is what the source uses. [How it works, and what was rejected](../../../knowledge/kernels/hyper-connections.md) It leaves the next block's input as E4M3 codes and F16, so q_a, kv and the shared expert skip their encoding pass, the expert tiles skip theirs, and out_a writes codes for out_b. Block outputs stay BF16.
+
+| Per 4,096-token chunk | Round 1 | Round 3 |
+|---|---:|---:|
+| Hyper-connections, norms, expert sum | 645 ms | 233 ms |
+| out_a | 267 ms | 233 ms |
+| Whole chunk | 3,014 ms | 2,232 ms |
+
+Every layer has to take these paths, so the graph checks them all before a chunk and otherwise runs round 2's kernels: the last layer closes the state into F32 for the output head. Banks admit prompts the same way. `tests/test_flash_hc` compares a chain of visits with an F64 evaluation. `DS4_FLASH_HC=0` returns round 2's logits bit for bit.

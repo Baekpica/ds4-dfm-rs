@@ -18246,6 +18246,9 @@ typedef struct {
      * at il==0 so no flag survives into a fresh chunk. */
     const void *batch_hc_f16_src;
     uint32_t batch_hc_f16_ntok;
+    /* Set while a long run keeps its state as BF16 in batch_flat_hc
+     * (metal_graph_flash_hc_ready): the layers it goes through. */
+    const ds4_weights *flash_hc;
     ds4_gpu_tensor *batch_hc_mix;
     ds4_gpu_tensor *batch_hc_split;
     ds4_gpu_tensor *batch_attn_cur;
@@ -31588,11 +31591,122 @@ static bool metal_graph_flash_run(const ds4_gpu_graph *g, const ds4_layer_weight
         n_tokens + g->raw_window - 1u > g->raw_cap) return false;
     if (ds4_layer_compress_ratio(il) != 0 && (!g->layer_comp_cache_fp8[il] || !g->layer_comp_scale[il])) return false;
 
-    static const char *const skipped[] = {"Qnorm", "Qcur", "kqv_out", "kqv_back"};
+    static const char *const skipped[] = {"Qnorm", "Qcur", "kqv_out", "kqv_back", "attn_low"};
     for (size_t i = 0; i < sizeof(skipped) / sizeof(skipped[0]); i++) {
         if (metal_graph_debug_wants(skipped[i], il, pos0)) return false;
     }
     return true;
+}
+
+/* Whether a run may keep its hyper-connection state in BF16 through all layers:
+ * each takes the path above, each dense matrix that reads or feeds the state
+ * is in E4M3, and nothing looks at the F32 values in between. */
+static bool metal_graph_flash_hc_ready(const ds4_gpu_graph *g, const ds4_model *model, const ds4_weights *weights,
+                                       uint32_t pos0, uint32_t n_tokens, bool one_run) {
+    if (!ds4_gpu_flash_hc_ready() || !ds4_gpu_matmul_f16_preconv_ready(n_tokens)) return false;
+    if (metal_graph_use_reference_hc_decode() || metal_graph_use_reference_qkv_norm() || g->materialize_ffn_out ||
+        g->directional_steering_dirs || g->dspark_capture || getenv("DS4_METAL_GRAPH_DUMP_PREFIX")) return false;
+    if (n_tokens + g->raw_window > g->raw_cap) return false;
+
+    for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
+        const ds4_layer_weights *layer = &weights->layer[il];
+        if (!metal_graph_flash_run(g, layer, il, pos0, n_tokens, one_run)) return false;
+        if (layer->hc_attn_fn->type != DS4_TENSOR_F16 || layer->hc_ffn_fn->type != DS4_TENSOR_F16 ||
+            layer->ffn_gate_inp->type != DS4_TENSOR_F16) return false;
+
+        const ds4_tensor *const dense[] = {
+            layer->attn_q_a, layer->attn_kv, layer->attn_output_b,
+            layer->ffn_gate_shexp, layer->ffn_up_shexp, layer->ffn_down_shexp,
+        };
+        for (size_t i = 0; i < sizeof(dense) / sizeof(dense[0]); i++) {
+            if (!ds4_gpu_model_range_replaced(model->map, dense[i]->abs_offset, dense[i]->bytes)) return false;
+        }
+    }
+    return true;
+}
+
+/* Whether a batch of banks is one bank's run of consecutive rows. */
+static bool metal_graph_one_bank_run(const ds4_gpu_graph *g, uint32_t n_tokens) {
+    if (!g->batch_admit_fast || !g->batch_multiseq || !g->batch_multiseq_emit) return false;
+    for (uint32_t t = 1; t < n_tokens; t++) {
+        if (g->ms_seq_id[t] != g->ms_seq_id[0] || g->ms_positions[t] != g->ms_positions[0] + (int32_t)t) return false;
+    }
+    return true;
+}
+
+static ds4_gpu_flash_experts metal_graph_flash_experts(const ds4_gpu_graph *g) {
+    return (ds4_gpu_flash_experts){
+        .work = g->batch_routed_down,
+        .mid = g->batch_routed_gate,
+        .rows = g->batch_routed_mid,
+        .selected = g->batch_router_selected,
+        .weights = g->batch_router_weights,
+    };
+}
+
+typedef enum { FLASH_HC_OPEN, FLASH_HC_AFTER_ATTN, FLASH_HC_AFTER_FFN } flash_hc_at;
+
+/* One visit to that state. It takes what the last block left in batch_attn_out
+ * or batch_shared_out, and leaves the next block's input in batch_*_norm_f16
+ * and, as E4M3 codes, in batch_*_norm. The last layer closes into F32. */
+static bool metal_graph_flash_hc(ds4_gpu_graph *g, const ds4_model *model, uint32_t il, flash_hc_at at,
+                                 uint32_t n_tokens) {
+    const ds4_gpu_flash_experts experts = metal_graph_flash_experts(g);
+    ds4_gpu_flash_hc hc = {
+        .n_tokens = n_tokens,
+        .state = g->batch_flat_hc,
+        .mixes = g->batch_hc_split,
+        .sinkhorn = DS4_N_HC_SINKHORN_ITER,
+        .hc_eps = DS4_HC_EPS,
+        .eps = DS4_RMS_EPS,
+    };
+    if (at == FLASH_HC_OPEN) hc.open = g->batch_cur_hc;
+    if (at == FLASH_HC_AFTER_ATTN) hc.f = g->batch_attn_out;
+    if (at == FLASH_HC_AFTER_FFN) {
+        hc.f = g->batch_shared_out;
+        hc.ran = &experts;
+        il++;
+    }
+
+    if (il == DS4_N_LAYER) {
+        hc.close = g->batch_next_hc;
+        return ds4_gpu_flash_hc_tensor(model->map, model->size, &hc) != 0;
+    }
+    const ds4_layer_weights *layer = &g->flash_hc->layer[il];
+    const bool ffn = at == FLASH_HC_AFTER_ATTN;
+    hc.fn = (ffn ? layer->hc_ffn_fn : layer->hc_attn_fn)->abs_offset;
+    hc.scale = (ffn ? layer->hc_ffn_scale : layer->hc_attn_scale)->abs_offset;
+    hc.base = (ffn ? layer->hc_ffn_base : layer->hc_attn_base)->abs_offset;
+    hc.norm = (ffn ? layer->ffn_norm : layer->attn_norm)->abs_offset;
+    hc.reader = (ffn ? layer->ffn_gate_shexp : layer->attn_q_a)->abs_offset;
+    hc.half = ffn ? g->batch_ffn_norm_f16 : g->batch_attn_norm_f16;
+    hc.codes = ffn ? g->batch_ffn_norm : g->batch_attn_norm;
+    if (ffn) hc.next = &experts;
+    return ds4_gpu_flash_hc_tensor(model->map, model->size, &hc) != 0;
+}
+
+/* The FFN between two such visits. */
+static bool metal_graph_flash_ffn(ds4_gpu_graph *g, const ds4_model *model, const ds4_layer_weights *layer, uint32_t il,
+                                  uint32_t n_tokens) {
+    const ds4_tensor *bias = layer->ffn_exp_probs_b, *hash = layer->ffn_gate_tid2eid;
+    const uint64_t offsets[3] = {
+        layer->ffn_gate_exps->abs_offset, layer->ffn_up_exps->abs_offset, layer->ffn_down_exps->abs_offset,
+    };
+    const ds4_gpu_flash_experts experts = metal_graph_flash_experts(g);
+    return ds4_gpu_matmul_f16_preconv_tensor(g->batch_router_logits, model->map, model->size,
+                                             layer->ffn_gate_inp->abs_offset, DS4_N_EMBD, DS4_N_EXPERT,
+                                             g->batch_ffn_norm_f16, n_tokens) != 0 &&
+        ds4_gpu_router_select_batch_tensor(g->batch_router_selected, g->batch_router_weights, g->batch_router_probs,
+                                           model->map, model->size, bias ? bias->abs_offset : 0,
+                                           hash ? hash->abs_offset : 0, hash ? (uint32_t)hash->dim[1] : 0, 0, 0,
+                                           bias != NULL, hash != NULL, g->batch_router_logits, g->prefill_tokens,
+                                           DS4_N_EXPERT, DS4_N_EXPERT_USED, DS4_EXPERT_WEIGHT_SCALE, n_tokens) != 0 &&
+        ds4_gpu_flash_experts_tensor(&experts, model->map, model->size, offsets, DS4_SWIGLU_CLAMP_EXP, n_tokens) != 0 &&
+        ds4_gpu_flash_shared_tensor(g->batch_shared_out, g->batch_shared_gate, g->batch_shared_up, g->batch_shared_mid,
+                                    model->map, layer->ffn_gate_shexp->abs_offset, layer->ffn_up_shexp->abs_offset,
+                                    layer->ffn_down_shexp->abs_offset, DS4_SWIGLU_CLAMP_EXP, g->batch_ffn_norm,
+                                    n_tokens) != 0 &&
+        metal_graph_flash_hc(g, model, il, FLASH_HC_AFTER_FFN, n_tokens);
 }
 
 /* A row leaves an RMS norm of 512 channels, so none exceeds sqrt(512) times
@@ -31758,7 +31872,8 @@ static bool metal_graph_encode_layer_attention_batch(
             g->batch_attn_cur, 0, (uint64_t)n_tokens * DS4_N_EMBD * sizeof(float));
     ds4_gpu_tensor *after_attn_hc_view = ds4_gpu_tensor_view(
             g->batch_after_attn_hc, 0, (uint64_t)n_tokens * hc_dim * sizeof(float));
-    bool ok = hc_mix_view && hc_split_view && attn_cur_view && after_attn_hc_view;
+    bool ok = hc_mix_view && hc_split_view && attn_cur_view && after_attn_hc_view && (flash_run || !g->flash_hc);
+    if (ok && g->flash_hc && il == 0) ok = metal_graph_flash_hc(g, model, il, FLASH_HC_OPEN, n_tokens);
     /* C3-Inc3a: at n==1 the batch row views ARE the serial decode shapes, so
      * the whole 4-call HC chain (rms_norm_plain -> hc fn matmul -> sinkhorn
      * split + weighted sum -> rms_norm_weight) runs as the M2-Inc1 fused
@@ -31774,7 +31889,7 @@ static bool metal_graph_encode_layer_attention_batch(
      * batch_attn_norm's base pointer at n_tok==1, killing its quantize
      * launch (bit-exact codes, M2-Inc1b; twin selftest
      * DS4_Q8_FOLD_SELFTEST).  Kill switch DS4_CUDA_NO_HC_Q8_FOLD. */
-    bool hc_attn_fused = false;
+    bool hc_attn_fused = g->flash_hc != NULL;   /* the last visit left the input */
     if (ok && n_tokens == 1u && !metal_graph_use_reference_hc_decode() &&
         layer->hc_attn_fn->type == DS4_TENSOR_F16) {
         hc_attn_fused = ds4_gpu_hc_stage_fused_tensor(attn_cur_view,
@@ -31871,7 +31986,7 @@ static bool metal_graph_encode_layer_attention_batch(
      * producer + separate fill launch: same expressions, same __float2half
      * rounding).  Decline (Metal, bounds) falls back to the classic
      * producer, and then the inc-11 fill below still serves the mirror. */
-    bool attn_norm_f16_ready = false;
+    bool attn_norm_f16_ready = g->flash_hc != NULL;
     const bool attn_norm_want_f16 = g->batch_attn_norm_f16 != NULL &&
         ds4_gpu_matmul_f16_preconv_ready(n_tokens) != 0;
     if (ok && !hc_attn_fused && attn_norm_want_f16) {
@@ -31901,7 +32016,7 @@ static bool metal_graph_encode_layer_attention_batch(
                                                        DS4_N_EMBD,
                                                        n_tokens,
                                                        DS4_RMS_EPS) != 0;
-    if (ok && hc_attn_fused)
+    if (ok && hc_attn_fused && !g->flash_hc)
         metal_graph_hc_stage_batch_parity(g, model, layer->hc_attn_fn,
                 layer->hc_attn_scale->abs_offset, layer->hc_attn_base->abs_offset,
                 layer->attn_norm->abs_offset, attn_cur_view, g->batch_attn_norm,
@@ -31936,7 +32051,12 @@ static bool metal_graph_encode_layer_attention_batch(
      * metal_graph_matmul_q8_0_named_tensor (currently a passthrough +
      * profiling hook); we keep the pair lift for performance and route
      * the non-paired fallback below through the named wrapper. */
-    if (ok && qkv_rms_fused && batch_q8_pair) {
+    if (ok && g->flash_hc) {
+        ok = ds4_gpu_flash_dense_tensor(g->batch_qr, model->map, layer->attn_q_a->abs_offset, g->batch_attn_norm,
+                                        n_tokens) != 0 &&
+             ds4_gpu_flash_dense_tensor(g->batch_kv_raw, model->map, layer->attn_kv->abs_offset, g->batch_attn_norm,
+                                        n_tokens) != 0;
+    } else if (ok && qkv_rms_fused && batch_q8_pair) {
         ok = ds4_gpu_matmul_q8_0_pair_tensor(g->batch_qr,
                                              g->batch_kv_raw,
                                              model->map,
@@ -31968,7 +32088,7 @@ static bool metal_graph_encode_layer_attention_batch(
     if (qkv_rms_fused) {
         /* batch_q8_pair already covered attn_kv as the pair's second
          * output; only the unpaired fallback needs to issue attn_kv. */
-        if (ok && !batch_q8_pair) ok = metal_graph_matmul_q8_0_named_tensor("attn_kv",
+        if (ok && !batch_q8_pair && !g->flash_hc) ok = metal_graph_matmul_q8_0_named_tensor("attn_kv",
                                                                             il,
                                                                             pos0,
                                                                             g->batch_kv_raw,
@@ -34629,7 +34749,8 @@ static bool metal_graph_encode_layer_attention_batch(
      * (stub returns 0) -- then the separate pair below runs unchanged. */
     bool out_rope_fused = flash_run;
     if (ok && flash_run) {
-        ok = ds4_gpu_flash_attn_output_tensor(g->batch_attn_out, g->batch_attn_low, model->map, model->size,
+        ok = ds4_gpu_flash_attn_output_tensor(g->batch_attn_out, g->flash_hc ? DS4_FLASH_BF16 : DS4_FLASH_F32,
+                                              g->batch_attn_low, model->map, model->size,
                                               layer->attn_output_a->abs_offset, layer->attn_output_b->abs_offset,
                                               DS4_N_EMBD, g->batch_heads, n_tokens) != 0;
     }
@@ -34718,7 +34839,9 @@ static bool metal_graph_encode_layer_attention_batch(
      * any miss falls back to the plain expand and the ffn stage's own fold
      * chain. */
     bool hc_expand_folded = false;
-    if (ok && !metal_graph_use_reference_hc_decode()) {
+    if (ok && g->flash_hc) {
+        ok = hc_expand_folded = metal_graph_flash_hc(g, model, il, FLASH_HC_AFTER_ATTN, n_tokens);
+    } else if (ok && !metal_graph_use_reference_hc_decode()) {
         hc_expand_folded = ds4_gpu_hc_expand_rmsf16_split_tensor(after_attn_hc_view,
                 g->batch_flat_hc, g->batch_attn_out, NULL, g->batch_cur_hc,
                 hc_split_view, DS4_N_EMBD, DS4_N_HC, DS4_RMS_EPS) != 0;
@@ -34760,6 +34883,7 @@ static bool metal_graph_encode_layer_ffn_batch(
         uint32_t                pos0,
         uint32_t                n_tokens) {
     if (n_tokens == 0 || n_tokens > g->prefill_cap) return false;
+    if (g->flash_hc) return metal_graph_flash_ffn(g, model, layer, il, n_tokens);
 
     const uint64_t hc_dim = (uint64_t)DS4_N_HC * DS4_N_EMBD;
     const uint64_t mix_hc = 2ull * DS4_N_HC + (uint64_t)DS4_N_HC * DS4_N_HC;
@@ -36538,6 +36662,8 @@ static bool metal_graph_prefill_layer_major(
     const bool split_commands = split_profile || throttle || callback_split ||
                                 n_tokens > 2048 || imatrix != NULL;
     const bool profile = getenv("DS4_METAL_GRAPH_PREFILL_PROFILE") != NULL || split_profile;
+    const ds4_weights *flash_hc =
+        !imatrix && metal_graph_flash_hc_ready(g, model, weights, start, n_tokens, true) ? weights : NULL;
     const double t0 = profile ? now_sec() : 0.0;
     double encode_s = 0.0;
     double execute_s = 0.0;
@@ -36551,6 +36677,7 @@ static bool metal_graph_prefill_layer_major(
                                                      start,
                                                      n_tokens);
         if (ok) ok = ds4_gpu_begin_commands() != 0;
+        g->flash_hc = flash_hc;
         for (uint32_t il = 0; ok && il < DS4_N_LAYER; il++) {
             ok = metal_graph_encode_layer_batch(g,
                                                 model,
@@ -36563,6 +36690,7 @@ static bool metal_graph_prefill_layer_major(
                 fflush(stderr);
             }
         }
+        g->flash_hc = NULL;
         if (show_progress) fputc('\n', stderr);
         if (display_progress)
             display_progress(display_progress_ud, "prefill_display",
@@ -36646,6 +36774,7 @@ static bool metal_graph_prefill_layer_major(
         return false;
     }
 
+    g->flash_hc = flash_hc;
     for (uint32_t il = 0; ok && il < DS4_N_LAYER; il++) {
         double layer_elapsed = 0.0;
         if (split_profile) {
@@ -36714,6 +36843,7 @@ static bool metal_graph_prefill_layer_major(
             }
         }
         if (!ok) {
+            g->flash_hc = NULL;
             if (ds4_gpu_synchronize() == 0) {
                 fprintf(stderr, "ds4: Metal synchronize after layer-major prefill failure also failed\n");
             }
@@ -36731,6 +36861,7 @@ static bool metal_graph_prefill_layer_major(
             fflush(stderr);
         }
     }
+    g->flash_hc = NULL;
     if (show_progress) fputc('\n', stderr);
 
     const uint64_t hc_dim = (uint64_t)DS4_N_HC * DS4_N_EMBD;
@@ -56447,6 +56578,10 @@ static bool metal_graph_batch_eval_logits(
     g->batch_use_positions = true;
     const uint32_t sp_fwd = ds4_gpu_stage_prof_begin(DS4_SPROF_FWD);
     ok = ds4_gpu_begin_commands() != 0;
+    if (pos0 != 0 && metal_graph_one_bank_run(g, n) &&
+        metal_graph_flash_hc_ready(g, model, weights, pos0, n, true)) {
+        g->flash_hc = weights;
+    }
     for (uint32_t il = 0; ok && il < DS4_N_LAYER; il++) {
         int cap_rc = -1;
         const uint32_t il_ratio = ds4_layer_compress_ratio(il);
@@ -56566,6 +56701,7 @@ static bool metal_graph_batch_eval_logits(
                                                     il - DS4_DSPARK_CAP_LAYER0, DS4_DSPARK_N_LAYER) != 0;
         }
     }
+    g->flash_hc = NULL;
     if (g->batch_capture_step) {
         g->batch_capture_step = false;
         ds4_cuda_cont_graph_stats_maybe_print(512u);

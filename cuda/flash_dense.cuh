@@ -84,6 +84,23 @@ __global__ void encode(uint8_t *codes, const T *x, uint64_t quads, float scale) 
     ((uint32_t *)codes)[i] = code2(v[0] * scale, v[1] * scale) | code2(v[2] * scale, v[3] * scale) << 16;
 }
 
+// A shared expert's gate and up as the E4M3 input of its down matrix.
+static __global__ void swiglu(uint8_t *codes, const __nv_bfloat16 *gate, const __nv_bfloat16 *up, uint64_t quads,
+        float clamp, float scale) {
+    const uint64_t i = (uint64_t)blockIdx.x * THREADS + threadIdx.x;
+    if (i >= quads) { return; }
+    const __nv_bfloat162 *g2 = (const __nv_bfloat162 *)gate + 2 * i, *u2 = (const __nv_bfloat162 *)up + 2 * i;
+    float v[4];
+    #pragma unroll
+    for (uint32_t k = 0; k < 4; k += 2) {
+        const float2 g = __bfloat1622float2(g2[k / 2]), u = __bfloat1622float2(u2[k / 2]);
+        const float a = fminf(g.x, clamp), b = fminf(g.y, clamp);
+        v[k] = a / (1.0f + expf(-a)) * fminf(fmaxf(u.x, -clamp), clamp);
+        v[k + 1] = b / (1.0f + expf(-b)) * fminf(fmaxf(u.y, -clamp), clamp);
+    }
+    ((uint32_t *)codes)[i] = code2(v[0] * scale, v[1] * scale) | code2(v[2] * scale, v[3] * scale) << 16;
+}
+
 // One matrix of a `rows` launch: tokens x cols in, tokens x rows out.
 struct product {
     const uint8_t *w;

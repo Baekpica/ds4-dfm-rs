@@ -1,6 +1,7 @@
 /* DeepSeek V4 Flash's dense matrices in E4M3 (cuda/flash_dense.cuh): Q8_0
  * blocks of E4M3 values give nine codes in ten back, one to eight tokens match
- * F64, and cuBLASLt's product matches F64 over the same codes; no model.
+ * F64, cuBLASLt's product matches F64 over the same codes, and an activation
+ * lands within half a code; no model.
  * DS4_FD_ROWS sets the timed length. */
 #include "cuda/flash_dense.cuh"
 #include <cmath>
@@ -113,6 +114,27 @@ template <uint32_t T> static int check_few(const std::vector<float> &w, const st
     return failed;
 }
 
+// Every code within half a step of the clamped activation: 1/16 of it, or of the least normal value.
+static int check_swiglu() {
+    const uint32_t cells = 4096;
+    const float clamp = 10.0f, scale = 4.0f;
+    std::vector<__nv_bfloat16> gate(cells), up(cells);
+    for (auto *v : {&gate, &up}) { for (auto &e : *v) { e = __float2bfloat16(normal(rng) * 6.0f); } }
+    auto *codes = device<uint8_t>(cells);
+    swiglu<<<(cells / 4 + THREADS - 1) / THREADS, THREADS>>>(codes, upload(gate), upload(up), cells / 4, clamp, scale);
+    CK(cudaGetLastError());
+    const auto got = fetch(codes, cells);
+    uint32_t off = 0;
+    for (uint32_t i = 0; i < cells; i++) {
+        const double g = fmin(__bfloat162float(gate[i]), clamp), u = fmax(fmin(__bfloat162float(up[i]), clamp), -clamp);
+        const double want = g / (1 + exp(-g)) * u * scale;
+        __nv_fp8_e4m3 e;
+        e.__x = got[i];
+        off += fabs((float)e - want) > fmax(fabs(want), 1.0 / 64) * (1.0 / 16 + 1e-5);
+    }
+    return report("activation codes more than half a step off", off, 0);
+}
+
 static int check() {
     const uint32_t cols = 1024, n = 256, n2 = 128, tokens = 200;
     std::vector<float> w((size_t)n * cols), w2((size_t)n2 * cols), wide((size_t)n * cols);
@@ -178,7 +200,7 @@ static int check() {
     std::vector<float> back(want.size());
     for (size_t i = 0; i < back.size(); i++) { back[i] = __bfloat162float(short_y[i]); }
     failed += report("200 tokens, BF16 out", relative(back, want), 3e-3);
-    return failed;
+    return failed + check_swiglu();
 }
 
 static void timing(uint32_t tokens) {

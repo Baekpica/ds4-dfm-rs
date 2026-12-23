@@ -4,7 +4,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-#include "ds4_flash_attn.h"
+#include "ds4_flash_run.h"
 
 /* Every definition behind this header is C linkage; the guard lets CUDA/C++
  * test drivers include it directly (they link against ds4_cuda.o's
@@ -2736,6 +2736,7 @@ int ds4_gpu_flash_attn_tensor(
 /* Output projection of those heads. */
 int ds4_gpu_flash_attn_output_tensor(
         ds4_gpu_tensor       *out,
+        ds4_flash_float         type,
         ds4_gpu_tensor       *low,
         const void             *model_map,
         uint64_t                model_size,
@@ -2743,6 +2744,40 @@ int ds4_gpu_flash_attn_output_tensor(
         uint64_t                out_b_offset,
         uint32_t                out_dim,
         const ds4_gpu_tensor *heads,
+        uint32_t                n_tokens);
+
+/* A run whose hyper-connection state stays BF16 from layer to layer. */
+int ds4_gpu_flash_hc_ready(void);
+int ds4_gpu_flash_hc_tensor(const void *model_map, uint64_t model_size, const ds4_gpu_flash_hc *hc);
+
+/* The products over the input it leaves: a dense matrix, F32 out; the shared
+ * expert, BF16 out; the routed experts, by gate, up and down offset. */
+int ds4_gpu_flash_dense_tensor(
+        ds4_gpu_tensor       *out,
+        const void             *model_map,
+        uint64_t                weight_offset,
+        const ds4_gpu_tensor *codes,
+        uint32_t                n_tokens);
+
+int ds4_gpu_flash_shared_tensor(
+        ds4_gpu_tensor       *out,
+        ds4_gpu_tensor       *gate,
+        ds4_gpu_tensor       *up,
+        ds4_gpu_tensor       *mid,
+        const void             *model_map,
+        uint64_t                gate_offset,
+        uint64_t                up_offset,
+        uint64_t                down_offset,
+        float                   clamp,
+        const ds4_gpu_tensor *codes,
+        uint32_t                n_tokens);
+
+int ds4_gpu_flash_experts_tensor(
+        const ds4_gpu_flash_experts *experts,
+        const void             *model_map,
+        uint64_t                model_size,
+        const uint64_t          offset[3],
+        float                   clamp,
         uint32_t                n_tokens);
 
 int ds4_gpu_attention_output_low_q8_tensor(

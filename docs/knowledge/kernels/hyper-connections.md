@@ -1,0 +1,38 @@
+# Hyper-connections
+
+## Applicability and state
+
+DeepSeek V4 Flash and V4.1, INTELLECT-4, Hy4 and ERNIE 5.5 carry four residual streams instead of one. Between two blocks a token needs
+
+```text
+S'[k] = post[k] f + sum_j comb[j][k] S[j]     f: the output of the block that ran
+m     = fn . norm(S')                         24 mixes over all 4 x 4,096 values
+pre, post, comb = sigmoid, sigmoid, Sinkhorn of m
+x     = norm(sum_h pre[h] S'[h]) * w          the input of the block to come
+```
+
+Two such visits a layer read and write the widest rows in the model. The arithmetic is small: the cost is how often the state crosses DRAM and in what format. The sources run it in BF16.
+
+## Prefill and decode
+
+As separate kernels over an F32 state (expand, norm, mix product, split, weighted sum, norm) one visit moves 1.4 GB for 4,096 tokens. One token fits a single cooperative kernel. [ds4_gpu_hc_stage_fused_tensor](../../../ds4_cuda.cu)
+
+## Validated and rejected techniques
+
+`flash_hc::step` does a whole visit in one kernel and rewrites a BF16 state in place. Its first pass forms S', multiplies it by `fn` on the F16 tensor cores and sums the ten products S'[j] . S'[k]. Both norms follow from those ten numbers, the second one before x exists. So the second pass reads S' once more, from L2, and writes x in each format its readers take: F16, E4M3 at one scale, E4M3 at a scale per 128 channels. After the routed experts it also adds their six rows a token, straight from the tiles. The adjacent matrices then read codes and write BF16, and no F32 row of the state's width is left between the first and the last layer.
+
+| INTELLECT-4, 4,096 tokens on GB10 | Separate kernels | One visit |
+|---|---:|---:|
+| After attention | 6.7 ms | 2.2 ms |
+| After the routed experts | 8.3 ms | 3.3 ms |
+| 2K–64K prefill | 1,399 tok/s | 1,731 tok/s |
+
+Eight tokens and twelve warps a block: 48 blocks keep 13 MB of state live for the second pass. Rejected: sixteen tokens overflow L2; sixteen warps spill, eight and ten are slower; two blocks a processor and an L2 prefetch of the next block gain nothing.
+
+It needs every reader and writer of the state on such a path, so the graph checks all layers before it starts and falls back as a whole. [Round and output gate](../../evidence/campaigns/2026-12/intellect4-optimization.md#3-hyper-connections-in-one-visit) · [Kernel](../../../cuda/flash_hc.cuh) · [Test](../../../tests/test_flash_hc.cu)
+
+DeepSeek V4 Flash and V4.1 have the same shapes and still run separate kernels in prefill; not measured there. Hy4 fuses the mix, combine and norm of a row and found the same kernel 3% slower for one token. [Playbook cases](../../playbooks/optimization.md) · ERNIE stores its four streams in BF16 for +5.2% on a cold 8K prefill. [Field notes](../../hardware/field-notes.md)
+
+## Numerical constraints and performance bound
+
+A BF16 state is the source's own arithmetic, not an approximation of it. Products with `fn` need F32 accumulation, and F16 operands need the state scaled into range: INTELLECT-4 has channels in the thousands. At 240 GB/s a visit's floor for 4,096 tokens is 1.1 ms for the state in and out, 0.3 ms for x, 0.14 ms for f and 0.8 ms for the routed rows.

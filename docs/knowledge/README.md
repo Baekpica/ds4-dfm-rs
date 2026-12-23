@@ -16,6 +16,7 @@ mechanisms. The [phase guides](../README.md#by-phase) start from an observed cos
 | Weight ownership, KV row width, prefix lifetime, on-disk state | [VMM](memory/vmm.md) · [FP8 KV](memory/fp8-kv.md) · [NVFP4 KV](memory/nvfp4-kv.md) · [Disk KV](memory/disk-kv.md) · [Partial reuse](memory/partial-reuse.md) |
 | Sparse lookup tables on storage | [PLE](memory/ssd-ple.md) · [Engram](memory/ssd-engram.md) |
 | Operand fragments, conversion, tile copy size, reduction and replay | [Tensor-core MMA](kernels/tensor-core-mma.md) · [Fused dequantization](kernels/fused-dequant.md) · [TMA](kernels/tma.md) · [Split-K](kernels/split-k.md) · [CUDA graphs](kernels/cuda-graphs.md) |
+| Several residual streams mixed around each block | [Hyper-connections](kernels/hyper-connections.md) |
 | Draft head or sidecar, target taps, accepted state | [MTP](speculation/mtp.md) · [DFlash](speculation/dflash.md) · [DSpark](speculation/dspark.md) |
 | Media encoder, placeholder spans, request or output layout | [Vision](multimodal/vision.md) · [Audio](multimodal/audio.md) |
 

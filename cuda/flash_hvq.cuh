@@ -57,10 +57,10 @@ struct flash_hvq_experts {
 
 // A step's tokens: their inputs, routes and output rows.
 struct flash_hvq_step {
-    const float *x;
+    const float *x;          // null: the tiles' work space has them already
     const int32_t *ids;
     const float *weights;
-    float *out;
+    float *out;              // null: leave the tiles' rows apart
     float clamp;
 };
 
@@ -124,6 +124,26 @@ static cudaError_t flash_hvq_row(const flash_hvq_experts &w, const flash_hvq_ste
     return cudaGetLastError();
 }
 
+// The tiles' work space: who computes what, inputs and hidden values in E4M3.
+struct flash_hvq_space {
+    uint32_t pairs, capacity;
+    mw_item *items;
+    uint8_t *act, *mid;
+    float *act_scale, *mid_scale;
+    uint32_t *tokens, *place, *count;
+
+    flash_hvq_space(void *work, uint32_t rows) : pairs(rows * FHVQ_USED), capacity(FHVQ_EXPERTS + pairs / MW_BT) {
+        items = (mw_item *)work;
+        act = (uint8_t *)(items + 3 * capacity);
+        mid = act + (uint64_t)rows * FHVQ_HIDDEN;
+        act_scale = (float *)(mid + (uint64_t)pairs * FHVQ_FFN);
+        mid_scale = act_scale + rows * FHVQ_ACT_BLOCKS;
+        tokens = (uint32_t *)(mid_scale + pairs * FHVQ_MID_BLOCKS);
+        place = tokens + pairs;
+        count = place + pairs;
+    }
+};
+
 static constexpr uint64_t flash_hvq_work_bytes(uint32_t rows) {
     const uint64_t pairs = (uint64_t)rows * FHVQ_USED;
     return 3 * (FHVQ_EXPERTS + pairs / MW_BT) * sizeof(mw_item) +
@@ -144,25 +164,25 @@ static cudaError_t flash_hvq_tiles(const flash_hvq_experts &w, const flash_hvq_s
     }();
     if (ready != cudaSuccess) { return ready; }
 
-    const uint32_t pairs = rows * FHVQ_USED, capacity = FHVQ_EXPERTS + pairs / MW_BT;
-    auto *items = (mw_item *)to.work;
-    auto *act = (uint8_t *)(items + 3 * capacity), *mid = act + (uint64_t)rows * FHVQ_HIDDEN;
-    auto *act_scale = (float *)(mid + (uint64_t)pairs * FHVQ_FFN), *mid_scale = act_scale + rows * FHVQ_ACT_BLOCKS;
-    auto *tokens = (uint32_t *)(mid_scale + pairs * FHVQ_MID_BLOCKS), *place = tokens + pairs, *count = place + pairs;
-    auto *gate = to.mid, *up = gate + (uint64_t)pairs * FHVQ_FFN, *out = (__nv_bfloat16 *)to.down;
+    const flash_hvq_space at(to.work, rows);
+    auto *gate = to.mid, *up = gate + (uint64_t)at.pairs * FHVQ_FFN, *out = (__nv_bfloat16 *)to.down;
 
     mw_routed_items<FHVQ_EXPERTS, FHVQ_USED, FHVQ_HIDDEN, FHVQ_FFN><<<1, FHVQ_EXPERTS, 0, st>>>(
-        items, capacity, count, tokens, place, s.ids, w, pairs);
-    mw_quant<<<rows * FHVQ_ACT_BLOCKS / 8, 256, 0, st>>>(act, act_scale, s.x, rows * FHVQ_ACT_BLOCKS);
-    for (uint32_t m = 0; m < 2; m++) {
-        gate_up<<<sms, MW_THREADS, shared, st>>>(items + m * capacity, {count}, w.book(m), w.residual_book(m), act,
-            act_scale, tokens, m ? up : gate, nullptr, FHVQ_FFN, FHVQ_HIDDEN, nullptr, nullptr);
+        at.items, at.capacity, at.count, at.tokens, at.place, s.ids, w, at.pairs);
+    if (s.x) {
+        mw_quant<<<rows * FHVQ_ACT_BLOCKS / 8, 256, 0, st>>>(at.act, at.act_scale, s.x, rows * FHVQ_ACT_BLOCKS);
     }
-    mw_swiglu_quant<GLMVQ_CLAMP_BOTH><<<pairs * FHVQ_MID_BLOCKS / 8, 256, 0, st>>>(mid, mid_scale, gate, up, FHVQ_FFN,
-        pairs, s.clamp);
-    down<<<sms, MW_THREADS, shared, st>>>(items + 2 * capacity, {count}, w.book(2), w.residual_book(2), mid, mid_scale,
-        tokens, nullptr, out, FHVQ_HIDDEN, FHVQ_FFN, nullptr, nullptr);
-    flash_hvq_sum<__nv_bfloat16><<<dim3(FHVQ_HIDDEN / 256, rows), 256, 0, st>>>(s.out, out, place, s.weights);
+    for (uint32_t m = 0; m < 2; m++) {
+        gate_up<<<sms, MW_THREADS, shared, st>>>(at.items + m * at.capacity, {at.count}, w.book(m), w.residual_book(m),
+            at.act, at.act_scale, at.tokens, m ? up : gate, nullptr, FHVQ_FFN, FHVQ_HIDDEN, nullptr, nullptr);
+    }
+    mw_swiglu_quant<GLMVQ_CLAMP_BOTH><<<at.pairs * FHVQ_MID_BLOCKS / 8, 256, 0, st>>>(at.mid, at.mid_scale, gate, up,
+        FHVQ_FFN, at.pairs, s.clamp);
+    down<<<sms, MW_THREADS, shared, st>>>(at.items + 2 * at.capacity, {at.count}, w.book(2), w.residual_book(2), at.mid,
+        at.mid_scale, at.tokens, nullptr, out, FHVQ_HIDDEN, FHVQ_FFN, nullptr, nullptr);
+    if (s.out) {
+        flash_hvq_sum<__nv_bfloat16><<<dim3(FHVQ_HIDDEN / 256, rows), 256, 0, st>>>(s.out, out, at.place, s.weights);
+    }
     return cudaGetLastError();
 }
 
