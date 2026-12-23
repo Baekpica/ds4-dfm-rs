@@ -447,6 +447,8 @@ typedef enum {
     DS4_VARIANT_LING32_FLASH_VQ = 29,
     /* Mirrors the Rust Variant::NemochonkFlashVq. */
     DS4_VARIANT_NEMOCHONK_VQ    = DS4_MODEL_ID_NEMOCHONK_VQ,
+    /* The Rust Variant::Intellect4: DeepSeek V4 Flash's graph and shape. */
+    DS4_VARIANT_INTELLECT4      = 31,
 } ds4_variant;
 
 typedef struct {
@@ -2708,6 +2710,9 @@ enum {
     DS4_TENSOR_GLM_BOOK = 0x47564342,
     DS4_TENSOR_GLM_VQ   = 0x47565138,
     DS4_TENSOR_GLM_RES  = 0x47565238, /* GVR8 residual indices (container v2) */
+    /* "GVE8": one projection's experts as R13+8 vectors, laid out in
+     * cuda/flash_hvq.cuh. */
+    DS4_TENSOR_GVE8     = 0x47564538,
 };
 
 typedef struct ds4_tensor ds4_tensor;
@@ -3077,6 +3082,7 @@ static void model_apply_host_shape(void) {
     if (!s) ds4_die("dir-null");
     switch (s->variant) {
     case DS4_VARIANT_FLASH:
+    case DS4_VARIANT_INTELLECT4:
         g_ds4_shape = DS4_SHAPE_FLASH;
         break;
     case DS4_VARIANT_PRO:
@@ -3343,6 +3349,19 @@ static bool tensor_nbytes(uint32_t type, uint64_t elements, uint64_t *bytes) {
         (elements % info->block_elems != 0u);
     if (blocks > UINT64_MAX / info->block_bytes) return false;
     *bytes = blocks * info->block_bytes;
+    return true;
+}
+
+/* Rust gve8_nbytes: both books, then per expert two 128-byte headers, the
+ * F16 row gains and 21 index bits per eight weights. */
+static bool gve8_nbytes(const ds4_tensor *t, uint64_t *bytes) {
+    const uint64_t cols = t->dim[0], rows = t->dim[1], experts = t->dim[2];
+    if (t->ndim != 3 || cols % 256 != 0 || rows % 64 != 0 ||
+        t->elements > UINT64_MAX / 21u) {
+        return false;
+    }
+    *bytes = (8192u + 256u) * 8u + experts * (2u * 128u + 2u * rows) +
+             t->elements * 21u / 64u;
     return true;
 }
 
@@ -3690,7 +3709,10 @@ static void parse_tensors(ds4_model *m, ds4_cursor *c) {
         if (!cursor_u32(c, &t->type)) ds4_die(c->error);
         if (!cursor_u64(c, &t->rel_offset)) ds4_die(c->error);
 
-        if (!tensor_nbytes(t->type, t->elements, &t->bytes)) {
+        const bool sized = t->type == DS4_TENSOR_GVE8
+            ? gve8_nbytes(t, &t->bytes)
+            : tensor_nbytes(t->type, t->elements, &t->bytes);
+        if (!sized) {
             ds4_log(stderr,
                 DS4_LOG_WARNING,
                 "ds4: warning: tensor %.*s has unsupported GGUF type %u\n",
@@ -6295,7 +6317,9 @@ static bool tensor_is_routed_expert_type(uint32_t type) {
            (type == DS4_TENSOR_IQ2_XS &&
             DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_GLM53) ||
            type == DS4_TENSOR_Q2_K ||
-           type == DS4_TENSOR_Q4_K;
+           type == DS4_TENSOR_Q4_K ||
+           (type == DS4_TENSOR_GVE8 &&
+            DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_DEEPSEEK4);
 }
 
 static DS4_MAYBE_UNUSED uint64_t routed_expert_block_bytes(uint32_t type) {
@@ -6308,9 +6332,22 @@ static DS4_MAYBE_UNUSED uint64_t routed_expert_block_bytes(uint32_t type) {
     return 0;
 }
 
+/* GVE8 has no row stride: its gains and indices lie in separate planes, and
+ * the backend reads the geometry off the type. */
 static DS4_MAYBE_UNUSED uint64_t routed_expert_row_bytes(const ds4_tensor *t) {
+    if (t->type == DS4_TENSOR_GVE8) return 0;
     if ((t->dim[0] % QK_K) != 0) ds4_die("routed expert row is not QK_K aligned");
     return (t->dim[0] / QK_K) * routed_expert_block_bytes(t->type);
+}
+
+/* Whether the routed experts are R13+8 vectors: one release stores every
+ * layer the same way, and a distributed slice may start past layer 0. */
+static DS4_MAYBE_UNUSED bool weights_gve8(const ds4_weights *w) {
+    for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
+        const ds4_tensor *t = w->layer[il].ffn_gate_exps;
+        if (t) { return t->type == DS4_TENSOR_GVE8; }
+    }
+    return false;
 }
 
 static void tensor_expect_routed_expert(
@@ -18738,6 +18775,11 @@ static void metal_graph_debug_dump_i32_tensor(
     }
 }
 
+/* GVE8 experts leave BF16 rows and work space in the expert buffers. */
+static bool metal_graph_f32_experts(const ds4_layer_weights *layer) {
+    return layer->ffn_gate_exps->type != DS4_TENSOR_GVE8;
+}
+
 static bool metal_graph_needs_ffn_out(const ds4_gpu_graph *g, uint32_t il, uint32_t pos) {
     return metal_graph_directional_steering_ffn_enabled(g) ||
            g->materialize_ffn_out ||
@@ -21111,17 +21153,18 @@ static bool metal_graph_encode_decode_layer_impl(
                                                  DS4_N_EXPERT,
                                                  DS4_N_EXPERT_USED, DS4_SWIGLU_CLAMP_EXP, g->ffn_norm) != 0;
     DS4_METAL_PROFILE_DECODE_STAGE("routed_moe");
-    if (ok) {
+    const bool dump_experts = ok && metal_graph_f32_experts(layer);
+    if (dump_experts) {
         metal_graph_debug_dump_tensor("ffn_moe_gate_clamped", g->routed_gate,
                                       (uint64_t)DS4_N_EXPERT_USED * down_in_dim, il, pos);
         metal_graph_debug_dump_tensor("ffn_moe_up_clamped", g->routed_up,
                                       (uint64_t)DS4_N_EXPERT_USED * down_in_dim, il, pos);
     }
-    if (ok) {
+    if (dump_experts) {
         metal_graph_debug_dump_tensor("ffn_moe_weighted_swiglu", g->routed_mid,
                                       (uint64_t)DS4_N_EXPERT_USED * down_in_dim, il, pos);
     }
-    if (ok) {
+    if (dump_experts) {
         metal_graph_debug_dump_tensor("ffn_moe_down", g->routed_down,
                                       (uint64_t)DS4_N_EXPERT_USED * DS4_N_EMBD, il, pos);
     }
@@ -21342,17 +21385,20 @@ static bool metal_graph_encode_decode_ffn_half_exact(
                                                  g->router_selected, g->router_weights,
                                                  DS4_N_EXPERT, DS4_N_EXPERT_USED, DS4_SWIGLU_CLAMP_EXP, g->ffn_norm) != 0;
     DS4_METAL_PROFILE_DECODE_FFN_STAGE("routed_moe");
-    if (ok) {
+    const bool dump_experts = ok && metal_graph_f32_experts(layer);
+    if (dump_experts) {
         metal_graph_debug_dump_tensor("ffn_moe_gate_clamped", g->routed_gate,
                                       (uint64_t)DS4_N_EXPERT_USED * down_in_dim, il, pos);
         metal_graph_debug_dump_tensor("ffn_moe_up_clamped", g->routed_up,
                                       (uint64_t)DS4_N_EXPERT_USED * down_in_dim, il, pos);
     }
-    if (ok) {
+    if (dump_experts) {
         metal_graph_debug_dump_tensor("ffn_moe_weighted_swiglu", g->routed_mid,
                                       (uint64_t)DS4_N_EXPERT_USED * down_in_dim, il, pos);
         metal_graph_debug_dump_tensor("ffn_moe_down", g->routed_down,
                                       (uint64_t)DS4_N_EXPERT_USED * DS4_N_EMBD, il, pos);
+    }
+    if (ok) {
         metal_graph_debug_dump_tensor("ffn_moe_out", g->routed_out, DS4_N_EMBD, il, pos);
     }
     const bool fuse_shared_gate_up =
@@ -34968,13 +35014,14 @@ static bool metal_graph_encode_layer_ffn_batch(
     }
     ds4_gpu_stage_prof_end(sp_moe);
     if (g_cont_prof > 0) g_cont_lyr_moe_s += now_sec() - moe_t0;
-    if (ok) {
+    const bool dump_experts = ok && metal_graph_f32_experts(layer);
+    if (dump_experts) {
         metal_graph_debug_dump_tensor("ffn_moe_gate_clamped", g->batch_routed_gate,
                                       (uint64_t)n_tokens * DS4_N_EXPERT_USED * down_in_dim, il, pos0);
         metal_graph_debug_dump_tensor("ffn_moe_up_clamped", g->batch_routed_up,
                                       (uint64_t)n_tokens * DS4_N_EXPERT_USED * down_in_dim, il, pos0);
     }
-    if (ok) {
+    if (dump_experts) {
         const uint64_t routed_mid_elems = (uint64_t)n_tokens * DS4_N_EXPERT_USED * down_in_dim;
         if (g->batch_routed_mid_is_f16) {
             metal_graph_debug_dump_f16_tensor("ffn_moe_weighted_swiglu", g->batch_routed_mid,
@@ -34984,7 +35031,7 @@ static bool metal_graph_encode_layer_ffn_batch(
                                           routed_mid_elems, il, pos0);
         }
     }
-    if (ok) {
+    if (dump_experts) {
         metal_graph_debug_dump_tensor("ffn_moe_down", g->batch_routed_down,
                                       (uint64_t)n_tokens * DS4_N_EXPERT_USED * DS4_N_EMBD, il, pos0);
     }
@@ -75222,7 +75269,8 @@ int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt) {
                 DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_K2H_VQ && DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_ERNIE55_VQ && DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_XING41_VQ &&
                 DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_NEMOCHONK_VQ) {
                 int built = 0;
-                if ((e->model.split_count > 1u || DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_MINIMAX_VQ) &&
+                if ((e->model.split_count > 1u || DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_MINIMAX_VQ ||
+                     weights_gve8(&e->weights)) &&
                     e->model.n_tensors <= UINT32_MAX) {
                     ds4_gpu_tensor_record *records =
                         xcalloc((size_t)e->model.n_tensors, sizeof(*records));
@@ -75686,7 +75734,8 @@ int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt) {
         DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_NEMOCHONK_VQ ||
                     DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_K2H_VQ ||
                     DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_HY4 ||
-                    DS4_MODEL_VARIANT == DS4_VARIANT_MIMO26_FLASH_VQ;
+                    DS4_MODEL_VARIANT == DS4_VARIANT_MIMO26_FLASH_VQ ||
+                    (si == 0 && weights_gve8(&e->weights));
                 const int nu = ds4_units_compile(tin, n, &up, units);
                 uint32_t viol = nu < 0 ? 1
                     : ds4_units_verify(tin, n, &up, units, nu);

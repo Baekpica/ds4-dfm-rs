@@ -38049,6 +38049,13 @@ extern "C" int ds4_gpu_glm53_moe_owned(
         experts, used, tokens, clamp, x, 0, nullptr);
 }
 
+// Experts stored as R13+8 vectors (ds4.c DS4_TENSOR_GVE8): the type fixes the
+// geometry, so their strides arrive as zero. Defined with the GVQ kernels below.
+enum : uint32_t { FHVQ_TYPE = 0x47564538u };
+static int flash_hvq_moe(ds4_gpu_tensor *out, ds4_gpu_tensor *gate, ds4_gpu_tensor *mid, ds4_gpu_tensor *down,
+        const void *model_map, uint64_t model_size, const uint64_t offset[3], const ds4_gpu_tensor *selected,
+        const ds4_gpu_tensor *weights, float clamp, const ds4_gpu_tensor *x, uint32_t n_tokens);
+
 static int routed_moe_launch(
         ds4_gpu_tensor *out,
         ds4_gpu_tensor *gate,
@@ -38096,6 +38103,12 @@ static int routed_moe_launch(
         down->bytes < (uint64_t)n_tokens * n_expert * out_dim * sizeof(float) ||
         out->bytes < (uint64_t)n_tokens * out_dim * sizeof(float)) {
         return 0;
+    }
+    if (gate_type == FHVQ_TYPE) {
+        const uint64_t offset[3] = {gate_offset, up_offset, down_offset};
+        return down_type == gate_type && expert_in_dim == 4096u && expert_mid_dim == 2048u && out_dim == 4096u &&
+            n_total_expert == 256u && n_expert == 6u &&
+            flash_hvq_moe(out, gate, mid, down, model_map, model_size, offset, selected, weights, clamp, x, n_tokens);
     }
     const int q4k_path = (gate_type == 12u && down_type == 12u);
     /* Requant tiers (2026-07-07): gate/up and down kernel selection below
@@ -49761,3 +49774,43 @@ static int ds4_gpu_glm53_matmul_bf16(
 #include "ds4_inkling2_gpu.cuh"
 #include "ds4_hy4_gpu.cuh"
 #include "ds4_k2h_gpu.cuh"
+#include "cuda/flash_hvq.cuh"
+
+/* Each path stands in for the other: a device without E4M3 tensor cores, or
+ * DS4_FLASH_HVQ_TILES=0, runs a batch token by token; DS4_FLASH_HVQ_ROW=0
+ * runs a single token as a tile. */
+static int flash_hvq_moe(ds4_gpu_tensor *out, ds4_gpu_tensor *gate, ds4_gpu_tensor *mid, ds4_gpu_tensor *down,
+        const void *model_map, uint64_t model_size, const uint64_t offset[3], const ds4_gpu_tensor *selected,
+        const ds4_gpu_tensor *weights, float clamp, const ds4_gpu_tensor *x, uint32_t n_tokens) {
+    static const bool tiles = !ax_env_off("DS4_FLASH_HVQ_TILES"), row = !ax_env_off("DS4_FLASH_HVQ_ROW");
+    static const char *const names[3] = {"hvq_gate", "hvq_up", "hvq_down"};
+    flash_hvq_experts w;
+    for (uint32_t m = 0; m < 3; m++) {
+        const uint64_t bytes = flash_hvq_experts::bytes(m);
+        if (offset[m] > model_size || bytes > model_size - offset[m]) { return 0; }
+        w.tensor[m] = (const uint8_t *)cuda_model_range_ptr(model_map, offset[m], bytes, names[m]);
+        if (!w.tensor[m]) { return 0; }
+    }
+    flash_hvq_step step{(const float *)x->ptr, (const int32_t *)selected->ptr, (const float *)weights->ptr,
+        (float *)out->ptr, clamp};
+    __nv_bfloat16 *gate_up = (__nv_bfloat16 *)gate->ptr;
+    const uint32_t sms = (uint32_t)g_cuda_sm_count;
+    cudaStream_t st = ds4_current_stream();
+
+    if (g_cuda_sm121 && (n_tokens > 1 ? tiles : !row)) {
+        /* One token's `mid` is too small for the tiles' work space, and just
+         * holds their BF16 output: the two trade places. */
+        const flash_hvq_scratch scratch{down->ptr, gate_up, mid->ptr};
+        return down->bytes >= flash_hvq_work_bytes(n_tokens) &&
+            cuda_ok(flash_hvq_tiles(w, step, n_tokens, scratch, sms, st), "hvq expert tiles");
+    }
+    const flash_hvq_scratch scratch{mid->ptr, gate_up, down->ptr};
+    for (uint32_t t = 0; t < n_tokens; t++) {
+        if (!cuda_ok(flash_hvq_row(w, step, scratch, sms, st), "hvq expert row")) { return 0; }
+        step.x += FHVQ_HIDDEN;
+        step.ids += FHVQ_USED;
+        step.weights += FHVQ_USED;
+        step.out += FHVQ_HIDDEN;
+    }
+    return 1;
+}

@@ -87,21 +87,24 @@ struct __align__(16) mw_item {
 };
 
 // Group token/top-k pairs by expert while retaining their inverse order for reduction.
+// `experts[e].slot[m]` is expert e's matrix m: a device table, or a rule over one tensor.
 struct mw_device_count {
     const uint32_t *value;
     __device__ operator uint32_t() const { return *value; }
 };
 
-template<unsigned EXPERTS, unsigned USED, unsigned H, unsigned F, class Expert>
+template<unsigned EXPERTS, unsigned USED, unsigned H, unsigned F, class Experts>
 __global__ void mw_routed_items(mw_item *items, uint32_t capacity, uint32_t *nitems, uint32_t *tokens,
-                                uint32_t *inverse, const int *ids, const Expert *experts, int pairs) {
+                                uint32_t *inverse, const int *ids, Experts experts, int pairs) {
     __shared__ uint2 offsets[EXPERTS];
     __shared__ uint32_t cursors[EXPERTS];
+    // A router may name expert -1, at weight 0, where a token's logits are NaN.
+    const auto expert = [=](int i) { return min((unsigned)ids[i], EXPERTS - 1); };
     unsigned e = threadIdx.x;
     cursors[e] = 0;
     __syncthreads();
     for (int i = e; i < pairs; i += EXPERTS) {
-        atomicAdd(cursors + ids[i], 1u);
+        atomicAdd(cursors + expert(i), 1u);
     }
     __syncthreads();
     unsigned count = cursors[e], tiles = (count + MW_BT - 1) / MW_BT;
@@ -133,7 +136,7 @@ __global__ void mw_routed_items(mw_item *items, uint32_t capacity, uint32_t *nit
     }
     __syncthreads();
     for (int i = e; i < pairs; i += EXPERTS) {
-        uint32_t packed = atomicAdd(cursors + ids[i], 1u);
+        uint32_t packed = atomicAdd(cursors + expert(i), 1u);
         inverse[i] = packed;
         tokens[packed] = i / USED;
     }

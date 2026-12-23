@@ -8,6 +8,13 @@ in-process (default) or import it from the `ds4_weight_server` sidecar.
 
 The sections below describe the CUDA defaults and link family-specific controls.
 
+## INTELLECT-4 hVQ experts
+
+- `DS4_FLASH_HVQ_TILES=0` runs a batch's routed experts token by token.
+  Default On groups them by expert on FP8 tensor-core tiles.
+- `DS4_FLASH_HVQ_ROW=0` runs a single token's experts through the tiles.
+  Default On uses the persistent decode kernels.
+
 ## Xing4.1 VQ
 
 The Xing runtime contract lists its prefill, decode, cache and predictor controls. [Xing CUDA runtime controls](../docs/models/xing41-vq.md#runtime-controls)
