@@ -409,3 +409,182 @@ fn nemochonk_history_all_apis() {
         assert_eq!(nemo_prompt(&parsed).unwrap().text, want, "{:?}", parsed.api);
     }
 }
+
+// A bank goes on in the split the model sampled ("ab" as two tokens) where the
+// prompt has one, but never where a tag was spelled in ordinary tokens.
+#[test]
+fn intellect4_continues_a_sampled_split() {
+    const RETURN: i32 = 128_016;
+    const TAG: &str = "<｜return｜>";
+    let spell = |token: i32| match token {
+        RETURN => TAG.as_bytes().to_vec(),
+        256 => b"ab".to_vec(),
+        byte => vec![byte as u8],
+    };
+    let encode = |text: &[u8]| {
+        let mut ids: Vec<i32> = Vec::new();
+        for &byte in text {
+            match (ids.last(), byte) {
+                (Some(&97), b'b') => *ids.last_mut().unwrap() = 256,
+                _ => ids.push(byte.into()),
+            }
+        }
+        ids
+    };
+    let go = |held: &[i32], text: &str, prompt: &[i32]| {
+        crate::chat_input::continued(
+            ds4_core::Variant::Intellect4 as i32,
+            held,
+            text.as_bytes(),
+            prompt,
+            spell,
+            encode,
+        )
+    };
+
+    let text = format!("ab{TAG}cab");
+    let prompt = [256, RETURN, 99, 256];
+    assert_eq!(go(&[256, RETURN], &text, &prompt), Some(prompt.to_vec()));
+    let sampled = go(&[97, 98, RETURN], &text, &prompt).unwrap();
+    assert_eq!(sampled, [97, 98, RETURN, 99, 256]);
+
+    let spelled: Vec<i32> = TAG.bytes().map(i32::from).collect();
+    assert_eq!(go(&spelled, &format!("{TAG}c"), &[RETURN, 99]), None);
+    assert_eq!(go(&[98], &text, &prompt), None);
+    assert_eq!(go(&prompt, &text, &prompt), None);
+}
+
+// A call with empty arguments stays, so its result finds the tool; reasoning
+// between a call and its output keeps the call.
+#[test]
+fn intellect4_results_find_their_calls() {
+    let env = ParseEnv::default();
+    let chat = json!({"messages":[
+        {"role":"user","content":"x"},
+        {"role":"assistant","tool_calls":[
+            {"id":"a","type":"function","function":{"name":"list","arguments":""}},
+            {"id":"b","type":"function","function":{"name":"read","arguments":"{}"}}]},
+        {"role":"tool","tool_call_id":"a","content":"one"},
+        {"role":"tool","tool_call_id":"b","content":"two"}
+    ]});
+    let responses = json!({"input":[
+        {"role":"user","content":"x"},
+        {"type":"reasoning","summary":[{"type":"summary_text","text":"r1"}]},
+        {"role":"assistant","content":"say"},
+        {"type":"reasoning","summary":[{"type":"summary_text","text":"r2"}]},
+        {"type":"function_call","call_id":"a","name":"list","arguments":"{}"},
+        {"type":"function_call_output","call_id":"a","output":"one"}
+    ]});
+    for (parsed, names) in [
+        (
+            crate::parse_chat_request(&env, &chat.to_string()),
+            ["list", "read"].as_slice(),
+        ),
+        (
+            parse_responses_request(&env, &responses.to_string()),
+            &["list"],
+        ),
+    ] {
+        let text = intellect4_prompt(&parsed.unwrap()).unwrap().text;
+        let results = text.rsplit("<｜return｜>").next().unwrap();
+        let found: Vec<_> = results
+            .split("<｜tool｜><｜name｜>")
+            .skip(1)
+            .map(|tool| tool.split("</｜name｜>").next().unwrap())
+            .collect();
+        assert_eq!(found, names, "{text}");
+    }
+}
+
+// Parallel calls whose results return out of order, in each API's shape,
+// render the reference prompt.
+#[test]
+fn intellect4_history_all_apis() {
+    const THOUGHT: &str = "Two calls.\n";
+    const SAID: &str = "확인할게요.";
+    const ASK: &str = "서울과 부산 날씨는?";
+    let cases: Vec<Value> =
+        serde_json::from_str(include_str!("../../../tests/fixtures/intellect4/chat.json")).unwrap();
+    let reference = cases
+        .iter()
+        .find(|c| c["case"] == "tool-round-trip")
+        .unwrap();
+    let functions: Vec<&Value> = reference["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| &tool["function"])
+        .collect();
+    let calls: Vec<&Value> = reference["messages"][1]["tool_calls"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|call| &call["function"])
+        .collect();
+    let env = ParseEnv {
+        default_effort: ThinkMode::Max,
+        ..ParseEnv::default()
+    };
+
+    let chat = json!({"tools":reference["tools"],
+        "messages":reference["messages"].as_array().unwrap()[..5]});
+    let tools: Vec<Value> = functions
+        .iter()
+        .map(|f| {
+            let mut tool = json!({"name":f["name"], "input_schema":f["parameters"]});
+            if f["description"].is_string() {
+                tool["description"] = f["description"].clone();
+            }
+            tool
+        })
+        .collect();
+    let messages = json!({"tools":tools, "messages":[
+        {"role":"user","content":ASK},
+        {"role":"assistant","content":[
+            {"type":"thinking","thinking":THOUGHT},
+            {"type":"text","text":SAID},
+            {"type":"tool_use","id":"c1","name":"get_weather","input":calls[0]["arguments"]},
+            {"type":"tool_use","id":"c2","name":"bash","input":calls[1]["arguments"]}]},
+        {"role":"user","content":[
+            {"type":"tool_result","tool_use_id":"c2","content":"a\tb"},
+            {"type":"tool_result","tool_use_id":"c1","content":"12°C"},
+            {"type":"text","text":"Thanks"}]}
+    ]});
+    let tools: Vec<Value> = functions
+        .iter()
+        .map(|f| {
+            let mut tool = (*f).clone();
+            tool["type"] = "function".into();
+            tool
+        })
+        .collect();
+    let responses = json!({"tools":tools, "input":[
+        {"role":"user","content":ASK},
+        {"type":"reasoning","summary":[{"type":"summary_text","text":THOUGHT}]},
+        {"role":"assistant","content":SAID},
+        {"type":"function_call","call_id":"c1","name":"get_weather",
+         "arguments":calls[0]["arguments"].to_string()},
+        {"type":"function_call","call_id":"c2","name":"bash",
+         "arguments":calls[1]["arguments"].to_string()},
+        {"type":"function_call_output","call_id":"c2","output":"a\tb"},
+        {"type":"function_call_output","call_id":"c1","output":"12°C"},
+        {"role":"user","content":"Thanks"}
+    ]});
+
+    let want = reference["text"].as_str().unwrap();
+    let want = &want[..want.find("Nothing to say.").unwrap()];
+    let loose = want.replace(", \"strict\": true", "");
+    for (parsed, want) in [
+        (crate::parse_chat_request(&env, &chat.to_string()), want),
+        (parse_anthropic_request(&env, &messages.to_string()), &loose),
+        (parse_responses_request(&env, &responses.to_string()), want),
+    ] {
+        let parsed = parsed.unwrap();
+        assert_eq!(
+            intellect4_prompt(&parsed).unwrap().text,
+            want,
+            "{:?}",
+            parsed.api
+        );
+    }
+}

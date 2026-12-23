@@ -711,7 +711,9 @@ fn main() {
                     }
                     cfg.max_effort_default = matches!(
                         ds4_server::syntax_for_model_id(m.model_id()),
-                        ds4_server::ModelSyntax::Glm53 | ds4_server::ModelSyntax::BeamVq
+                        ds4_server::ModelSyntax::Glm53
+                            | ds4_server::ModelSyntax::BeamVq
+                            | ds4_server::ModelSyntax::Intellect4
                     );
                     // Gemma-4's template opens the thought channel only for
                     // an explicit thinking request.

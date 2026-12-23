@@ -216,7 +216,9 @@ fn type_ok(class: TypeClass, typ: u32) -> bool {
         TypeClass::Ling31Scale => typ == T_F32,
         TypeClass::Plain => typ == T_F16 || typ == T_F32,
         TypeClass::MotifProj => typ == T_F16 || typ == T_BF16,
-        TypeClass::Routed => typ == T_IQ2_XXS || typ == T_Q2_K || typ == T_Q4_K,
+        TypeClass::Routed => {
+            typ == T_IQ2_XXS || typ == T_Q2_K || typ == T_Q4_K || typ == crate::gve8::TYPE
+        }
         TypeClass::GlmRouted => {
             typ == T_IQ2_XXS || typ == T_IQ2_XS || typ == T_Q2_K || typ == T_Q4_K
         }

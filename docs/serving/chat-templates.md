@@ -72,6 +72,16 @@ was invented or downloaded from a different family.
 spells a control. [Reference cases](../../tests/fixtures/nemochonk/README.md)
 cover message and tool boundaries, effort, non-ASCII text and image grids.
 
+**INTELLECT-4 ships no template.** Its Rust adapter follows the encoder
+vLLM serves the model with
+([`intellect4_encoding.py`](https://github.com/vllm-project/vllm/blob/641c85ecab2332a8dafcb8bdd91d6456c5d0cdd6/vllm/renderers/intellect4_encoding.py)).
+Every tag is one token (IDs 128000–128016) that only the renderer writes;
+the same spelling in caller text stays ordinary BPE. The release vocabulary
+selects the family, since DeepSeek V4 Flash keeps placeholders at those IDs.
+Five reference prompts pin the text and every token ID; set
+`DS4_INTELLECT4_MODEL` to the GGUF to run the ordinary-text IDs too.
+[Reference cases](../../tests/fixtures/intellect4/chat.json) · [Family guide](../models/intellect4-vq.md)
+
 **ERNIE 5.5 Flash Preview ships a segmented Python encoder.** Its Rust
 adapter recognizes a control token only where the renderer introduced
 it. The same spelling inside a user message passes through ordinary BPE.
@@ -123,8 +133,8 @@ sufficient. Changed prefixes are refilled. Invalid tool output is discarded
 before a non-streaming correction retry re-renders the valid conversation.
 
 Tool loops run in HTTP clients for each family's output protocol; the
-server frames calls and never executes them. The DeepSeek and ERNIE encoders
-and C parity fixtures have their own rendering paths.
+server frames calls and never executes them. The DeepSeek, INTELLECT-4 and
+ERNIE encoders and C parity fixtures have their own rendering paths.
 
 ## Verification
 

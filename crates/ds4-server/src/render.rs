@@ -205,6 +205,7 @@ pub enum ModelSyntax {
     Ernie = 27,
     Xing41 = 28,
     Nemochonk = 30,
+    Intellect4 = 31,
 }
 
 /// C `server_model_syntax_for_engine`.
@@ -236,6 +237,7 @@ pub fn syntax_for_model_id(model_id: i32) -> ModelSyntax {
         27 => ModelSyntax::Ernie,
         28 => ModelSyntax::Xing41,
         30 => ModelSyntax::Nemochonk,
+        31 => ModelSyntax::Intellect4,
         19 => ModelSyntax::BeamVq,
         20 => ModelSyntax::MinimaxVq,
         21 => ModelSyntax::Axk2Vq,
@@ -262,6 +264,7 @@ pub fn tool_start_marker(syntax: ModelSyntax) -> &'static str {
         ModelSyntax::Hy4 => crate::tools::hy4::START,
         ModelSyntax::Ernie => crate::tools::ernie::START,
         ModelSyntax::Nemochonk => crate::tools::nemochonk::START,
+        ModelSyntax::Intellect4 => crate::tools::intellect4::FORCED_CALL,
         // Harmony opens a call as the next assistant message, after analysis;
         // `=` merges into the recipient's first token.
         ModelSyntax::BeamVq => "<|start|>assistant to",
@@ -2586,6 +2589,9 @@ pub fn render_chat_choice_ex(
         ModelSyntax::Nemochonk => Err(RenderError(
             "NemoChonk chat requires structured protocol segments",
         )),
+        ModelSyntax::Intellect4 => Err(RenderError(
+            "INTELLECT-4 chat requires structured protocol segments",
+        )),
         ModelSyntax::Hy4 => Err(RenderError(
             "Hy4 input requires its official Jinja template",
         )),
@@ -2694,6 +2700,11 @@ pub fn render_live_tool_tail(
         ModelSyntax::Nemochonk => {
             return Err(RenderError(
                 "NemoChonk tool results require structured history",
+            ))
+        }
+        ModelSyntax::Intellect4 => {
+            return Err(RenderError(
+                "INTELLECT-4 tool results require structured history",
             ))
         }
         ModelSyntax::Hy4 => {

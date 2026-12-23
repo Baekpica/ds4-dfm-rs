@@ -5,7 +5,7 @@ use std::ops::Range;
 
 use super::ChatFormat;
 use crate::render::inkling;
-use crate::tools::{beam, gemma4::channels as gemma4};
+use crate::tools::{beam, gemma4::channels as gemma4, intellect4};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) enum Channel {
@@ -76,6 +76,7 @@ enum Framing {
         held: Option<gemma4::Span>,
         calls_as_text: bool,
     },
+    Intellect4(intellect4::Scanner),
 }
 
 #[derive(Debug)]
@@ -102,6 +103,7 @@ impl Channels {
                 held: None,
                 calls_as_text: false,
             },
+            ChatFormat::Intellect4 => Framing::Intellect4(Default::default()),
             _ => return None,
         };
         Some(Self {
@@ -122,6 +124,20 @@ impl Channels {
     pub(super) fn advance(&mut self, raw: &[u8], flush: Flush) -> Option<Fragment> {
         let g = match &mut self.framing {
             Framing::Marked(grammar) => *grammar,
+            Framing::Intellect4(scanner) => {
+                let span = scanner.advance(raw, flush == Flush::Final)?;
+                let channel = match span.kind {
+                    gemma4::Kind::Text => Channel::Text,
+                    gemma4::Kind::Thought => Channel::Thinking,
+                    gemma4::Kind::Call => Channel::Tool,
+                };
+                self.record(channel, &span.body);
+                return Some(Fragment {
+                    channel,
+                    body: span.body,
+                    closed: span.closed,
+                });
+            }
             Framing::Gemma {
                 scanner,
                 held,

@@ -1,0 +1,49 @@
+# INTELLECT-4 hVQ
+
+INTELLECT-4 is Prime Intellect's reasoning model on the DeepSeek V4 Flash architecture: 43 layers, 256 routed experts per layer with six per token, 1,048,576 positions, text only. The CUDA hosts run the Flash graph on it and replace two parts: the routed experts, stored as R13+8 hVQ, and the prompt and output format. [hVQ release](https://huggingface.co/Baekpica/INTELLECT-4-VQ-GGUF) · [Source at `c3971e3c`](https://huggingface.co/PrimeIntellect/INTELLECT-4/tree/c3971e3c25929870745a9fc18238ad3150330f52)
+
+| Part | Placement and use |
+|---|---|
+| `INTELLECT-4-VQ-00001-of-00010.gguf` | Metadata, tokenizer and every tensor but the routed experts: Q8_0 attention, shared experts and output head, F16 embedding, router, compressors, indexers and hyper-connections, F32 norms. |
+| `…-00002-of-00010.gguf` to `…-00010-of-00010.gguf` | The routed experts of up to five layers each, as `GVE8` tensors. |
+
+Pass the first shard as the model. The host opens the others beside it and maps all ten as one address range.
+
+## Checkpoint contract
+
+The files declare `general.architecture=deepseek4` with Flash's shape. DeepSeek V4 Flash keeps placeholder tokens at IDs 128000–128016, where INTELLECT-4 has its tags, so the vocabulary selects the family. The release has no MTP block and no drafter.
+
+`GVE8` is a private GGUF tensor type (`0x47564538`) with dimensions `[columns, rows, 256]`. One tensor holds a layer's gate, up or down matrices for all 256 experts: the 8,192-word and 256-word E4M3 books (67,584 bytes), then for each expert a GVQ1 record (header, one F16 gain per row, 13-bit codes) and a GVR1 record (header, 8-bit codes). A weight vector of eight is `gain[row] · (C1[i1] + C2[i2])`. Gate and up share one book pair per layer. At load the host checks every tensor's shape and size, its first expert's two headers, and that a layer's three projections share the type and gate and up the books. It does not hash the payload: compare the files with the release's `SHA256SUMS`. A layer's three tensors must be in one shard. [Format checks](../../crates/ds4-core/src/gve8.rs)
+
+## Running the model
+
+```sh
+model=INTELLECT-4-VQ-GGUF/INTELLECT-4-VQ-00001-of-00010.gguf
+./ds4-server --cuda -m "$model" --check-config
+./ds4-server --cuda -m "$model" --host 127.0.0.1 --port 8000 --model-id intellect-4
+```
+
+The context defaults to the source's 1,048,576 tokens. Set `-c` for less. Use the [host memory guard](../serving/host-memory-guard.md) for resident GPU runs. The weight server does not read `GVE8`, so every process maps the release itself.
+
+## Chat format
+
+INTELLECT-4 ships no Jinja template. The renderer follows the training encoder as vLLM ports it (`vllm/renderers/intellect4_encoding.py` at `641c85ec`); fixtures pin its bytes and token IDs. [Reference fixtures](../../tests/fixtures/intellect4/chat.json) · [Input templates](../serving/chat-templates.md)
+
+- The model always reasons. Text outside any tag is reasoning, returned as `reasoning_content`; its message to the user is a tagged block, returned as `content`.
+- `reasoning_effort` takes `low`, `high` or `max`, the depths 16, 32 and 128 the model was trained with. `max` is the default. `xhigh` runs as `high`, `medium` and `minimal` as `low`. With thinking disabled the model still reasons, at depth 16, and `reasoning_content` still carries it. The server ignores `chat_template_kwargs.depth`, which the vLLM renderer reads.
+- The CLI reasons at `high` by default, at `max` with `/think-max` and at `low` with `/nothink`.
+- A tool call is a tagged block with a name and tagged arguments, returned in `tool_calls`. The client runs the tool and sends its result with the call ID. The prompt carries each tool's name, description, parameters and `strict`, and no message metadata.
+- A call the server cuts short, by the token limit or a stop string, is not returned.
+- Only tags the renderer writes become tag tokens. The same characters in caller text stay ordinary text. In the model's output, a tag spelled in ordinary tokens counts as the tag.
+- With `tool_choice: required` the model can still end its turn without a call.
+
+The GGUF stores Prime Intellect's recommended sampling, temperature 1.0 and top-p 0.95. Each fills a value that neither the request nor a server flag sets.
+
+## Runtime controls
+
+| Variable | Default and effect |
+|---|---|
+| `DS4_FLASH_HVQ_TILES` | A batch groups its token/expert pairs by expert and runs them on FP8 tensor-core tiles. `0` runs the batch token by token. |
+| `DS4_FLASH_HVQ_ROW` | One token runs on the persistent decode kernels, which read each selected expert row once. `0` runs it through the tiles. |
+
+The other switches are DeepSeek V4 Flash's. [CUDA variables](../../misc/cuda-env-vars.md)

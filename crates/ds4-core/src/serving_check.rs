@@ -1214,6 +1214,7 @@ mod tests {
     fn variants() -> Vec<Variant> {
         let all = vec![
             Variant::Flash,
+            Variant::Intellect4,
             Variant::Pro,
             Variant::SolarOpen2_250B,
             Variant::Motif3,
@@ -1246,6 +1247,7 @@ mod tests {
         for v in &all {
             match v {
                 Variant::Flash
+                | Variant::Intellect4
                 | Variant::Pro
                 | Variant::SolarOpen2_250B
                 | Variant::Motif3

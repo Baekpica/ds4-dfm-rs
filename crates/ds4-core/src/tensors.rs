@@ -34,6 +34,7 @@ pub enum TensorError {
     Xing41Vq(String),
     NemochonkVq(String),
     Hy4(String),
+    Gve8(&'static str),
 }
 
 impl TensorError {
@@ -56,6 +57,7 @@ impl TensorError {
             TensorError::Mimo2Vq(reason) => format!("mimo2-vq {reason}"),
             TensorError::Gemma4Vq(reason) => format!("gemma4-vq {reason}"),
             TensorError::Hy4(reason) => format!("hy4 {reason}"),
+            TensorError::Gve8(reason) => format!("gve8 {reason}"),
             TensorError::Inkling2Vq(reason) => format!("inkling2-vq {reason}"),
             TensorError::Xing41Vq(reason) => format!("xing41-vq {reason}"),
             TensorError::NemochonkVq(reason) => format!("nemochonk-vq {reason}"),
@@ -145,6 +147,9 @@ fn gguf_type(typ: u32) -> Option<(&'static str, u32, u32)> {
 }
 
 pub fn tensor_type_name(typ: u32) -> &'static str {
+    if typ == crate::gve8::TYPE {
+        return "gve8";
+    }
     gguf_type(typ).map(|(name, _, _)| name).unwrap_or("unknown")
 }
 
@@ -308,7 +313,12 @@ fn parse_one(
         pos += 4;
         let rel_offset = u64::from_le_bytes(data[pos..pos + 8].try_into().unwrap());
         pos += 8;
-        let bytes = tensor_nbytes(typ, elements).unwrap_or(0);
+        let bytes = if typ == crate::gve8::TYPE {
+            crate::gve8::nbytes(&dim[..ndim as usize])
+                .ok_or(TensorError::Gve8("unsupported shape"))?
+        } else {
+            tensor_nbytes(typ, elements).unwrap_or(0)
+        };
         tensors.push(TensorInfo {
             name,
             ndim,
@@ -330,6 +340,7 @@ fn parse_one(
             return Err(TensorError::OutsideFile);
         }
     }
+    crate::gve8::validate(g.as_bytes(), &tensors)?;
     // K2-Horizon, Inkling-2, MiMo, A.X-K2, MiniMax and Beam parts carry GVQ1
     // tensors GLM's validator would claim.
     if g.get_string("general.architecture") == Some(b"nemochonk_vq") {

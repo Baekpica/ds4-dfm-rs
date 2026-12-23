@@ -749,8 +749,16 @@ impl Vocab {
             ModelFamily::DeepSeek4 => {
                 self.bos_id = self.lookup("<｜begin▁of▁sentence｜>")?;
                 self.eos_id = self.lookup("<｜end▁of▁sentence｜>")?;
-                self.user_id = self.lookup("<｜User｜>")?;
-                self.assistant_id = self.lookup("<｜Assistant｜>")?;
+                // INTELLECT-4 ends its turn at its own tag. Its prompts open a
+                // question and hand over the turn with tags too.
+                self.eot_id = self.lookup_opt(crate::intellect4_chat::RETURN);
+                let [user, assistant] = if self.eot_id >= 0 {
+                    crate::intellect4_chat::TURNS
+                } else {
+                    ["<｜User｜>", "<｜Assistant｜>"]
+                };
+                self.user_id = self.lookup(user)?;
+                self.assistant_id = self.lookup(assistant)?;
                 // The DSML system token is optional (core_bpe.c:332): the V4
                 // tokenizer has no <｜System｜>, the V4.1 one does (id 128799,
                 // the same id as the MTP noise token). The renderer writes it
@@ -1527,7 +1535,9 @@ impl Vocab {
             }
             // `<|call|>` ends a tool-call turn as `<|return|>` ends an answer.
             ModelFamily::Ernie55Vq => token == self.im_end_id,
-            ModelFamily::BeamVq => self.eot_id >= 0 && token == self.eot_id,
+            ModelFamily::BeamVq | ModelFamily::DeepSeek4 => {
+                self.eot_id >= 0 && token == self.eot_id
+            }
             // `<|endoftext|>` ends a document and `<|im_start|>` opens the
             // next turn: neither may leak into assistant content.
             ModelFamily::Axk2Vq => {
@@ -2846,6 +2856,9 @@ fn special_token_at(vocab: &Vocab, p: &[u8]) -> Option<(i32, usize)> {
             | ModelFamily::Xing41Vq
     ) {
         return user_defined_at(vocab, p, 0);
+    }
+    if vocab.family == ModelFamily::DeepSeek4 && vocab.eot_id >= 0 {
+        return crate::intellect4_chat::control_at(p);
     }
     let specials: &[(&[u8], i32)] = &[
         (

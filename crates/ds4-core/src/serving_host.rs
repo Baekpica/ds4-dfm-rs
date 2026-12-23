@@ -18,6 +18,10 @@ use crate::Backend;
 const GIB: u64 = 1 << 30;
 const MIB: u64 = 1 << 20;
 const MIMO_CHECKPOINT_SLOTS: u64 = 8;
+/// INTELLECT-4's Q8_0 matrices the native repack copies: q_a, kv, q_b, out_a,
+/// out_b and the shared expert in 43 layers, and the head.
+const INTELLECT4_Q8_COPIES: u64 =
+    (43 * 4096 * (1024 + 512 + 3 * 8192 + 3 * 2048) + 4096 * 129_280) / 32 * 34;
 // The tensors a sliced model map retains, mirroring native
 // `model_map_span_vec_include_layer` / `_include_output`. Every other group
 // the artifact carries — vision, MTP, drafter — stays off a sliced map.
@@ -878,6 +882,10 @@ fn quote_native_rows(
         (ModelFamily::DeepSeek4, Some(s)) => {
             // The shared graph owns its own caches before bank slabs are fitted.
             let mut scratch = deepseek_graph_bytes(s, ctx, native);
+            let banked = quote_batch_alloc(req, caps, facts);
+            if banked && deepseek_unmapped(s, "DS4_BATCH_VMM_COMP") {
+                scratch -= deepseek_cache_bytes(s, ctx, native).0;
+            }
             let mut bank = deepseek_bank_bytes(s, ctx, native);
             let wanted = match req.max_seqs {
                 MaxSeqs::Fixed(n) => n,
@@ -898,7 +906,7 @@ fn quote_native_rows(
                 scratch += shared;
                 bank += per_bank;
             }
-            if !quote_batch_alloc(req, caps, facts) {
+            if !banked {
                 bank = 0;
             }
             // The slab price already includes every rollback checkpoint depth.
@@ -1217,15 +1225,18 @@ pub fn attach_host_quote(
             })
             .unwrap_or(0)
     };
-    // GB10 builds a second, aligned copy of all three Hy4 Q8 projections.
-    // The native builder keeps the original tensors for batched matmuls.
-    if caps.family == ModelFamily::Hy4
-        && req.backend == Backend::Cuda
+    // GB10 builds a second, aligned copy of Q8_0 matrices. The native builder
+    // keeps the original tensors for batched matmuls.
+    let q8_copies = req.backend == Backend::Cuda
         && std::env::var_os("DS4_CUDA_NO_DERIVED_WEIGHTS").is_none()
         && std::env::var("DS4_CUDA_BUILD_ARTIFACTS").as_deref() != Ok("0")
         && std::env::var("DS4_CUDA_NO_Q8_ALIGNED").map_or(true, |v| v.is_empty() || v == "0")
-        && crate::serving_cuda::device().is_some_and(|d| d.integrated)
-    {
+        && crate::serving_cuda::device().is_some_and(|d| d.integrated);
+    if q8_copies && caps.variant == Variant::Intellect4 {
+        weights_bytes += INTELLECT4_Q8_COPIES;
+    }
+    // All three Hy4 Q8 projections.
+    if q8_copies && caps.family == ModelFamily::Hy4 {
         // Eleven 32-head and thirty 64-head layers; 34 bytes per Q8_0 block.
         weights_bytes += (11 * 32 + 30 * 64) * 256u64 * (1024 + 2 * 3072) / 32 * 34;
         // MQ-Q5-Q8 adds the Q8_0 matrices the repack admits: 42 q_a, five
@@ -2549,7 +2560,19 @@ fn deepseek_graph_bytes(s: Shape, ctx: u64, native: u32) -> u64 {
     // the one mask row.
     let keys = ctx / 4 + 2;
     let score_rows = (4096 * (65_536 / 4 + 2) / keys).min(pc);
+    // Flash and Pro cover these with their F32 caches: per row the packed index
+    // queries and two F16 norms; then the longest layer, unpacked for decode
+    // and as F16 for prefill's tiles (C metal_graph_sticky_estimate).
+    let small = if s.variant == Variant::Intellect4 {
+        let query = index_dim / 2 + index_dim / 32 * SIZEOF_F32;
+        let unpacked = u64::from(deepseek_switch_on("DS4_CUDA_FP8_KV")) * SIZEOF_F32;
+        pc * (u64::from(s.n_indexer_head) * query + 2 * hidden * SIZEOF_U16)
+            + ctx / 4 * dim * (unpacked + SIZEOF_U16)
+    } else {
+        0
+    };
     bytes
+        + small
         + (keys * (score_rows + 1)
             + u64::from(s.n_indexer_top_k) * pc
             + 129 * u64::from(s.n_vocab)
@@ -2558,11 +2581,45 @@ fn deepseek_graph_bytes(s: Shape, ctx: u64, native: u32) -> u64 {
         + (96 << 20)
 }
 
+// C ds4_cuda_fp8_kv_enabled and its siblings: on unless switched off.
+fn deepseek_switch_on(key: &str) -> bool {
+    let value = std::env::var(key).unwrap_or_default();
+    !(value.starts_with('0')
+        || matches!(
+            value.as_str(),
+            "off" | "OFF" | "no" | "NO" | "false" | "FALSE"
+        ))
+}
+
+// C ds4_batch_vmm_comp_enabled: eager slabs map every page, and native then
+// refuses the packed primaries too.
+fn deepseek_eager_slabs() -> bool {
+    std::env::var("DS4_BATCH_VMM_COMP").as_deref() == Ok("0")
+        || env_nonnegative_mb("DS4_BATCH_SLAB_POISON").unwrap_or(0) >= 1
+}
+
+// Memory that `key` leaves reserved but never mapped. INTELLECT-4 is measured
+// on this price; Flash and Pro keep the conservative one.
+fn deepseek_unmapped(s: Shape, key: &str) -> bool {
+    s.variant == Variant::Intellect4 && !deepseek_eager_slabs() && deepseek_switch_on(key)
+}
+
+// F32 bytes per element beside a packed primary.
+fn deepseek_f32_bytes(s: Shape, key: &str) -> u64 {
+    if deepseek_unmapped(s, key) {
+        0
+    } else {
+        SIZEOF_F32
+    }
+}
+
 // Cache mirrors use the same conservative policy as the shared graph.
 // Return cache bytes and one compressor state plane for slab-depth accounting.
 fn deepseek_cache_bytes(s: Shape, ctx: u64, native: u32) -> (u64, u64) {
     let dim = u64::from(s.n_head_dim);
     let index_dim = u64::from(s.n_indexer_head_dim);
+    let comp_f32 = dim * deepseek_f32_bytes(s, "DS4_CUDA_FP8_KV");
+    let index_f32 = index_dim * deepseek_f32_bytes(s, "DS4_CUDA_FP4_INDEX");
     let raw = deepseek_raw_cap(s, ctx, native);
     let mut cache = u64::from(s.n_layer) * raw * dim * SIZEOF_F32;
     let mut state = 0;
@@ -2576,10 +2633,10 @@ fn deepseek_cache_bytes(s: Shape, ctx: u64, native: u32) -> (u64, u64) {
         }
         let cap = ctx / ratio + 2;
         let coff = if ratio == 4 { 2 } else { 1 };
-        cache += cap * (dim * SIZEOF_F32 + packed);
+        cache += cap * (comp_f32 + packed);
         state += coff * coff * dim * ratio * SIZEOF_F32;
         if ratio == 4 {
-            cache += cap * (index_dim * SIZEOF_F32 + index_dim / 2 + index_dim / 32 * SIZEOF_F32);
+            cache += cap * (index_f32 + index_dim / 2 + index_dim / 32 * SIZEOF_F32);
             state += coff * coff * index_dim * ratio * SIZEOF_F32;
         }
     }
@@ -2597,28 +2654,20 @@ fn deepseek_bank_bytes(s: Shape, ctx: u64, native: u32) -> u64 {
 // uses separate slab reservations; only banks inside one slab share pages.
 // Spark's 2 MiB pages conservatively cover devices with smaller VMM pages.
 fn deepseek_page_extra(s: Shape, ctx: u64, banks: u64) -> u64 {
-    if std::env::var("DS4_BATCH_VMM_COMP").as_deref() == Ok("0")
-        || env_nonnegative_mb("DS4_BATCH_SLAB_POISON").unwrap_or(0) >= 1
-    {
+    if deepseek_eager_slabs() {
         return 0;
     }
-    let packed_on = |key| {
-        let value = std::env::var(key).unwrap_or_default();
-        !(value.starts_with('0')
-            || matches!(
-                value.as_str(),
-                "off" | "OFF" | "no" | "NO" | "false" | "FALSE"
-            ))
-    };
     let dim = u64::from(s.n_head_dim);
     let index = u64::from(s.n_indexer_head_dim);
+    let comp_f32 = dim * deepseek_f32_bytes(s, "DS4_CUDA_FP8_KV");
+    let index_f32 = index * deepseek_f32_bytes(s, "DS4_CUDA_FP4_INDEX");
     let packed = dim - u64::from(s.n_rot) + u64::from(s.n_rot) * SIZEOF_F32;
-    let comp_row = if packed_on("DS4_CUDA_FP8_KV") {
+    let comp_row = if deepseek_switch_on("DS4_CUDA_FP8_KV") {
         packed
     } else {
         dim * SIZEOF_F32
     };
-    let index_row = if packed_on("DS4_CUDA_FP4_INDEX") {
+    let index_row = if deepseek_switch_on("DS4_CUDA_FP4_INDEX") {
         index / 2
     } else {
         index * SIZEOF_F32
@@ -2632,10 +2681,10 @@ fn deepseek_page_extra(s: Shape, ctx: u64, banks: u64) -> u64 {
             continue;
         }
         let rows = banks * (ctx / ratio + 2);
-        virtual_bytes += rows * (dim * SIZEOF_F32 + packed);
+        virtual_bytes += rows * (comp_f32 + packed);
         page_bytes += (rows * comp_row).div_ceil(page) * page;
         if ratio == 4 {
-            virtual_bytes += rows * (index * SIZEOF_F32 + index / 2);
+            virtual_bytes += rows * (index_f32 + index / 2);
             page_bytes += (rows * index_row).div_ceil(page) * page;
         }
     }
@@ -2666,7 +2715,7 @@ fn deepseek_dspark_bytes(s: Shape, ctx: u64, native: u32) -> (u64, u64) {
 
 fn deepseek_comp_ratio(s: Shape, il: u32) -> u64 {
     if il < 2 {
-        if s.variant == Variant::Flash {
+        if matches!(s.variant, Variant::Flash | Variant::Intellect4) {
             0
         } else {
             128
@@ -7285,6 +7334,22 @@ exit 1
         }
     }
 
+    // Eager slabs map the F32 rows and refuse the packed primaries.
+    #[test]
+    fn intellect4_eager_slab_quote() {
+        let _env = lock_test_env();
+        let _raw = EnvGuard::unset("DS4_METAL_GRAPH_RAW_CAP");
+        let _vmm = EnvGuard::unset("DS4_BATCH_VMM_COMP");
+        let _poison = EnvGuard::unset("DS4_BATCH_SLAB_POISON");
+        let cache = |shape| deepseek_cache_bytes(shape, 8192, 4096).0;
+        let full = cache(crate::shape::SHAPE_FLASH);
+        assert!(cache(crate::shape::SHAPE_INTELLECT4) < full);
+        for key in ["DS4_BATCH_VMM_COMP", "DS4_BATCH_SLAB_POISON"] {
+            let _eager = EnvGuard::set(key, if key.ends_with("COMP") { "0" } else { "1" });
+            assert_eq!(cache(crate::shape::SHAPE_INTELLECT4), full, "{key}");
+        }
+    }
+
     #[test]
     fn deepseek_quote_native_graph() {
         let _env = lock_test_env();
@@ -7294,6 +7359,13 @@ exit 1
             (crate::shape::SHAPE_PRO, 8192, 4096, 8_205_051_040),
             (crate::shape::SHAPE_FLASH, 262144, 4096, 9_765_756_832),
             (crate::shape::SHAPE_FLASH, 8192, 256, 636_818_336),
+            (crate::shape::SHAPE_INTELLECT4, 8192, 4096, 4_486_906_888),
+            (
+                crate::shape::SHAPE_INTELLECT4,
+                1_048_576,
+                4096,
+                5_521_812_488,
+            ),
         ] {
             let req = ServingRequest {
                 ctx,

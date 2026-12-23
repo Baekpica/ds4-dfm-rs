@@ -1150,6 +1150,7 @@ fn thinking_bank_retire_key(
                 | ModelSyntax::Hy4
                 | ModelSyntax::Xing41
                 | ModelSyntax::Nemochonk
+                | ModelSyntax::Intellect4
                 | ModelSyntax::Ling3Vl
                 | ModelSyntax::BeamVq
                 | ModelSyntax::MinimaxVq
@@ -2687,11 +2688,15 @@ mod native {
         ) -> Option<WarmAdmitPlan> {
             // Jinja may rewrite earlier messages. Text prefix keys only pick
             // candidates; the complete rendered token sequence validates reuse.
-            let reencode_tail = !crate::chat_input::renders_history(self.model_id, self.template);
             let full = self
                 .warm_full_plan(batch, prompt, cache_prompt)
                 .filter(|plan| {
-                    let kept = reencode_tail || plan.tokens == prompt_tokens;
+                    let kept = crate::chat_input::same_prompt(
+                        self.model_id,
+                        self.template,
+                        &plan.tokens,
+                        prompt_tokens,
+                    );
                     if !kept {
                         // A live bank held this conversation; the template
                         // re-rendered it.
@@ -3261,9 +3266,10 @@ mod native {
                     GenerateError::Unsupported("continuation bank is no longer live")
                 })?;
                 if crate::chat_input::renders_history(self.model_id, self.template) {
-                    let prepared =
+                    let mut prepared =
                         prepare_qwen_images(self.model_id, parsed, Some(&prompt), tokens)?;
-                    if prepared.tokens.len() > batch.seq_cap() as usize {
+                    let cap = batch.seq_cap() as usize;
+                    if prepared.tokens.len() > cap {
                         return Err(GenerateError::Unsupported(
                             "rendered continuation exceeds sequence capacity",
                         ));
@@ -3284,10 +3290,21 @@ mod native {
                                     .any(|prefix| key.starts_with(prefix))
                                 })
                             });
-                    let cached = if media_match
-                        && prepared.tokens.len() > snapshot.tokens.len()
-                        && prepared.tokens.starts_with(&snapshot.tokens)
-                    {
+                    let live = media_match
+                        .then(|| {
+                            crate::chat_input::continued(
+                                self.model_id,
+                                &snapshot.tokens,
+                                &prompt,
+                                &prepared.tokens,
+                                |token| self.vocab.prompt_text(token),
+                                |text| self.vocab.encode_rendered_bytes(text),
+                            )
+                        })
+                        .flatten()
+                        .filter(|tokens| tokens.len() <= cap);
+                    let cached = if let Some(tokens) = live {
+                        prepared.tokens = tokens;
                         snapshot.tokens.len() as i32
                     } else {
                         // A directed continuation never reaches `warm_plan`,
@@ -3404,10 +3421,12 @@ mod native {
                                 // An official template re-rendered this
                                 // conversation, so the stored tokens are no
                                 // longer this prompt's prefix.
-                                let kept = (!crate::chat_input::renders_history(
+                                let kept = crate::chat_input::same_prompt(
                                     self.model_id,
                                     self.template,
-                                )) || plan.tokens == tokens;
+                                    &plan.tokens,
+                                    &tokens,
+                                );
                                 if !kept {
                                     Self::note_miss(&mut miss, ReuseMiss::RenderedPrefix);
                                 }

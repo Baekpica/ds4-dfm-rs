@@ -261,6 +261,7 @@ tests/naive_banks
 /tests/nemochonk_quality
 /tests/nemochonk_goldens
 /tests/nemochonk_prefill
+/tests/intellect4_quality
 /tests/test_xing41_cuda
 /tests/test_xing41_payload
 /tests/xing41_mtp_logits
