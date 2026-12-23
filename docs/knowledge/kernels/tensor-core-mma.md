@@ -20,6 +20,8 @@ Its fallback gathers the same four bytes per register from the supplied row
 addresses. Both layouts matched all 512 bytes on GB10, including the
 compute_89 PTX path. See [issue #164](https://github.com/Baekpica/ds4-dfm-rs/issues/164).
 
+cuBLASLt multiplies dense E4M3 matrices by E4M3 activations on GB10, with F32 or BF16 out and one factor per product. That suits a matrix whose source was E4M3, whatever the GGUF stores: INTELLECT-4's Q8_0 projections return to E4M3 at load, nine codes in ten exactly, and end closer to the source. One power of two serves all 301 matrices, and a norm's weights bound the activations without a pass over them. Prefill rose from 1,309 to 1,399 tok/s, decode from 18.59 to 19.05, and 4.45 GiB of device memory came free. The coarser activation grid costs KL 0.008 against BF16 with NLL unchanged. The first product of a new length spends 5 ms on planning, later ones under 0.2 ms. DeepSeek V4 Flash and V4.1 share these matrices and were not measured. [INTELLECT-4 round 2](../../evidence/campaigns/2026-12/intellect4-optimization.md#2-dense-matrices-in-e4m3) · [Kernels](../../../cuda/flash_dense.cuh) · [Test](../../../tests/test_flash_dense.cu)
+
 ## Numerical constraints and performance bound
 
 Gemma's grouped 13-bit hVQ prefill can feed decoded BF16 tiles to WMMA

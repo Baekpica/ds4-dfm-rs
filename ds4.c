@@ -6350,6 +6350,34 @@ static DS4_MAYBE_UNUSED bool weights_gve8(const ds4_weights *w) {
     return false;
 }
 
+/* An RMS-normed row of n channels holds at most sqrt(n) times its weight. */
+static DS4_MAYBE_UNUSED float normed_bound(const ds4_model *m, const ds4_tensor *norm) {
+    const float *w = tensor_data(m, norm);
+    float top = 0.0f;
+    for (uint64_t i = 0; i < norm->elements; i++) { top = fmaxf(top, fabsf(w[i])); }
+    return top * sqrtf((float)norm->elements);
+}
+
+/* INTELLECT-4's dense matrices were released in E4M3 and run in it
+ * (cuda/flash_dense.cuh): the largest activation the graph can feed `t`, or 0
+ * for a tensor that keeps its blocks. DS4_FLASH_DENSE=0 keeps them all. */
+static DS4_MAYBE_UNUSED float dense_bound(const ds4_model *m, const ds4_weights *w, const ds4_tensor *t) {
+    // out_a's longest row (3.04) times the norm of eight heads (2.27 sqrt(8 x 512)).
+    const float out_b_bound = 448.0f;
+    const char *off = getenv("DS4_FLASH_DENSE");
+    if (!weights_gve8(w) || t->type != DS4_TENSOR_Q8_0 || (off && strcmp(off, "0") == 0)) { return 0.0f; }
+
+    for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
+        const ds4_layer_weights *l = &w->layer[il];
+        if (t == l->attn_q_a || t == l->attn_kv) { return normed_bound(m, l->attn_norm); }
+        if (t == l->attn_q_b) { return normed_bound(m, l->attn_q_a_norm); }
+        if (t == l->attn_output_b) { return out_b_bound; }
+        if (t == l->ffn_gate_shexp || t == l->ffn_up_shexp) { return normed_bound(m, l->ffn_norm); }
+        if (t == l->ffn_down_shexp) { return DS4_SWIGLU_CLAMP_EXP * DS4_SWIGLU_CLAMP_EXP; }
+    }
+    return 0.0f;
+}
+
 static void tensor_expect_routed_expert(
         const ds4_tensor *t,
         uint32_t          ndim,
@@ -31571,14 +31599,9 @@ static bool metal_graph_flash_run(const ds4_gpu_graph *g, const ds4_layer_weight
  * its weight. The smallest power of two that lets 448 units reach that. */
 static float flash_attn_unit(const ds4_model *model, const ds4_layer_weights *layer) {
     const float e4m3_max = 448.0f;
-    const ds4_tensor *const norms[2] = {layer->attn_kv_a_norm, layer->attn_compressor_norm};
-    float top = 0.0f;
-    for (size_t n = 0; n < 2; n++) {
-        if (!norms[n]) continue;
-        const float *w = tensor_data(model, norms[n]);
-        for (uint32_t d = 0; d < DS4_N_HEAD_DIM; d++) top = fmaxf(top, fabsf(w[d]));
-    }
-    return exp2f(ceilf(log2f(top * sqrtf((float)DS4_N_HEAD_DIM) / e4m3_max)));
+    float top = normed_bound(model, layer->attn_kv_a_norm);
+    if (layer->attn_compressor_norm) { top = fmaxf(top, normed_bound(model, layer->attn_compressor_norm)); }
+    return exp2f(ceilf(log2f(top / e4m3_max)));
 }
 
 static bool metal_graph_encode_layer_attention_batch(
@@ -75390,6 +75413,7 @@ int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt) {
                         }
                         r->offset = t->abs_offset;
                         r->bytes = t->bytes;
+                        r->x_bound = e->quality ? 0.0f : dense_bound(&e->model, &e->weights, t);
                     }
                     built = ds4_gpu_build_derived_artifacts_from_records(
                             e->model.map, e->model.size, records, count);
@@ -75778,6 +75802,12 @@ int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt) {
                     tin[i].bytes = t->bytes;
                     tin[i].traits = mm->tensor_traits ? mm->tensor_traits[i] : 0;
                     tin[i].active = 1;
+                    // E4M3 codes replaced these blocks.
+                    if (si == 0 && weights_gve8(&e->weights) &&
+                        ds4_gpu_model_range_replaced(mm->map, t->abs_offset, t->bytes)) {
+                        tin[i].active = 0;
+                        continue;
+                    }
                     // Beam's, MiniMax's and A.X-K2's BF16 token tables (K2-Horizon's
                     // Q8_0 one) stay host-read SSD parts.
                     if (si == 0 && (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_BEAM_VQ ||

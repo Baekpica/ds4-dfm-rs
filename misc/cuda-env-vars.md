@@ -16,6 +16,8 @@ The sections below describe the CUDA defaults and link family-specific controls.
   Default On uses the persistent decode kernels.
 - `DS4_FLASH_ATTN=0` returns prefill runs of 128 rows or more to V4 Flash's
   shared attention kernels. Default On runs them on E4M3 tensor-core tiles.
+- `DS4_FLASH_DENSE=0` keeps the dense matrices in Q8_0. Default On moves
+  q_a, q_b, kv, out_b and the shared expert to E4M3 at load.
 
 ## Xing4.1 VQ
 

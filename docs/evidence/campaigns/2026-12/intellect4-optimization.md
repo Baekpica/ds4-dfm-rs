@@ -12,7 +12,8 @@
 |---|---:|---:|---:|---:|
 | Start, `8543c2cc` | 1,077.2 / 1,080.1 | 18.59 / 18.59 | | |
 | Floor, 128-token chunks | | | 0.0322 / 0.0007 | 289 of 298 |
-| 1. Attention tile | 1,309.6 | 18.59 | 0.0316 / 0.0006 | 290 of 298 |
+| 1. Attention tile | 1,309.6 / 1,308.9 | 18.59 / 18.58 | 0.0316 / 0.0006 | 290 of 298 |
+| 2. Dense matrices in E4M3 | 1,396.7 / 1,402.0 | 19.09 / 19.02 | 0.0441 / 0.0010 | 287 of 298 |
 
 ## 1. One attention block per token
 
@@ -26,3 +27,31 @@ At 64K a 4,096-token chunk took 3,929 ms. The attention tile held 20.1 ms of a r
 | Ratio 128, every row | 18.4 ms | 3.7 ms | |
 
 `tests/test_flash_attn` compares it with an F64 evaluation. `DS4_FLASH_ATTN=0` restores the old kernels.
+
+## 2. Dense matrices in E4M3
+
+Seven dense products of a layer took 14.7 ms of a 4,096-token chunk's 70 ms: q_a, q_b, kv, out_b and the shared expert, Q8_0 blocks times 8-bit activations. The source stores these matrices in E4M3, one power of two per 32 columns, and Q8_0 is only how the GGUF carries them. Rounded to E4M3 at load, nine in ten values land on the source's own code again.
+
+| Distance from the source, relative | E4M3 | Q8_0 |
+|---|---:|---:|
+| Over the seven matrices of several layers | 0.24–0.47% | 0.55–0.69% |
+
+cuBLASLt multiplies E4M3 by E4M3 on the FP8 tensor cores and takes one factor per product, so weights and activations need one scale each. E4M3 keeps full precision over fifteen binades: every matrix fits at 64 units per 1.0. An activation's scale comes from a bound rather than a pass over the data. A row leaves an RMS norm of *n* channels, so none exceeds √n times the norm's largest weight; the shared expert's hidden values are bounded by its clamp squared, and out_b's input by out_a's longest row.
+
+| Product, 4,096 tokens, F32 out | q_a | kv | q_b | out_b | shared up | shared down |
+|---|---:|---:|---:|---:|---:|---:|
+| Time | 0.24 ms | 0.14 ms | 3.30 ms | 1.98 ms | 0.51 ms | 0.55 ms |
+
+One scale for all activations is coarser than the 32-column blocks it replaces. The whole source model over 27,346 held-out positions, with only the activation format of these products changed, separates that cost from everything else:
+
+| Activations | NLL | KL to BF16 | Same top token |
+|---|---:|---:|---:|
+| BF16 | 1.1004 | 0 | 100% |
+| 8-bit, a scale per 32 | 1.0985 | 0.0058 | 98.3% |
+| E4M3, a scale per 128 | 1.0991 | 0.0071 | 97.8% |
+| E4M3, a scale per row | 1.1000 | 0.0079 | 97.8% |
+| E4M3, one scale | 1.0991 | 0.0078 | 97.9% |
+
+The conversion itself stands at 0.055. NLL does not move. Up to eight tokens keep F32 activations and read E4M3 weights, a warp per output row.
+
+The codes replace the raw blocks and their aligned copies: 301 matrices, 3.95 GiB, and 4.45 GiB less device memory (99.19 to 94.74 GiB). A matrix whose codes land more than 1% away keeps its blocks. `tests/test_flash_dense` checks codes, products and the expand step. `DS4_FLASH_DENSE=0` restores the blocks and their kernels.

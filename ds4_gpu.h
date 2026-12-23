@@ -587,6 +587,9 @@ typedef struct {
     uint64_t dims[8];
     uint64_t offset;
     uint64_t bytes;
+    /* Above 0, this Q8_0 matrix runs on E4M3 codes that replace its blocks:
+     * the largest activation the graph feeds it. */
+    float x_bound;
 } ds4_gpu_tensor_record;
 
 /* Self-load aligned artifacts: when BASE is not imported, build

@@ -5,12 +5,14 @@
  * between the weight-server and in-process producers — the FNV repack-hash
  * lines are the gate. */
 #include "ds4_repack.h"
+#include "../flash_dense.cuh"
 
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 
 #include <atomic>
 #include <cerrno>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -912,6 +914,7 @@ bool ds4_repack_q2k_candidate(const ds4_repack_tensor &t) {
  * it is consumed by row-gather, never by a dense projection.  Unlike the IQ2
  * expert repack these artifacts are ADDITIVE (raw stays served). */
 bool ds4_repack_q8_candidate(const ds4_repack_tensor &t) {
+    if (t.x_bound > 0.0f) { return false; }  /* moves to E4M3 */
     if (t.type != 8u || t.ndim != 2u) return false; /* GGML_TYPE_Q8_0 */
     if (t.dims[0] == 0 || t.dims[1] == 0) return false;
     const bool decode_shape = t.dims[0] % 1024u == 0;
@@ -1256,6 +1259,96 @@ bool ds4_repack_build_q8_aligned(const ds4_repack_build_args &a,
             repack_now_sec() - t0,
             nthreads);
     if (repacked_bytes_out) *repacked_bytes_out = total_bytes;
+    return true;
+}
+
+/* E4M3 codes at flash_dense::SCALE for the Q8_0 matrices the engine marked.
+ * They REPLACE the blocks. A matrix the format does not fit (its values were
+ * never E4M3) keeps its blocks and the Q8_0 kernels. */
+bool ds4_repack_build_q8_e4m3(const ds4_repack_build_args &a,
+                              std::vector<ds4_repack_artifact> &out,
+                              uint64_t *repacked_bytes_out) {
+    constexpr uint64_t BLOCK = 34u;
+    constexpr float MISS_MAX = 0.01f;   /* of the matrix's norm */
+    if (repacked_bytes_out) { *repacked_bytes_out = 0; }
+    ds4_repack_file m;
+    if (!repack_open_source(a, m)) { return false; }
+
+    const double t0 = repack_now_sec();
+    std::vector<repack_job> jobs;
+    bool ok = true;
+    for (const ds4_repack_tensor &t : *a.records) {
+        if (t.x_bound <= 0.0f) { continue; }
+        if (t.type != 8u || t.ndim != 2u || t.dims[0] % 512u != 0 ||
+            t.bytes != t.dims[0] / 32u * t.dims[1] * BLOCK ||
+            t.off > m.size || t.bytes > m.size - t.off) {
+            fprintf(stderr, "%s: %s cannot move to E4M3\n", a.log_prefix, t.name.c_str());
+            ok = false;
+            break;
+        }
+
+        repack_job j;
+        j.chunk = repack_align_up(t.bytes, 64u) + 64u;   /* the blocks, then the distance */
+        j.art.t = &t;
+        j.art.kind = DS4_REPACK_Q8_0_E4M3;
+        j.art.bytes = t.dims[0] * t.dims[1];
+        j.art.in_dim = t.dims[0];
+        j.art.out_dim = t.dims[1];
+        j.art.group_count = 1u;
+        if (!repack_alloc_artifact(a, "q8 e4m3", &j.art)) {
+            ok = false;
+            break;
+        }
+        jobs.push_back(j);
+    }
+
+    ok = ok && run_repack_jobs(a.log_prefix, "q8 e4m3", m, a.device, jobs,
+        [&m, &a](repack_job &j, cudaStream_t stream, unsigned char *stage,
+                 uint64_t stage_bytes, unsigned char *scratch) -> bool {
+        const ds4_repack_tensor &t = *j.art.t;
+        const uint64_t blocks = t.bytes / BLOCK;
+        float *miss = (float *)(scratch + j.chunk - 64u);
+        float host[2] = {};
+        if (cudaMemsetAsync(miss, 0, sizeof host, stream) != cudaSuccess ||
+            !repack_read_upload(a.log_prefix, m, "q8 e4m3", t, stage, stage_bytes, scratch, 0, t.bytes, stream)) {
+            return false;
+        }
+        flash_dense::recode<<<(unsigned)((blocks + flash_dense::ROWS - 1u) / flash_dense::ROWS),
+                              flash_dense::THREADS, 0, stream>>>(
+                (uint8_t *)j.art.dev, scratch, blocks, miss);
+        cudaError_t err = cudaGetLastError();
+        if (err == cudaSuccess) { err = cudaMemcpyAsync(host, miss, sizeof host, cudaMemcpyDeviceToHost, stream); }
+        if (err == cudaSuccess) { err = cudaStreamSynchronize(stream); }
+        if (err != cudaSuccess) {
+            fprintf(stderr, "%s: E4M3 recode failed for %s: %s\n", a.log_prefix, t.name.c_str(), cudaGetErrorString(err));
+            return false;
+        }
+        if (host[0] > MISS_MAX * MISS_MAX * host[1]) {
+            fprintf(stderr, "%s: %s stays Q8_0: E4M3 is %.2f%% away\n", a.log_prefix, t.name.c_str(),
+                    100.0 * sqrt(host[0] / host[1]));
+            repack_free_artifact(a, &j.art);
+        }
+        return true;
+    });
+    repack_close_source(a, m);
+    if (!ok) {
+        for (repack_job &j : jobs) { repack_free_artifact(a, &j.art); }
+        return false;
+    }
+
+    uint64_t total = 0;
+    uint32_t count = 0;
+    for (const repack_job &j : jobs) {
+        if (!j.art.dev) { continue; }
+        out.push_back(j.art);
+        total += j.art.bytes;
+        count++;
+    }
+    if (!jobs.empty()) {
+        fprintf(stderr, "%s: %u of %zu dense matrices in E4M3, %.2f GiB in %.1fs\n", a.log_prefix,
+                count, jobs.size(), (double)total / 1073741824.0, repack_now_sec() - t0);
+    }
+    if (repacked_bytes_out) { *repacked_bytes_out = total; }
     return true;
 }
 

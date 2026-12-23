@@ -18,10 +18,14 @@ use crate::Backend;
 const GIB: u64 = 1 << 30;
 const MIB: u64 = 1 << 20;
 const MIMO_CHECKPOINT_SLOTS: u64 = 8;
-/// INTELLECT-4's Q8_0 matrices the native repack copies: q_a, kv, q_b, out_a,
-/// out_b and the shared expert in 43 layers, and the head.
-const INTELLECT4_Q8_COPIES: u64 =
-    (43 * 4096 * (1024 + 512 + 3 * 8192 + 3 * 2048) + 4096 * 129_280) / 32 * 34;
+/// INTELLECT-4's Q8_0 weights in q_a, kv, q_b, out_b and the shared expert,
+/// whose blocks the engine replaces by E4M3 codes.
+const INTELLECT4_RECODED: u64 = 43 * 4096 * (1024 + 512 + 2 * 8192 + 3 * 2048);
+/// Those in out_a and the head, which only get an aligned copy.
+const INTELLECT4_COPIED: u64 = 4096 * (43 * 8192 + 129_280);
+/// Weights and bytes of a Q8_0 block.
+const Q8_0_WEIGHTS: u64 = 32;
+const Q8_0_BYTES: u64 = 34;
 // The tensors a sliced model map retains, mirroring native
 // `model_map_span_vec_include_layer` / `_include_output`. Every other group
 // the artifact carries — vision, MTP, drafter — stays off a sliced map.
@@ -1227,13 +1231,21 @@ pub fn attach_host_quote(
     };
     // GB10 builds a second, aligned copy of Q8_0 matrices. The native builder
     // keeps the original tensors for batched matmuls.
-    let q8_copies = req.backend == Backend::Cuda
+    let artifacts = req.backend == Backend::Cuda
         && std::env::var_os("DS4_CUDA_NO_DERIVED_WEIGHTS").is_none()
         && std::env::var("DS4_CUDA_BUILD_ARTIFACTS").as_deref() != Ok("0")
-        && std::env::var("DS4_CUDA_NO_Q8_ALIGNED").map_or(true, |v| v.is_empty() || v == "0")
         && crate::serving_cuda::device().is_some_and(|d| d.integrated);
-    if q8_copies && caps.variant == Variant::Intellect4 {
-        weights_bytes += INTELLECT4_Q8_COPIES;
+    let q8_copies = artifacts
+        && std::env::var("DS4_CUDA_NO_Q8_ALIGNED").map_or(true, |v| v.is_empty() || v == "0");
+    if caps.variant == Variant::Intellect4 {
+        let recoded = artifacts && std::env::var("DS4_FLASH_DENSE").as_deref() != Ok("0");
+        let copied = INTELLECT4_COPIED + if recoded { 0 } else { INTELLECT4_RECODED };
+        if q8_copies {
+            weights_bytes += copied / Q8_0_WEIGHTS * Q8_0_BYTES;
+        }
+        if recoded {
+            weights_bytes -= INTELLECT4_RECODED / Q8_0_WEIGHTS * (Q8_0_BYTES - Q8_0_WEIGHTS);
+        }
     }
     // All three Hy4 Q8 projections.
     if q8_copies && caps.family == ModelFamily::Hy4 {
