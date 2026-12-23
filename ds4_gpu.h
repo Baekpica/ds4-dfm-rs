@@ -4,6 +4,8 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "ds4_flash_attn.h"
+
 /* Every definition behind this header is C linkage; the guard lets CUDA/C++
  * test drivers include it directly (they link against ds4_cuda.o's
  * extern "C" symbols). */
@@ -2712,6 +2714,33 @@ int ds4_gpu_attention_output_q8_batch_inverse_rope_tensor(
         float                   attn_factor,
         float                   beta_fast,
         float                   beta_slow);
+
+int ds4_gpu_flash_attn_ready(uint32_t n_tokens);
+
+/* q: the projection, not normalised or turned. heads: F16 rows, turned back.
+ * picks: 512 compressed rows a token, or NULL for all it may see. */
+int ds4_gpu_flash_attn_tensor(
+        ds4_gpu_tensor       *heads,
+        const ds4_gpu_tensor *q,
+        const ds4_gpu_tensor *raw_kv,
+        const ds4_gpu_tensor *comp_fp8,
+        const ds4_gpu_tensor *comp_scale,
+        const ds4_gpu_tensor *picks,
+        const void             *model_map,
+        uint64_t                model_size,
+        const ds4_gpu_flash_attn_run *run);
+
+/* Output projection of those heads. */
+int ds4_gpu_flash_attn_output_tensor(
+        ds4_gpu_tensor       *out,
+        ds4_gpu_tensor       *low,
+        const void             *model_map,
+        uint64_t                model_size,
+        uint64_t                out_a_offset,
+        uint64_t                out_b_offset,
+        uint32_t                out_dim,
+        const ds4_gpu_tensor *heads,
+        uint32_t                n_tokens);
 
 int ds4_gpu_attention_output_low_q8_tensor(
         ds4_gpu_tensor       *low,

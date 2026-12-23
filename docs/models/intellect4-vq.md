@@ -45,5 +45,6 @@ The GGUF stores Prime Intellect's recommended sampling, temperature 1.0 and top-
 |---|---|
 | `DS4_FLASH_HVQ_TILES` | A batch groups its token/expert pairs by expert and runs them on FP8 tensor-core tiles. `0` runs the batch token by token. |
 | `DS4_FLASH_HVQ_ROW` | One token runs on the persistent decode kernels, which read each selected expert row once. `0` runs it through the tiles. |
+| `DS4_FLASH_ATTN` | A run of 128 or more rows in one bank attends on E4M3 tiles, one block per token. `0` uses V4 Flash's shared kernels. |
 
 The other switches are DeepSeek V4 Flash's. [CUDA variables](../../misc/cuda-env-vars.md)

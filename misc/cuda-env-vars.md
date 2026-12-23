@@ -8,12 +8,14 @@ in-process (default) or import it from the `ds4_weight_server` sidecar.
 
 The sections below describe the CUDA defaults and link family-specific controls.
 
-## INTELLECT-4 hVQ experts
+## INTELLECT-4 hVQ
 
 - `DS4_FLASH_HVQ_TILES=0` runs a batch's routed experts token by token.
   Default On groups them by expert on FP8 tensor-core tiles.
 - `DS4_FLASH_HVQ_ROW=0` runs a single token's experts through the tiles.
   Default On uses the persistent decode kernels.
+- `DS4_FLASH_ATTN=0` returns prefill runs of 128 rows or more to V4 Flash's
+  shared attention kernels. Default On runs them on E4M3 tensor-core tiles.
 
 ## Xing4.1 VQ
 

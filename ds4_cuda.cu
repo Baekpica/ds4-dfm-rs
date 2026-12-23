@@ -36,6 +36,7 @@
 #include "ds4_model_catalog.h" /* memgov D1a-4: unit tables for range stamps */
 #include "ds4_weight_identity.h" /* rider #48: manifest content fingerprint */
 #include "ds4_mem_gov.h"      /* memgov D0b: epoch protocol primitives */
+#include "ds4_flash_attn.h"   /* run descriptor shared with the graph */
 #include "ds41_vq_fmt.h"      /* DQVL blob header/slot helpers for the vq-align copy */
 #include "cuda/q4_k.cuh"
 
@@ -13276,10 +13277,15 @@ __global__ static void attention_outa_rope_cs_table_kernel(
  * law).  Q8 dequant is the byte-trick (biased byte ORed into a f16
  * mantissa, bias subtracted exactly, single-rounded __hmul2) --
  * bit-identical to round_f16(d*q), no F32 pipe in the staging loop. */
+/* What out_a reads: F32 heads as they are, F32 heads to turn back on the way
+ * in, or F16 heads that flash_attn::tile already turned. */
+enum outa_heads { OUTA_PLAIN, OUTA_TURN, OUTA_HALF };
+
+template <outa_heads HEADS>
 __global__ static void __launch_bounds__(kOAWarps * 32u, 2)
 attention_outa_fused_own_kernel(
         float *low,                       /* [n_tokens][kOALow] interleaved */
-        const float *heads,               /* [n_tokens][kOAGroups][kOAK]    */
+        const void *heads,                /* [n_tokens][kOAGroups][kOAK]    */
         const float2 *tab,                /* [n_tokens][kOANRot/2]          */
         const __half *a_sc,               /* aligned q8: scales plane       */
         const int8_t *a_qs,               /* aligned q8: qs plane           */
@@ -13321,13 +13327,24 @@ attention_outa_fused_own_kernel(
 #pragma unroll
         for (uint32_t s = 0; s < XSTEPS; s++) {
             const uint32_t t = row0 + xlr + s * XRSTEP;
-            vx[s] = (t < n_tokens)
-                ? *(const int4 *)(heads + ((uint64_t)t * kOAGroups + g) * kOAK + k0 + xlc)
-                : make_int4(0, 0, 0, 0);
+            const uint64_t at = ((uint64_t)t * kOAGroups + g) * kOAK + k0 + xlc;
+            vx[s] = make_int4(0, 0, 0, 0);
+            if (t >= n_tokens) continue;
+            if constexpr (HEADS == OUTA_HALF) {
+                const int2 v = *(const int2 *)((const __half *)heads + at);
+                vx[s].x = v.x;
+                vx[s].y = v.y;
+            } else {
+                vx[s] = *(const int4 *)((const float *)heads + at);
+            }
         }
 #pragma unroll
         for (uint32_t s = 0; s < XSTEPS; s++) {
             __half *dst = xs + buf * XS + (xlr + s * XRSTEP) * (kOATileK + kOAPad) + xlc;
+            if constexpr (HEADS == OUTA_HALF) {
+                *(int2 *)dst = make_int2(vx[s].x, vx[s].y);
+                continue;
+            }
             float f0 = ((const float *)&vx[s])[0];
             float f1 = ((const float *)&vx[s])[1];
             float f2 = ((const float *)&vx[s])[2];
@@ -32918,7 +32935,7 @@ static int cuda_attention_output_q8_batch_impl(
         uint64_t out_a_offset, uint64_t out_b_offset, uint64_t group_dim,
         uint64_t rank, uint32_t n_groups, uint64_t out_dim,
         const ds4_gpu_tensor *heads, uint32_t n_tokens,
-        int fuse_inverse_rope, uint32_t head_dim, uint32_t n_rot,
+        outa_heads form, uint32_t head_dim, uint32_t n_rot,
         uint32_t pos0, const int32_t *positions, uint32_t n_ctx_orig,
         float freq_base, float freq_scale, float ext_factor,
         float attn_factor, float beta_fast, float beta_slow);
@@ -32948,7 +32965,7 @@ extern "C" int ds4_gpu_attention_output_q8_batch_tensor(
                                                        out_a_offset, out_b_offset,
                                                        group_dim, rank, n_groups,
                                                        out_dim, heads, n_tokens,
-                                                       0, 0u, 0u, 0u, NULL, 0u,
+                                                       OUTA_PLAIN, 0u, 0u, 0u, NULL, 0u,
                                                        0.0f, 0.0f, 0.0f, 0.0f,
                                                        0.0f, 0.0f);
     q8p_end(q8ps, ds4_current_stream());
@@ -33007,7 +33024,7 @@ extern "C" int ds4_gpu_attention_output_q8_batch_inverse_rope_tensor(
                                                        out_a_offset, out_b_offset,
                                                        group_dim, rank, n_groups,
                                                        out_dim, heads, n_tokens,
-                                                       1, head_dim, n_rot,
+                                                       OUTA_TURN, head_dim, n_rot,
                                                        pos0, pos_dev, n_ctx_orig,
                                                        freq_base, freq_scale,
                                                        ext_factor, attn_factor,
@@ -33031,10 +33048,10 @@ static int cuda_attention_output_q8_batch_impl(
         uint64_t                out_dim,
         const ds4_gpu_tensor *heads,
         uint32_t                n_tokens,
-        /* v0.5 inc-10 F2: nonzero folds the inverse rope tail into the f16
+        /* v0.5 inc-10 F2: OUTA_TURN folds the inverse rope tail into the f16
          * pack of the cublas branch; any call this branch would not serve
          * declines (returns 0) with every output untouched. */
-        int                     fuse_inverse_rope,
+        outa_heads              form,
         uint32_t                head_dim,
         uint32_t                n_rot,
         uint32_t                pos0,
@@ -33098,7 +33115,8 @@ static int cuda_attention_output_q8_batch_impl(
     uint64_t oa_y_bytes = 0;
     static int outa_own_off = -1;
     if (outa_own_off < 0) outa_own_off = getenv("DS4_CUDA_NO_OUTA_OWN") != NULL;
-    if (fuse_inverse_rope && !outa_own_off && !out_a_use_mc && !g_quality_mode &&
+    const bool fuse_inverse_rope = form == OUTA_TURN;
+    if (form != OUTA_PLAIN && !outa_own_off && !out_a_use_mc && !g_quality_mode &&
         n_tokens >= out_a_cublas_min_tokens &&
         group_dim == kOAK && rank == kOARank && n_groups == kOAGroups &&
         low_dim == kOALow && head_dim == kOAHD && n_rot == kOANRot) {
@@ -33126,17 +33144,21 @@ static int cuda_attention_output_q8_batch_impl(
                     oa_y_q8 = (char *)tab + tab_pad;
                     oa_y_bytes = y_full;
                 }
-                attention_outa_rope_cs_table_kernel<<<
-                        (unsigned)((n_tokens * (kOANRot / 2u) + 255u) / 256u), 256, 0,
-                        ds4_current_stream()>>>((float2 *)tab, n_tokens, pos0, positions,
-                                                n_ctx_orig, freq_base, freq_scale,
-                                                ext_factor, attn_factor, beta_fast, beta_slow);
+                if (form == OUTA_TURN) {
+                    attention_outa_rope_cs_table_kernel<<<
+                            (unsigned)((n_tokens * (kOANRot / 2u) + 255u) / 256u), 256, 0,
+                            ds4_current_stream()>>>((float2 *)tab, n_tokens, pos0, positions,
+                                                    n_ctx_orig, freq_base, freq_scale,
+                                                    ext_factor, attn_factor, beta_fast, beta_slow);
+                }
                 dim3 oa_grid(kOARank / kOATileN, (n_tokens + kOATileM - 1u) / kOATileM, kOAGroups);
                 const int oa_smem_bytes = (int)((2u * kOATileM + 2u * kOATileN) *
                                                 (kOATileK + kOAPad) * sizeof(__half));
-                attention_outa_fused_own_kernel<<<oa_grid, kOAWarps * 32u, oa_smem_bytes,
+                const auto oa_kernel = form == OUTA_HALF ? attention_outa_fused_own_kernel<OUTA_HALF>
+                                                         : attention_outa_fused_own_kernel<OUTA_TURN>;
+                oa_kernel<<<oa_grid, kOAWarps * 32u, oa_smem_bytes,
                         ds4_current_stream()>>>((float *)low->ptr,
-                                                (const float *)heads->ptr,
+                                                heads->ptr,
                                                 (const float2 *)tab,
                                                 (const __half *)oa_al,
                                                 (const int8_t *)(oa_al + dq_bytes),
@@ -33153,6 +33175,7 @@ static int cuda_attention_output_q8_batch_impl(
             }
         }
     }
+    if (form == OUTA_HALF && !outa_own_served) return 0;
     /* MT-6 (audit V10): the cublas+f16-cache fallback for out_a is
      * DEFAULT OFF -- the fused own kernel (default ON, aligned artifact)
      * replaced it, and the fallback's lazy q8->f16 build is the multi-GiB
@@ -49775,6 +49798,67 @@ static int ds4_gpu_glm53_matmul_bf16(
 #include "ds4_hy4_gpu.cuh"
 #include "ds4_k2h_gpu.cuh"
 #include "cuda/flash_hvq.cuh"
+#include "cuda/flash_attn.cuh"
+
+// Rows below which the token-tile kernels keep the run.
+static constexpr uint32_t FLASH_RUN_MIN = 128u;
+
+extern "C" int ds4_gpu_flash_attn_ready(uint32_t n_tokens) {
+    static const bool on = !ax_env_off("DS4_FLASH_ATTN");
+    return on && g_cuda_sm121 && !g_quality_mode && n_tokens >= FLASH_RUN_MIN;
+}
+
+extern "C" int ds4_gpu_flash_attn_tensor(ds4_gpu_tensor *heads, const ds4_gpu_tensor *q,
+        const ds4_gpu_tensor *raw_kv, const ds4_gpu_tensor *comp_fp8, const ds4_gpu_tensor *comp_scale,
+        const ds4_gpu_tensor *picks, const void *model_map, uint64_t model_size,
+        const ds4_gpu_flash_attn_run *run) {
+    using namespace flash_attn;
+    const uint64_t cells = (uint64_t)run->n_tokens * HEADS * DIM;
+    const uint64_t raw_base = (uint64_t)run->bank * run->raw_cap, comp_base = (uint64_t)run->bank * run->comp_cap;
+    if (run->n_tokens + WINDOW - 1 > run->raw_cap || run->before >= WINDOW ||
+        heads->bytes < cells * sizeof(__half) || q->bytes < cells * sizeof(float) ||
+        raw_kv->bytes < (raw_base + run->raw_cap) * DIM * sizeof(float) ||
+        (run->n_comp && (comp_fp8->bytes < (comp_base + run->n_comp) * PACKED_ROW ||
+            comp_scale->bytes < (comp_base + run->n_comp) * PACKED_SCALES * sizeof(float))) ||
+        (picks && picks->bytes < (uint64_t)run->n_tokens * TOP * sizeof(int32_t))) {
+        return 0;
+    }
+    const auto *sinks = (const float *)cuda_model_range_ptr(model_map, run->sinks_offset, HEADS * sizeof(float), "attn_sinks");
+    static const cudaError_t sized = cudaFuncSetAttribute(tile, cudaFuncAttributeMaxDynamicSharedMemorySize, sizeof(shared));
+    const uint32_t raw_rows = run->n_tokens + WINDOW - 1, first_raw = WINDOW - 1 - run->before;
+    const uint64_t raw_bytes = tt_align256_u64((uint64_t)raw_rows * KV_ROW);
+    const uint64_t comp_bytes = tt_align256_u64((uint64_t)run->n_comp * KV_ROW);
+    auto *work = (uint8_t *)tt_scratch_ensure(raw_bytes + comp_bytes + (uint64_t)run->n_tokens * (ROPE / 2) * sizeof(float2),
+        "flash attention");
+    if (!sinks || !work || !cuda_ok(sized, "flash attention shared memory")) { return 0; }
+
+    constexpr uint32_t warps = 8, threads = warps * 32;
+    cudaStream_t st = ds4_current_stream();
+    auto *turn = (float2 *)(work + raw_bytes + comp_bytes);
+    attention_outa_rope_cs_table_kernel<<<(run->n_tokens * (ROPE / 2) + threads - 1) / threads, threads, 0, st>>>(turn,
+        run->n_tokens, run->pos0, nullptr, run->n_ctx_orig, run->freq_base, run->freq_scale, run->ext_factor,
+        run->attn_factor, run->beta_fast, run->beta_slow);
+    pack_raw<<<(raw_rows + warps - 1) / warps, threads, 0, st>>>(work, (const float *)raw_kv->ptr + raw_base * DIM,
+        run->raw_cap, run->pos0, raw_rows, first_raw, run->unit);
+    if (run->n_comp) {
+        pack_comp<<<(run->n_comp + warps - 1) / warps, threads, 0, st>>>(work + raw_bytes,
+            (const uint8_t *)comp_fp8->ptr + comp_base * PACKED_ROW,
+            (const float *)comp_scale->ptr + comp_base * PACKED_SCALES, run->n_comp, run->unit);
+    }
+    const keys kv{work, work + raw_bytes, picks ? (const int32_t *)picks->ptr : nullptr, first_raw, run->n_comp,
+        run->ratio, run->seen};
+    tile<<<run->n_tokens, THREADS, sizeof(shared), st>>>((__half *)heads->ptr, (const float *)q->ptr, sinks, turn, kv,
+        run->pos0, run->unit, run->eps);
+    return cuda_ok(cudaGetLastError(), "flash attention");
+}
+
+extern "C" int ds4_gpu_flash_attn_output_tensor(ds4_gpu_tensor *out, ds4_gpu_tensor *low, const void *model_map,
+        uint64_t model_size, uint64_t out_a_offset, uint64_t out_b_offset, uint32_t out_dim, const ds4_gpu_tensor *heads,
+        uint32_t n_tokens) {
+    return cuda_attention_output_q8_batch_impl(out, low, NULL, NULL, model_map, model_size, out_a_offset, out_b_offset,
+        kOAK, kOARank, kOAGroups, out_dim, heads, n_tokens, OUTA_HALF, kOAHD, kOANRot, 0u, NULL, 0u,
+        0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+}
 
 /* Each path stands in for the other: a device without E4M3 tensor cores, or
  * DS4_FLASH_HVQ_TILES=0, runs a batch token by token; DS4_FLASH_HVQ_ROW=0

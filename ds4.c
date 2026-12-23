@@ -31550,6 +31550,37 @@ static void metal_graph_log_zero_prefix_attn_engage(uint32_t n_tokens) {
             n_tokens);
 }
 
+/* INTELLECT-4's prefill: a long run of consecutive rows in one bank takes the
+ * E4M3 attention tile (cuda/flash_attn.cuh), which reads Q as projected and
+ * leaves turned F16 heads. Everything else keeps the shared V4 kernels. */
+static bool metal_graph_flash_run(const ds4_gpu_graph *g, const ds4_layer_weights *layer, uint32_t il,
+                                  uint32_t pos0, uint32_t n_tokens, bool one_run) {
+    if (metal_graph_f32_experts(layer) || !one_run || !ds4_gpu_flash_attn_ready(n_tokens)) return false;
+    if (g->batch_capture_step || g->batch_draft_n_raw || g->raw_window != 128u ||
+        n_tokens + g->raw_window - 1u > g->raw_cap) return false;
+    if (ds4_layer_compress_ratio(il) != 0 && (!g->layer_comp_cache_fp8[il] || !g->layer_comp_scale[il])) return false;
+
+    static const char *const skipped[] = {"Qnorm", "Qcur", "kqv_out", "kqv_back"};
+    for (size_t i = 0; i < sizeof(skipped) / sizeof(skipped[0]); i++) {
+        if (metal_graph_debug_wants(skipped[i], il, pos0)) return false;
+    }
+    return true;
+}
+
+/* A row leaves an RMS norm of 512 channels, so none exceeds sqrt(512) times
+ * its weight. The smallest power of two that lets 448 units reach that. */
+static float flash_attn_unit(const ds4_model *model, const ds4_layer_weights *layer) {
+    const float e4m3_max = 448.0f;
+    const ds4_tensor *const norms[2] = {layer->attn_kv_a_norm, layer->attn_compressor_norm};
+    float top = 0.0f;
+    for (size_t n = 0; n < 2; n++) {
+        if (!norms[n]) continue;
+        const float *w = tensor_data(model, norms[n]);
+        for (uint32_t d = 0; d < DS4_N_HEAD_DIM; d++) top = fmaxf(top, fabsf(w[d]));
+    }
+    return exp2f(ceilf(log2f(top * sqrtf((float)DS4_N_HEAD_DIM) / e4m3_max)));
+}
+
 static bool metal_graph_encode_layer_attention_batch(
         ds4_gpu_graph  *g,
         const ds4_model        *model,
@@ -31646,6 +31677,11 @@ static bool metal_graph_encode_layer_attention_batch(
                 g->ms_positions[t] != tt_p0 + (int32_t)t) { tt_single_run = false; break; }
         }
     }
+    const bool flash_run = metal_graph_flash_run(g, layer, il, pos0, n_tokens,
+                                                 use_multiseq ? tt_single_run && !zero_prefix : true) &&
+                           raw_fit <= g->raw_cap;
+    uint32_t flash_n_comp = 0u;
+    ds4_gpu_tensor *flash_picks = NULL;
     /* FB2 (admission-chunk batched compressor emit): on a single-bank run the
      * per-row compressor/indexer emit loops below collapse to the single-seq
      * aligned-chunk batched kernels on bank-offset views: f2_head per-row rows
@@ -31973,8 +32009,8 @@ static bool metal_graph_encode_layer_attention_batch(
      * two; bit-exact math).  Not taken when the Qnorm debug dump wants the
      * pre-rope intermediate, or on Metal (stub returns 0) — then the
      * separate pair below runs unchanged. */
-    bool q_norm_rope_fused = false;
-    if (ok && !metal_graph_debug_wants("Qnorm", il, pos0)) {
+    bool q_norm_rope_fused = flash_run;
+    if (ok && !flash_run && !metal_graph_debug_wants("Qnorm", il, pos0)) {
         q_norm_rope_fused = ds4_gpu_head_rms_norm_rope_tail_tensor(g->batch_q,
                                             n_tokens,
                                             DS4_N_HEAD,
@@ -32101,7 +32137,7 @@ static bool metal_graph_encode_layer_attention_batch(
     const bool raw_batch_attention = zero_prefix && ratio == 0;
     bool batch_attention_done = false;
 
-    if (ok && raw_batch_attention) {
+    if (ok && raw_batch_attention && !flash_run) {
         /* v0.5 inc-14a: the zero-prefix chunk rides the same ring-based
          * dispatcher as every later chunk -- the store above already put
          * the whole chunk at ring slots [0, n_tokens) -- so wide first
@@ -32181,7 +32217,7 @@ static bool metal_graph_encode_layer_attention_batch(
                                           il,
                                           pos0);
         }
-        if (ok) {
+        if (ok && !flash_run) {
             const uint32_t sp_core = ds4_gpu_stage_prof_begin(DS4_SPROF_ATTNCORE);
             ok = ds4_gpu_attention_decode_raw_batch_heads_tensor(g->batch_heads,
                                                                    model->map,
@@ -34047,7 +34083,8 @@ static bool metal_graph_encode_layer_attention_batch(
                 use_comp_mask = 1;
             }
             const uint32_t sp_core = ok ? ds4_gpu_stage_prof_begin(DS4_SPROF_ATTNCORE) : UINT32_MAX;
-            if (ok) {
+            if (use_indexed_comp) flash_picks = g->comp_selected;
+            if (ok && !flash_run) {
                 if (use_indexed_comp) {
                     /* Out-of-decode-body caller (batch path): scalars=NULL
                      * keeps the kernel reading inline args, identical to
@@ -34274,7 +34311,8 @@ static bool metal_graph_encode_layer_attention_batch(
                                                       pos0);
                 }
             }
-            if (ok) {
+            flash_picks = g->comp_selected;
+            if (ok && !flash_run) {
                 ok = ds4_gpu_attention_indexed_mixed_batch_heads_tensor(g->batch_heads,
                                                                           model->map,
                                                                           model->size,
@@ -34315,7 +34353,8 @@ static bool metal_graph_encode_layer_attention_batch(
             }
             if (ok) batch_attention_done = true;
         }
-        if (ok && zero_prefix && !topk_prefill_needed && n_comp != 0) {
+        flash_n_comp = n_comp;
+        if (ok && !flash_run && zero_prefix && !topk_prefill_needed && n_comp != 0) {
             ok = ds4_gpu_attention_prefill_static_mixed_heads_tensor(g->batch_heads,
                                                                        model->map,
                                                                        model->size,
@@ -34337,6 +34376,38 @@ static bool metal_graph_encode_layer_attention_batch(
                                                                        g->layer_comp_scale[il]) != 0;
             if (ok) batch_attention_done = true;
         }
+    }
+
+    if (ok && flash_run) {
+        const uint32_t first = use_multiseq ? (uint32_t)g->ms_positions[0] : pos0;
+        const ds4_gpu_flash_attn_run run = {
+            .sinks_offset = layer->attn_sinks->abs_offset,
+            .n_tokens = n_tokens,
+            .pos0 = first,
+            .before = first < g->raw_window ? first : g->raw_window - 1u,
+            .bank = use_multiseq ? (uint32_t)g->ms_seq_id[0] : 0u,
+            .raw_cap = g->raw_cap,
+            .comp_cap = g->layer_comp_cap[il],
+            .n_comp = flash_n_comp,
+            .ratio = ratio,
+            /* A bank's batch emits its rows for later steps to see. */
+            .seen = use_multiseq ? 0u : 1u,
+            .unit = flash_attn_unit(model, layer),
+            .eps = DS4_RMS_EPS,
+            .n_ctx_orig = compressed ? (uint32_t)DS4_ROPE_ORIG_CTX : 0,
+            .freq_base = freq_base,
+            .freq_scale = freq_scale,
+            .ext_factor = ext_factor,
+            .attn_factor = attn_factor,
+            .beta_fast = DS4_ROPE_YARN_BETA_FAST,
+            .beta_slow = DS4_ROPE_YARN_BETA_SLOW,
+        };
+        const uint32_t sp_core = ds4_gpu_stage_prof_begin(DS4_SPROF_ATTNCORE);
+        ok = ds4_gpu_flash_attn_tensor(g->batch_heads, g->batch_q, g->layer_raw_cache[il],
+                                       g->layer_comp_cache_fp8[il], g->layer_comp_scale[il], flash_picks,
+                                       model->map, model->size, &run) != 0;
+        ds4_gpu_stage_prof_end(sp_core);
+        batch_attention_done = true;
     }
 
     if (ok && !raw_batch_attention && !batch_attention_done) {
@@ -34533,8 +34604,13 @@ static bool metal_graph_encode_layer_attention_batch(
      * wants the rope'd f32 heads, when the packed-f16 out_a branch is not
      * the one this call would take (the entry declines), or on Metal
      * (stub returns 0) -- then the separate pair below runs unchanged. */
-    bool out_rope_fused = false;
-    if (ok && !metal_graph_debug_wants("kqv_back", il, pos0)) {
+    bool out_rope_fused = flash_run;
+    if (ok && flash_run) {
+        ok = ds4_gpu_flash_attn_output_tensor(g->batch_attn_out, g->batch_attn_low, model->map, model->size,
+                                              layer->attn_output_a->abs_offset, layer->attn_output_b->abs_offset,
+                                              DS4_N_EMBD, g->batch_heads, n_tokens) != 0;
+    }
+    if (ok && !flash_run && !metal_graph_debug_wants("kqv_back", il, pos0)) {
         out_rope_fused = ds4_gpu_attention_output_q8_batch_inverse_rope_tensor(
                                                         g->batch_attn_out,
                                                         g->batch_attn_low,

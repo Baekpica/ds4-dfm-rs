@@ -1,0 +1,397 @@
+#ifndef DS4_FLASH_ATTN_CUH
+#define DS4_FLASH_ATTN_CUH
+
+#include "xing41_fa8.cuh"
+
+/* DeepSeek V4 Flash attention over a long run of one sequence.
+ *
+ * 64 heads share one 512-wide row per position as key and value: 448 channels
+ * the cache stores in E4M3 at a power-of-two scale per 64, then 64 rotary ones
+ * it keeps wide. A token attends to the last 128 rows, itself included, to its
+ * compressed rows (the indexer's 512 picks, or every one it may see) and to a
+ * sink per head.
+ *
+ * `tile` runs one token's 64 heads per block over its own keys:
+ *
+ *        warp 0..3               warp 4..7          heads 16g..16g+15 in warps g, g+4
+ *   [ 224 E4M3 | 32 F16 ]   [ 224 E4M3 | 32 F16 ]   the channels a warp owns
+ *
+ * A warp scores its channels, adds the other half's scores, and multiplies the
+ * probabilities by its channels: nothing is read twice across tokens, whose
+ * picks differ. Q is normalised and turned here, O is turned back, so neither
+ * makes another round trip through memory.
+ *
+ * Arithmetic: `pack_*` moves the cache's codes to one scale per layer, exact
+ * for all but the smallest codes (scales are powers of two). Q rounds to E4M3
+ * at one scale per (head, half), the softmax's P at 1/256; the 448 channels
+ * divide by the sum of the rounded P, the rotary ones, F16 throughout, by the
+ * exact sum. Scores, softmax and O accumulate in F32. */
+namespace flash_attn {
+
+using xing_fa8::e4m3x4;
+using xing_fa8::ldsm8t;
+using xing_fa8::mma8;
+using tail_elem = glmvq_fa_elem<__half>;
+
+enum : uint32_t {
+    HEADS = 64,
+    DIM = 512,
+    ROPE = 64,
+    NOPE = DIM - ROPE,
+    WINDOW = 128,
+    TOP = 512,
+    KEYS = 32,  // per tile
+    WARPS = 8,
+    THREADS = WARPS * 32,
+    STEPS = NOPE / 2 / 32,                  // k32 products over a warp's codes
+    TAIL_ROW = ROPE * sizeof(__half),
+    KV_ROW = NOPE + TAIL_ROW,               // working copy of a cached row
+    CODE_ROW = DIM,                         // 28 chunks in 32: chunk ^ (key & 7) stays inside
+    PACKED_ROW = NOPE + ROPE * sizeof(float),  // the cache's compressed row, scales apart
+    PACKED_SCALES = NOPE / 64,
+    NONE = GLMVQ_FA_NONE,
+};
+static_assert(TAIL_ROW == uint32_t(L31_FA_PE_ROW) && KEYS == uint32_t(GLMVQ_FA_KEYS) && WINDOW % KEYS == 0);
+
+static constexpr float P_RANGE = 256.0f, E4M3_MAX = 448.0f;
+static constexpr uint32_t E4M3_ONES = 0x38383838u;
+
+struct shared {
+    uint8_t code[2][KEYS * CODE_ROW], tail[2][KEYS * TAIL_ROW];
+    float part[WARPS][16 * KEYS];
+    float square[WARPS][16];
+    uint32_t top[TOP], key[2][KEYS];
+};
+static_assert(sizeof(shared) <= 101376, "one block per SM");
+
+// Where a run's keys lie. raw[0] is WINDOW - 1 positions before its first token.
+struct keys {
+    const uint8_t *raw, *comp;  // KV_ROW bytes a row
+    const int32_t *top;         // TOP picks per token, or null: every row it may see
+    uint32_t first_raw;         // raw rows below hold nothing
+    uint32_t n_comp, ratio;
+    uint32_t seen;              // a token at p sees (p + seen) / ratio compressed rows
+};
+
+__device__ __forceinline__ uint32_t code_at(uint32_t key, uint32_t chunk) {
+    return key * CODE_ROW + ((chunk ^ (key & 7u)) << 4);
+}
+
+__device__ __forceinline__ void quad_max(float &v) {
+    v = fmaxf(v, __shfl_xor_sync(~0u, v, 1));
+    v = fmaxf(v, __shfl_xor_sync(~0u, v, 2));
+}
+
+__device__ __forceinline__ void quad_sum(float &v) {
+    v += __shfl_xor_sync(~0u, v, 1);
+    v += __shfl_xor_sync(~0u, v, 2);
+}
+
+__device__ __forceinline__ uint32_t half2_bits(float a, float b) {
+    const __half2 v = __floats2half2_rn(a, b);
+    return *(const uint32_t *)&v;
+}
+
+__global__ void __launch_bounds__(THREADS, 1) tile(
+        __half *heads, const float *q, const float *sinks, const float2 *turn, keys kv,
+        uint32_t pos0, float unit, float eps) {
+    extern __shared__ __align__(16) uint8_t bytes[];
+    shared &s = *reinterpret_cast<shared *>(bytes);
+
+    const uint32_t tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5;
+    const uint32_t r = lane >> 2, q4 = lane & 3u, group = warp & 3u, half = warp >> 2;
+    const uint32_t row = blockIdx.x, head0 = group * 16, other = group + 4 * (half ^ 1u);
+    const uint32_t visible = kv.ratio ? min((pos0 + row + kv.seen) / kv.ratio, kv.n_comp) : 0;
+    const uint32_t slots = WINDOW + (kv.top ? (visible ? TOP : 0) : visible);
+    const uint32_t tiles = (slots + KEYS - 1) / KEYS;
+    const uint32_t first = kv.first_raw > row ? (kv.first_raw - row) / KEYS : 0;
+    const float2 *cs = turn + (uint64_t)row * (ROPE / 2);  // (cos, -sin): turns back
+
+    auto meet = [&] { asm volatile("bar.sync %0, %1;" :: "r"(1 + group), "r"(64) : "memory"); };
+
+    // Q: this warp's channels of heads r and r + 8, as A fragments.
+    const float *src = q + ((uint64_t)row * HEADS + head0 + r) * DIM;
+    uint32_t qa[STEPS][4], qt[2][4];
+    float gain[2];  // code products to scores, base 2
+    {
+        float4 wide[STEPS][4];
+        float2 tail[2][4];
+        float top[2] = {}, square[2] = {};
+        #pragma unroll
+        for (uint32_t k = 0; k < STEPS; k++) {
+            #pragma unroll
+            for (uint32_t f = 0; f < 4; f++) {
+                const uint32_t h = f & 1u;
+                const float4 v = *(const float4 *)(src + h * 8 * DIM + (half * STEPS + k) * 32 + 16 * (f >> 1) + 4 * q4);
+                wide[k][f] = v;
+                top[h] = fmaxf(fmaxf(fmaxf(top[h], fabsf(v.x)), fmaxf(fabsf(v.y), fabsf(v.z))), fabsf(v.w));
+                square[h] = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, fmaf(v.w, v.w, square[h]))));
+            }
+        }
+        #pragma unroll
+        for (uint32_t k = 0; k < 2; k++) {
+            #pragma unroll
+            for (uint32_t f = 0; f < 4; f++) {
+                const float2 v = *(const float2 *)(src + (f & 1u) * 8 * DIM + NOPE + (half * 2 + k) * 16 +
+                    8 * (f >> 1) + 2 * q4);
+                tail[k][f] = v;
+                square[f & 1u] = fmaf(v.x, v.x, fmaf(v.y, v.y, square[f & 1u]));
+            }
+        }
+        #pragma unroll
+        for (uint32_t h = 0; h < 2; h++) {
+            quad_max(top[h]);
+            quad_sum(square[h]);
+            if (!q4) { s.square[warp][r + 8 * h] = square[h]; }
+        }
+        meet();
+
+        constexpr float log2e = 1.4426950408889634f;
+        const float root = log2e / sqrtf((float)DIM);
+        #pragma unroll
+        for (uint32_t h = 0; h < 2; h++) {
+            const float norm = rsqrtf((s.square[warp][r + 8 * h] + s.square[other][r + 8 * h]) / DIM + eps) * root;
+            const float inv = top[h] > 0.0f ? E4M3_MAX / top[h] : 0.0f;
+            gain[h] = norm * unit * top[h] / E4M3_MAX;
+            #pragma unroll
+            for (uint32_t k = 0; k < STEPS; k++) {
+                #pragma unroll
+                for (uint32_t f = h; f < 4; f += 2) {
+                    const float4 v = wide[k][f];
+                    qa[k][f] = e4m3x4(v.x * inv, v.y * inv, v.z * inv, v.w * inv);
+                }
+            }
+            #pragma unroll
+            for (uint32_t k = 0; k < 2; k++) {
+                #pragma unroll
+                for (uint32_t f = h; f < 4; f += 2) {
+                    const float2 c = cs[(half * 2 + k) * 8 + 4 * (f >> 1) + q4];
+                    const float a = tail[k][f].x * norm, b = tail[k][f].y * norm;
+                    qt[k][f] = half2_bits(a * c.x + b * c.y, b * c.x - a * c.y);
+                }
+            }
+        }
+    }
+
+    // Warp w brings a tile's keys 4w..4w+3.
+    auto issue = [&](uint32_t t, uint32_t buf) {
+        constexpr uint32_t mine = KEYS / WARPS;
+        const bool raw = t < WINDOW / KEYS;
+        uint32_t id = NONE;
+        if (lane < mine) {
+            const uint32_t slot = t * KEYS + warp * mine + lane;
+            if (raw) {
+                id = row + slot >= kv.first_raw ? row + slot : NONE;
+            } else {
+                id = kv.top ? s.top[slot - WINDOW] : slot - WINDOW;
+                if (id >= visible) { id = NONE; }  // an empty pick is -1
+            }
+            s.key[buf][warp * mine + lane] = id;
+        }
+        #pragma unroll
+        for (uint32_t i = 0; i < mine; i++) {
+            const uint32_t slot = warp * mine + i, k = __shfl_sync(~0u, id, i);
+            const uint32_t size = k == NONE ? 0 : 16;
+            const uint8_t *from = (raw ? kv.raw : kv.comp) + (uint64_t)(k == NONE ? 0 : k) * KV_ROW;
+            if (lane < NOPE / 16) { glmvq_fa_copy(s.code[buf] + code_at(slot, lane), from + lane * 16, size); }
+            if (lane < TAIL_ROW / 16) {
+                glmvq_fa_copy(s.tail[buf] + l31_fa_pe_swz(slot, lane), from + NOPE + lane * 16, size);
+            }
+        }
+    };
+
+    // The sink is the first key: weight 1, no value.
+    float o8[2 * STEPS * 2][4] = {}, ot[4][4] = {}, sum8[4] = {P_RANGE, P_RANGE, P_RANGE, P_RANGE};
+    float m[2], l[2];
+    #pragma unroll
+    for (uint32_t h = 0; h < 2; h++) {
+        m[h] = sinks[head0 + r + 8 * h] * 1.4426950408889634f;
+        l[h] = q4 ? 0.0f : 1.0f;
+    }
+
+    // Picks land with the first tile; the first compressed tile is issued after it.
+    if (kv.top && tid < TOP / 4) { glmvq_fa_copy(s.top + 4 * tid, kv.top + (uint64_t)row * TOP + 4 * tid, 16); }
+    issue(first, 0);
+    asm volatile("cp.async.commit_group;" ::: "memory");
+    for (uint32_t t = first; t < tiles; t++) {
+        const uint32_t buf = (t - first) & 1u, mat = lane >> 3;
+        asm volatile("cp.async.wait_group 0;" ::: "memory");
+        __syncthreads();
+        if (t + 1 < tiles) { issue(t + 1, buf ^ 1u); }
+        asm volatile("cp.async.commit_group;" ::: "memory");
+        const uint8_t *code = s.code[buf], *tail = s.tail[buf];
+
+        float x[4][4] = {};
+        #pragma unroll
+        for (uint32_t k = 0; k < STEPS; k++) {
+            #pragma unroll
+            for (uint32_t j = 0; j < 4; j += 2) {
+                uint32_t b[4];
+                glmvq_fa_ldsm4(b, code + code_at((j + (mat >> 1)) * 8 + (lane & 7u), (half * STEPS + k) * 2 + (mat & 1u)), false);
+                mma8(x[j], qa[k], b[0], b[1]);
+                mma8(x[j + 1], qa[k], b[2], b[3]);
+            }
+        }
+        #pragma unroll
+        for (uint32_t j = 0; j < 4; j++) {
+            x[j][0] *= gain[0]; x[j][1] *= gain[0]; x[j][2] *= gain[1]; x[j][3] *= gain[1];
+        }
+        #pragma unroll
+        for (uint32_t k = 0; k < 2; k++) {
+            #pragma unroll
+            for (uint32_t j = 0; j < 4; j += 2) {
+                uint32_t b[4];
+                glmvq_fa_ldsm4(b, tail + l31_fa_pe_swz((j + (mat >> 1)) * 8 + (lane & 7u), (half * 2 + k) * 2 + (mat & 1u)), false);
+                tail_elem::mma(x[j], qt[k], b[0], b[1]);
+                tail_elem::mma(x[j + 1], qt[k], b[2], b[3]);
+            }
+        }
+
+        #pragma unroll
+        for (uint32_t j = 0; j < 4; j++) {
+            *(float2 *)(s.part[warp] + glmvq_fa_slot(r, 4 * j + q4)) = make_float2(x[j][0], x[j][1]);
+            *(float2 *)(s.part[warp] + glmvq_fa_slot(r + 8, 4 * j + q4)) = make_float2(x[j][2], x[j][3]);
+        }
+        meet();
+        float peak[2] = {m[0], m[1]};
+        #pragma unroll
+        for (uint32_t j = 0; j < 4; j++) {
+            const float2 a = *(const float2 *)(s.part[other] + glmvq_fa_slot(r, 4 * j + q4));
+            const float2 c = *(const float2 *)(s.part[other] + glmvq_fa_slot(r + 8, 4 * j + q4));
+            const uint2 id = *(const uint2 *)&s.key[buf][8 * j + 2 * q4];
+            x[j][0] = id.x == NONE ? -INFINITY : x[j][0] + a.x;
+            x[j][1] = id.y == NONE ? -INFINITY : x[j][1] + a.y;
+            x[j][2] = id.x == NONE ? -INFINITY : x[j][2] + c.x;
+            x[j][3] = id.y == NONE ? -INFINITY : x[j][3] + c.y;
+            peak[0] = fmaxf(peak[0], fmaxf(x[j][0], x[j][1]));
+            peak[1] = fmaxf(peak[1], fmaxf(x[j][2], x[j][3]));
+        }
+
+        // Running softmax: a higher peak shrinks what came before it.
+        float shrink[2];
+        #pragma unroll
+        for (uint32_t h = 0; h < 2; h++) {
+            quad_max(peak[h]);
+            shrink[h] = exp2f(m[h] - peak[h]);
+            m[h] = peak[h];
+            l[h] *= shrink[h];
+            #pragma unroll
+            for (uint32_t j = 0; j < 4; j++) {
+                x[j][2 * h] = exp2f(x[j][2 * h] - peak[h]);
+                x[j][2 * h + 1] = exp2f(x[j][2 * h + 1] - peak[h]);
+                l[h] += x[j][2 * h] + x[j][2 * h + 1];
+            }
+        }
+        if (__any_sync(~0u, shrink[0] != 1.0f || shrink[1] != 1.0f)) {
+            auto scale = [&](float *acc) {
+                acc[0] *= shrink[0]; acc[1] *= shrink[0]; acc[2] *= shrink[1]; acc[3] *= shrink[1];
+            };
+            #pragma unroll
+            for (uint32_t u = 0; u < 4 * STEPS; u++) { scale(o8[u]); }
+            #pragma unroll
+            for (uint32_t u = 0; u < 4; u++) { scale(ot[u]); }
+            scale(sum8);
+        }
+
+        /* The scores' fragment already is P's: keys 8j + 2q4 + e sit at
+         * k = 4q4 + 2j + e of a k32 product (xing41_fa8.cuh), and in plain
+         * order for the k16 ones. */
+        const uint32_t p8[4] = {
+            e4m3x4(x[0][0] * P_RANGE, x[0][1] * P_RANGE, x[1][0] * P_RANGE, x[1][1] * P_RANGE),
+            e4m3x4(x[0][2] * P_RANGE, x[0][3] * P_RANGE, x[1][2] * P_RANGE, x[1][3] * P_RANGE),
+            e4m3x4(x[2][0] * P_RANGE, x[2][1] * P_RANGE, x[3][0] * P_RANGE, x[3][1] * P_RANGE),
+            e4m3x4(x[2][2] * P_RANGE, x[2][3] * P_RANGE, x[3][2] * P_RANGE, x[3][3] * P_RANGE)};
+        const uint32_t at = lane & 15u;
+        const uint32_t key = 16u * (lane >> 4) + 8u * ((at & 3u) >> 1) + 2u * (at >> 2) + (at & 1u);
+        #pragma unroll
+        for (uint32_t c = 0; c < 2 * STEPS; c++) {
+            uint32_t v[4];
+            ldsm8t(v, code + code_at(key, half * 2 * STEPS + c));
+            mma8(o8[2 * c], p8, v[0], v[2]);
+            mma8(o8[2 * c + 1], p8, v[1], v[3]);
+        }
+        mma8(sum8, p8, E4M3_ONES, E4M3_ONES);
+        #pragma unroll
+        for (uint32_t k = 0; k < 2; k++) {
+            const uint32_t pt[4] = {half2_bits(x[2 * k][0], x[2 * k][1]), half2_bits(x[2 * k][2], x[2 * k][3]),
+                half2_bits(x[2 * k + 1][0], x[2 * k + 1][1]), half2_bits(x[2 * k + 1][2], x[2 * k + 1][3])};
+            #pragma unroll
+            for (uint32_t u = 0; u < 4; u += 2) {
+                uint32_t v[4];
+                glmvq_fa_ldsm4(v, tail + l31_fa_pe_swz(k * 16 + (mat & 1u) * 8 + (lane & 7u), half * 4 + u + (mat >> 1)), true);
+                tail_elem::mma(ot[u], pt, v[0], v[1]);
+                tail_elem::mma(ot[u + 1], pt, v[2], v[3]);
+            }
+        }
+    }
+
+    #pragma unroll
+    for (uint32_t h = 0; h < 2; h++) {
+        quad_sum(l[h]);
+        __half *dst = heads + ((uint64_t)row * HEADS + head0 + r + 8 * h) * DIM + 2 * q4;
+        const float inv8 = unit / sum8[2 * h], inv = 1.0f / l[h];
+        #pragma unroll
+        for (uint32_t u = 0; u < 4 * STEPS; u++) {
+            *(uint32_t *)(dst + half * (NOPE / 2) + 8 * u) = half2_bits(o8[u][2 * h] * inv8, o8[u][2 * h + 1] * inv8);
+        }
+        #pragma unroll
+        for (uint32_t u = 0; u < 4; u++) {
+            const float2 c = cs[half * (ROPE / 4) + 4 * u + q4];
+            const float a = ot[u][2 * h] * inv, b = ot[u][2 * h + 1] * inv;
+            *(uint32_t *)(dst + NOPE + half * (ROPE / 2) + 8 * u) = half2_bits(a * c.x - b * c.y, a * c.y + b * c.x);
+        }
+    }
+}
+
+// A warp writes one row's last eight chunks: its rotary channels in F16.
+__device__ __forceinline__ void put_tail(uint8_t *out, const float *tail, uint32_t lane) {
+    if (lane >= TAIL_ROW / 16) { return; }
+    const float4 a = ((const float4 *)tail)[2 * lane], b = ((const float4 *)tail)[2 * lane + 1];
+    ((uint4 *)(out + NOPE))[lane] = make_uint4(half2_bits(a.x, a.y), half2_bits(a.z, a.w),
+        half2_bits(b.x, b.y), half2_bits(b.z, b.w));
+}
+
+// The run's own rows and the WINDOW - 1 before it, out of the F32 ring.
+__global__ void pack_raw(uint8_t *out, const float *ring, uint32_t cap, uint32_t pos0, uint32_t rows,
+        uint32_t first_raw, float unit) {
+    const uint32_t row = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32, lane = threadIdx.x & 31u;
+    if (row >= rows || row < first_raw) { return; }
+    const float *src = ring + (uint64_t)((pos0 + row - (WINDOW - 1)) % cap) * DIM;
+    out += (uint64_t)row * KV_ROW;
+    if (lane < NOPE / 16) {
+        const float inv = 1.0f / unit;
+        uint32_t w[4];
+        #pragma unroll
+        for (uint32_t i = 0; i < 4; i++) {
+            const float4 v = ((const float4 *)src)[4 * lane + i];
+            w[i] = e4m3x4(v.x * inv, v.y * inv, v.z * inv, v.w * inv);
+        }
+        ((uint4 *)out)[lane] = make_uint4(w[0], w[1], w[2], w[3]);
+    }
+    put_tail(out, src + NOPE, lane);
+}
+
+// Compressed rows, out of the packed cache.
+__global__ void pack_comp(uint8_t *out, const uint8_t *codes, const float *scales, uint32_t rows, float unit) {
+    const uint32_t row = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32, lane = threadIdx.x & 31u;
+    if (row >= rows) { return; }
+    codes += (uint64_t)row * PACKED_ROW;
+    out += (uint64_t)row * KV_ROW;
+    if (lane < NOPE / 16) {
+        const float f = scales[(uint64_t)row * PACKED_SCALES + lane / 4] / unit;
+        const uint4 v = ((const uint4 *)codes)[lane];
+        const uint32_t from[4] = {v.x, v.y, v.z, v.w};
+        uint32_t w[4];
+        #pragma unroll
+        for (uint32_t i = 0; i < 4; i++) {
+            const uint32_t c = from[i];
+            w[i] = e4m3x4(xing41::f8(c) * f, xing41::f8(c >> 8) * f, xing41::f8(c >> 16) * f, xing41::f8(c >> 24) * f);
+        }
+        ((uint4 *)out)[lane] = make_uint4(w[0], w[1], w[2], w[3]);
+    }
+    put_tail(out, (const float *)(codes + NOPE), lane);
+}
+
+}  // namespace flash_attn
+
+#endif

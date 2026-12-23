@@ -1114,7 +1114,7 @@ gate-ernie55: tests/test_ernie55_routes tests/test_ernie55_group tests/test_erni
 # INTELLECT-4: expert kernels against F32, then the host's vocabulary,
 # prompt, tensor type and output protocol.
 .PHONY: gate-intellect4
-gate-intellect4: test-flash-hvq test-v4-rewind
+gate-intellect4: test-flash-hvq test-flash-attn test-v4-rewind
 	cargo test -p ds4-core --lib intellect4
 	cargo test -p ds4-core --lib gve8
 	cargo test -p ds4-server --lib intellect4
@@ -2347,6 +2347,14 @@ tests/test_flash_hvq: tests/test_flash_hvq.cu cuda/flash_hvq.cuh cuda/glm_vq_dec
 test-flash-hvq: tests/test_flash_hvq
 	./tests/test_flash_hvq
 
+# DeepSeek V4 Flash's prefill attention tile vs a plain F64 evaluation (no model).
+tests/test_flash_attn: tests/test_flash_attn.cu cuda/flash_attn.cuh cuda/xing41_fa8.cuh cuda/xing41_kernels.cuh cuda/axk2_flash.cuh cuda/l31_flash.cuh cuda/glm_vq_flash.cuh
+	$(NVCC) $(NVCCFLAGS) -std=c++17 -I. -o $@ $< -lcublas
+
+.PHONY: test-flash-attn
+test-flash-attn: tests/test_flash_attn
+	./tests/test_flash_attn
+
 # K2-Horizon hVQ attention (both prefill tiles and both decode splits) vs FP64 over NVFP4 pages (no model).
 tests/test_k2h_attn: tests/test_k2h_attn.cu cuda/k2h_attn.cuh cuda/inkling2_attn.cuh
 	$(NVCC) $(NVCCFLAGS) -std=c++17 -I. -o $@ $<
@@ -2447,7 +2455,7 @@ ds4_cuda.o ds4_cuda_range_test.o: ds4_nemochonk.h ds4_nemochonk_gpu.cuh cuda/nem
 ds4.o ds4_cpu.o: ds4_xing41.h ds4_xing41_bind.inc ds4_xing41_session.inc ds4_xing41_io.h ds4_xing41_payload.inc ds4_xing41_batch.inc ds4_xing41_bank_payload.inc
 ds4_cuda.o ds4_cuda_range_test.o: ds4_xing41.h ds4_xing41_gpu.cuh ds4_xing41_prefill.cuh ds4_xing41_io.h cuda/xing41_kernels.cuh cuda/xing41_fa8.cuh cuda/xing41_spill.cuh cuda/xing41_s8.cuh cuda/xing41_index4.cuh cuda/nvfp4_mma.cuh cuda/axk2_topk.cuh cuda/axk2_flash.cuh cuda/l31_flash.cuh cuda/glm_vq_flash.cuh
 ds4_cuda.o ds4_cuda_range_test.o: ds4_ernie55.h ds4_ernie55_gpu.cuh cuda/ernie55_math.cuh cuda/ernie55_attn.cuh cuda/ernie55_moe.cuh cuda/ernie55_hca.cuh
-ds4_cuda.o ds4_cuda_range_test.o: cuda/flash_hvq.cuh
+ds4_cuda.o ds4_cuda_range_test.o: cuda/flash_hvq.cuh cuda/flash_attn.cuh ds4_flash_attn.h
 
 AXK2_NATIVE_DEPS = ds4_axk2.h ds4_axk2_bind.inc ds4_axk2_graph.inc ds4_axk2_payload.inc ds4_axk2_session.inc \
 	ds4_axk2_batch.inc ds4_axk2_bank_payload.inc
@@ -2984,7 +2992,7 @@ BUILD_PROGRAMS := \
     tests/test_inkling_norm tests/test_inkling_payload tests/test_inkling_q8_batch \
     tests/test_inkling_session tests/test_iquest_dispatch tests/test_iquest_prefix \
     tests/test_gemma4_primitives tests/test_iquest_primitives tests/test_k2_lifecycle tests/test_k2_rewind tests/test_v4_rewind \
-    tests/test_ling31_flash tests/test_ling31_prefill_attn tests/test_ling31_residual tests/test_ling31_mlp tests/test_glm_vq_index_walk tests/test_axk2_topk tests/test_axk2_flash tests/test_axk2_q8 tests/test_axk2_decode tests/test_axk2_norm tests/test_k2h_attn tests/test_flash_hvq \
+    tests/test_ling31_flash tests/test_ling31_prefill_attn tests/test_ling31_residual tests/test_ling31_mlp tests/test_glm_vq_index_walk tests/test_axk2_topk tests/test_axk2_flash tests/test_axk2_q8 tests/test_axk2_decode tests/test_axk2_norm tests/test_k2h_attn tests/test_flash_hvq tests/test_flash_attn \
     tests/test_ling31_stop tests/test_ling3vl_matmul tests/test_ling3vl_media tests/test_ling3vl_mla \
     tests/test_ling3vl_mla_expand tests/test_ling3vl_moefuse tests/test_ling3vl_primitives \
     tests/test_ling3vl_q5pair tests/test_ling3vl_vision tests/test_minimax_artifacts \
