@@ -21,6 +21,8 @@
  *
  * The release keeps out_a in BF16, 2.2% from any E4M3 and 1.2% from S8 at a
  * scale per row, which it takes here. Its rows read one group of heads each.
+ * The compressors and the index query, BF16 there and F16 in the GGUF, take
+ * E4M3 all the same: what they make is rounded to E4M3 or E2M1 next.
  *
  *   one to eight tokens   `rows`: a warp per output row, F32 activations
  *   more                  cuBLASLt on the FP8 tensor cores, E4M3 activations;
@@ -56,6 +58,15 @@ __device__ __forceinline__ float2 q8_pair(const uint8_t *block, uint32_t i) {
     return make_float2(scale * (float)q[0], scale * (float)q[1]);
 }
 
+// Two weights of a GGUF matrix from value `at`: Q8_0 blocks or F16.
+__device__ __forceinline__ float2 pair_at(const uint8_t *blocks, uint64_t at) {
+    return q8_pair(blocks + at / Q8_COLS * Q8_BLOCK, at % Q8_COLS);
+}
+
+__device__ __forceinline__ float2 pair_at(const __half *values, uint64_t at) {
+    return __half22float2(*(const __half2 *)(values + at));
+}
+
 // A value per thread -> its sum over the block, or its maximum, for every thread.
 template <bool MOST> __device__ __forceinline__ float over_block(float v) {
     static __shared__ float part[ROWS];
@@ -81,14 +92,14 @@ __device__ __forceinline__ void note(sums *seen, float far, float all) {
     atomicMax((int *)&seen->span, __float_as_int(all));
 }
 
-// Q8_0 blocks -> E4M3 codes, a span per launch block.
-static __global__ void recode(uint8_t *codes, const uint8_t *blocks, sums *seen) {
+// Q8_0 blocks or F16 -> E4M3 codes, a span per launch block.
+template <typename T> __global__ void recode(uint8_t *codes, const T *from, sums *seen) {
     constexpr uint32_t PAIRS = SPAN / THREADS / 2;
     float far = 0.0f, all = 0.0f;
     #pragma unroll
     for (uint32_t i = 0; i < PAIRS; i++) {
         const uint64_t at = (uint64_t)blockIdx.x * SPAN + (threadIdx.x * PAIRS + i) * 2;
-        const float2 v = q8_pair(blocks + at / Q8_COLS * Q8_BLOCK, at % Q8_COLS);
+        const float2 v = pair_at(from, at);
         const uint32_t two = code2(v.x * SCALE, v.y * SCALE);
         const float2 e = wide2(two);
         const float x = e.x / SCALE - v.x, y = e.y / SCALE - v.y;

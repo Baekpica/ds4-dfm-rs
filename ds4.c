@@ -6366,12 +6366,18 @@ static DS4_MAYBE_UNUSED float dense_bound(const ds4_model *m, const ds4_weights 
     // out_a's longest row (3.04) times the norm of eight heads (2.27 sqrt(8 x 512)).
     const float out_b_bound = 448.0f;
     const char *off = getenv("DS4_FLASH_DENSE");
-    if (!weights_gve8(w) || t->type != DS4_TENSOR_Q8_0 || (off && strcmp(off, "0") == 0)) { return 0.0f; }
+    if (!weights_gve8(w) || (t->type != DS4_TENSOR_Q8_0 && t->type != DS4_TENSOR_F16) ||
+        (off && strcmp(off, "0") == 0)) {
+        return 0.0f;
+    }
 
     for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
         const ds4_layer_weights *l = &w->layer[il];
-        if (t == l->attn_q_a || t == l->attn_kv) { return normed_bound(m, l->attn_norm); }
-        if (t == l->attn_q_b) { return normed_bound(m, l->attn_q_a_norm); }
+        if (t == l->attn_q_a || t == l->attn_kv || t == l->attn_compressor_kv || t == l->attn_compressor_gate ||
+            t == l->indexer_compressor_kv || t == l->indexer_compressor_gate) {
+            return normed_bound(m, l->attn_norm);
+        }
+        if (t == l->attn_q_b || t == l->indexer_attn_q_b) { return normed_bound(m, l->attn_q_a_norm); }
         if (t == l->attn_output_a) { return INFINITY; }
         if (t == l->attn_output_b) { return out_b_bound; }
         if (t == l->ffn_gate_shexp || t == l->ffn_up_shexp) { return normed_bound(m, l->ffn_norm); }
@@ -29692,6 +29698,17 @@ static bool metal_graph_matmul_f16_shared_tensor(
                                      x, n_tok) != 0;
 }
 
+/* A compressor's matrix over the batch's normed attention input. A BF16 run
+ * leaves that input in batch_attn_norm as codes and has the matrix in E4M3. */
+static bool metal_graph_compress_matmul(ds4_gpu_graph *g, const ds4_model *model, ds4_gpu_tensor *out,
+                                        const ds4_tensor *w, bool f16_ready, uint32_t n_tokens) {
+    if (g->flash_hc) {
+        return ds4_gpu_flash_dense_tensor(out, model->map, w->abs_offset, g->batch_attn_norm, n_tokens) != 0;
+    }
+    return metal_graph_matmul_f16_shared_tensor(out, model, w->abs_offset, w->dim[0], w->dim[1], g->batch_attn_norm,
+                                                g->batch_attn_norm_f16, f16_ready, n_tokens);
+}
+
 static bool metal_graph_matmul_q8_0_named_tensor(
         const char             *module,
         uint32_t                il,
@@ -32375,24 +32392,10 @@ static bool metal_graph_encode_layer_attention_batch(
         }
         if (ok && !comp_pair_rows_fused) {
             /* inc-11 F1: shared attn_norm f16 mirror when available. */
-            ok = metal_graph_matmul_f16_shared_tensor(g->batch_comp_kv,
-                                             model,
-                                             layer->attn_compressor_kv->abs_offset,
-                                             DS4_N_EMBD,
-                                             comp_width,
-                                             g->batch_attn_norm,
-                                             g->batch_attn_norm_f16,
-                                             attn_norm_f16_ready,
-                                             n_tokens);
-            if (ok) ok = metal_graph_matmul_f16_shared_tensor(g->batch_comp_sc,
-                                                     model,
-                                                     layer->attn_compressor_gate->abs_offset,
-                                                     DS4_N_EMBD,
-                                                     comp_width,
-                                                     g->batch_attn_norm,
-                                                     g->batch_attn_norm_f16,
-                                                     attn_norm_f16_ready,
-                                                     n_tokens);
+            ok = metal_graph_compress_matmul(g, model, g->batch_comp_kv, layer->attn_compressor_kv,
+                                             attn_norm_f16_ready, n_tokens) &&
+                 metal_graph_compress_matmul(g, model, g->batch_comp_sc, layer->attn_compressor_gate,
+                                             attn_norm_f16_ready, n_tokens);
         }
         if (ok && comp_pair_rows_fused)
             metal_graph_comp_pair_rows_selftest(g, model,
@@ -33166,24 +33169,10 @@ static bool metal_graph_encode_layer_attention_batch(
             }
             if (ok && !idx_pair_rows_fused) {
                 /* inc-11 F1: shared attn_norm f16 mirror when available. */
-                ok = metal_graph_matmul_f16_shared_tensor(g->batch_comp_kv,
-                                                 model,
-                                                 layer->indexer_compressor_kv->abs_offset,
-                                                 DS4_N_EMBD,
-                                                 index_width,
-                                                 g->batch_attn_norm,
-                                                 g->batch_attn_norm_f16,
-                                                 attn_norm_f16_ready,
-                                                 n_tokens);
-                if (ok) ok = metal_graph_matmul_f16_shared_tensor(g->batch_comp_sc,
-                                                         model,
-                                                         layer->indexer_compressor_gate->abs_offset,
-                                                         DS4_N_EMBD,
-                                                         index_width,
-                                                         g->batch_attn_norm,
-                                                         g->batch_attn_norm_f16,
-                                                         attn_norm_f16_ready,
-                                                         n_tokens);
+                ok = metal_graph_compress_matmul(g, model, g->batch_comp_kv, layer->indexer_compressor_kv,
+                                                 attn_norm_f16_ready, n_tokens) &&
+                     metal_graph_compress_matmul(g, model, g->batch_comp_sc, layer->indexer_compressor_gate,
+                                                 attn_norm_f16_ready, n_tokens);
             }
             if (ok && idx_pair_rows_fused)
                 metal_graph_comp_pair_rows_selftest(g, model,

@@ -971,8 +971,8 @@ enum cuda_derived_kind {
     /* Inkling fused-down IQ2_XS: [__half d[nblk]][pad 64][uint8 sc[nblk*8]]
      * [pad 64][uint2 qs[nblk*8]]. REPLACE, same residency as XXS w13. */
     CUDA_DERIVED_IQ2_XS_ALIGNED_MOE = 8,
-    /* A dense Q8_0 matrix as E4M3 codes (cuda/flash_dense.cuh). REPLACE: the
-     * blocks stay cold, so consumers look for the codes first. */
+    /* A dense Q8_0 or F16 matrix as E4M3 codes (cuda/flash_dense.cuh). REPLACE:
+     * the source stays cold, so consumers look for the codes first. */
     CUDA_DERIVED_Q8_0_E4M3 = 9,
     /* One as S8 rows, their F32 scales behind them. Comes with the former. */
     CUDA_DERIVED_Q8_0_ROW_S8 = 10,
@@ -27082,6 +27082,9 @@ static int cuda_matmul_f16_tensor_impl(ds4_gpu_tensor *out, const void *model_ma
     if (weight_bytes > model_size - weight_offset) return 0;
     if (x->bytes < n_tok * in_dim * sizeof(float) ||
         out->bytes < n_tok * out_dim * sizeof(float)) return 0;
+    if (const cuda_derived_range *fp8 = cuda_dense_fp8(model_map, weight_offset)) {
+        return cuda_dense_fp8_mul({fp8, (float *)out->ptr}, {}, (const float *)x->ptr, n_tok);
+    }
     const char *wptr = cuda_model_range_ptr(model_map, weight_offset, weight_bytes, "f16");
     if (!wptr) return 0;
     const __half *w = (const __half *)wptr;
@@ -27590,6 +27593,7 @@ extern "C" int ds4_gpu_matmul_f16_preconv_tensor(ds4_gpu_tensor *out, const void
     if (weight_bytes > model_size - weight_offset) return 0;
     if (xh->bytes < n_tok * in_dim * sizeof(__half) ||
         out->bytes < n_tok * out_dim * sizeof(float)) return 0;
+    if (cuda_dense_fp8(model_map, weight_offset)) { return 0; }
     const char *wptr = cuda_model_range_ptr(model_map, weight_offset, weight_bytes, "f16_preconv");
     if (!wptr) return 0;
     const __half *w = (const __half *)wptr;
@@ -27635,6 +27639,13 @@ extern "C" int ds4_gpu_matmul_f16_pair_tensor(
         uint64_t n_tok) {
     if (!out0 || !out1 || !x || !model_map || in_dim == 0 || out_dim == 0 || n_tok == 0) {
         return 0;
+    }
+    const cuda_derived_range *fp8_0 = cuda_dense_fp8(model_map, weight0_offset);
+    const cuda_derived_range *fp8_1 = cuda_dense_fp8(model_map, weight1_offset);
+    if (fp8_0 && fp8_1) {
+        return x->bytes >= n_tok * in_dim * sizeof(float) &&
+            out0->bytes >= n_tok * out_dim * sizeof(float) && out1->bytes >= n_tok * out_dim * sizeof(float) &&
+            cuda_dense_fp8_mul({fp8_0, (float *)out0->ptr}, {fp8_1, (float *)out1->ptr}, (const float *)x->ptr, n_tok);
     }
     /* Default: route each output of the pair through the single-matmul split-K
      * path (ordered_chunks pair kernel is opt-in via DS4_CUDA_ORDERED_F16_MATMUL,
@@ -30537,7 +30548,7 @@ extern "C" int ds4_gpu_compressor_pair_store_fused_tensor(
               getenv("DS4_CUDA_SERIAL_F16_MATMUL") != NULL ||
               getenv("DS4_CUDA_ORDERED_F16_MATMUL") != NULL;
     }
-    if (off) return 0;
+    if (off || cuda_dense_fp8(model_map, w_kv_offset)) return 0;
     if (!kv_cur || !sc_cur || !state_kv || !state_score || !x || !model_map) return 0;
     if (n_tok != 1u || in_dim != 4096u || ratio == 0u ||
         (ape_type != 0u && ape_type != 1u)) return 0;
@@ -30683,7 +30694,7 @@ extern "C" int ds4_gpu_compressor_pair_store_rows_fused_tensor(
               getenv("DS4_CUDA_SERIAL_ROUTER") != NULL ||
               getenv("DS4_CUDA_ORDERED_F16_MATMUL") != NULL;
     }
-    if (off) return 0;
+    if (off || cuda_dense_fp8(model_map, w_kv_offset)) return 0;
     if (!kv_cur || !sc_cur || !x || !model_map) return 0;
     /* Twin bound: the unfused chain is the per-row split-K path only while
      * n_tok <= the native-f16 tier cap (cuda_matmul_f16_tensor_impl). */

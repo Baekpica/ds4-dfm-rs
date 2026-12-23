@@ -1,7 +1,8 @@
 /* DeepSeek V4 Flash's dense matrices in E4M3 (cuda/flash_dense.cuh): Q8_0
- * blocks of E4M3 values give nine codes in ten back, one to eight tokens match
- * F64, cuBLASLt's product matches F64 over the same codes, also as codes, and
- * an activation lands within half a code; no model.
+ * blocks of E4M3 values give nine codes in ten back, F16 values the nearest
+ * code, one to eight tokens match F64, cuBLASLt's product matches F64 over the
+ * same codes, also as codes, and an activation lands within half a code; no
+ * model.
  * DS4_FD_ROWS sets the timed length. */
 #include "cuda/flash_dense.cuh"
 #include <cmath>
@@ -148,17 +149,27 @@ static int check() {
     for (auto &v : w2) { v = (float)__nv_fp8_e4m3(normal(rng) * 0.05f * SCALE) / SCALE; }
     auto *code = device<uint8_t>(w.size()), *code_2 = device<uint8_t>(w2.size());
     auto *seen = device<sums>(1);
-    auto run = [&](uint8_t *to, const std::vector<float> &v) {
+    auto run = [&](uint8_t *to, const auto *from, size_t cells) {
         CK(cudaMemset(seen, 0, sizeof(sums)));
-        recode<<<v.size() / SPAN, THREADS>>>(to, upload(q8_0(v)), seen);
+        recode<<<cells / SPAN, THREADS>>>(to, from, seen);
         CK(cudaGetLastError());
         return fetch(seen, 1)[0];
     };
     const auto distance = [](const sums &s) { return sqrt((double)s.far / s.all); };
+    auto value = [](uint8_t b) { __nv_fp8_e4m3 e; e.__x = b; return (float)e / SCALE; };
     int failed = 0;
-    failed += report("Q8_0 of other values, distance", 0.02 - distance(run(code, wide)), 0);
-    run(code_2, w2);
-    const sums same = run(code, w);
+    failed += report("Q8_0 of other values, distance", 0.02 - distance(run(code, upload(q8_0(wide)), wide.size())), 0);
+    std::vector<__half> half(wide.size());
+    for (size_t i = 0; i < half.size(); i++) { half[i] = __float2half(wide[i]); }
+    failed += report("F16 of other values, distance", distance(run(code, upload(half), half.size())), 0.03);
+    const auto nearest = fetch(code, half.size());
+    size_t other = 0;
+    for (size_t i = 0; i < half.size(); i++) {
+        other += value(nearest[i]) != (float)__nv_fp8_e4m3(__half2float(half[i]) * SCALE) / SCALE;
+    }
+    failed += report("F16 values not at their nearest code", other, 0);
+    run(code_2, upload(q8_0(w2)), w2.size());
+    const sums same = run(code, upload(q8_0(w)), w.size());
     failed += report("Q8_0 of E4M3 values, distance", distance(same), 0.01);
     double longest = 0;
     for (uint32_t r = 0; r < n; r++) {
@@ -167,7 +178,6 @@ static int check() {
         longest = fmax(longest, own);
     }
     failed += report("longest row not seen", fabs(same.span / longest - 1), 1e-3);  // Q8_0's own error
-    auto value = [](uint8_t b) { __nv_fp8_e4m3 e; e.__x = b; return (float)e / SCALE; };
     const auto got = fetch(code, w.size());
     size_t off = 0;
     for (size_t i = 0; i < w.size(); i++) { off += value(got[i]) != value(codes[i]); }

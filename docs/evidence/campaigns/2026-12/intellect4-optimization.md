@@ -23,6 +23,7 @@
 | 7. Index picks without score rows | 2,504.8 / 2,487.8 | 19.11 / 19.16 | 0.0337 / 0.0062 | 278 | 0.9091 | 0.0333 |
 | 8. A decoded token's rows in spans | 2,508.4 / 2,506.1 | 21.64 / 21.61 | prefill unchanged | | | |
 | State fix | 2,508.4 / 2,512.8 | 21.63 / 21.64 | 0.0434 / 0.0056 | 277 | 0.9137 | 0.0316 |
+| 9. Compressors and the index query in E4M3 | 2,571.9 / 2,557.9 | 22.75 / 22.71 | 0.0440 / 0.0067 | 273 | 0.9191 | 0.0362 |
 
 KL, tokens and NLL are of the 256-token steps. No round moves the engine away from the source beyond what a chunk size does.
 
@@ -242,3 +243,18 @@ The chunk's own kernels had already left the right state, so the helper, its six
 | 2,048 in chunks of 1,024 | 0.85 | 0 | 0.79 | 0 |
 
 Its neighbours lie at 0.05 to 0.12 where decode meets prefill, and at 0 between chunks. One row in 64 of a 256-token step did not show in the KL column of rounds 3 to 8, whose logits were measured with the fault. Compare cache rows across a chunk's end, not only logits, and search every reader of a tensor before its format changes.
+
+## 9. Compressors and the index query in E4M3
+
+The compressors of 41 layers and the sparse layers' index query were the last dense products in F16: 0.96 of the 9.33 GB a decoded token reads. What they make is rounded to E4M3 or E2M1 right after. Round 2's code takes them: F16 values become E4M3 at load, at most 2.7% away for a compressor and not at all for the index query, which the source had already rounded.
+
+The source model over 27,346 held-out positions, only these products rounded, weights and inputs:
+
+| In E4M3 | NLL | KL to unrounded | Same top token |
+|---|---:|---:|---:|
+| None: F16 weights, BF16 inputs, as before | 1.0998 | 0.0042 | 98.4% |
+| Index query | 1.1005 | 0.0026 | 98.8% |
+| Compressors | 1.0988 | 0.0053 | 98.2% |
+| Both, as shipped | 1.0989 | 0.0053 | 98.1% |
+
+Unrounded NLL is 1.1004. In one decoded token's sparse layer the compressors fell from 92 to 45 µs and the index query from 81 to 33. 489 matrices, 5.74 GiB, are now in 8 bits; device weights fall from 93.52 to 92.96 GiB. `DS4_FLASH_DENSE=0` covers them.

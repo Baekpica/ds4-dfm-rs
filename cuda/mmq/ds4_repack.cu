@@ -1263,15 +1263,16 @@ bool ds4_repack_build_q8_aligned(const ds4_repack_build_args &a,
     return true;
 }
 
-/* Eight bits a weight for the Q8_0 matrices the engine marked: E4M3 codes at
- * flash_dense::SCALE, or S8 at a scale per row. They REPLACE the blocks, all
- * of them or none, as their kernels hand each other 8-bit rows. A matrix the
- * format does not fit (its values were never E4M3) leaves every block. */
+/* Eight bits a weight for the Q8_0 and F16 matrices the engine marked: E4M3
+ * codes at flash_dense::SCALE, or S8 at a scale per row. They REPLACE the
+ * source, all of them or none, as their kernels hand each other 8-bit rows. A
+ * matrix the format does not fit (a Q8_0 that was never E4M3) leaves it all. */
 bool ds4_repack_build_dense8(const ds4_repack_build_args &a,
                              std::vector<ds4_repack_artifact> &out,
                              uint64_t *repacked_bytes_out) {
     using namespace flash_dense;
-    constexpr float MISS_E4M3 = 0.01f, MISS_S8 = 0.03f;   /* of the matrix's norm */
+    constexpr float MISS_E4M3 = 0.01f, MISS_OTHER = 0.03f;   /* of the matrix's norm: E4M3 at its source, or BF16 */
+    constexpr uint32_t F16_TYPE = 1u, Q8_0_TYPE = 8u;
     if (repacked_bytes_out) { *repacked_bytes_out = 0; }
     ds4_repack_file m;
     if (!repack_open_source(a, m)) { return false; }
@@ -1282,8 +1283,9 @@ bool ds4_repack_build_dense8(const ds4_repack_build_args &a,
     for (const ds4_repack_tensor &t : *a.records) {
         if (t.x_bound <= 0.0f) { continue; }
         const bool rows = std::isinf(t.x_bound);
-        if (t.type != 8u || t.ndim != 2u || (rows ? t.dims[0] != S8_COLS : t.dims[0] % SPAN != 0) ||
-            t.bytes != t.dims[0] / Q8_COLS * t.dims[1] * Q8_BLOCK ||
+        const bool half = t.type == F16_TYPE;
+        if ((half ? rows : t.type != Q8_0_TYPE) || t.ndim != 2u || (rows ? t.dims[0] != S8_COLS : t.dims[0] % SPAN != 0) ||
+            t.bytes != t.dims[1] * (half ? t.dims[0] * sizeof(uint16_t) : t.dims[0] / Q8_COLS * Q8_BLOCK) ||
             t.off > m.size || t.bytes > m.size - t.off) {
             fprintf(stderr, "%s: %s cannot move to eight bits\n", a.log_prefix, t.name.c_str());
             ok = false;
@@ -1321,6 +1323,8 @@ bool ds4_repack_build_dense8(const ds4_repack_build_args &a,
         if (rows) {
             recode_rows<<<(unsigned)t.dims[1], THREADS, 0, stream>>>(
                     (int8_t *)j.art.dev, (float *)((char *)j.art.dev + cells), scratch, seen);
+        } else if (t.type == F16_TYPE) {
+            recode<<<(unsigned)(cells / SPAN), THREADS, 0, stream>>>((uint8_t *)j.art.dev, (const __half *)scratch, seen);
         } else {
             recode<<<(unsigned)(cells / SPAN), THREADS, 0, stream>>>((uint8_t *)j.art.dev, scratch, seen);
         }
@@ -1333,8 +1337,8 @@ bool ds4_repack_build_dense8(const ds4_repack_build_args &a,
         }
 
         const float miss = sqrtf(host.far / host.all);
-        if (!(miss <= (rows ? MISS_S8 : MISS_E4M3))) {
-            fprintf(stderr, "%s: %s stays Q8_0, and with it the rest: %s is %.2f%% away\n", a.log_prefix,
+        if (!(miss <= (rows || t.type == F16_TYPE ? MISS_OTHER : MISS_E4M3))) {
+            fprintf(stderr, "%s: %s keeps its type, and with it the rest: %s is %.2f%% away\n", a.log_prefix,
                     t.name.c_str(), rows ? "S8" : "E4M3", 100.0f * miss);
             misfit = true;
         }

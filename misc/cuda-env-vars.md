@@ -17,8 +17,9 @@ The sections below describe the CUDA defaults and link family-specific controls.
 - `DS4_FLASH_ATTN=0` returns prefill runs of 128 rows or more, and for every
   V4 Flash artifact decoded tokens, to the shared attention kernels. Default On
   runs the former on E4M3 tiles and splits the latter's rows over the GPU.
-- `DS4_FLASH_DENSE=0` keeps the dense matrices in Q8_0. Default On moves
-  q_a, q_b, kv, out_b and the shared expert to E4M3 and out_a to S8 at load.
+- `DS4_FLASH_DENSE=0` keeps the dense matrices in Q8_0 and F16. Default On
+  moves q_a, q_b, kv, out_b, the shared expert, the compressors and the index
+  query to E4M3 and out_a to S8 at load.
 - `DS4_FLASH_HC=0` keeps the hyper-connection state of those runs in F32,
   a kernel per step. Default On keeps it in BF16, one kernel per block.
 - `DS4_FLASH_INDEX=0` returns the key index to V4 Flash's shared kernels.

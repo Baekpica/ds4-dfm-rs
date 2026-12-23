@@ -21,6 +21,9 @@ const MIMO_CHECKPOINT_SLOTS: u64 = 8;
 /// INTELLECT-4's Q8_0 weights in the attention and the shared expert, whose
 /// blocks the engine replaces by a byte a weight.
 const INTELLECT4_RECODED: u64 = 43 * 4096 * (1024 + 512 + 3 * 8192 + 3 * 2048);
+/// Its F16 compressors, for K/V and index in 21 sparse layers and for K/V in
+/// 20 dense ones, and the sparse layers' index query: a byte a weight as well.
+const INTELLECT4_HALVED: u64 = 4096 * 2 * (21 * (1024 + 256) + 20 * 512) + 21 * 1024 * 8192;
 /// Those in the head, which only gets an aligned copy.
 const INTELLECT4_COPIED: u64 = 4096 * 129_280;
 /// Weights and bytes of a Q8_0 block.
@@ -1245,6 +1248,7 @@ pub fn attach_host_quote(
         }
         if recoded {
             weights_bytes -= INTELLECT4_RECODED / Q8_0_WEIGHTS * (Q8_0_BYTES - Q8_0_WEIGHTS);
+            weights_bytes -= INTELLECT4_HALVED;
         }
     }
     // All three Hy4 Q8 projections.
