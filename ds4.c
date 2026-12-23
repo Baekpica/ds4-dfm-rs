@@ -20128,7 +20128,7 @@ static bool plain_graph_matmul_tensor(
 /* One decode HC stage (attn or ffn side): rms_norm_plain(flat_hc) ->
  * hc fn matmul (hc_mix) -> sinkhorn split + weighted residual sum (+ fused
  * output norm).  With `fused` (M2-Inc1) the whole chain runs as a single
- * cooperative kernel behind ds4_gpu_hc_stage_fused_tensor, which itself
+ * kernel behind ds4_gpu_hc_stage_fused_tensor, which itself
  * falls back to this exact unfused chain when preconditions fail; callers
  * setting `fused` must have checked fn->type == DS4_TENSOR_F16.  When
  * !fuse_hc_norm the caller still runs its separate rms_norm_weight on
@@ -20307,7 +20307,7 @@ static bool metal_graph_encode_decode_layer_impl(
         !metal_graph_use_reference_hc_decode() &&
         !metal_graph_use_reference_hc_norm_decode();
     /* M2-Inc1: the fused entry covers rms_norm_plain + the hc_mix F16
-     * matmul + hc_split_weighted_sum_norm in one cooperative kernel (CUDA;
+     * matmul + hc_split_weighted_sum_norm in one kernel (CUDA;
      * unfused chain elsewhere and under DS4_CUDA_NO_HC_STAGE_FUSED).  Off
      * under stage profiling so the attn_hc_pre span keeps its boundary. */
     const bool hc_stage_fused =
@@ -31825,7 +31825,7 @@ static bool metal_graph_encode_layer_attention_batch(
     /* C3-Inc3a: at n==1 the batch row views ARE the serial decode shapes, so
      * the whole 4-call HC chain (rms_norm_plain -> hc fn matmul -> sinkhorn
      * split + weighted sum -> rms_norm_weight) runs as the M2-Inc1 fused
-     * cooperative kernel.  NOT a bit-exact twin (the fusion changes reduction
+     * kernel.  NOT a bit-exact twin (the fusion changes reduction
      * orders -- same accuracy class the serial flip shipped with); gated by
      * the HCS-PARITY probe + eval slice + M3 + accept parity.  flat_scratch
      * = NULL disarms the wrapper's internal unfused fallback, so any

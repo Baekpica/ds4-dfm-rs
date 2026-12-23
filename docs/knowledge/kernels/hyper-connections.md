@@ -15,7 +15,7 @@ Two such visits a layer read and write the widest rows in the model. The arithme
 
 ## Prefill and decode
 
-As separate kernels over an F32 state (expand, norm, mix product, split, weighted sum, norm) one visit moves 1.4 GB for 4,096 tokens. One token fits a single cooperative kernel. [ds4_gpu_hc_stage_fused_tensor](../../../ds4_cuda.cu)
+As separate kernels over an F32 state (expand, norm, mix product, split, weighted sum, norm) one visit moves 1.4 GB for 4,096 tokens. One token has little to move, 0.9 MB, and spends its time in round trips.
 
 ## Validated and rejected techniques
 
@@ -32,6 +32,8 @@ Eight tokens and twelve warps a block: 48 blocks keep 13 MB of state live for th
 It needs every reader and writer of the state on such a path, so the graph checks all layers before it starts and falls back as a whole. [Round and output gate](../../evidence/campaigns/2026-12/intellect4-optimization.md#3-hyper-connections-in-one-visit) · [Kernel](../../../cuda/flash_hc.cuh) · [Test](../../../tests/test_flash_hc.cu)
 
 DeepSeek V4 Flash and V4.1 have the same shapes and still run separate kernels in prefill; not measured there. Hy4 fuses the mix, combine and norm of a row and found the same kernel 3% slower for one token. [Playbook cases](../../playbooks/optimization.md) · ERNIE stores its four streams in BF16 for +5.2% on a cold 8K prefill. [Field notes](../../hardware/field-notes.md)
+
+One decoded token: `hc4_decode::step`. Forty-eight blocks sum half a mix row each and post the value. The last block holds the state in its registers, waits for the posts and finishes alone: 7.7 µs. The cooperative kernel before it met three times in `grid.sync()` and took 14.4 µs, twice a layer. The waiting block is the launch's last, so what it waits for always runs. A post must never equal the pattern that means "not made yet", or the wait has no end: cap the bits one below it. V4 Flash and Pro use it on both decode lanes. [Kernel](../../../cuda/hc4_decode.cuh) · [Test](../../../tests/test_flash_hc.cu) · [Round 10](../../evidence/campaigns/2026-12/intellect4-optimization.md#10-one-tokens-experts-rows-and-hyper-connections)
 
 ## Numerical constraints and performance bound
 

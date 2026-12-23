@@ -1,8 +1,10 @@
 /* DeepSeek V4 Flash's fused hyper-connection step (cuda/flash_hc.cuh) against
  * a plain F64 evaluation: a chain of steps from an F32 state back to one, a
  * few channels far above the rest, a last block of tokens that is not full;
- * no model. DS4_FHC_ROWS sets the timed length. */
+ * and one decoded token (cuda/hc4_decode.cuh) at Flash's and Pro's width.
+ * No model. DS4_FHC_ROWS sets the timed length. */
 #include "cuda/flash_hc.cuh"
+#include "cuda/hc4_decode.cuh"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -49,7 +51,7 @@ struct mixer {
     std::vector<__half> fn;
     std::vector<float> scale, base, norm;
 
-    mixer() : fn((size_t)MIXES * HC * DIM), scale(3), base(noise(MIXES, 1.0f)), norm(DIM) {
+    explicit mixer(uint32_t dim = DIM) : fn((size_t)MIXES * HC * dim), scale(3), base(noise(MIXES, 1.0f)), norm(dim) {
         for (auto &x : fn) { x = __float2half(normal(rng) * 0.01f); }
         for (auto &x : scale) { x = 0.5f + 0.1f * normal(rng); }
         for (auto &x : norm) { x = 0.05f + 0.02f * fabsf(normal(rng)); }
@@ -58,16 +60,19 @@ struct mixer {
 
 // One token, plainly: state S and the last mixes become S', the next mixes and x.
 struct token {
-    std::vector<double> state = std::vector<double>((size_t)HC * DIM), x = std::vector<double>(DIM);
+    uint32_t dim;
+    std::vector<double> state, x;
     double mix[MIXES] = {};
+
+    explicit token(uint32_t width = DIM) : dim(width), state((size_t)HC * width), x(width) {}
 
     void expand(const std::vector<double> &f) {
         std::vector<double> to(state.size());
         for (uint32_t k = 0; k < HC; k++) {
-            for (uint32_t c = 0; c < DIM; c++) {
+            for (uint32_t c = 0; c < dim; c++) {
                 double v = mix[HC + k] * f[c];
-                for (uint32_t j = 0; j < HC; j++) { v += mix[2 * HC + j * HC + k] * state[(size_t)j * DIM + c]; }
-                to[(size_t)k * DIM + c] = v;
+                for (uint32_t j = 0; j < HC; j++) { v += mix[2 * HC + j * HC + k] * state[(size_t)j * dim + c]; }
+                to[(size_t)k * dim + c] = v;
             }
         }
         state = to;
@@ -76,7 +81,7 @@ struct token {
     void open(const mixer &w) {
         double square = 0, m[MIXES] = {};
         for (double v : state) { square += v * v; }
-        const double flat = 1 / sqrt(square / (HC * DIM) + EPS);
+        const double flat = 1 / sqrt(square / (HC * dim) + EPS);
         for (uint32_t r = 0; r < MIXES; r++) {
             for (size_t i = 0; i < state.size(); i++) { m[r] += (double)__half2float(w.fn[r * state.size() + i]) * state[i]; }
             m[r] *= flat;
@@ -102,12 +107,12 @@ struct token {
         for (uint32_t i = 1; i < SINKHORN; i++) { even(HC, 1); even(1, HC); }
 
         double norm = 0;
-        for (uint32_t i = 0; i < DIM; i++) {
+        for (uint32_t i = 0; i < dim; i++) {
             x[i] = 0;
-            for (uint32_t h = 0; h < HC; h++) { x[i] += mix[h] * state[(size_t)h * DIM + i]; }
+            for (uint32_t h = 0; h < HC; h++) { x[i] += mix[h] * state[(size_t)h * dim + i]; }
             norm += x[i] * x[i];
         }
-        for (uint32_t i = 0; i < DIM; i++) { x[i] *= w.norm[i] / sqrt(norm / DIM + EPS); }
+        for (uint32_t i = 0; i < dim; i++) { x[i] *= w.norm[i] / sqrt(norm / dim + EPS); }
     }
 };
 
@@ -219,6 +224,39 @@ static int check(uint32_t rows) {
     return failed;
 }
 
+// Twice, since the first launch leaves the posts for the second.
+template <uint32_t D> static int check_one() {
+    const mixer w(D);
+    token want(D);
+    auto x = noise((size_t)HC * D, 0.3f);
+    for (uint32_t k = 0; k < HC; k++) { x[(size_t)k * D + 77] = 40 + normal(rng); }
+    for (size_t i = 0; i < x.size(); i++) { want.state[i] = x[i]; }
+    want.open(w);
+    const hc4_decode::output to{device<float>(D), device<float>(D), device<float>(MIXES), device<float>(MIXES),
+        device<int8_t>(D), device<float>(D / 32), device<hc4_decode::q8_1>(D / 32)};
+    auto *posts = device<uint32_t>(hc4_decode::POSTS);
+    CK(hc4_decode::clear(posts));
+    const hc4_decode::input in{upload(x), upload(w.fn), upload(w.scale), upload(w.base), upload(w.norm), SINKHORN, HC_EPS, EPS};
+    const auto run = [&] { CK(hc4_decode::run(D, in, to, posts, 0)); };
+    run();
+    const float ms = milliseconds(run);
+
+    error me, xe;
+    float off = 0;                     // of both codes from x, in codes
+    const auto split = fetch(to.split, MIXES), y = fetch(to.normed, D), scale = fetch(to.q8_0_scale, D / 32);
+    const auto q = fetch(to.q8_0, D);
+    const auto blocks = fetch(to.blocks, D / 32);
+    for (uint32_t i = 0; i < MIXES; i++) { me.add(split[i], want.mix[i]); }
+    for (uint32_t i = 0; i < D; i++) {
+        xe.add(y[i], want.x[i]);
+        const auto &b = blocks[i / 32];
+        off = std::max(off, std::max(fabsf(y[i] / scale[i / 32] - q[i]), fabsf(y[i] / __half2float(b.ds.x) - b.qs[i % 32])));
+    }
+    const bool ok = me.rel() < 1e-5 && xe.rel() < 1e-5 && off < 0.6f;   // the blocks' scale is an F16
+    printf("one token of %u: mixes %.7f  x %.7f  codes within %.3f, %.1f us%s\n", D, me.rel(), xe.rel(), off, ms * 1e3, ok ? "" : "  FAILED");
+    return !ok;
+}
+
 static void timing(uint32_t rows) {
     const mixer w;
     auto *state = device<__nv_bfloat16>((size_t)rows * HC * DIM), *routed = device<__nv_bfloat16>((size_t)rows * USED * DIM);
@@ -246,7 +284,7 @@ static void timing(uint32_t rows) {
 
 int main() {
     const char *v = getenv("DS4_FHC_ROWS");
-    const int failed = check(21);
+    const int failed = check(21) + check_one<4096>() + check_one<7168>();
     timing(v ? (uint32_t)atoi(v) : 1024);
     return failed != 0;
 }

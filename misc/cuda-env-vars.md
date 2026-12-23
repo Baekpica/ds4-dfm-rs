@@ -938,23 +938,19 @@ The bandwidth figure is informational; we don't tier on it.
   (`--no-repack-iq2-aligned`) for that regime until the gap is closed.
 
 - `DS4_CUDA_NO_HC_STAGE_FUSED=1`. Kill switch for the M2-Inc1 fused decode
-  HC stage. Default ON when preconditions hold (Flash n_hc=4, F16 hc fn
-  projections, decode single row, cooperative launch available): one
-  48-block cooperative kernel with three `grid.sync()`s replaces the
-  four-launch latency-floor chain `rms_norm_plain` -> f16 splitk matmul
-  (16384x24) -> splitk combine -> `hc_split_weighted_sum_norm`, twice per
-  layer (~40 us -> ~13.5 us per chain, proto_m2_hc.cu; ~-2.3 ms/tok
-  projected on GB10 serial decode). Runs the dot products on the RAW hc
-  input and applies the rms scale at combine time (mathematically exact,
-  not bit-identical to the unfused chain — double-ref parity in-family
-  with baseline). One-shot boot log: `M2-Inc1 fused HC stage active`.
+  HC stage. Default ON when preconditions hold (n_hc=4, n_embd 4096 or
+  7168, F16 hc fn projections, decode single row): one kernel
+  (`cuda/hc4_decode.cuh`) replaces the four-launch latency-floor chain
+  `rms_norm_plain` -> f16 splitk matmul (16384x24) -> splitk combine ->
+  `hc_split_weighted_sum_norm`, twice per layer (~40 us -> 7.7 us per
+  chain; the cooperative kernel before it took 14.4). Runs the dot
+  products on the RAW hc input and applies the rms scale at combine time
+  (mathematically exact, not bit-identical to the unfused chain).
   Disabled implicitly under `DS4_METAL_DECODE_STAGE_PROFILE` so stage
-  spans keep their boundaries. Cooperative launches are captured into the
-  per-layer cudaGraphs and replay bit-identically (proto-proven on GB10 /
-  CUDA 13).
+  spans keep their boundaries.
 
 - `DS4_CUDA_NO_HC_Q8_FOLD=1`. Kill switch for ALL producer-emitted q8
-  activation folds. M2-Inc1b: the cooperative HC-stage kernel's final phase
+  activation folds. M2-Inc1b: the HC-stage kernel's final phase
   emits the q8_0 codes of `attn_norm`/`ffn_norm` (bit-exact vs
   `quantize_q8_0_f32_kernel` — same butterfly reductions and rounding,
   proto_m2_hc.cu V4), and the next q8_0 pair consumer (attn q_a+kv, shexp
