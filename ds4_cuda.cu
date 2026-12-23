@@ -40,6 +40,7 @@
 #include "ds41_vq_fmt.h"      /* DQVL blob header/slot helpers for the vq-align copy */
 #include "cuda/q4_k.cuh"
 #include "cuda/flash_dense.cuh"
+#include "cuda/flash_index.cuh"
 #include "cuda/hc4_split.cuh"
 
 #ifndef M_PI
@@ -22565,7 +22566,13 @@ extern "C" int ds4_gpu_indexer_topk_tensor(
  * horizon is bit-identical to the classic pair on real activations
  * (e2m1-grid losslessness; 21-layer capture receipts); above it the
  * exact chain IMPROVES on the retired rescore selection.  Escape:
- * DS4_CUDA_NO_INDEXER_MXF4 (classic pair everywhere). */
+ * DS4_CUDA_NO_INDEXER_MXF4 (classic pair everywhere).
+ *
+ * From FLASH_INDEX_MIN tokens the same picks come without the score rows
+ * (cuda/flash_index.cuh), in key order, and `scores` may hold less than
+ * n_tokens x n_comp: a chunk needs no tiles. */
+static constexpr uint32_t FLASH_INDEX_MIN = 64u;
+
 extern "C" int ds4_gpu_indexer_score_select_prefill_tensor(
         ds4_gpu_tensor       *selected,
         ds4_gpu_tensor       *scores,
@@ -22610,7 +22617,6 @@ extern "C" int ds4_gpu_indexer_score_select_prefill_tensor(
         return 1;
     if (cap != cudaStreamCaptureStatusNone) return 1;
 
-    if (scores->bytes < (uint64_t)n_tokens * n_comp * sizeof(float)) return 1;
     if (selected->bytes < (uint64_t)n_tokens * 512u * sizeof(uint32_t)) return 1;
     if (q->bytes < (uint64_t)n_tokens * RR_H * RR_D * sizeof(float)) return 1;
     if (weights->bytes < (uint64_t)n_tokens * RR_H * sizeof(float)) return 1;
@@ -22646,6 +22652,19 @@ extern "C" int ds4_gpu_indexer_score_select_prefill_tensor(
         q_codes->ptr && q_scale4->ptr &&
         q_codes->bytes >= (uint64_t)rows * 64u &&
         q_scale4->bytes >= (uint64_t)rows * 4u * sizeof(float);
+
+    static const char *const index_env = getenv("DS4_FLASH_INDEX");
+    static const bool index_on = !index_env || strcmp(index_env, "0") != 0;
+    if (index_on && use_mirror && n_tokens >= FLASH_INDEX_MIN &&
+        flash_index::run((int32_t *)selected->ptr, scores->ptr, scores->bytes,
+                         {(const uint8_t *)q_codes->ptr, (const float *)q_scale4->ptr,
+                          (const float *)weights->ptr, n_tokens},
+                         {fp4_ptr, fp4_sc_ptr, n_comp, ratio, pos0 + 1u},
+                         (uint32_t)g_cuda_sm_count, ds4_current_stream())) {
+        *engaged = 1;
+        return cuda_ok(cudaGetLastError(), "flash index");
+    }
+    if (scores->bytes < (uint64_t)n_tokens * n_comp * sizeof(float)) return 1;
 
     static int rr_logged = 0;
     if (!rr_logged) {

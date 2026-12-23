@@ -272,6 +272,7 @@ tests/naive_banks
 /tests/test_k2h_attn
 /tests/test_flash_hvq
 /tests/test_flash_attn
+/tests/test_flash_index
 /tests/test_flash_dense
 /tests/test_flash_out
 /tests/test_flash_hc

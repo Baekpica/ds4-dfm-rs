@@ -37,6 +37,12 @@ Building `flash_tiles` added five more, all on GB10:
 - **`ldmatrix` on 32-byte rows hits every other bank half.** Swap the two halves of every other four rows: conflicts fell from 155 to 54 million. Keep copied sectors whole; a layout that split them took 21.2 ms.
 - **`ncu` raises clocks to boost unless told `--clock-control none`.** On this host that overrides the clock policy.
 
+MXF4 with block scales (`mma.sync … kind::mxf4.block_scale … m16n8k64`) adds three, from `flash_index`:
+
+- **Store fragments in register order.** An A fragment is rows r and r + 8 at words q and q + 4: laid out as `[half row][lane][4 words]` in shared memory, one 16-byte load a lane fills it.
+- **relu, a weight and a sum after every product** cost 19 clocks where the product takes 16. With exact products there is nothing to fuse, so that is the floor of such a loop.
+- **ptxas merges identical MMAs.** A microbenchmark that repeats one product measures nothing; vary an operand.
+
 cuBLASLt also writes E4M3 (`CUDA_R_8F_E4M3` for D, BF16 for C with a null pointer and beta 0), with the scale in alpha: 1.78 ms against 3.05 in F32 for 4,096 × 1,024 × 32,768. [INTELLECT-4 round 5](../../evidence/campaigns/2026-12/intellect4-optimization.md#5-queries-heads-and-out_a-in-8-bits) · [Kernel](../../../cuda/flash_out.cuh) · [Test](../../../tests/test_flash_out.cu)
 
 ## Numerical constraints and performance bound

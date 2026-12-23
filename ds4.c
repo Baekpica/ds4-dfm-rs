@@ -34086,13 +34086,7 @@ static bool metal_graph_encode_layer_attention_batch(
                  * the classic scores+topk pair below is SKIPPED.  Capture
                  * steps and multi-seq batches always fall through. */
                 int rr_engaged = 0;
-                if (ok && n_tokens > g->score_rows) {
-                    ok = metal_graph_index_tiles(g, il, n_comp, n_tokens,
-                                                 admit_single_run ? (uint32_t)g->ms_positions[0] : pos0,
-                                                 admit_single_run ? (uint32_t)g->ms_seq_id[0] : UINT32_MAX,
-                                                 seq_positions, seq_id);
-                    rr_engaged = 1;
-                } else if (ok && !g->batch_capture_step &&
+                if (ok && !g->batch_capture_step &&
                     (admit_single_run || seq_positions == NULL)) {
                     ok = ds4_gpu_indexer_score_select_prefill_tensor(
                              g->comp_selected,
@@ -34116,6 +34110,13 @@ static bool metal_graph_encode_layer_attention_batch(
                              g->batch_indexer_qc,
                              g->batch_indexer_q_scale,
                              &rr_engaged) != 0;
+                }
+                if (ok && !rr_engaged && n_tokens > g->score_rows) {
+                    ok = metal_graph_index_tiles(g, il, n_comp, n_tokens,
+                                                 admit_single_run ? (uint32_t)g->ms_positions[0] : pos0,
+                                                 admit_single_run ? (uint32_t)g->ms_seq_id[0] : UINT32_MAX,
+                                                 seq_positions, seq_id);
+                    rr_engaged = 1;
                 }
                 if (ok && rr_engaged) {
                     if (index_stage_profile) {
@@ -34354,11 +34355,7 @@ static bool metal_graph_encode_layer_attention_batch(
             /* v0.5 inc-13a: exact mxf4 score+select chain (zero-prefix =>
              * pos0 0, no bank view).  Engaged => skip the classic pair. */
             int rr_engaged = 0;
-            if (n_tokens > g->score_rows) {
-                ok = metal_graph_index_tiles(g, il, n_comp, n_tokens, 0u, UINT32_MAX, NULL, NULL);
-                rr_engaged = 1;
-            } else {
-                ok = ds4_gpu_indexer_score_select_prefill_tensor(
+            ok = ds4_gpu_indexer_score_select_prefill_tensor(
                      g->comp_selected,
                      g->indexer_scores,
                      g->batch_indexer_q,
@@ -34378,6 +34375,9 @@ static bool metal_graph_encode_layer_attention_batch(
                      g->batch_indexer_qc,
                      g->batch_indexer_q_scale,
                      &rr_engaged) != 0;
+            if (ok && !rr_engaged && n_tokens > g->score_rows) {
+                ok = metal_graph_index_tiles(g, il, n_comp, n_tokens, 0u, UINT32_MAX, NULL, NULL);
+                rr_engaged = 1;
             }
             if (ok && rr_engaged) {
                 if (index_stage_profile) {

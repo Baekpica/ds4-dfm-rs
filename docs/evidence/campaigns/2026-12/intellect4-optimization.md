@@ -20,6 +20,7 @@
 | 4. Experts by input step | 1,912.7 / 1,914.6 | 19.02 / 18.97 | 0.0743 / 0.0058 | 273 | 0.9523 | 0.0352 |
 | 5. Queries, heads and out_a in 8 bits | 2,204.4 / 2,200.0 | 19.10 / 18.91 | 0.0342 / 0.0056 | 277 | 0.9148 | 0.0325 |
 | 6. Gate and up in one S8 pass | 2,414.3 / 2,400.0 | 19.14 / 19.14 | 0.0584 / 0.0058 | 276 | 0.9302 | 0.0342 |
+| 7. Index picks without score rows | 2,504.8 / 2,487.8 | 19.11 / 19.16 | 0.0337 / 0.0062 | 278 | 0.9091 | 0.0333 |
 
 KL, tokens and NLL are of the 256-token steps. No round moves the engine away from the source beyond what a chunk size does.
 
@@ -177,3 +178,27 @@ S8 follows the data with one scale per row where E4M3 had three mantissa bits. T
 | Spinning instead of sleeping on barriers; deeper input rings | even |
 
 `tests/test_flash_hvq` now lands at a relative error of 0.033 to 0.036 a token, from 0.049 to 0.051. `tests/test_flash_hc` checks that every S8 code is within half a step of the input it stands for.
+
+## 7. Index picks without score rows
+
+The table stops at 64K, and past it the sparse layers' key index takes over: scoring and top-k held 9% of prefill up to 64K, 17% from there to 128K and 24% to 256K. At 64K a 4,096-token chunk wrote 268 MB of scores a layer and read them back for the selection.
+
+`flash_index::run` keeps the scores in registers. It scores one key in 32, takes each token's 56th best as a floor, scores every key again and writes the 1,600 to 1,800 pairs that reach the floor; an exact selection takes 512 of those. Queries and keys are E2M1 codes at powers of two, so MXF4 products are exact and both passes agree. A total order, score and then the lower key, lets the floor cut a text of one repeated token, whose keys all tie. A token whose pairs do not fit, by estimate one in 10¹¹, computes its scores inside the selection.
+
+| 4,096 tokens, a layer; keys | 1,024 | 4,096 | 8,192 | 24,576 | 65,536 | 262,144 |
+|---|---:|---:|---:|---:|---:|---:|
+| Scores, then top-k | 3.75 ms | 4.69 ms | 6.17 ms | 15.0 ms | 31.9 ms | 114.5 ms |
+| Floor, pairs, selection | 0.62 ms | 1.54 ms | 2.48 ms | 5.64 ms | 13.65 ms | 52.6 ms |
+| Products at the MXF4 peak | | | 1.28 ms | 3.83 ms | 10.21 ms | 40.86 ms |
+
+These are replays of a 256K prompt's queries and keys; every token got the set of keys the old path gives it. Whole prefill, one run each with `--ctx-alloc 262208` and seventeen times the story:
+
+| Step | Round 6 | Round 7 |
+|---|---:|---:|
+| 0 to 64K | 2,421 tok/s | 2,541 tok/s |
+| 64K to 128K | 2,140 tok/s | 2,349 tok/s |
+| 128K to 256K | 1,844 tok/s | 2,143 tok/s |
+
+The path takes runs of 64 tokens and more of one sequence. `tests/test_flash_index` compares it with a plain selection, floors that keep too few and too many pairs included. `DS4_FLASH_INDEX=0` restores the score rows: 2,371.8 tok/s over 2K–8K against 2,424.9 and 2,404.8.
+
+Rejected: warp tiles of other shapes than 16 tokens by 48 keys on twelve warps (2 to 42% slower at 65,536 keys), and, before this round, `DS4_METAL_PREFILL_CHUNK=7936`, the longest chunk the raw ring holds. That gained 2% at 64K and lost 17% at 8K, 4% over the sweep.

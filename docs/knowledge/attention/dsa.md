@@ -36,6 +36,21 @@ eight lanes on one bank and held E4M3 scoring near 56 TFLOP/s. With that
 layout and 16 queries per block reusing the keys in registers, the same
 work took 223 instead of 481 ms, about 120 TFLOP/s.
 
+DeepSeek V4 Flash's index, 64 heads under relu and a top 512, picks
+without score rows from 64 queries, at any key count. Three choices make it hold
+everywhere. Rank by one 64-bit word, the score and then the key: in a text
+of one repeated token every key ties, and a floor on the score alone keeps
+them all. Keep the arithmetic exact: E2M1 codes at powers of two make MXF4
+products exact, so the second pass finds the sampled scores again. Let a
+query whose pairs do not fit compute its scores inside the selection
+instead of asking the host. The 56th of one key in 32 leaves about 1,800
+pairs. Head weights carry a sign, so no partial sum bounds a score and all
+heads run. For 4,096 queries: 114.5 to 52.6 ms at 262,144 keys, 31.9 to
+13.7 at 65,536, 4.7 to 1.5 at 4,096. From 65,536 keys that is 1.3 times
+the products alone. Picks come out in key order. The path serves every V4
+Flash artifact with packed index rows. [INTELLECT-4 round 7](../../evidence/campaigns/2026-12/intellect4-optimization.md#7-index-picks-without-score-rows)
+· [Kernels](../../../cuda/flash_index.cuh) · [Test](../../../tests/test_flash_index.cu) · `DS4_FLASH_INDEX=0`
+
 Index selection has little recency bias: 26% of a 131K–262K append's
 choices fell outside a 131,072-row ring. Reading each chosen spilled row
 held that append at 247 tok/s. For a wide append, read the layer's whole
