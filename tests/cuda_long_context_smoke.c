@@ -3,6 +3,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <time.h>
 
 static double monotonic_seconds(void) {
@@ -78,6 +79,11 @@ static int check_large_topk(uint32_t n_comp, uint32_t n_tokens,
     return rc;
 }
 
+/* Stands in for the model map.  The backend registers a map's pages and keeps
+ * them, so these must never return to the heap: a later buffer there would
+ * straddle a registered page, which cudaMemcpy refuses. */
+static _Alignas(65536) float sinks[65536 / sizeof(float)];
+
 static int check_decode_attention_overflow_path(void) {
     const uint32_t n_head = 8;
     const uint32_t head_dim = 512;
@@ -87,12 +93,11 @@ static int check_decode_attention_overflow_path(void) {
     const uint64_t raw_count = (uint64_t)n_raw * head_dim;
     const uint64_t comp_count = (uint64_t)n_comp * head_dim;
 
-    float *sinks = (float *)calloc(n_head, sizeof(float));
     float *q_host = (float *)calloc((size_t)q_count, sizeof(float));
     float *raw_host = (float *)calloc((size_t)raw_count, sizeof(float));
     float *comp_host = (float *)calloc((size_t)comp_count, sizeof(float));
     float *heads_host = (float *)calloc((size_t)q_count, sizeof(float));
-    if (!sinks || !q_host || !raw_host || !comp_host || !heads_host) return 1;
+    if (!q_host || !raw_host || !comp_host || !heads_host) return 1;
 
     for (uint32_t c = 0; c < n_comp; c++) {
         comp_host[(uint64_t)c * head_dim] = 1.0f;
@@ -148,7 +153,6 @@ static int check_decode_attention_overflow_path(void) {
     free(comp_host);
     free(raw_host);
     free(q_host);
-    free(sinks);
     return rc;
 }
 
@@ -174,12 +178,11 @@ static int check_decode_attention_overflow_substrate(void) {
     const uint64_t raw_count = (uint64_t)raw_cap * head_dim;
     const uint64_t comp_count = (uint64_t)n_comp * head_dim;
 
-    float *sinks = (float *)calloc(n_head, sizeof(float));
     float *q_host = (float *)calloc((size_t)q_count, sizeof(float));
     float *raw_host = (float *)calloc((size_t)raw_count, sizeof(float));
     float *comp_host = (float *)calloc((size_t)comp_count, sizeof(float));
     float *heads_host = (float *)calloc((size_t)q_count, sizeof(float));
-    if (!sinks || !q_host || !raw_host || !comp_host || !heads_host) return 1;
+    if (!q_host || !raw_host || !comp_host || !heads_host) return 1;
 
     for (uint32_t h = 0; h < n_head; h++) q_host[(uint64_t)h * head_dim] = 8.0f;
     for (uint32_t c = deep_first; c < n_comp; c++) {
@@ -255,8 +258,55 @@ static int check_decode_attention_overflow_substrate(void) {
     free(comp_host);
     free(raw_host);
     free(q_host);
-    free(sinks);
     return rc;
+}
+
+/* Decode packs the row it emits with the one-row kernels, prefill with the
+ * batch ones: the same row must give the same bytes, or the index scores one
+ * kind of row above the other. */
+static int check_one_row_pack(void) {
+    enum { DIM = 512, ROT = 64, INDEX_DIM = 128, TARGET = 1 };
+    const uint64_t kv_code = DIM - ROT + ROT * sizeof(float), kv_scale = (DIM - ROT) / 64 * sizeof(float);
+    const uint64_t index_code = INDEX_DIM / 2, index_scale = INDEX_DIM / 32 * sizeof(float);
+    const uint64_t bytes[] = {kv_code, kv_scale, index_code, index_scale};
+    float row[DIM];
+    unsigned char got[2 * (DIM + ROT * sizeof(float))];
+
+    srand(5);
+    for (uint32_t i = 0; i < DIM; i++) row[i] = (float)rand() / (float)RAND_MAX - 0.5f;
+
+    ds4_gpu_tensor *x = ds4_gpu_tensor_alloc(sizeof(row));
+    ds4_gpu_tensor *p[4];
+    int ok = x != NULL && ds4_gpu_decode_layer_scalars_init();
+    for (uint32_t i = 0; i < 4; i++) {
+        p[i] = ds4_gpu_tensor_alloc(2 * bytes[i]);
+        ok = ok && p[i];
+    }
+    if (ok) ds4_gpu_decode_layer_scalars_set(0, 0, 0, TARGET, TARGET);
+    ok = ok && ds4_gpu_decode_layer_scalars_flush() &&
+        ds4_gpu_tensor_write(x, 0, row, sizeof(row)) &&
+        ds4_gpu_dsv4_fp8_kv_quantize_tensor(x, 1, DIM, ROT, p[0], p[1]) &&
+        ds4_gpu_synchronize() && ds4_gpu_tensor_write(x, 0, row, sizeof(row)) &&
+        ds4_gpu_dsv4_fp8_kv_quantize_row_tensor(NULL, DIM, ROT, 0, 0, 0, p[0], p[1], x) &&
+        ds4_gpu_synchronize() && ds4_gpu_tensor_write(x, 0, row, sizeof(row)) &&
+        ds4_gpu_dsv4_indexer_qat_tensor(x, 1, INDEX_DIM, p[2], p[3]) &&
+        ds4_gpu_synchronize() && ds4_gpu_tensor_write(x, 0, row, sizeof(row)) &&
+        ds4_gpu_dsv4_indexer_qat_row_tensor(NULL, INDEX_DIM, 0, 0, 0, p[2], p[3], x) &&
+        ds4_gpu_synchronize();
+
+    int same = 1;
+    for (uint32_t i = 0; ok && i < 4; i++) {
+        ok = ds4_gpu_tensor_read(p[i], 0, got, 2 * bytes[i]);
+        if (ok && memcmp(got, got + TARGET * bytes[i], bytes[i]) != 0) {
+            fprintf(stderr, "one-row pack: %s differ from the batch kernel's\n",
+                    (const char *[]){"KV codes", "KV scales", "index codes", "index scales"}[i]);
+            same = 0;
+        }
+    }
+    if (!ok) fprintf(stderr, "one-row pack: call failed\n");
+    for (uint32_t i = 0; i < 4; i++) ds4_gpu_tensor_free(p[i]);
+    ds4_gpu_tensor_free(x);
+    return ok && same ? 0 : 1;
 }
 
 int main(void) {
@@ -267,6 +317,7 @@ int main(void) {
                          "DS4_CUDA_TOPK2048_REGRESSION_SEC") != 0) rc = 1;
     if (check_decode_attention_overflow_path() != 0) rc = 1;
     if (check_decode_attention_overflow_substrate() != 0) rc = 1;
+    if (check_one_row_pack() != 0) rc = 1;
     ds4_gpu_cleanup();
     if (rc == 0) puts("cuda long-context regression: OK");
     return rc;

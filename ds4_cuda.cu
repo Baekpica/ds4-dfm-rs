@@ -12612,10 +12612,7 @@ __global__ static void indexer_hadamard_fp4_row_kernel(
          * entry; see fp8_kv_quantize_row_kernel). */
         const uint32_t * __restrict__ row_ptr,
         /* P2 Inc3: optional packed FP4 mirror for the single row *row_ptr.
-         * Same NULL-passthrough + pack layout as indexer_hadamard_fp4_kernel.
-         * NB: this row variant does NOT apply the 1/sqrt(128) normalisation the
-         * batch kernel does -- the pack stores whatever value this kernel
-         * writes, so the asymmetry is preserved by construction. */
+         * Same NULL-passthrough + pack layout as indexer_hadamard_fp4_kernel. */
         unsigned char * __restrict__ codes_base,
         float         * __restrict__ scale_base,
         /* C1 (cont capture): fp4-primary scratch source; see
@@ -12642,7 +12639,9 @@ __global__ static void indexer_hadamard_fp4_row_kernel(
         __syncthreads();
     }
 
-    float v = vals[tid];
+    /* Orthonormal, as in the batch kernel: a larger key would outscore every
+     * prefill row and push the prompt out of the selection. */
+    float v = vals[tid] * 0.08838834764831845f;
     absbuf[tid] = fabsf(v);
     __syncthreads();
 
