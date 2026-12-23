@@ -261,6 +261,69 @@ static int check_decode_attention_overflow_substrate(void) {
     return rc;
 }
 
+/* A chunk that outgrows the score buffer is scored in row tiles
+ * (metal_graph_index_tiles): they must select what one pass selects, also
+ * where a tile starts off the scorer's 16-row grid and where rows see
+ * different numbers of keys. */
+static int check_index_row_tiles(void) {
+    enum { HEADS = 64, DIM = 128, RATIO = 4, TOP = 512, KEYS = 20001, ROWS = 130, TILE = 65 };
+    const uint32_t pos0 = KEYS * RATIO - ROWS;
+    const uint64_t code_bytes = 64, scale_bytes = 4 * sizeof(float), top_bytes = TOP * sizeof(uint32_t);
+    const uint64_t q_count = (uint64_t)ROWS * HEADS * DIM, key_count = (uint64_t)KEYS * DIM;
+    float *random = (float *)malloc((size_t)(q_count + key_count) * sizeof(float));
+    uint32_t *want = (uint32_t *)malloc((size_t)(2 * ROWS * top_bytes));
+    if (!random || !want) return 1;
+
+    srand(4);
+    for (uint64_t i = 0; i < q_count + key_count; i++) random[i] = (float)rand() / (float)RAND_MAX - 0.5f;
+
+    ds4_gpu_tensor *q = ds4_gpu_tensor_alloc(q_count * sizeof(float));
+    ds4_gpu_tensor *qc = ds4_gpu_tensor_alloc(ROWS * HEADS * code_bytes);
+    ds4_gpu_tensor *qs = ds4_gpu_tensor_alloc(ROWS * HEADS * scale_bytes);
+    ds4_gpu_tensor *w = ds4_gpu_tensor_alloc(ROWS * HEADS * sizeof(float));
+    ds4_gpu_tensor *key = ds4_gpu_tensor_alloc(key_count * sizeof(float));
+    ds4_gpu_tensor *kc = ds4_gpu_tensor_alloc(KEYS * code_bytes);
+    ds4_gpu_tensor *ks = ds4_gpu_tensor_alloc(KEYS * scale_bytes);
+    ds4_gpu_tensor *scores = ds4_gpu_tensor_alloc((uint64_t)ROWS * KEYS * sizeof(float));
+    ds4_gpu_tensor *top = ds4_gpu_tensor_alloc(ROWS * top_bytes);
+    int engaged = 0;
+    int ok = q && qc && qs && w && key && kc && ks && scores && top &&
+        ds4_gpu_tensor_write(q, 0, random, q_count * sizeof(float)) &&
+        ds4_gpu_tensor_write(w, 0, random, ROWS * HEADS * sizeof(float)) &&
+        ds4_gpu_tensor_write(key, 0, random + q_count, key_count * sizeof(float)) &&
+        ds4_gpu_dsv4_indexer_qat_tensor(q, ROWS * HEADS, DIM, qc, qs) &&
+        ds4_gpu_dsv4_indexer_qat_tensor(key, KEYS, DIM, kc, ks);
+
+    for (uint32_t pass = 0; ok && pass < 2; pass++) {
+        const uint32_t tile = pass ? TILE : ROWS;
+        for (uint32_t t = 0; ok && t < ROWS; t += tile) {
+            ds4_gpu_tensor *v[] = {
+                ds4_gpu_tensor_view(top, t * top_bytes, tile * top_bytes),
+                ds4_gpu_tensor_view(q, t * HEADS * DIM * sizeof(float), tile * HEADS * DIM * sizeof(float)),
+                ds4_gpu_tensor_view(w, t * HEADS * sizeof(float), tile * HEADS * sizeof(float)),
+                ds4_gpu_tensor_view(qc, t * HEADS * code_bytes, tile * HEADS * code_bytes),
+                ds4_gpu_tensor_view(qs, t * HEADS * scale_bytes, tile * HEADS * scale_bytes),
+            };
+            ok = ds4_gpu_indexer_score_select_prefill_tensor(
+                v[0], scores, v[1], v[2], KEYS, tile, pos0 + t, HEADS, DIM, RATIO, TOP, 1.0f,
+                UINT32_MAX, KEYS, kc, ks, v[3], v[4], &engaged);
+            for (uint32_t i = 0; i < sizeof(v) / sizeof(v[0]); i++) ds4_gpu_tensor_free(v[i]);
+        }
+        ok = ok && ds4_gpu_synchronize() &&
+            ds4_gpu_tensor_read(top, 0, want + pass * ROWS * TOP, ROWS * top_bytes);
+    }
+
+    ds4_gpu_tensor *all[] = {q, qc, qs, w, key, kc, ks, scores, top};
+    for (uint32_t i = 0; i < sizeof(all) / sizeof(all[0]); i++) ds4_gpu_tensor_free(all[i]);
+    /* Only the tensor-core scorer runs here; other devices never engage it. */
+    const int same = !engaged || memcmp(want, want + ROWS * TOP, ROWS * top_bytes) == 0;
+    if (!ok || !same) fprintf(stderr, "index row tiles: %s\n", ok ? "selection differs" : "call failed");
+    if (ok && !engaged) fprintf(stderr, "index row tiles: skipped, no E2M1 tensor cores\n");
+    free(want);
+    free(random);
+    return ok && same ? 0 : 1;
+}
+
 /* Decode packs the row it emits with the one-row kernels, prefill with the
  * batch ones: the same row must give the same bytes, or the index scores one
  * kind of row above the other. */
@@ -317,6 +380,7 @@ int main(void) {
                          "DS4_CUDA_TOPK2048_REGRESSION_SEC") != 0) rc = 1;
     if (check_decode_attention_overflow_path() != 0) rc = 1;
     if (check_decode_attention_overflow_substrate() != 0) rc = 1;
+    if (check_index_row_tiles() != 0) rc = 1;
     if (check_one_row_pack() != 0) rc = 1;
     ds4_gpu_cleanup();
     if (rc == 0) puts("cuda long-context regression: OK");

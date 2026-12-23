@@ -17917,6 +17917,7 @@ typedef struct {
      * for every ratio-128 layer. */
     uint32_t layer_comp_cap[DS4_MAX_LAYER];
     uint32_t attn_comp_stage_cap;
+    uint32_t score_rows;                /* rows indexer_scores holds */
 
     /* Per-layer work tensors.  They are reused in place by every layer instead
      * of allocating a generic graph arena.  This is why the code is verbose but
@@ -18570,6 +18571,21 @@ static uint64_t metal_graph_kv_cache_bytes_for_context(uint32_t ctx_size, uint32
     return bytes;
 }
 
+/* Index scores held at once.  Rows x keys would grow with the chunk and the
+ * context (4 GiB at 4,096 rows and 1M tokens), so a chunk beyond this scores
+ * in row tiles.  One 4,096-row chunk fits whole up to 64K tokens. */
+#define DS4_INDEX_SCORE_CELLS (4096ull * (65536u / 4u + 2u))
+
+static uint32_t metal_graph_score_rows(uint64_t comp_cap, uint32_t prefill_cap) {
+    const uint64_t rows = DS4_INDEX_SCORE_CELLS / comp_cap;
+    return rows < prefill_cap ? (uint32_t)rows : prefill_cap;
+}
+
+/* The scores plus the one mask row the per-row fallback writes. */
+static uint64_t metal_graph_score_bytes(uint64_t comp_cap, uint32_t prefill_cap) {
+    return comp_cap * (metal_graph_score_rows(comp_cap, prefill_cap) + 1ull) * sizeof(float);
+}
+
 static uint64_t metal_graph_context_bytes_for_kv_policy(
         uint32_t  ctx_size,
         uint32_t  raw_cap,
@@ -18585,8 +18601,7 @@ static uint64_t metal_graph_context_bytes_for_kv_policy(
     if (comp_cap < 2u) comp_cap = 2u;
     const uint64_t kv_cache_bytes = metal_graph_kv_cache_bytes_for_context(ctx_size, raw_cap);
     if (kv_cache_bytes_out) *kv_cache_bytes_out = kv_cache_bytes;
-    uint64_t bytes = kv_cache_bytes +
-                     2ull * comp_cap * prefill_cap * sizeof(float);
+    uint64_t bytes = kv_cache_bytes + metal_graph_score_bytes(comp_cap, prefill_cap);
     if (DS4_GPU_ATTN_COMP_CACHE_F16) {
         uint64_t attn_stage_cap = (uint64_t)(prefill_cap / min_ratio + 2u);
         if (attn_stage_cap < 2u) attn_stage_cap = 2u;
@@ -18821,7 +18836,8 @@ static uint64_t metal_graph_alloc_bytes_estimate(
         const uint32_t coff = ratio == 4 ? 2u : 1u;
         const uint64_t attn_state = (uint64_t)coff * DS4_N_HEAD_DIM *
                                     (uint64_t)coff * ratio * sizeof(float);
-        bytes += layer_comp_cap * DS4_N_HEAD_DIM *
+        /* Beside its packed primary the F32 cache is managed and untouched. */
+        if (!fp8_kv) bytes += layer_comp_cap * DS4_N_HEAD_DIM *
                  (DS4_GPU_ATTN_COMP_CACHE_F16 ? sizeof(uint16_t) : sizeof(float));
         bytes += (2ull + (enable_mtp ? 6ull : 0ull)) * attn_state;
         if (fp8_kv) bytes += layer_comp_cap *
@@ -18829,14 +18845,14 @@ static uint64_t metal_graph_alloc_bytes_estimate(
         if (ratio == 4) {
             const uint64_t index_state = (uint64_t)coff * DS4_N_INDEXER_HEAD_DIM *
                                          (uint64_t)coff * ratio * sizeof(float);
-            bytes += layer_comp_cap * DS4_N_INDEXER_HEAD_DIM * sizeof(float);
+            if (!fp4_index) bytes += layer_comp_cap * DS4_N_INDEXER_HEAD_DIM * sizeof(float);
             bytes += (2ull + (enable_mtp ? 6ull : 0ull)) * index_state;
             if (fp4_index) bytes += layer_comp_cap *
                                     (DS4_INDEXER_FP4_ROW_BYTES + DS4_INDEXER_FP4_SCALE_BYTES);
         }
     }
     /* indexer score/mask scratch + selection */
-    bytes += 2ull * comp_cap * pc * sizeof(float);
+    bytes += metal_graph_score_bytes(comp_cap, prefill_cap);
     bytes += (uint64_t)(DS4_N_INDEXER_TOP_K ? DS4_N_INDEXER_TOP_K : 1u) * pc * sizeof(uint32_t);
     if (DS4_GPU_ATTN_COMP_CACHE_F16) {
         uint64_t stage_cap = (uint64_t)(prefill_cap / min_ratio + 2u);
@@ -18867,6 +18883,8 @@ static uint64_t metal_graph_alloc_bytes_estimate(
     bytes += 2ull * pc * comp_width_max * sizeof(float);
     bytes += pc * indexer_q_dim * sizeof(float);
     bytes += pc * (uint64_t)DS4_N_INDEXER_HEAD * sizeof(float);
+    bytes += pc * (uint64_t)DS4_N_INDEXER_HEAD * (4 * sizeof(float) + 64); /* query scales, codes */
+    bytes += 2ull * pc * DS4_N_EMBD * sizeof(uint16_t);     /* attn/ffn norm in F16 */
     bytes += pc * low_dim * sizeof(float);
     bytes += pc * group_dim * sizeof(float);
     bytes += pc * (uint64_t)DS4_N_LORA_O * sizeof(float);
@@ -18943,6 +18961,18 @@ uint64_t ds4_mem_own_trim(const char *site) {
 }
 
 #ifndef DS4_NO_GPU
+/* What the backend grows beside the graph once the longest layer fills: its
+ * FP8 rows unpacked to F32 for decode, and a F16 copy for prefill's tiles. */
+static uint64_t metal_graph_sticky_estimate(uint32_t ctx_size) {
+    uint64_t rows = 0;
+    for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
+        const uint32_t ratio = ds4_layer_compress_ratio(il);
+        if (ratio != 0 && ctx_size / ratio > rows) { rows = ctx_size / ratio; }
+    }
+    const uint64_t unpacked = ds4_cuda_fp8_kv_enabled() ? sizeof(float) : 0;
+    return rows * DS4_N_HEAD_DIM * (unpacked + sizeof(uint16_t));
+}
+
 /* Session-graph fit gate.  cudaMalloc on an integrated/unified box does not
  * fail cleanly when the ask exceeds MemAvailable -- the kernel reclaims and
  * swaps for tens of seconds and then the global OOM killer shoots the largest
@@ -18985,7 +19015,8 @@ static bool metal_graph_session_fit_check(
     free_b = free_b > sub_out ? free_b - sub_out : 0;
     const uint64_t need = metal_graph_alloc_bytes_estimate(weights, layer, raw_cap,
                                                            ctx_size, prefill_cap,
-                                                           enable_mtp, enable_dspark);
+                                                           enable_mtp, enable_dspark) +
+                          metal_graph_sticky_estimate(ctx_size);
     const uint64_t headroom = ds4_session_graph_headroom_bytes();
     uint64_t ask = need + headroom;
     if (ask < need) ask = UINT64_MAX;   /* saturate (plan sec 13: no wrap) */
@@ -19148,8 +19179,10 @@ static bool metal_graph_alloc_raw_cap(
             const uint32_t coff = ratio == 4 ? 2u : 1u;
             const uint64_t attn_width = (uint64_t)coff * DS4_N_HEAD_DIM;
             const uint64_t attn_rows = (uint64_t)coff * ratio;
+            /* Beside its packed primary nothing touches the F32 cache:
+             * managed, it commits no pages. */
             g->layer_attn_comp_cache[il] = metal_graph_alloc_kv_cache_tensor(
-                    managed_kv_cache,
+                    managed_kv_cache || fp8_kv,
                     (uint64_t)g->layer_comp_cap[il] * DS4_N_HEAD_DIM *
                     (DS4_GPU_ATTN_COMP_CACHE_F16 ? sizeof(uint16_t) : sizeof(float)));
             g->layer_attn_state_kv[il] = ds4_gpu_tensor_alloc(attn_width * attn_rows * sizeof(float));
@@ -19183,7 +19216,7 @@ static bool metal_graph_alloc_raw_cap(
                 const uint64_t index_width = (uint64_t)coff * DS4_N_INDEXER_HEAD_DIM;
                 const uint64_t index_rows = (uint64_t)coff * ratio;
                 g->layer_index_comp_cache[il] = metal_graph_alloc_kv_cache_tensor(
-                        managed_kv_cache,
+                        managed_kv_cache || ds4_cuda_fp4_index_enabled(),
                         (uint64_t)g->layer_comp_cap[il] * DS4_N_INDEXER_HEAD_DIM * sizeof(float));
                 /* P2 Inc3a: packed FP4 indexer mirror, gated on DS4_CUDA_FP4_INDEX
                  * -- default ON since v0.2.4 (=0 restores F32-primary, these
@@ -19236,8 +19269,9 @@ static bool metal_graph_alloc_raw_cap(
     }
     g->indexer_q = ds4_gpu_tensor_alloc(indexer_q_dim * sizeof(float));
     g->indexer_weights = ds4_gpu_tensor_alloc((uint64_t)DS4_N_INDEXER_HEAD * sizeof(float));
-    g->indexer_scores = ds4_gpu_tensor_alloc((uint64_t)g->comp_cap * pc * sizeof(float));
-    g->comp_mask = ds4_gpu_tensor_alloc((uint64_t)g->comp_cap * pc * sizeof(float));
+    g->score_rows = metal_graph_score_rows(g->comp_cap, prefill_cap);
+    g->indexer_scores = ds4_gpu_tensor_alloc((uint64_t)g->comp_cap * g->score_rows * sizeof(float));
+    g->comp_mask = ds4_gpu_tensor_alloc((uint64_t)g->comp_cap * sizeof(float));
     g->comp_selected = ds4_gpu_tensor_alloc((uint64_t)(DS4_N_INDEXER_TOP_K ? DS4_N_INDEXER_TOP_K : 1u) *
                                               pc * sizeof(uint32_t));
     g->heads = ds4_gpu_tensor_alloc(q_dim * sizeof(float));
@@ -20441,6 +20475,13 @@ static bool metal_graph_encode_decode_layer_impl(
                                                      g->attn_norm, 1) != 0;
         }
         const uint32_t comp_row = g->layer_n_comp[il];
+        /* Nothing reads an F32 row beside its packed primary: it goes to a
+         * scratch row, as in the batch path, and commits no cache pages. */
+        ds4_gpu_tensor *comp_emit = NULL;
+        if (g->layer_comp_cache_fp8[il]) {
+            comp_emit = metal_graph_comp_emit_scratch(g, 1u);
+            ok = ok && comp_emit;
+        }
         if (ok) ok = (comp_pair_fused
                       /* store already done by the fused kernel */
                       ? ds4_gpu_compressor_update_tail_tensor
@@ -20448,7 +20489,7 @@ static bool metal_graph_encode_decode_layer_impl(
                                                         g->comp_sc_cur,
                                                         g->layer_attn_state_kv[il],
                                                         g->layer_attn_state_score[il],
-                                                        metal_graph_attn_comp_update_target(g, il),
+                                                        comp_emit ? comp_emit : metal_graph_attn_comp_update_target(g, il),
                                                         model->map,
                                                         model->size,
                                                         layer->attn_compressor_ape->abs_offset,
@@ -20458,7 +20499,7 @@ static bool metal_graph_encode_decode_layer_impl(
                                                         DS4_N_HEAD_DIM,
                                                         ratio,
                                                         pos,
-                                                        metal_graph_attn_comp_update_row(comp_row),
+                                                        comp_emit ? 0u : metal_graph_attn_comp_update_row(comp_row),
                                                         DS4_N_ROT,
                                                         compressed ? (uint32_t)DS4_ROPE_ORIG_CTX : 0,
                                                         freq_base,
@@ -20469,7 +20510,8 @@ static bool metal_graph_encode_decode_layer_impl(
                                                         DS4_ROPE_YARN_BETA_SLOW,
                                                         DS4_RMS_EPS,
                                                         il,                          /* PC2: per-layer substrate index for emit-row */
-                                                        DS4_COMPRESSOR_ROW_COMP,     /* PC2: primary compressor -> ls->comp_row */
+                                                        comp_emit ? DS4_COMPRESSOR_ROW_SCRATCH0
+                                                                  : DS4_COMPRESSOR_ROW_COMP, /* PC2: primary compressor -> ls->comp_row */
                                                         NULL, NULL, 0u               /* C2: no per-row substrate (serial width-1) */,
                                                         /*output_is_f16=*/0) != 0;
         if (ok && emit) {
@@ -20485,13 +20527,12 @@ static bool metal_graph_encode_decode_layer_impl(
              * case the kernel skips the mirror writes; when on, the kernel
              * also emits codes + per-block scales + FP32 rotary tail. */
             ok = ds4_gpu_dsv4_fp8_kv_quantize_row_tensor(
-                    g->layer_attn_comp_cache[il],
+                    comp_emit ? NULL : g->layer_attn_comp_cache[il],
                     DS4_N_HEAD_DIM, DS4_N_ROT,
                     0u, il, 0 /* C2: serial keeps the per-layer substrate row */,
                     g->layer_comp_cache_fp8[il],
                     g->layer_comp_scale[il],
-                    /* C1: serial path keeps the in-cache row (no scratch src) */
-                    NULL) != 0;
+                    comp_emit) != 0;
             if (ok && metal_graph_debug_wants("KVcompress", il, pos)) {
                 /* Debug-only path (DS4_METAL_GRAPH_DUMP_PREFIX env-gated).
                  * The synchronize inside the dumper is incompatible with
@@ -20502,7 +20543,9 @@ static bool metal_graph_encode_decode_layer_impl(
                  * helper is a no-op on CUDA (FP32 cache) and matches what
                  * we wrote inline before; adopting it here keeps the same
                  * behavior under a single chokepoint shared with Metal. */
-                ds4_gpu_tensor *comp_row_view = metal_graph_attn_comp_row_view(g, il, comp_row);
+                ds4_gpu_tensor *comp_row_view = comp_emit
+                    ? ds4_gpu_tensor_view(comp_emit, 0, (uint64_t)DS4_N_HEAD_DIM * sizeof(float))
+                    : metal_graph_attn_comp_row_view(g, il, comp_row);
                 if (comp_row_view) {
                     metal_graph_debug_dump_tensor("KVcompress", comp_row_view, DS4_N_HEAD_DIM, il, pos);
                     ds4_gpu_tensor_free(comp_row_view);
@@ -20571,6 +20614,11 @@ static bool metal_graph_encode_decode_layer_impl(
                                                          g->attn_norm, 1) != 0;
             }
             const uint32_t index_row = g->layer_n_index_comp[il];
+            ds4_gpu_tensor *index_emit = NULL;
+            if (g->layer_index_comp_cache_fp4[il]) {
+                index_emit = metal_graph_index_emit_scratch(g, 1u);
+                ok = ok && index_emit;
+            }
             if (ok) ok = (index_pair_fused
                           /* store already done by the fused kernel */
                           ? ds4_gpu_compressor_update_tail_tensor
@@ -20578,7 +20626,7 @@ static bool metal_graph_encode_decode_layer_impl(
                                                             g->comp_sc_cur,
                                                             g->layer_index_state_kv[il],
                                                             g->layer_index_state_score[il],
-                                                            g->layer_index_comp_cache[il],
+                                                            index_emit ? index_emit : g->layer_index_comp_cache[il],
                                                             model->map,
                                                             model->size,
                                                             layer->indexer_compressor_ape->abs_offset,
@@ -20588,7 +20636,7 @@ static bool metal_graph_encode_decode_layer_impl(
                                                             DS4_N_INDEXER_HEAD_DIM,
                                                             ratio,
                                                             pos,
-                                                            index_row,
+                                                            index_emit ? 0u : index_row,
                                                             DS4_N_ROT,
                                                             compressed ? (uint32_t)DS4_ROPE_ORIG_CTX : 0,
                                                             freq_base,
@@ -20599,7 +20647,8 @@ static bool metal_graph_encode_decode_layer_impl(
                                                             DS4_ROPE_YARN_BETA_SLOW,
                                                             DS4_RMS_EPS,
                                                             il,                          /* PC2: per-layer substrate index for emit-row */
-                                                            DS4_COMPRESSOR_ROW_INDEX,    /* PC2: indexer compressor -> ls->index_row */
+                                                            index_emit ? DS4_COMPRESSOR_ROW_SCRATCH0
+                                                                       : DS4_COMPRESSOR_ROW_INDEX, /* PC2: indexer compressor -> ls->index_row */
                                                             NULL, NULL, 0u               /* C2: no per-row substrate (serial width-1) */,
                                                         /*output_is_f16=*/0) != 0;
             /* TEMPORARY DIAGNOSTIC: state_kv AFTER compressor_update_tensor
@@ -20615,23 +20664,24 @@ static bool metal_graph_encode_decode_layer_impl(
              * (before the qat row).  Slot 350+il.  If THIS matches BE vs BC
              * but the post-qat cache (the existing slot 720+il probe inside
              * indexer_scores_launch) doesn't, the qat kernel is the bug. */
-            ds4_cuda_dump_hash_at_slot(g->layer_index_comp_cache[il],
-                (uint64_t)(g->layer_n_index_comp[il] + (emit ? 1u : 0u)) * (uint64_t)DS4_N_INDEXER_HEAD_DIM,
+            const uint64_t live_rows = index_emit ? 1u : g->layer_n_index_comp[il] + (emit ? 1u : 0u);
+            ds4_cuda_dump_hash_at_slot(index_emit ? index_emit : g->layer_index_comp_cache[il],
+                live_rows * (uint64_t)DS4_N_INDEXER_HEAD_DIM,
                 "decode_layer.index_comp.after_update", 350u + il);
             /* Fixed-size variant: hash the SAME 3000 rows × 128 floats every
              * time, regardless of the live host-counter value.  Removes the
              * "different N rows hashed in BC vs BE" probe artifact so the
              * hash is comparable across capture/replay and across modes.
-             * Slot 0+il (free range). */
-            ds4_cuda_dump_hash_at_slot(g->layer_index_comp_cache[il],
-                (uint64_t)3000u * (uint64_t)DS4_N_INDEXER_HEAD_DIM,
+             * Slot 0+il (free range).  With packed rows: the emitted row. */
+            ds4_cuda_dump_hash_at_slot(index_emit ? index_emit : g->layer_index_comp_cache[il],
+                (uint64_t)(index_emit ? 1u : 3000u) * (uint64_t)DS4_N_INDEXER_HEAD_DIM,
                 "decode_layer.index_comp.after_update.fixed3000", 0u + il);
             if (ok && emit) {
                 /* Step 4c R1': index emit reads index_row from
                  * g_layer_dev[il].index_row in the per-layer substrate.
                  * Symmetric to the comp emit above. */
                 ok = ds4_gpu_dsv4_indexer_qat_row_tensor(
-                        g->layer_index_comp_cache[il],
+                        index_emit ? NULL : g->layer_index_comp_cache[il],
                         DS4_N_INDEXER_HEAD_DIM,
                         0u, il, 0 /* C2: serial keeps the per-layer substrate row */,
                         /* P2 Inc3a: whole-cache mirrors; the kernel indexes both
@@ -20639,14 +20689,15 @@ static bool metal_graph_encode_decode_layer_impl(
                          * NULL when DS4_CUDA_FP4_INDEX is off. */
                         g->layer_index_comp_cache_fp4[il],
                         g->layer_index_comp_scale[il],
-                        /* C1: serial path keeps the in-cache row */
-                        NULL) != 0;
+                        index_emit) != 0;
             }
             /* Fixed-size post-qat cache hash, slot 60+il.  Same 3000 rows.
              * Comparing slot 0+il (post-update) vs 60+il (post-qat) tells
              * us whether qat is the bug (60 differs while 0 matches). */
-            ds4_cuda_dump_hash_at_slot(g->layer_index_comp_cache[il],
-                (uint64_t)3000u * (uint64_t)DS4_N_INDEXER_HEAD_DIM,
+            ds4_cuda_dump_hash_at_slot(index_emit ? g->layer_index_comp_cache_fp4[il]
+                                                  : g->layer_index_comp_cache[il],
+                3000u * (index_emit ? DS4_INDEXER_FP4_ROW_BYTES / sizeof(float)
+                                    : (uint64_t)DS4_N_INDEXER_HEAD_DIM),
                 "decode_layer.index_comp.after_qat.fixed3000", 60u + il);
             if (ok && emit) g->layer_n_index_comp[il]++;
             const uint32_t decode_sparse_threshold =
@@ -20822,8 +20873,10 @@ static bool metal_graph_encode_decode_layer_impl(
                 ds4_cuda_dump_hash_at_slot(raw_cache,
                     (uint64_t)DS4_N_SWA * (uint64_t)DS4_N_HEAD_DIM,
                     "decode_layer.attn_input.raw_cache.L2", 274u);
-                ds4_cuda_dump_hash_at_slot(comp_cache,
-                    (uint64_t)3000u * (uint64_t)DS4_N_HEAD_DIM,
+                ds4_cuda_dump_hash_at_slot(g->layer_comp_cache_fp8[il] ? g->layer_comp_cache_fp8[il]
+                                                                       : comp_cache,
+                    3000u * (g->layer_comp_cache_fp8[il] ? DS4_OPP_C_FP8_ROW_BYTES / sizeof(float)
+                                                         : (uint64_t)DS4_N_HEAD_DIM),
                     "decode_layer.attn_input.attn_comp_cache.L2", 275u);
                 ds4_cuda_dump_hash_at_slot(comp_selected,
                     (uint64_t)n_selected,
@@ -30300,6 +30353,12 @@ static bool metal_graph_encode_token_raw_swa(
      * plan doc sec 15.5 for the precompute protocol. */
     ds4_gpu_decode_layer_scalars_init();
     for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
+        /* A captured graph bakes the emit scratch in: allocate it before the
+         * first capture. */
+        if ((g->layer_comp_cache_fp8[il] && !metal_graph_comp_emit_scratch(g, 1u)) ||
+            (g->layer_index_comp_cache_fp4[il] && !metal_graph_index_emit_scratch(g, 1u))) {
+            return false;
+        }
         const uint32_t il_ratio          = ds4_layer_compress_ratio(il);
         const bool     emit_il           = (il_ratio != 0u) && (((pos + 1u) % il_ratio) == 0u);
         const uint32_t comp_row_pre      = g->layer_n_comp[il];
@@ -30429,8 +30488,12 @@ static bool metal_graph_encode_token_raw_swa(
             key.cur_hc            = (void *)ds4_gpu_tensor_ptr(g->cur_hc);
             key.after_ffn_hc      = (void *)ds4_gpu_tensor_ptr(g->after_ffn_hc);
             key.raw_cache         = (void *)ds4_gpu_tensor_ptr(g->layer_raw_cache[il]);
-            key.comp_cache        = (void *)ds4_gpu_tensor_ptr(g->layer_attn_comp_cache[il]);
-            key.index_comp_cache  = (void *)ds4_gpu_tensor_ptr(g->layer_index_comp_cache[il]);
+            /* Where the emit writes its F32 row: a later session may reuse
+             * every other address but not the scratch's. */
+            key.comp_cache        = (void *)ds4_gpu_tensor_ptr(
+                g->layer_comp_cache_fp8[il] ? g->comp_emit_scratch : g->layer_attn_comp_cache[il]);
+            key.index_comp_cache  = (void *)ds4_gpu_tensor_ptr(
+                g->layer_index_comp_cache_fp4[il] ? g->index_emit_scratch : g->layer_index_comp_cache[il]);
             key.q                 = (void *)ds4_gpu_tensor_ptr(g->q);
             key.kv                = (void *)ds4_gpu_tensor_ptr(g->kv);
             key.heads             = (void *)ds4_gpu_tensor_ptr(g->heads);
@@ -30514,6 +30577,73 @@ static ds4_gpu_tensor *metal_graph_tensor_row_view(
     return ds4_gpu_tensor_view(base,
                                  (uint64_t)row * row_values * sizeof(float),
                                  row_values * sizeof(float));
+}
+
+static ds4_gpu_tensor *metal_graph_rows_view(const ds4_gpu_tensor *base, uint32_t row,
+                                              uint32_t rows, uint64_t row_bytes) {
+    return ds4_gpu_tensor_view(base, row * row_bytes, rows * row_bytes);
+}
+
+/* Score and select a chunk that outgrows the score buffer, in row tiles.  A
+ * row's scores depend on that row alone, so tiles select what one pass would.
+ * bank names the bank of one consecutive run; UINT32_MAX claims none. */
+static bool metal_graph_index_tiles(
+        ds4_gpu_graph        *g,
+        uint32_t              il,
+        uint32_t              n_comp,
+        uint32_t              n_tokens,
+        uint32_t              pos0,
+        uint32_t              bank,
+        const ds4_gpu_tensor *positions,
+        const ds4_gpu_tensor *seq_id) {
+    const uint64_t heads = DS4_N_INDEXER_HEAD;
+    const uint32_t ratio = ds4_layer_compress_ratio(il);
+    const float scale = 1.0f / sqrtf((float)(DS4_N_INDEXER_HEAD_DIM * DS4_N_INDEXER_HEAD));
+    /* Even tiles: a short last one would leave the chunk-sized scorer. */
+    const uint32_t tiles = (n_tokens + g->score_rows - 1u) / g->score_rows;
+    const uint32_t tile = (n_tokens + tiles - 1u) / tiles;
+    bool ok = true;
+
+    for (uint32_t t = 0; ok && t < n_tokens; t += tile) {
+        const uint32_t n = n_tokens - t < tile ? n_tokens - t : tile;
+        ds4_gpu_tensor *q = metal_graph_rows_view(g->batch_indexer_q, t, n,
+                                                  heads * DS4_N_INDEXER_HEAD_DIM * sizeof(float));
+        ds4_gpu_tensor *w = metal_graph_rows_view(g->batch_indexer_weights, t, n, heads * sizeof(float));
+        ds4_gpu_tensor *qc = metal_graph_rows_view(g->batch_indexer_qc, t, n, heads * 64u);
+        ds4_gpu_tensor *qs = metal_graph_rows_view(g->batch_indexer_q_scale, t, n, heads * 4u * sizeof(float));
+        ds4_gpu_tensor *top = metal_graph_rows_view(g->comp_selected, t, n,
+                                                    DS4_N_INDEXER_TOP_K * sizeof(uint32_t));
+        ds4_gpu_tensor *pos = positions ? metal_graph_rows_view(positions, t, n, sizeof(int32_t)) : NULL;
+        ds4_gpu_tensor *seq = seq_id ? metal_graph_rows_view(seq_id, t, n, sizeof(int32_t)) : NULL;
+        int engaged = 0;
+
+        ok = q && w && qc && qs && top && (!positions || pos) && (!seq_id || seq);
+        if (ok && (!positions || bank != UINT32_MAX)) {
+            ok = ds4_gpu_indexer_score_select_prefill_tensor(
+                     top, g->indexer_scores, q, w, n_comp, n, pos0 + t, DS4_N_INDEXER_HEAD,
+                     DS4_N_INDEXER_HEAD_DIM, ratio, DS4_N_INDEXER_TOP_K, scale, bank,
+                     g->layer_comp_cap[il], g->layer_index_comp_cache_fp4[il],
+                     g->layer_index_comp_scale[il], qc, qs, &engaged) != 0;
+        }
+        if (ok && !engaged) {
+            ok = ds4_gpu_indexer_scores_decode_batch_tensor(
+                     g->indexer_scores, q, w, g->layer_index_comp_cache[il], n_comp, n, pos0 + t,
+                     DS4_N_INDEXER_HEAD, DS4_N_INDEXER_HEAD_DIM, ratio, scale,
+                     g->layer_comp_cap[il], pos, seq, bank, g->layer_index_comp_cache_fp4[il],
+                     g->layer_index_comp_scale[il], qs) != 0 &&
+                 ds4_gpu_indexer_topk_tensor(top, g->indexer_scores, n_comp, n,
+                                             DS4_N_INDEXER_TOP_K, 0u, UINT32_MAX) != 0;
+        }
+
+        ds4_gpu_tensor_free(seq);
+        ds4_gpu_tensor_free(pos);
+        ds4_gpu_tensor_free(top);
+        ds4_gpu_tensor_free(qs);
+        ds4_gpu_tensor_free(qc);
+        ds4_gpu_tensor_free(w);
+        ds4_gpu_tensor_free(q);
+    }
+    return ok;
 }
 
 /* Upload prompt token ids for kernels that need token-aware hash routing. */
@@ -33662,7 +33792,13 @@ static bool metal_graph_encode_layer_attention_batch(
                  * the classic scores+topk pair below is SKIPPED.  Capture
                  * steps and multi-seq batches always fall through. */
                 int rr_engaged = 0;
-                if (ok && !g->batch_capture_step &&
+                if (ok && n_tokens > g->score_rows) {
+                    ok = metal_graph_index_tiles(g, il, n_comp, n_tokens,
+                                                 admit_single_run ? (uint32_t)g->ms_positions[0] : pos0,
+                                                 admit_single_run ? (uint32_t)g->ms_seq_id[0] : UINT32_MAX,
+                                                 seq_positions, seq_id);
+                    rr_engaged = 1;
+                } else if (ok && !g->batch_capture_step &&
                     (admit_single_run || seq_positions == NULL)) {
                     ok = ds4_gpu_indexer_score_select_prefill_tensor(
                              g->comp_selected,
@@ -33923,7 +34059,11 @@ static bool metal_graph_encode_layer_attention_batch(
             /* v0.5 inc-13a: exact mxf4 score+select chain (zero-prefix =>
              * pos0 0, no bank view).  Engaged => skip the classic pair. */
             int rr_engaged = 0;
-            ok = ds4_gpu_indexer_score_select_prefill_tensor(
+            if (n_tokens > g->score_rows) {
+                ok = metal_graph_index_tiles(g, il, n_comp, n_tokens, 0u, UINT32_MAX, NULL, NULL);
+                rr_engaged = 1;
+            } else {
+                ok = ds4_gpu_indexer_score_select_prefill_tensor(
                      g->comp_selected,
                      g->indexer_scores,
                      g->batch_indexer_q,
@@ -33943,6 +34083,7 @@ static bool metal_graph_encode_layer_attention_batch(
                      g->batch_indexer_qc,
                      g->batch_indexer_q_scale,
                      &rr_engaged) != 0;
+            }
             if (ok && rr_engaged) {
                 if (index_stage_profile) {
                     ok = metal_graph_indexer_stage_profile_boundary("score_select",
@@ -37645,14 +37786,16 @@ ds4_context_memory ds4_context_memory_estimate(ds4_backend backend, int ctx_size
             const uint32_t ratio = ds4_layer_compress_ratio(il);
             if (ratio == 0) continue;
             const uint32_t layer_comp_cap = ctx / ratio + 2u;
-            m.compressed_bytes += (uint64_t)layer_comp_cap *
+            if (!fp8_kv)
+                m.compressed_bytes += (uint64_t)layer_comp_cap *
                                   DS4_N_HEAD_DIM *
                                   (DS4_GPU_ATTN_COMP_CACHE_F16 ? sizeof(uint16_t) : sizeof(float));
             if (fp8_kv)
                 m.compressed_bytes += (uint64_t)layer_comp_cap *
                                       (DS4_OPP_C_FP8_ROW_BYTES + DS4_OPP_C_FP8_SCALE_BYTES);
             if (ratio == 4) {
-                m.compressed_bytes += (uint64_t)layer_comp_cap *
+                if (!fp4_index)
+                    m.compressed_bytes += (uint64_t)layer_comp_cap *
                                       DS4_N_INDEXER_HEAD_DIM *
                                       sizeof(float);
                 if (fp4_index)
@@ -37662,10 +37805,7 @@ ds4_context_memory ds4_context_memory_estimate(ds4_backend backend, int ctx_size
         }
         uint64_t attn_stage_cap = (uint64_t)(m.prefill_cap / min_ratio + 2u);
         if (attn_stage_cap < 2u) attn_stage_cap = 2u;
-        m.scratch_bytes = 2ull *
-                          m.comp_cap *
-                          m.prefill_cap *
-                          sizeof(float) +
+        m.scratch_bytes = metal_graph_score_bytes(m.comp_cap, m.prefill_cap) +
                           attn_stage_cap * DS4_N_HEAD_DIM * sizeof(float);
     } else {
         m.raw_cap = ds4_default_raw_cap(ctx);
@@ -44292,6 +44432,26 @@ static ds4_gpu_tensor *ds4_batch_cache_slab_alloc(uint64_t bytes, bool vmm) {
                 (double)bytes / 1048576.0);
     }
     return ds4_gpu_tensor_alloc(bytes);
+}
+
+/* Banks run on their slabs and never touch the shared graph's own caches, so
+ * those keep their shapes as unmapped reservations. */
+static void ds4_batch_unmap_own_caches(ds4_gpu_graph *g) {
+    if (!ds4_batch_vmm_comp_enabled()) { return; }
+    for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
+        ds4_gpu_tensor **own[] = {
+            &g->layer_raw_cache[il],            &g->layer_attn_comp_cache[il],
+            &g->layer_comp_cache_fp8[il],       &g->layer_comp_scale[il],
+            &g->layer_index_comp_cache[il],     &g->layer_index_comp_cache_fp4[il],
+            &g->layer_index_comp_scale[il],
+        };
+        for (size_t i = 0; i < sizeof(own) / sizeof(own[0]); i++) {
+            ds4_gpu_tensor *shape = *own[i] ? ds4_gpu_tensor_reserve(ds4_gpu_tensor_bytes(*own[i])) : NULL;
+            if (!shape) { continue; }
+            ds4_gpu_tensor_free(*own[i]);
+            *own[i] = shape;
+        }
+    }
 }
 
 static bool ds4_batch_slabs_alloc(ds4_batch_slabs *sl, ds4_gpu_graph *g, uint32_t N) {
@@ -54569,6 +54729,50 @@ static int session_payload_write_region(ds4_gpu_graph *g, const payload_region *
 
 
 
+enum payload_rows { PAYLOAD_COMP_ROWS, PAYLOAD_INDEX_ROWS };
+#define PAYLOAD_STAGE_ROWS 4096u
+
+/* Read a file's F32 rows. Beside a packed primary they pass through the emit
+ * scratch, a stage at a time, and are packed as they arrive: the F32 cache
+ * stays unmapped, as live emits leave it. Committed rows are rounded already,
+ * so packing them again is exact. */
+static int payload_read_f32_rows(ds4_gpu_graph *g, uint32_t il, enum payload_rows kind,
+                                 uint64_t row0, uint32_t rows, FILE *fp, uint8_t *buf,
+                                 uint64_t *remaining, char *err, size_t errlen) {
+    const bool index = kind == PAYLOAD_INDEX_ROWS;
+    const uint32_t dim = index ? DS4_N_INDEXER_HEAD_DIM : DS4_N_HEAD_DIM;
+    const uint64_t row_bytes = (uint64_t)dim * sizeof(float);
+    ds4_gpu_tensor *packed = index ? g->layer_index_comp_cache_fp4[il] : g->layer_comp_cache_fp8[il];
+    ds4_gpu_tensor *scales = index ? g->layer_index_comp_scale[il] : g->layer_comp_scale[il];
+    if (!packed) {
+        return payload_read_tensor_span(fp, index ? g->layer_index_comp_cache[il] : g->layer_attn_comp_cache[il],
+                                        row0 * row_bytes, rows * row_bytes, buf, DS4_SESSION_IO_CHUNK,
+                                        remaining, err, errlen);
+    }
+
+    const uint64_t code_bytes = index ? DS4_INDEXER_FP4_ROW_BYTES : DS4_OPP_C_FP8_ROW_BYTES;
+    const uint64_t scale_bytes = index ? DS4_INDEXER_FP4_SCALE_BYTES : DS4_OPP_C_FP8_SCALE_BYTES;
+    for (uint32_t done = 0, n; done < rows; done += n) {
+        n = rows - done < PAYLOAD_STAGE_ROWS ? rows - done : PAYLOAD_STAGE_ROWS;
+        ds4_gpu_tensor *stage = index ? metal_graph_index_emit_scratch(g, n) : metal_graph_comp_emit_scratch(g, n);
+        if (payload_read_tensor_span(fp, stage, 0, n * row_bytes, buf, DS4_SESSION_IO_CHUNK,
+                                     remaining, err, errlen) != 0) { return 1; }
+
+        ds4_gpu_tensor *codes = ds4_gpu_tensor_view(packed, (row0 + done) * code_bytes, n * code_bytes);
+        ds4_gpu_tensor *scale = ds4_gpu_tensor_view(scales, (row0 + done) * scale_bytes, n * scale_bytes);
+        const bool ok = codes && scale && (index
+            ? ds4_gpu_dsv4_indexer_fp4_encode_tensor(stage, codes, scale, n, dim)
+            : ds4_gpu_dsv4_fp8_kv_quantize_tensor(stage, n, dim, DS4_N_ROT, codes, scale)) != 0;
+        ds4_gpu_tensor_free(scale);
+        ds4_gpu_tensor_free(codes);
+        if (!ok) {
+            payload_set_err(err, errlen, "failed to pack restored KV rows");
+            return 1;
+        }
+    }
+    return 0;
+}
+
 /* Increment B: the read-side twin of session_payload_write_region.  Field
  * order and branch structure mirror the writer exactly; the emit scratch
  * used for cross-config staging is transient and always starts at its own
@@ -54672,41 +54876,8 @@ static int session_payload_read_region(ds4_gpu_graph *g, const payload_region *r
                 ds4_gpu_tensor_free(codes);
             }
         } else {
-            rc = payload_read_tensor_span(fp,
-                                          g->layer_attn_comp_cache[il],
-                                          comp_row0 * DS4_N_HEAD_DIM * sizeof(float),
-                                          (uint64_t)rows * DS4_N_HEAD_DIM * sizeof(float),
-                                          buf,
-                                          DS4_SESSION_IO_CHUNK,
-                                          remaining,
-                                          err,
-                                          errlen);
-        }
-        /* P2 Inc2a: F32-row files only -- regenerate the FP8 mirror from
-         * the restored rows (bitwise-idempotent re-encode since the
-         * dsv4_pow2_ceil_scale fix; packed-row files uploaded the mirror
-         * verbatim above and skip this). */
-        if (rc == 0 && !DS4_GPU_ATTN_COMP_CACHE_F16 &&
-            !(row_flags & DS4_SESSION_PAYLOAD_ROWS_FP8_PACKED) &&
-            g->layer_comp_cache_fp8[il] && rows != 0u) {
-            ds4_gpu_tensor *crows = ds4_gpu_tensor_view(g->layer_attn_comp_cache[il],
-                    comp_row0 * DS4_N_HEAD_DIM * sizeof(float),
-                    (uint64_t)rows * DS4_N_HEAD_DIM * sizeof(float));
-            ds4_gpu_tensor *codes = ds4_gpu_tensor_view(g->layer_comp_cache_fp8[il],
-                    comp_row0 * DS4_OPP_C_FP8_ROW_BYTES,
-                    (uint64_t)rows * DS4_OPP_C_FP8_ROW_BYTES);
-            ds4_gpu_tensor *scale = ds4_gpu_tensor_view(g->layer_comp_scale[il],
-                    comp_row0 * DS4_OPP_C_FP8_SCALE_BYTES,
-                    (uint64_t)rows * DS4_OPP_C_FP8_SCALE_BYTES);
-            if (!crows || !codes || !scale ||
-                ds4_gpu_dsv4_fp8_kv_quantize_tensor(crows, rows, DS4_N_HEAD_DIM,
-                                                      DS4_N_ROT, codes, scale) == 0) {
-                payload_set_err(err, errlen, "failed to refresh FP8 mirror after session restore");
-                rc = 1;
-            }
-            ds4_gpu_tensor_free(scale);
-            ds4_gpu_tensor_free(codes);
-            ds4_gpu_tensor_free(crows);
+            rc = payload_read_f32_rows(g, il, PAYLOAD_COMP_ROWS, comp_row0, rows, fp, buf,
+                                       remaining, err, errlen);
         }
         if (rc == 0) rc = payload_read_tensor_span(fp,
                                                    g->layer_attn_state_kv[il],
@@ -54784,40 +54955,8 @@ static int session_payload_read_region(ds4_gpu_graph *g, const payload_region *r
                     ds4_gpu_tensor_free(codes);
                 }
             } else {
-                rc = payload_read_tensor_span(fp,
-                                              g->layer_index_comp_cache[il],
-                                              index_row0 * DS4_N_INDEXER_HEAD_DIM * sizeof(float),
-                                              (uint64_t)irows * DS4_N_INDEXER_HEAD_DIM * sizeof(float),
-                                              buf,
-                                              DS4_SESSION_IO_CHUNK,
-                                              remaining,
-                                              err,
-                                              errlen);
-            }
-            /* P2 Inc3b: F32-row files only -- regenerate the FP4 mirror from
-             * the restored F32 rows (no-Hadamard encode of committed post-QAT
-             * values; bitwise-idempotent since the dsv4_pow2_ceil_scale fix.
-             * Packed-row files uploaded the mirror verbatim above). */
-            if (rc == 0 && !(row_flags & DS4_SESSION_PAYLOAD_ROWS_FP4_PACKED) &&
-                g->layer_index_comp_cache_fp4[il] && irows != 0u) {
-                ds4_gpu_tensor *irows_v = ds4_gpu_tensor_view(g->layer_index_comp_cache[il],
-                        index_row0 * DS4_N_INDEXER_HEAD_DIM * sizeof(float),
-                        (uint64_t)irows * DS4_N_INDEXER_HEAD_DIM * sizeof(float));
-                ds4_gpu_tensor *codes = ds4_gpu_tensor_view(g->layer_index_comp_cache_fp4[il],
-                        index_row0 * DS4_INDEXER_FP4_ROW_BYTES,
-                        (uint64_t)irows * DS4_INDEXER_FP4_ROW_BYTES);
-                ds4_gpu_tensor *scale = ds4_gpu_tensor_view(g->layer_index_comp_scale[il],
-                        index_row0 * DS4_INDEXER_FP4_SCALE_BYTES,
-                        (uint64_t)irows * DS4_INDEXER_FP4_SCALE_BYTES);
-                if (!irows_v || !codes || !scale ||
-                    ds4_gpu_dsv4_indexer_fp4_encode_tensor(irows_v, codes, scale,
-                                                      irows, DS4_N_INDEXER_HEAD_DIM) == 0) {
-                    payload_set_err(err, errlen, "failed to refresh FP4 index mirror after session restore");
-                    rc = 1;
-                }
-                ds4_gpu_tensor_free(scale);
-                ds4_gpu_tensor_free(codes);
-                ds4_gpu_tensor_free(irows_v);
+                rc = payload_read_f32_rows(g, il, PAYLOAD_INDEX_ROWS, index_row0, irows, fp, buf,
+                                           remaining, err, errlen);
             }
             if (rc == 0) rc = payload_read_tensor_span(fp,
                                                        g->layer_index_state_kv[il],
@@ -55206,38 +55345,8 @@ int ds4_session_load_layer_payload(ds4_session *s, FILE *fp,
                                                      err,
                                                      errlen);
         } else {
-            rc = payload_read_tensor_span(fp,
-                                          g->layer_attn_comp_cache[il],
-                                          0,
-                                          (uint64_t)n_comp[i] * DS4_N_HEAD_DIM * sizeof(float),
-                                          buf,
-                                          DS4_SESSION_IO_CHUNK,
-                                          &remaining,
-                                          err,
-                                          errlen);
-        }
-        /* P2 Inc2a: regenerate the FP8 mirror from the restored rows --
-         * the shard stores F32 only, and a stale mirror would otherwise
-         * serve pre-restore codes to the decode read path.  The restored
-         * rows are committed (already E4M3 round-tripped) values, so the
-         * quantize is an exact idempotent re-encode. */
-        if (rc == 0 && !DS4_GPU_ATTN_COMP_CACHE_F16 &&
-            g->layer_comp_cache_fp8[il] && n_comp[i] != 0u) {
-            ds4_gpu_tensor *crows = ds4_gpu_tensor_view(g->layer_attn_comp_cache[il], 0,
-                    (uint64_t)n_comp[i] * DS4_N_HEAD_DIM * sizeof(float));
-            ds4_gpu_tensor *codes = ds4_gpu_tensor_view(g->layer_comp_cache_fp8[il], 0,
-                    (uint64_t)n_comp[i] * DS4_OPP_C_FP8_ROW_BYTES);
-            ds4_gpu_tensor *scale = ds4_gpu_tensor_view(g->layer_comp_scale[il], 0,
-                    (uint64_t)n_comp[i] * DS4_OPP_C_FP8_SCALE_BYTES);
-            if (!crows || !codes || !scale ||
-                ds4_gpu_dsv4_fp8_kv_quantize_tensor(crows, n_comp[i], DS4_N_HEAD_DIM,
-                                                      DS4_N_ROT, codes, scale) == 0) {
-                payload_set_err(err, errlen, "failed to refresh FP8 mirror after KV shard restore");
-                rc = 1;
-            }
-            ds4_gpu_tensor_free(scale);
-            ds4_gpu_tensor_free(codes);
-            ds4_gpu_tensor_free(crows);
+            rc = payload_read_f32_rows(g, il, PAYLOAD_COMP_ROWS, 0, n_comp[i], fp, buf,
+                                       &remaining, err, errlen);
         }
         if (rc == 0) rc = payload_read_tensor_span(fp,
                                                    g->layer_attn_state_kv[il],
@@ -55258,36 +55367,8 @@ int ds4_session_load_layer_payload(ds4_session *s, FILE *fp,
                                                    err,
                                                    errlen);
         if (rc == 0 && ratio == 4) {
-            rc = payload_read_tensor_span(fp,
-                                          g->layer_index_comp_cache[il],
-                                          0,
-                                          (uint64_t)n_index_comp[i] * DS4_N_INDEXER_HEAD_DIM * sizeof(float),
-                                          buf,
-                                          DS4_SESSION_IO_CHUNK,
-                                          &remaining,
-                                          err,
-                                          errlen);
-            /* P2 Inc3b: regenerate the FP4 mirror from the restored F32 rows
-             * (the file stores F32; a stale mirror would serve pre-restore codes
-             * to the scorers).  The committed rows are post-QAT values, so the
-             * no-Hadamard encode reproduces them value-bit-exact. */
-            if (rc == 0 && g->layer_index_comp_cache_fp4[il] && n_index_comp[i] != 0u) {
-                ds4_gpu_tensor *irows_v = ds4_gpu_tensor_view(g->layer_index_comp_cache[il], 0,
-                        (uint64_t)n_index_comp[i] * DS4_N_INDEXER_HEAD_DIM * sizeof(float));
-                ds4_gpu_tensor *codes = ds4_gpu_tensor_view(g->layer_index_comp_cache_fp4[il], 0,
-                        (uint64_t)n_index_comp[i] * DS4_INDEXER_FP4_ROW_BYTES);
-                ds4_gpu_tensor *scale = ds4_gpu_tensor_view(g->layer_index_comp_scale[il], 0,
-                        (uint64_t)n_index_comp[i] * DS4_INDEXER_FP4_SCALE_BYTES);
-                if (!irows_v || !codes || !scale ||
-                    ds4_gpu_dsv4_indexer_fp4_encode_tensor(irows_v, codes, scale,
-                                                      n_index_comp[i], DS4_N_INDEXER_HEAD_DIM) == 0) {
-                    payload_set_err(err, errlen, "failed to refresh FP4 index mirror after restore");
-                    rc = 1;
-                }
-                ds4_gpu_tensor_free(scale);
-                ds4_gpu_tensor_free(codes);
-                ds4_gpu_tensor_free(irows_v);
-            }
+            rc = payload_read_f32_rows(g, il, PAYLOAD_INDEX_ROWS, 0, n_index_comp[i], fp, buf,
+                                       &remaining, err, errlen);
             if (rc == 0) rc = payload_read_tensor_span(fp,
                                                        g->layer_index_state_kv[il],
                                                        0,
@@ -60680,10 +60761,7 @@ int ds4_cont_bank_restore_payload(ds4_batch_ctx *ctx, uint32_t bank,
         const uint32_t rows = n_comp[il];
         const bool fp8_mirrors = !DS4_GPU_ATTN_COMP_CACHE_F16 &&
                                  wg->layer_comp_cache_fp8[il] && wg->layer_comp_scale[il];
-        const bool file_fp8 = (row_flags & DS4_SESSION_PAYLOAD_ROWS_FP8_PACKED) != 0;
-        const bool want_f32 = DS4_GPU_ATTN_COMP_CACHE_F16 ? true
-                            : (!file_fp8 || !fp8_mirrors);
-        if (want_f32 && !metal_graph_cache_ensure_rows(wg->layer_attn_comp_cache[il],
+        if (!fp8_mirrors && !metal_graph_cache_ensure_rows(wg->layer_attn_comp_cache[il],
                 row0, rows,
                 DS4_GPU_ATTN_COMP_CACHE_F16
                     ? (uint64_t)DS4_N_HEAD_DIM * sizeof(uint16_t)
@@ -60703,9 +60781,7 @@ int ds4_cont_bank_restore_payload(ds4_batch_ctx *ctx, uint32_t bank,
             const uint32_t irows = n_index_comp[il];
             const bool fp4_mirrors = wg->layer_index_comp_cache_fp4[il] &&
                                      wg->layer_index_comp_scale[il];
-            const bool file_fp4 = (row_flags & DS4_SESSION_PAYLOAD_ROWS_FP4_PACKED) != 0;
-            const bool want_if32 = !file_fp4 || !fp4_mirrors;
-            if (want_if32 && !metal_graph_cache_ensure_rows(wg->layer_index_comp_cache[il],
+            if (!fp4_mirrors && !metal_graph_cache_ensure_rows(wg->layer_index_comp_cache[il],
                     row0, irows,
                     (uint64_t)DS4_N_INDEXER_HEAD_DIM * sizeof(float),
                     "bank restore index cache", il)) rc = 1;
@@ -64010,6 +64086,7 @@ static int ds4_batch_ctx_create_impl(ds4_engine *e, int ctx_size, int max_seq, i
         free(ctx);
         return 1;
     }
+    ds4_batch_unmap_own_caches(&ctx->g);
     ctx->g.quality = e->quality;
     ctx->g.power_percent = e->power_percent > 0 ? (uint32_t)e->power_percent : 100u;
 
@@ -64260,6 +64337,7 @@ static int ds4_batch_ctx_create_impl(ds4_engine *e, int ctx_size, int max_seq, i
                 metal_graph_alloc_bytes_estimate(&e->weights, &e->weights.layer[0],
                                                  src, (uint32_t)ent, spc,
                                                  e->mtp_ready, e->dspark_ready) +
+                metal_graph_sticky_estimate((uint32_t)ent) +
                 (1024ull << 20);
             const uint64_t want_pre_clamp = want;   /* memgov D0b-3 (S3) */
             /* Clamp to what remains after the commons keeps its own floor. */

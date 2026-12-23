@@ -22078,8 +22078,8 @@ static int indexer_scores_launch(
                 (uint64_t)n_tokens * n_head,
                 "indexer_score_one_direct.input.weights", 660u + il);
             /* index_comp: n_comp * head_dim floats (large; FNV-1a is fine). */
-            ds4_cuda_dump_hash_at_slot(index_comp,
-                (uint64_t)n_comp * head_dim,
+            ds4_cuda_dump_hash_at_slot(index_fp4 ? index_fp4 : index_comp,
+                (uint64_t)n_comp * (index_fp4 ? head_dim / 2 / sizeof(float) : head_dim),
                 "indexer_score_one_direct.input.index_comp", 720u + il);
             /* scores BEFORE kernel: n_tokens * n_comp floats.  If the
              * captured replay sees stale data in [n_actual, n_comp_max)

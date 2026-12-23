@@ -2545,8 +2545,12 @@ fn deepseek_graph_bytes(s: Shape, ctx: u64, native: u32) -> u64 {
         + used * hidden;
     let (cache, state) = deepseek_cache_bytes(s, ctx, native);
     let bytes = cache + 2 * state;
+    // C metal_graph_score_bytes: score rows up to DS4_INDEX_SCORE_CELLS and
+    // the one mask row.
+    let keys = ctx / 4 + 2;
+    let score_rows = (4096 * (65_536 / 4 + 2) / keys).min(pc);
     bytes
-        + (2 * (ctx / 4 + 2) * pc
+        + (keys * (score_rows + 1)
             + u64::from(s.n_indexer_top_k) * pc
             + 129 * u64::from(s.n_vocab)
             + pc * row)
@@ -7286,10 +7290,10 @@ exit 1
         let _env = lock_test_env();
         let _raw = EnvGuard::unset("DS4_METAL_GRAPH_RAW_CAP");
         for (shape, ctx, native, expected) in [
-            (crate::shape::SHAPE_FLASH, 8192, 4096, 4_958_202_776),
-            (crate::shape::SHAPE_PRO, 8192, 4096, 8_238_630_040),
-            (crate::shape::SHAPE_FLASH, 262144, 4096, 11_644_600_216),
-            (crate::shape::SHAPE_FLASH, 8192, 256, 638_909_336),
+            (crate::shape::SHAPE_FLASH, 8192, 4096, 4_924_623_776),
+            (crate::shape::SHAPE_PRO, 8192, 4096, 8_205_051_040),
+            (crate::shape::SHAPE_FLASH, 262144, 4096, 9_765_756_832),
+            (crate::shape::SHAPE_FLASH, 8192, 256, 636_818_336),
         ] {
             let req = ServingRequest {
                 ctx,
