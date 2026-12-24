@@ -8,6 +8,23 @@ for exact provenance. Historical entries retain their original scope.
 
 ## Unreleased
 
+- Baekpica added [INTELLECT-4 hVQ](docs/models/intellect4-vq.md) to the CUDA
+  hosts. The DeepSeek V4 Flash graph now reads R13+8 routed experts, and the
+  hosts render and parse INTELLECT-4's own prompt format, reasoning and tool
+  calls. On one GB10 six frontiers from 2K to 64K averaged 2,565 prefill
+  and 24.5 decode tok/s, against 1,077 and 18.6 in the first draft.
+  A prompt of 1,047,552 tokens took 641.5 seconds, and decode kept 22.4 tok/s
+  behind it.
+  [PR #183](https://github.com/Baekpica/ds4-dfm-rs/pull/183) · [Rounds](docs/evidence/campaigns/2026-12/intellect4-optimization.md) · [Fidelity and serving](docs/evidence/campaigns/2026-12/intellect4-gb10.md)
+
+- Fixed two faults of DeepSeek V4 Flash and Pro on CUDA. Index keys emitted
+  while decoding were 11.3 times too large, so past 2,048 tokens of context
+  generated rows outranked the prompt in the ratio-4 layers. After a prompt
+  whose length was no multiple of four, the next compressed row pooled the
+  wrong tokens. V4 graphs also decode one token with fewer waits and hold
+  less memory at long context.
+  [PR #183](https://github.com/Baekpica/ds4-dfm-rs/pull/183) · [State fix](docs/evidence/campaigns/2026-12/intellect4-optimization.md#state-fix-a-wrong-compressed-row-after-every-chunk)
+
 - Baekpica sped up NemoChonk-Flash Preview hVQ prefill again on GB10.
   With three proposals the 64K incremental frontier rose from 1,239.86
   to 1,542.16 tok/s and the 512K → 1M step from 978.55 to 1,109.67. In an

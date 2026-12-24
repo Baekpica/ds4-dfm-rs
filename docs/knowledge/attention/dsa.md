@@ -60,6 +60,15 @@ fell from 48–62 to 7.4 µs a layer, 16,384 from about 350 to 15. The first
 version loaded one value a thread and lost to the radix kernel it replaced.
 [INTELLECT-4 round 8](../../evidence/campaigns/2026-12/intellect4-optimization.md#8-a-decoded-tokens-rows-in-spans)
 
+Where prefill and decode pack a cache in different kernels, compare the bytes
+both write for one row. V4's one-row kernel left out the Hadamard transform's
+1/√128, so a generated row's key was 11.3 times too large and outscored the
+prompt. Contexts under 2,048 tokens hide this: there a layer attends to every
+row. Over 4,096 tokens decoded after a 4,096-token prompt, agreement with the
+reference rose from 95.7% to 96.4%, in the last 512 from 92.7% to 94.7%. See
+`check_one_row_pack` in `tests/cuda_long_context_smoke.c` and
+[INTELLECT-4 on GB10](../../evidence/campaigns/2026-12/intellect4-gb10.md#what-the-flash-graph-needed).
+
 Index selection has little recency bias: 26% of a 131K–262K append's
 choices fell outside a 131,072-row ring. Reading each chosen spilled row
 held that append at 247 tok/s. For a wide append, read the layer's whole

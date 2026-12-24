@@ -1,0 +1,19 @@
+INTELLECT-4 284B-A13B hVQ on one DGX Spark, no drafter
+Engine source fdc7fbb280119b5f1e0cc66c8dd9d41e5c9a34cb
+Benchmark SHA256 ccf96d6fc702f6be1122fae6c0e9ca587deffed8c5e1f6d2c2387e2de1f3246a
+Artifact Baekpica/INTELLECT-4-VQ-GGUF revision 6e3569f31167964e9bc2316989e1c9a1c5dd9a53
+Part hashes in its SHA256SUMS, SHA256 fa91236c555a800ed0c66cbb6a40e1d4eb98d41cde03add4d0b7fcf243345b3a
+Prime Intellect source c3971e3c25929870745a9fc18238ad3150330f52
+Input tests/long_context_story_prompt.txt SHA256 29363eab21bbbccaeea8e13f669e7ce05e8eafc48e31fcf9b725edabb2058666
+Concatenate 68 copies with one newline after each, SHA256 e6ad583452029486bd17386baeccb852feaec880f88ab2f9c50b0258e0484464
+GB10, 48 SMs, driver 620.70.10, CUDA 13.5.79, sm_121a
+Linux boot ba7b8849-23ab-481b-882d-0c8033687022, nvidia-clocks.service 300–2200 MHz
+328 samples at >=90% utilization, 2184–2190 MHz, at most 77 C
+Fresh Rust process, 1,048,576 token allocation, 4,096 row chunks, one 2,048 token warm-up prefill. Model load and hash checks excluded.
+A cold 65,472 token prefill, then four doublings to 1,047,552. The last step adds 523,776 tokens.
+64 greedy tokens per frontier, the first generation step included.
+1,047,552 prompt tokens in 641.5 s of prefill, 1633.01 tok/s
+tools/host_memory_guard.py reserve and trip 2 GiB, PSI limit 40%, min available 11.18 GiB, max full avg10 0.00%, exit 0
+Build with make CUDA_ARCH=sm_121 ds4-bench
+Command under the guard
+taskset -c 5-9,15-19 ./ds4-bench --cuda -m "$MODEL" --prompt-file "$STORY" --ctx-alloc 1048576 --warmup-prefill 2048 --ctx-start 65472 --ctx-max 1047552 --step-mul 2 --gen-tokens 64 --csv "$CSV" --dump-frontier-logits-dir "$OUT"

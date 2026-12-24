@@ -51,3 +51,29 @@ The GGUF stores Prime Intellect's recommended sampling, temperature 1.0 and top-
 | `DS4_FLASH_INDEX` | A run of 64 or more rows picks its compressed rows on MXF4 tiles and writes no scores; up to eight decoded tokens score and pick one by one. `0` uses V4 Flash's shared kernels. Shared with DeepSeek V4 Flash. |
 
 The other switches are DeepSeek V4 Flash's. [CUDA variables](../../misc/cuda-env-vars.md)
+
+## Memory
+
+The release takes 92.8 GiB on the device. `--check-config` quotes a session of 64K, 256K or 1M tokens at 104.0, 105.0 or 108.8 GiB in all, with 4,096-row chunks and 6 GiB left to the host. A second session adds 0.8, 1.6 or 4.9 GiB. [Quotes](../evidence/campaigns/2026-12/intellect4-gb10.md#memory)
+
+## Prefix reuse
+
+A request that shares a prefix with the live session or a stored one resumes there. Compressed rows keep every position, so a changed prompt replays from a 128-token boundary while the 128-row raw window under it is still in the ring, at most 4,224 rows below the newest. A disk record keeps only the window at its end: it serves an extension of its own tokens, not a cut. [How and measurements](../evidence/campaigns/2026-12/intellect4-gb10.md#prefix-reuse)
+
+## Verification
+
+```sh
+make CUDA_ARCH=sm_121 ds4 ds4-server ds4-bench tests/intellect4_quality
+make CUDA_ARCH=sm_121 gate-intellect4
+head -c 23600 tests/long_context_story_prompt.txt > check.txt
+./ds4 --cuda -m "$model" --serving-check --prompt-file check.txt
+```
+
+`tests/intellect4_quality MODEL cases.json result.jsonl` scores held-out text through the engine: each case has a `case` name, token `ids` and `positions`, with a reference's `nll` and `top1` at each. [Fidelity, engine scores and serving checks](../evidence/campaigns/2026-12/intellect4-gb10.md) · [Speed](../benchmarks/performance.md#intellect-4-hvq)
+
+## Limits
+
+- Text only. No drafter: the source publishes no MTP weights.
+- Two sessions at a time are qualified. `--max-seqs auto` takes both when memory allows, at the native context too.
+- The routed experts hold 2.625 bits a weight. Against the source the release keeps 93.0% of the next tokens on held-out text, 94.8% in reasoning, answers and tool calls.
+- No weight server and no distributed run.

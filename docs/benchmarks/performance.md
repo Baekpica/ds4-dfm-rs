@@ -59,6 +59,21 @@ Tencent Hy4-flash MXQ's `MQ-Q5-Q8` recipe on one DGX Spark processed **1,170.10 
 
 The published [Qwen3.8 Flash Next Base FP8-PLE measurements](../models/qwen38-ple-fp8.md) used the same novel, frontiers and generation length. Hy4 reached **88.4%** of Qwen's 1,323.1 prefill tok/s and **72.5%** of its 28.93 decode tok/s (MQ-Q5: 89.7% and 67.4%). The Qwen reference takes the median of three run means and used its 2 GiB PLE cache, an 8,192-token chunk cap and embedded MTP. Hy4's single run used SSD Engram and the separate DFly2. An MQ-Q5-Q8 decode token reads 11.17 GB of weights (MQ-Q5: 13.45 GB), which bounds plain decode at 21.5 tok/s on this host. [Hy4 optimization and quality measurements](../evidence/campaigns/2026-11/hy4-optimization-2026-11-19.md).
 
+## INTELLECT-4 hVQ
+
+One GB10 at `fdc7fbb2`, 4,096-row chunks and 64 greedy tokens per point, no
+drafter. Six incremental frontiers from 2K to 64K averaged **2,565.41
+prefill and 24.49 decode tok/s**. Two more processes stayed within 2,559–2,563
+and 24.4–25.0. In a 1M allocation the steps to 128K, 256K, 512K and 1M ran at
+2,389, 2,174, 1,813 and 1,365 prefill and 24.5, 24.2, 23.6 and 22.4 decode
+tok/s; the 1,047,552 tokens took 641.5 seconds.
+
+![INTELLECT-4 text throughput from 2K to 1M on GB10](../../speed-bench/gb10_spark_intellect4_hvq_fdc7fbb2_ts.svg)
+
+[CSV](../../speed-bench/gb10_spark_intellect4_hvq_fdc7fbb2.csv) · [Run details](../../speed-bench/gb10_spark_intellect4_hvq_fdc7fbb2.meta.txt) · [Repeat](../../speed-bench/gb10_spark_intellect4_hvq_fdc7fbb2_repeat.csv) · [64K–1M CSV](../../speed-bench/gb10_spark_intellect4_hvq_fdc7fbb2_long.csv) · [Run details](../../speed-bench/gb10_spark_intellect4_hvq_fdc7fbb2_long.meta.txt) ·
+[Optimization rounds](../evidence/campaigns/2026-12/intellect4-optimization.md) ·
+[Fidelity, memory and limits](../evidence/campaigns/2026-12/intellect4-gb10.md)
+
 ## NemoChonk-Flash Preview hVQ
 
 One GB10 at `68a3b46d`, 4,096-row chunks, 3 proposals and 64 greedy
