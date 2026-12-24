@@ -125,6 +125,7 @@ The means of the first six are 2,565.41 and 24.49 tok/s; two more processes gave
 | Another question on the same text | 6,599 | 6,528 | 1.13 s |
 | Next turn from disk, after a restart | 13,307 | 13,296 | 0.35 s |
 | Key halfway into 256K tokens, found | 256,224 | 0 | 109.1 s |
+| Key 30% into 1M tokens, found | 1,040,382 | 0 | 632.0 s |
 
 - Chat completions, Messages and Responses returned the expected text, tool calls and answers to tool results, buffered and streamed (`tests/chat_template_live.py`): 18 requests, and 22 on a server with two sessions of 262,144 tokens, where pairs ran side by side.
 - Arithmetic, code, Korean and logic questions at low, high and max reasoning, one with the default sampling and one with reasoning off: 14 of 14 right.
