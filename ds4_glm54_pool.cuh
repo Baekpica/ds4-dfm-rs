@@ -36,7 +36,9 @@ namespace glm54 {
 
 enum { POOL_CLASSES = 2, POOL_IO_THREADS = 8, POOL_PIECE = 1u << 20, POOL_STAGE = 128 };
 static constexpr uint64_t POOL_SEGMENT = 512ull << 20, POOL_BLOCK = 32ull << 20;
-static constexpr double POOL_SLOW_S = 0.1;
+// A block this slow made the kernel compact. Rest three times as long after it, which
+// holds memory pressure near a quarter, and end the growth after five seconds of them.
+static constexpr double POOL_SLOW_S = 0.1, POOL_SLOW_REST = 3.0, POOL_SLOW_MOST = 5.0;
 // Bytes of the 13-bit class: 28 of 75 MoE layers, each read twice a token.
 static constexpr double POOL_LOOP_SHARE = 0.42;
 // Tokens after which a use counts half.
@@ -73,14 +75,16 @@ static double now_s() {
  * 190 GB/s, and O_DIRECT fills both alike.
  *
  * Once the kernel is out of whole 2 MiB blocks it compacts for each page and
- * stalls the host: a block of 32 MiB takes a second instead of 3 ms. The
- * first slow one ends the segment (null) and with it the pool's growth. */
+ * stalls the host: a block of 32 MiB takes a second instead of 3 ms. One slow
+ * block means little, as after a build: the next ones may be quick again. When
+ * `slow`, the seconds spent on them, runs out the segment ends (null) and with
+ * it the pool's growth. */
 static void segment_free(uint8_t *ptr, uint64_t bytes) {
     for (uint64_t at = 0; at < bytes; at += POOL_BLOCK) { (void)cuMemUnmap((CUdeviceptr)ptr + at, POOL_BLOCK); }
     (void)cuMemAddressFree((CUdeviceptr)ptr, POOL_SEGMENT);
 }
 
-static uint8_t *segment_alloc() {
+static uint8_t *segment_alloc(double *slow) {
     CUmemAllocationProp prop = {};
     prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
     prop.location.type = CU_MEM_LOCATION_TYPE_HOST_NUMA;
@@ -100,7 +104,11 @@ static uint8_t *segment_alloc() {
         ok = cuMemMap(base + held, POOL_BLOCK, 0, handle, 0) == CUDA_SUCCESS;
         (void)cuMemRelease(handle);
         held += ok ? POOL_BLOCK : 0;
-        ok = ok && now_s() - t < POOL_SLOW_S;
+        const double took = now_s() - t;
+        if (took < POOL_SLOW_S) { continue; }
+        *slow += took;
+        ok = ok && *slow < POOL_SLOW_MOST;
+        if (ok) { std::this_thread::sleep_for(std::chrono::duration<double>(took * POOL_SLOW_REST)); }
     }
     if (ok && held == POOL_SEGMENT && cuMemSetAccess(base, POOL_SEGMENT, access, 2) == CUDA_SUCCESS) { return (uint8_t *)base; }
     segment_free((uint8_t *)base, held);
@@ -176,7 +184,7 @@ public:
             unsigned loop = 0;
             for (const auto &s : segments_) { loop += s.cls; }
             const int cls = loop < POOL_LOOP_SHARE * (segments_.size() + 1);
-            uint8_t *p = segment_alloc();
+            uint8_t *p = segment_alloc(&slow_);
             full_ = !p;
             if (p) { add(p, cls); }
         }
@@ -191,6 +199,7 @@ public:
             if (!take(&s)) { return false; }
             segment_free(s.ptr, POOL_SEGMENT);
             full_ = false;
+            slow_ = 0;
         }
         return true;
     }
@@ -385,6 +394,7 @@ private:
     std::vector<pool_slot *> class_[POOL_CLASSES], free_[POOL_CLASSES];
     std::vector<pool_segment> segments_, lent_;
     bool full_ = false;   // the host has no more whole blocks
+    double slow_ = 0;     // seconds slow blocks have taken since the pool last shrank
 
     void add(uint8_t *ptr, int cls) {
         pool_segment s{ptr, cls, {}};
