@@ -78,6 +78,15 @@ in the fused kernel. A one-row decode keeps per-row reads.
 
 At 64 queries × 131,072 candidates, ERNIE's FP8 score tile (`b410bc9c`) used packed codes directly and applied the power-of-two scales after the dot. Replay fell from 3.52 to 0.82 ms. Allowing score tiles to fill all available scratch instead lowered a real 270K append from 745.70 to 728.03 tok/s. At 270,208 candidates, shortening the reproducer tile from 155 to 16 rows raised the selector L2 hit rate from 7.7% to 80.4%. At 1M candidates split selection reduced one row from 494.6 to 64.6 µs. [Long-context score and select campaign](../../evidence/campaigns/2026-11/ernie55-optimization-2026-11-30-r2.md)
 
+The floor carries over to 32 E4M3 heads and a top 2,048. GLM-5.4 ranks one
+key in 32, keeps the pairs above the 120th sample (about 3,800 a row) and
+selects from those. Once the score rows leave L2, near 128K keys, ranking
+them costs more than scoring: 69 against 42 ms for 2,048 rows over 393K keys.
+With the floor both take 47 ms, with the same picks. The 128K → 256K step rose
+from 411 to 466 tok/s and 256K → 512K from 306 to 402. Rows whose floor kept
+too few pairs or too many go back to score rows. [Rounds](../../evidence/campaigns/2026-12/glm54-gb10.md#rounds) ·
+[Kernel](../../../cuda/index_floor.cuh) · `DS4_GLM54_FLOOR=0`
+
 Xing’s 64 FP8 index heads rank every causal key including the current position. It has no reserved recent band or attention sinks. Its 32-real-query layer-zero replay at 64K reproduced all 65,536 selected IDs with the shared score kernel. [Xing score and selection](../../evidence/campaigns/2026-12/xing41-gb10.md#sparse-mla-and-index-scoring)
 
 ## Numerical constraints and performance bound
