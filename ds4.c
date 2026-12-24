@@ -31156,6 +31156,13 @@ static bool emit_stash_index_row(ds4_gpu_graph *g, uint32_t il, uint32_t seq, ui
                                (uint64_t)DS4_INDEXER_FP4_SCALE_BYTES) != 0;
 }
 
+/* The layer whose index rows end a step's ratio-4 emits. */
+static uint32_t last_ratio4_layer(void) {
+    uint32_t il = DS4_N_LAYER - 1u;
+    while (il > 0u && ds4_layer_compress_ratio(il) != 4u) { il--; }
+    return il;
+}
+
 /* P1 (partial-prefix fork): undo the replay's recomputation of the pre-copied
  * ratio-4 boundary row.  A partial fork rewinds bank seq's ratio-4 counters
  * to R/4 but leaves the byte-valid row R/4 in the cache; the suffix's first
@@ -31175,14 +31182,15 @@ static bool ms_emit_keep_restore(ds4_gpu_graph *g, uint32_t il, uint32_t seq,
     const uint32_t keep = g->ms_emit_keep[seq];
     if (row0 >= keep) {
         /* v0.5.5 (task #14): the suppression is SPENT once the counters pass
-         * the threshold -- ratio-4 layers advance in lockstep, so the first
-         * layer to arrive here proves the boundary row was already restored.
+         * the threshold in every layer.  A step may emit several rows one by
+         * one in each layer in turn (a nine-token replay emits two), so only
+         * the last layer's index row proves that all restored their own.
          * Clearing re-opens cont-graph capture for this bank: a nonzero
          * ms_emit_keep excludes every step containing the bank from the
          * capture eligibility scan, and it previously stayed set for the
          * bank's remaining lifetime (eager-decode tax that accumulated with
          * partial-fork history). */
-        if (keep != 0u) g->ms_emit_keep[seq] = 0u;
+        if (keep != 0u && indexer && il == last_ratio4_layer()) { g->ms_emit_keep[seq] = 0u; }
         return true;
     }
     if (!indexer) {

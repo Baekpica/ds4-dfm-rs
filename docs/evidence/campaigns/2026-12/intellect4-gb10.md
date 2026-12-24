@@ -62,15 +62,17 @@ Captured graphs and eager launches gave the same 12,291 values. The [optimizatio
 
 A re-rendered conversation shares a prefix with the live one and then differs. Raw rows and compressed rows stay in place, but the windows the compressors were filling exist only at the newest position. `v4_rewind` cuts at the last multiple of 128 that leaves four shared tokens and replays from there. The first replayed chunk builds the ratio-4 row across the cut from stale inputs, so the engine keeps that row and writes it back. The 128-row raw window must still be in the ring, which holds 4,352 rows.
 
-Three held-out rows, each resent after a 1,500-token branch and each with an edited tail: 390 positions decoded after the cut, against the same prompt prefilled from zero. The floor is that prompt prefilled in two pieces instead of one.
+Three held-out rows after a 1,500-token branch, each resent with 5,125 and with 5,129 tokens and each with an edited tail of 1,500 and of 1,501: 780 positions decoded after the cut, against the same prompt prefilled from zero. The floor is that prompt prefilled in two pieces instead of one.
 
 | | Mean KL | Same top token |
 |---|---:|---:|
-| Two pieces against one, the floor | 0.0108 | 382 of 390 |
-| Rewound against one | 0.0092 | 382 |
-| Rewound against two | 0.0131 | 385 |
+| Two pieces against one, the floor | 0.0017 | 776 of 780 |
+| Rewound against one | 0.0021 | 773 |
+| Rewound against two | 0.0018 | 777 |
 
-A resend of 5,125 tokens kept 5,120, a prompt edited after token 5,000 kept 4,992. `tests/test_v4_rewind.c` checks where the cut falls. Those runs are of `8543c2cc`; the server's turns below are of `fdc7fbb2`.
+The resends kept 5,120 tokens, the prompts edited after token 5,000 kept 4,992. In every layer the rows below the cut and the kept row held their values.
+
+Codex's review of [PR #183](https://github.com/Baekpica/ds4-dfm-rs/pull/183) found a fault in the serial lane's first version. A replay that ends inside a group of four emits its rows one by one, and the first layer's second row ended the write-back for the whole graph. In a replay of nine or of 1,509 tokens, 20 of 21 K/V rows and all 21 index keys stayed stale. The write-back now ends with the last ratio-4 layer. The 1,509-token replay went from KL 0.0042 to 0.00005 against two pieces, two of three rows bit for bit. A server's sessions emit a replay in one piece and were not affected. `tests/test_v4_rewind.c` checks where the cut falls and that every layer gets its row back.
 
 ## Memory
 
