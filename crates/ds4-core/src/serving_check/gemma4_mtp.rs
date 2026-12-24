@@ -278,8 +278,12 @@ fn mtp_replay<'a>(
 
 /// Compare the state after a speculative block with a one-row replay of the
 /// same tokens: the frontier logits, the argmax, and the saved payloads.
+/// The block's frontier against `tokens` fed one at a time from `snap`. A
+/// moved top-1 has to be a near tie between that and a prefill of `history`,
+/// the prompt through the block.
 fn mtp_compare(
     s: &mut Session<'_>,
+    history: &[i32],
     snap: &SessionSnapshot,
     tokens: &[i32],
     spec_logits: &[f32],
@@ -295,7 +299,21 @@ fn mtp_compare(
     }
     let plain_logits = s.copy_logits(vocab)?;
     s.save_payload(&plain_path)?;
-    let same_pick = argmax(spec_logits) == argmax(&plain_logits);
+    let same_pick = argmax(spec_logits) == argmax(&plain_logits) || {
+        s.invalidate();
+        s.sync(&TokenBuffer::from_tokens(history.to_vec()))?;
+        let row = |logits| Rows {
+            logits: vec![logits],
+            tokens: Vec::new(),
+        };
+        let (fed, prefilled) = (row(plain_logits.clone()), row(s.copy_logits(vocab)?));
+        let refs = [("one by one", &fed), ("prefill", &prefilled)];
+        match compare(&refs, &row(spec_logits.to_vec()), 0) {
+            Measured::Works(_) => true,
+            Measured::Wrong(detail) => return Err(fail(format!("the {tag} frontier: {detail}"))),
+            _ => false,
+        }
+    };
     let abs = mtp_max_abs(spec_logits, &plain_logits);
     let rel = mtp_rel_l2(spec_logits, &plain_logits);
     let bytes = mtp_first_diff(&spec_path, &plain_path)?.is_none();
@@ -620,8 +638,13 @@ pub(super) fn sidecar_gate(model: &Model, prompt: &[i32], ctx: i32, n: usize) ->
                 )));
             }
             let logits = s.copy_logits(vocab)?;
-            let (max_abs, rel_l2, pick, payload_equal) =
-                mtp_compare(&mut s, &cap.snap, &tokens, &logits, vocab, "block")?;
+            let mut history = prompt.to_vec();
+            history.extend(&cap.ids[..frontier as usize - prompt.len()]);
+            let rows = history.len();
+            history.extend(&tokens);
+            let (max_abs, rel_l2, pick, payload_equal) = mtp_compare(
+                &mut s, &history, &cap.snap, &tokens, &logits, vocab, "block",
+            )?;
             if !pick && (!gemma || exact) {
                 return Err(fail("the block frontier moved its argmax"));
             }
@@ -648,6 +671,7 @@ pub(super) fn sidecar_gate(model: &Model, prompt: &[i32], ctx: i32, n: usize) ->
             let stop_logits = stop.copy_logits(vocab)?;
             let (stop_max_abs, stop_rel_l2, stop_pick, stop_payload_equal) = mtp_compare(
                 &mut stop,
+                &history[..rows + stop_len],
                 &cap.snap,
                 &tokens[..stop_len],
                 &stop_logits,
