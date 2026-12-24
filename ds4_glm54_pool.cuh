@@ -33,7 +33,7 @@
 
 namespace glm54 {
 
-enum { POOL_CLASSES = 2, POOL_IO_THREADS = 8, POOL_PIECE = 1u << 20, POOL_STAGE = 48 };
+enum { POOL_CLASSES = 2, POOL_IO_THREADS = 8, POOL_PIECE = 1u << 20, POOL_STAGE = 128 };
 static constexpr uint64_t POOL_SEGMENT = 512ull << 20;
 static constexpr double POOL_SLOW_S = 0.4;
 // Bytes of the 13-bit class: 28 of 75 MoE layers, each read twice a token.

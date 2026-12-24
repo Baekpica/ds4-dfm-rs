@@ -12,7 +12,7 @@
 #include "cuda/axk2_topk.cuh"
 #include "cuda/glm_vq_decode.cuh"
 #include "cuda/glm_vq_q4p.cuh"
-#include "cuda/minimax_mma8w.cuh"
+#include "cuda/flash_tiles.cuh"
 #ifdef DS4_CUDA_HAVE_MXF4
 #include "cuda/glm_vq_q4f8.cuh"
 #endif
@@ -54,12 +54,12 @@ enum { GLM54_BOOK = 8192 * 8 };   // every codebook in the 13-bit kernels' size
     X(prep, (GLM54_V + GLM54_V / 16 + 256) / 4 * 2)
 // Bytes per token of a call.
 #define GLM54_CALL_BYTES(X)                                                                                            \
-    X(h, GLM54_H * 4) X(entry, GLM54_H * 2) X(act, GLM54_H) X(scales, GLM54_H / GLMVQ_MMA8_K * 4)                      \
+    X(h, GLM54_H * 4) X(entry, GLM54_H * 2) X(act, GLM54_H) X(scales, 4)                      \
     X(ids, GLM54_USED * 4) X(weights, GLM54_USED * 4)                                                                  \
     X(selected, GLM54_LOOP_CHAINS * GLM54_TOPK * 4)
 
-enum { GLM54_PAIRS = 16384, GLM54_ALIGN = 256, GLM54_MIN_WIDE = 128 };
-enum { GLM54_COPIES = 32 };   // records a batch keeps in device memory
+enum { GLM54_PAIRS = 32768, GLM54_ALIGN = 256, GLM54_MIN_WIDE = 128 };
+enum { GLM54_COPIES = 64, GLM54_ITEM = flash_tiles::PAIRS };   // records a batch keeps in device memory, pairs an item
 enum { GLM54_MAP_ROWS = 4096, GLM54_ATT_ROWS = 2048 };   // rows mapped, and rows attending, at a time
 static_assert(GLM54_WINDOW_ROWS % GLM54_MARK_ROWS == 0 && GLM54_ATT_ROWS + GLM54_WINDOW <= GLM54_MARK_ROWS);
 
@@ -71,9 +71,9 @@ struct glm54_views {
     GLM54_CALL_BYTES(GLM54_FIELD)
 #undef GLM54_FIELD
     glm54::bf *kv_b;                      // dequantized kv_b of the current layer
-    glm54::bf *gate, *up, *down;          // [PAIRS][2048], [PAIRS][2048], [PAIRS][6144]
-    uint8_t *mid;
-    float *mid_scale, *logits;
+    glm54::bf *gate, *up, *down;          // dense FFN rows; [PAIRS][6144]
+    uint8_t *mid;                         // [PAIRS][2048], down's input
+    float *mid_scale, *part_scale, *logits;
     glm54::token_run *runs;
     glm54::pair_ref *refs;
     uint32_t *tokens;
@@ -106,16 +106,17 @@ static uint64_t glm54_lay(glm54_views *v, uint8_t *base, unsigned cap, unsigned 
 #undef GLM54_FIELD
     const uint64_t pairs = GLM54_PAIRS;
     take(v->kv_b, (uint64_t)GLM54_HEADS * GLM54_KV_B * GLM54_LATENT_D * 2);
-    take(v->gate, std::max<uint64_t>(pairs * GLM54_EXPERT_FFN * 2, (uint64_t)att * GLM54_FFN * 4));
-    take(v->up, std::max<uint64_t>(pairs * GLM54_EXPERT_FFN * 2, (uint64_t)att * GLM54_FFN * 4));
+    take(v->gate, (uint64_t)att * GLM54_FFN * 4);
+    take(v->up, (uint64_t)att * GLM54_FFN * 4);
     take(v->down, pairs * GLM54_H * 2);
     take(v->mid, pairs * GLM54_EXPERT_FFN);
-    take(v->mid_scale, pairs * GLM54_EXPERT_FFN / GLMVQ_MMA8_K * 4);
+    take(v->mid_scale, pairs * 4);
+    take(v->part_scale, pairs * flash_tiles::shape<flash_tiles::HIDDEN, glm54::experts>::UNITS * 4);
     take(v->logits, (uint64_t)GLM54_VERIFY * GLM54_VOCAB * 4);
     take(v->runs, pairs * sizeof(glm54::token_run));
     take(v->refs, pairs * sizeof(glm54::pair_ref));
-    take(v->tokens, pairs * 4);
-    take(v->items, 3 * (GLM54_EXPERTS + pairs / MW_BT) * sizeof(mw_item));
+    take(v->tokens, (pairs + 1) * 4);
+    take(v->items, 3 * (GLM54_EXPERTS + pairs / GLM54_ITEM) * sizeof(mw_item));
     take(v->copies, (uint64_t)GLM54_COPIES * glm54_expert_bytes(13));
     return at;
 }
@@ -229,7 +230,7 @@ extern "C" uint64_t ds4_gpu_glm54_held(const glm54_gpu_weights *w) { return w &&
 static uint64_t glm54_pinned_bytes(unsigned cap) {
     const uint64_t pairs = GLM54_PAIRS;
     const uint64_t lists = pairs * (sizeof(glm54::token_run) + sizeof(glm54::pair_ref) + 4) +
-                           3 * (GLM54_EXPERTS + pairs / MW_BT) * sizeof(mw_item) + 4 * GLM54_ALIGN;
+                           3 * (GLM54_EXPERTS + pairs / GLM54_ITEM) * sizeof(mw_item) + 4 * GLM54_ALIGN;
     return glm54_round((uint64_t)cap * GLM54_H * 2) + glm54_round((uint64_t)(cap + GLM54_CARRY) * 12) +
            glm54_round((uint64_t)cap * GLM54_USED * 8) +
            (uint64_t)GLM54_VERIFY * GLM54_VOCAB * 4 + 1048576 + 8 * lists;
@@ -705,7 +706,7 @@ static bool glm54_experts_one(const glm54_run &r, unsigned il, unsigned eval) {
  * hold pinned host memory (4 MiB re-read at 231 GB/s, 1,600 from device
  * memory), so a record that several items read is copied over first.
  *
- *   pairs of the batch, grouped by expert -> items of at most 64 pairs
+ *   pairs of the batch, grouped by expert -> items of at most 128 pairs
  *   pairs of the batch, grouped by token  -> runs */
 struct glm54_batch {
     std::vector<std::pair<unsigned, const uint8_t *>> experts;   // id, record
@@ -722,7 +723,7 @@ static bool glm54_run_batch(const glm54_run &r, unsigned il, const glm54_routes 
     const glm54_views &v = *r.v;
     const glm54_gpu_layer &l = r.w->layer[il];
     const glm54_pinned p = glm54_pinned_view(r.g->s);
-    const unsigned bits = glm54_bits(il), capacity = GLM54_EXPERTS + GLM54_PAIRS / MW_BT;
+    const unsigned bits = glm54_bits(il), capacity = GLM54_EXPERTS + GLM54_PAIRS / GLM54_ITEM;
     // Eight sets of lists turn over; an event guards each.
     const unsigned set = (*lists)++ % 8;
     const uint64_t stride = p.list_bytes / 8 / GLM54_ALIGN * GLM54_ALIGN;
@@ -738,16 +739,16 @@ static bool glm54_run_batch(const glm54_run &r, unsigned il, const glm54_routes 
     unsigned pair = 0, nitems = 0, copies = 0;
     for (auto &[e, record] : b.experts) {
         const unsigned begin = routes.first[e], total = routes.first[e + 1] - begin;
-        if (total > MW_BT) {
+        if (total > GLM54_ITEM) {
             uint8_t *copy = v.copies + (size_t)copies++ * glm54_expert_bytes(13);
             copy_record<<<8 * g_cuda_sm_count, 256, 0, r.st>>>((uint4 *)copy, (const uint4 *)record, glm54_expert_bytes(bits) / 16);
             record = copy;
         }
-        for (unsigned a = 0; a < total; a += MW_BT) {
+        for (unsigned a = 0; a < total; a += GLM54_ITEM) {
             for (unsigned m = 0; m < 3; m++) {
                 const glmvq_matrix x = glm54_matrix(glm54_part_of(record, bits, m), bits, m == 2 ? GLM54_H : GLM54_EXPERT_FFN,
                                                     m == 2 ? GLM54_EXPERT_FFN : GLM54_H);
-                items[m * capacity + nitems] = {pair + a, std::min<uint32_t>(MW_BT, total - a), x.gain, (const uint8_t *)x.main,
+                items[m * capacity + nitems] = {pair + a, std::min<uint32_t>(GLM54_ITEM, total - a), x.gain, (const uint8_t *)x.main,
                                                 bits == 13 ? (const uint8_t *)x.plane : zero, nullptr, 0};
             }
             nitems++;
@@ -778,21 +779,21 @@ static bool glm54_run_batch(const glm54_run &r, unsigned il, const glm54_routes 
     for (unsigned m = 0; m < 3; m++) {
         if (!send(v.items + m * capacity, items + m * capacity, nitems * sizeof(mw_item))) { return false; }
     }
+    // The kernels read their item count after the tokens.
+    tokens[b.pairs] = nitems;
     if (!send(v.runs, runs, nruns * sizeof(token_run)) || !send(v.refs, refs, b.pairs * sizeof(pair_ref)) ||
-        !send(v.tokens, tokens, b.pairs * 4)) { return false; }
-    const unsigned sms = g_cuda_sm_count;
-    const auto *act = (const uint8_t *)v.act;
-    const auto *scales = (const float *)v.scales;
-    for (unsigned m = 0; m < 2; m++) {
-        if (mw_launch<GLMVQ_MMA_GATE, false>(v.items + m * capacity, nitems, l.book, nullptr, act, scales, v.tokens,
-                                             m ? v.up : v.gate, nullptr, GLM54_EXPERT_FFN, GLM54_H, sms, r.st) != cudaSuccess) {
-            return false;
-        }
-    }
-    mw_swiglu_quant<GLMVQ_CLAMP_SILU><<<(b.pairs * 16 + 7) / 8, 256, 0, r.st>>>(v.mid, v.mid_scale, v.gate, v.up,
-                                                                              GLM54_EXPERT_FFN, b.pairs, INFINITY);
-    if (mw_launch<GLMVQ_MMA_DOWN, false>(v.items + 2 * capacity, nitems, l.book, nullptr, v.mid, v.mid_scale, v.tokens,
-                                         nullptr, v.down, GLM54_H, GLM54_EXPERT_FFN, sms, r.st) != cudaSuccess) { return false; }
+        !send(v.tokens, tokens, (b.pairs + 1) * 4)) { return false; }
+    using namespace flash_tiles;
+    static const bool ready =
+        cudaFuncSetAttribute(project<HIDDEN, experts>, cudaFuncAttributeMaxDynamicSharedMemorySize, ring::BYTES) == cudaSuccess &&
+        cudaFuncSetAttribute(project<DOWN, experts>, cudaFuncAttributeMaxDynamicSharedMemorySize, ring::BYTES) == cudaSuccess;
+    if (!ready) { return false; }
+    const auto *book = (const uint32_t *)l.book;
+    const uint32_t *device_count = v.tokens + b.pairs;
+    project<HIDDEN, experts><<<g_cuda_sm_count, THREADS, ring::BYTES, r.st>>>(job{v.items, v.items + capacity, device_count, book,
+        (const uint8_t *)v.act, (const float *)v.scales, v.tokens, v.mid, v.mid_scale, v.part_scale, INFINITY});
+    project<DOWN, experts><<<g_cuda_sm_count, THREADS, ring::BYTES, r.st>>>(job{v.items + 2 * capacity, nullptr, device_count,
+        book, v.mid, v.mid_scale, nullptr, nullptr, nullptr, nullptr, 0.f, v.down});
     scatter<<<dim3(GLM54_H / 256, nruns), 256, 0, r.st>>>((float *)v.h, v.down, v.runs, v.refs);
     b.experts.clear();
     b.pairs = b.copies = 0;
@@ -839,7 +840,7 @@ static bool glm54_experts_rows(const glm54_run &r, unsigned il, unsigned eval, u
         if ((b.pairs + count > GLM54_PAIRS || b.copies == GLM54_COPIES) && !launch()) { return false; }
         b.experts.push_back({e, record});
         b.pairs += count;
-        b.copies += count > MW_BT;
+        b.copies += count > GLM54_ITEM;
         return true;
     };
     // Only the last rows say what decode will route to.
@@ -874,7 +875,7 @@ static bool glm54_experts_rows(const glm54_run &r, unsigned il, unsigned eval, u
         held.clear();
         return true;
     };
-    enum { GROUP = 16 };
+    enum { GROUP = 32 };
     for (unsigned e = 0; e < GLM54_EXPERTS; e++) {
         const unsigned count = routes.first[e + 1] - routes.first[e];
         const int key = expert_pool::key_of(il, e);
@@ -886,7 +887,14 @@ static bool glm54_experts_rows(const glm54_run &r, unsigned il, unsigned eval, u
         }
         pool_slot *s = resident ? pool.get(key, pool.serial, urgency::now) : pool.stream_next(il);
         if (!s || s->key != key) { return false; }
-        if (s->pending.load() > 0 && b.pairs && !flush()) { return false; }
+        // A landing record is worth waiting for while the GPU has work.
+        while (b.pairs && s->pending.load() > 0) {
+            if (cudaStreamQuery(r.st) != cudaErrorNotReady) {
+                if (!flush()) { return false; }
+                break;
+            }
+            std::this_thread::yield();
+        }
         if (!pool.wait(s)) { return false; }
         if (!count) {
             pool.stream_retire(s, nullptr);
@@ -916,9 +924,8 @@ static bool glm54_eval(const glm54_run &r, unsigned il, unsigned cycle, unsigned
             xing41::route<<<n, GLM54_EXPERTS, 0, r.st>>>((uint32_t *)v.ids + first, (float *)v.weights + first, v.router,
                                                          (const float *)l.bias);
             if (r.n == 1) { return glm54_experts_one(r, il, eval); }
-            const unsigned blocks = GLM54_H / GLMVQ_MMA8_K;
-            mw_quant<<<(n * blocks + 7) / 8, 256, 0, r.st>>>(v.act + (size_t)row * GLM54_H, (float *)v.scales + (size_t)row * blocks,
-                                                           v.x, (uint64_t)n * blocks);
+            flash_tiles::encode<experts><<<n, flash_tiles::ENCODERS, 0, r.st>>>(v.act + (size_t)row * GLM54_H,
+                                                                                (float *)v.scales + row, v.x);
         }
         if (!glm54_dense(r, l, il < GLM54_FIRST_MOE ? GLM54_FFN : GLM54_EXPERT_FFN, n)) { return false; }
         const size_t values = (size_t)n * GLM54_H;

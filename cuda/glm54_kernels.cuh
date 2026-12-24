@@ -153,6 +153,13 @@ __global__ void count_ids(uint32_t *out, unsigned first) {
 }
 __global__ void set_id(uint32_t *out, unsigned id) { *out = id; }
 
+// The experts as flash_tiles runs them; 12-bit records read a zero plane.
+struct experts {
+    enum : uint32_t { FFN = GLM54_EXPERT_FFN, DIM = GLM54_H };
+    static constexpr bool RESIDUAL = false;
+    static constexpr glmvq_clamp CLAMP = GLMVQ_CLAMP_SILU;
+};
+
 struct trunk_shape { enum { HEADS = GLM54_HEADS, KEY = GLM54_QK, NOPE = GLM54_NOPE, LOOP = 0 }; };
 struct loop_shape { enum { HEADS = GLM54_HEADS, KEY = GLM54_QK, NOPE = GLM54_NOPE, LOOP = GLM54_WINDOW }; };
 

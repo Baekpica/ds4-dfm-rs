@@ -245,7 +245,7 @@ struct flash_hvq_space {
         count = place + pairs;
     }
 
-    static constexpr uint32_t PARTS = flash_tiles::shape<flash_tiles::HIDDEN>::UNITS;    // scales of a pair's hidden row
+    static constexpr uint32_t PARTS = flash_tiles::shape<flash_tiles::HIDDEN, flash_tiles::v4_flash>::UNITS;    // scales of a pair's hidden row
 };
 
 static constexpr uint64_t flash_hvq_work_bytes(uint32_t rows) {
@@ -274,9 +274,9 @@ static cudaError_t flash_hvq_tiles(const flash_hvq_experts &w, const flash_hvq_s
         return cudaGetLastError();
     };
     static const cudaError_t ready = [] {
-        const cudaError_t err = cudaFuncSetAttribute(project<HIDDEN>, cudaFuncAttributeMaxDynamicSharedMemorySize, ring::BYTES);
+        const cudaError_t err = cudaFuncSetAttribute(project<HIDDEN, v4_flash>, cudaFuncAttributeMaxDynamicSharedMemorySize, ring::BYTES);
         return err != cudaSuccess ? err
-            : cudaFuncSetAttribute(project<DOWN>, cudaFuncAttributeMaxDynamicSharedMemorySize, ring::BYTES);
+            : cudaFuncSetAttribute(project<DOWN, v4_flash>, cudaFuncAttributeMaxDynamicSharedMemorySize, ring::BYTES);
     }();
     if (ready != cudaSuccess) { return ready; }
 
@@ -284,14 +284,14 @@ static cudaError_t flash_hvq_tiles(const flash_hvq_experts &w, const flash_hvq_s
     auto *out = (__nv_bfloat16 *)to.down;
     mw_routed_items<FHVQ_EXPERTS, FHVQ_USED, FHVQ_HIDDEN, FHVQ_FFN, PAIRS><<<1, FHVQ_EXPERTS, 0, st>>>(
         at.items, at.capacity, at.count, at.tokens, at.place, s.ids, w, at.pairs);
-    if (s.x) { encode<<<rows, ENCODERS, 0, st>>>(at.act, at.act_scale, s.x); }
+    if (s.x) { encode<v4_flash><<<rows, ENCODERS, 0, st>>>(at.act, at.act_scale, s.x); }
 
     const job hidden{at.items, at.items + at.capacity, at.count, w.books(0), at.act, at.act_scale, at.tokens,
         at.mid, at.mid_scale, at.part_scale, s.clamp};
     const job down{at.items + 2 * at.capacity, nullptr, at.count, w.books(2), at.mid, at.mid_scale, nullptr,
         nullptr, nullptr, nullptr, 0.0f, out};
-    cudaError_t err = launch(project<HIDDEN>, hidden);
-    if (err == cudaSuccess) { err = launch(project<DOWN>, down); }
+    cudaError_t err = launch(project<HIDDEN, v4_flash>, hidden);
+    if (err == cudaSuccess) { err = launch(project<DOWN, v4_flash>, down); }
     if (err != cudaSuccess) { return err; }
     if (s.out) {
         flash_hvq_sum<<<dim3(FHVQ_HIDDEN / 256, rows), 256, 0, st>>>(s.out, out, at.place, s.weights);
