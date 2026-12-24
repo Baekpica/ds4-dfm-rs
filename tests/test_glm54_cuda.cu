@@ -5,8 +5,15 @@
  *   enter       the sum, norm and S8 rows between attention and FFN
  *   one row     a decoded token's eight experts and their weighted sum
  *   attention   a decoded row, before and past 2,048 rows and with its window
+ *   index       keys picked under a floor against ranked score rows
  *   phases      which axis turns each rotary pair of an image prompt */
+#include "cuda/axk2_flash.cuh"
+#include "cuda/axk2_index.cuh"
 #include "cuda/glm54_kernels.cuh"
+#include "cuda/glm_vq_decode.cuh"
+#include "cuda/ernie55_math.cuh"
+#include "cuda/ernie55_attn.cuh"
+#include "cuda/index_floor.cuh"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -296,6 +303,36 @@ static void test_attention(cublasHandle_t blas, unsigned position, bool window) 
     check(window ? "attention with a window, row" : "attention, row", position, worst, ATTENTION_ERROR);
 }
 
+// Alike keys all score the same: the lower key then goes first.
+static void test_index(unsigned n, unsigned rows, bool alike) {
+    constexpr unsigned heads = GLM54_IDX_HEADS, dim = GLM54_IDX_D, top = GLM54_TOPK;
+    std::vector<byte> keys((size_t)n * GLM54_KEY), queries((size_t)rows * heads * dim);
+    for (size_t i = 0; i < n; i++) {
+        for (unsigned d = 0; d < dim; d++) { keys[i * GLM54_KEY + d] = alike ? 0x30 : code(); }
+        const float scale = alike ? 1.f : (float)(1u << rng() % 2);
+        memcpy(&keys[i * GLM54_KEY + dim], &scale, sizeof(scale));
+    }
+    for (auto &c : queries) { c = code(); }
+    std::vector<float> weights((size_t)rows * heads);
+    for (auto &w : weights) { w = (rng() % 1000) * 1e-4f; }
+
+    auto *picks = device<uint32_t>((size_t)rows * top), *want = device<uint32_t>((size_t)rows * top);
+    auto *scores = device<float>((size_t)rows * n);
+    const index_floor::call call{device(queries), device(weights), device(keys), rows, n - rows, n};
+    CK((ernie_score_launch<4, heads>(scores, call.codes, call.weights, call.keys, rows, call.pos, n, n, sms, 0)));
+    axk2_topk_kernel<top><<<rows, AXK2_TOPK_THREADS>>>(want, scores, n, n);
+    const auto got = index_floor::run<heads>(picks, device<byte>(rows * index_floor::row_bytes(n) + 256), call, sms, 0);
+
+    const auto a = host(picks, (size_t)rows * top);
+    auto b = host(want, (size_t)rows * top);
+    size_t wrong = got == index_floor::result::PICKED ? 0 : rows;
+    for (size_t r = 0; r < rows; r++) {
+        std::sort(b.begin() + r * top, b.begin() + (r + 1) * top);
+        wrong += !std::equal(b.begin() + r * top, b.begin() + (r + 1) * top, a.begin() + r * top);
+    }
+    check(alike ? "index, alike keys" : "index", n, (double)wrong, 1);
+}
+
 static void test_phases() {
     // compute_mrope_axes([8, 12, 12]) of Transformers' glm_loop.
     const std::vector<int> axes{3, 50, 700};
@@ -325,6 +362,9 @@ int main() {
     test_attention(blas, 1500, true);
     test_attention(blas, 5000, false);
     test_attention(blas, 5000, true);
+    test_index(40000, 130, false);
+    test_index(200000, 64, false);
+    test_index(70000, 64, true);
     test_phases();
     printf(failed ? "%d FAILED\n" : "GLM-5.4 kernels: ok\n", failed);
     return failed != 0;

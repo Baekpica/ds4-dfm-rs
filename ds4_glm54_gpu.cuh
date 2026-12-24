@@ -10,6 +10,7 @@
 #include "cuda/glm54_kernels.cuh"
 #include "cuda/mmq/ds4_mmq.h"
 #include "cuda/axk2_topk.cuh"
+#include "cuda/index_floor.cuh"
 #include "cuda/glm_vq_decode.cuh"
 #include "cuda/glm_vq_q4p.cuh"
 #include "cuda/flash_tiles.cuh"
@@ -59,6 +60,7 @@ enum { GLM54_BOOK = 8192 * 8 };   // every codebook in the 13-bit kernels' size
     X(selected, GLM54_LOOP_CHAINS * GLM54_TOPK * 4)
 
 enum { GLM54_FEW = 6 };   // rows that attend and route one by one, each on every SM
+enum { GLM54_FLOOR_ROWS = 64 };   // rows that pick their keys without score rows
 enum { GLM54_DIRECT = 3 };   // rows that each read kv_b as stored: past them one BF16 copy costs less
 enum { GLM54_PAIRS = 32768, GLM54_ALIGN = 256, GLM54_MIN_WIDE = 128 };
 enum { GLM54_COPIES = 64, GLM54_ITEM = flash_tiles::PAIRS };   // records a batch keeps in device memory, pairs an item
@@ -496,8 +498,23 @@ static bool glm54_select(const glm54_run &r, const glm54_gpu_layer &l, const uin
     // Score rows borrow the attention buffers, idle until the keys are chosen.
     auto *scores = v.qabs;
     const uint64_t room = (uint64_t)((uint8_t *)v.phases - (uint8_t *)v.qabs) / sizeof(float);
+    unsigned first = pos < GLM54_TOPK ? GLM54_TOPK - pos : 0;
+#ifdef DS4_CUDA_HAVE_MXF4
+    // From 32K keys on, wide rows find their keys without score rows.
+    static const bool floors = !ax_env_off("DS4_GLM54_FLOOR");
+    const unsigned most = (unsigned)std::min<uint64_t>(n, (room * sizeof(float) - 256) / index_floor::row_bytes(stride));
+    while (floors && pos >= index_floor::KEYS_MIN && n >= GLM54_FLOOR_ROWS && first < n) {
+        const unsigned rows = std::min(most, n - first);
+        const index_floor::call call{(const uint8_t *)v.codes + (size_t)first * GLM54_IDX_Q, v.iw + (size_t)first * GLM54_IDX_HEADS,
+                                     keys, rows, pos + first, pos + first + rows};
+        const auto got = index_floor::run<GLM54_IDX_HEADS>(selected + (size_t)first * GLM54_TOPK, scores, call, g_cuda_sm_count, r.st);
+        if (got == index_floor::result::FAILED) { return false; }
+        if (got == index_floor::result::MISSED) { break; }
+        first += rows;
+    }
+#endif
     const unsigned tile = (unsigned)std::max<uint64_t>(1, std::min<uint64_t>(n, room / stride));
-    for (unsigned t = pos < GLM54_TOPK ? GLM54_TOPK - pos : 0; t < n; t += tile) {
+    for (unsigned t = first; t < n; t += tile) {
         const unsigned rows = std::min(tile, n - t), extent = pos + t + rows;
         const auto *codes = (const uint8_t *)v.codes + (size_t)t * GLM54_IDX_Q;
         const float *weights = v.iw + (size_t)t * GLM54_IDX_HEADS;
