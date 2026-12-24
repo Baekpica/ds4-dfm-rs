@@ -1098,19 +1098,20 @@ fn disk_sync_prompt_impl(
     if reuse == PromptReuse::LegacyText && !live.is_empty() {
         let rendered = io.render_tokens(&live)?;
         if prompt.starts_with(&rendered) {
-            let prefix = live.len();
-            let mut effective = live;
+            let mut effective = live.clone();
             effective.extend(io.tokenize_suffix(&prompt[rendered.len()..])?);
-            let cached = record_prefix_reuse(io, &effective, prefix);
-            sync_maybe_checkpoint(
-                io,
-                &effective,
-                store.as_deref_mut(),
-                identity,
-                cached,
-                prefill_checkpoints,
-            )?;
-            return Ok(cached);
+            if crate::chat_input::same_prompt(model_id, None, &effective, canonical_tokens) {
+                let cached = record_prefix_reuse(io, &effective, live.len());
+                sync_maybe_checkpoint(
+                    io,
+                    &effective,
+                    store.as_deref_mut(),
+                    identity,
+                    cached,
+                    prefill_checkpoints,
+                )?;
+                return Ok(cached);
+            }
         }
     }
 
@@ -1291,6 +1292,17 @@ fn disk_sync_prompt_impl(
         }
     };
     effective.extend(suffix_tokens);
+    if !crate::chat_input::same_prompt(model_id.into(), None, &effective, canonical_tokens) {
+        io.note_miss(ReuseMiss::RenderedPrefix);
+        io.invalidate();
+        return cold_sync_and_store(
+            io,
+            store,
+            (model_id, quant_bits, ctx),
+            canonical_tokens,
+            prefill_checkpoints,
+        );
+    }
     let cached = record_prefix_reuse(io, &effective, prefix);
     if cached > 0 {
         let _ = store.touch_hit(&path);
@@ -1414,6 +1426,7 @@ pub fn chat_format_for_syntax(syntax: ModelSyntax) -> ChatFormat {
         ModelSyntax::Hy4 => ChatFormat::Hy4,
         ModelSyntax::Xing41 => ChatFormat::Xing41,
         ModelSyntax::Nemochonk => ChatFormat::Nemochonk,
+        ModelSyntax::Intellect4 => ChatFormat::Intellect4,
         ModelSyntax::BeamVq => ChatFormat::Beam,
         ModelSyntax::MinimaxVq => ChatFormat::Minimax,
         ModelSyntax::Gemma4 => ChatFormat::Gemma4,
@@ -1432,8 +1445,8 @@ pub fn stream_req_from_parsed(parsed: &ParsedRequest, model_id: i32) -> StreamRe
         kind: parsed.kind,
         api: parsed.api,
         model: parsed.model.clone(),
-        // NemoChonk reasons at every effort and opens the block itself.
-        think_mode: if syntax == ModelSyntax::Nemochonk
+        // These two reason at every effort and open the block themselves.
+        think_mode: if matches!(syntax, ModelSyntax::Nemochonk | ModelSyntax::Intellect4)
             && parsed.kind == ReqKind::Chat
             && !think_mode_enabled(parsed.think_mode)
         {
@@ -1548,6 +1561,7 @@ pub(crate) fn thinking_visible_key(
             | ModelSyntax::Ernie
             | ModelSyntax::Xing41
             | ModelSyntax::Nemochonk
+            | ModelSyntax::Intellect4
             | ModelSyntax::BeamVq
             | ModelSyntax::Axk2Vq
     ) {
@@ -4784,7 +4798,9 @@ impl<'a> NativeDecode<'a> {
                 false,
                 PromptReuse::Off,
             )
-        } else if crate::chat_input::renders_history(model_id, self.model.chat_template()) {
+        } else if model_id != ds4_core::Variant::Intellect4 as i32
+            && crate::chat_input::renders_history(model_id, self.model.chat_template())
+        {
             disk_sync_template(
                 &mut io,
                 store.as_deref_mut(),
@@ -6049,6 +6065,36 @@ mod disk_sync_tests {
         assert_eq!(loading.reuse, ReuseTaken::Cold);
         assert!(loading.syncs.last().unwrap().starts_with(&[41, 42, 3, 4]));
         let _ = fs::remove_dir_all(dir);
+    }
+
+    /// INTELLECT-4 repeats a turn byte for byte, so the sampled split of its
+    /// words stands. A tag the caller spelled as text is another prompt.
+    #[test]
+    fn intellect4_text_reuse_needs_equal_tags() {
+        const RETURN: i32 = 128_016;
+        let sync = |canonical: &[i32]| {
+            let mut io = FakeSerial::new(&[0, 7, 8], b"words");
+            io.suffix_tokens = vec![RETURN, 9];
+            let cached = super::disk_sync_prompt(
+                &mut io,
+                None,
+                ds4_core::Variant::Intellect4 as i32,
+                2,
+                b"words, next",
+                canonical,
+                None,
+                false,
+                DiskSyncPolicy {
+                    save_current: false,
+                    load: false,
+                },
+            )
+            .unwrap();
+            (cached, io.syncs.pop().unwrap())
+        };
+
+        assert_eq!(sync(&[0, 78, RETURN, 9]), (3, vec![0, 7, 8, RETURN, 9]));
+        assert_eq!(sync(&[0, 78, 5, 9]), (0, vec![0, 78, 5, 9]));
     }
 
     #[test]

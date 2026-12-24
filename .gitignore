@@ -96,6 +96,7 @@
 /tests/test_glm53_vision_norm
 /tests/test_k2_lifecycle
 /tests/test_k2_rewind
+/tests/test_v4_rewind
 /tests/test_deepseek_budget
 /tests/test_solar_kda
 /tests/test_solar_kda_prefill
@@ -261,6 +262,7 @@ tests/naive_banks
 /tests/nemochonk_quality
 /tests/nemochonk_goldens
 /tests/nemochonk_prefill
+/tests/intellect4_quality
 /tests/test_xing41_cuda
 /tests/test_xing41_payload
 /tests/xing41_mtp_logits
@@ -268,6 +270,12 @@ tests/naive_banks
 /tests/test_minimax_decode
 /tests/test_minimax_mma8w
 /tests/test_k2h_attn
+/tests/test_flash_hvq
+/tests/test_flash_attn
+/tests/test_flash_index
+/tests/test_flash_dense
+/tests/test_flash_out
+/tests/test_flash_hc
 /tests/test_minimax_rows
 /tests/test_minimax_reduce
 /tests/axk2_quality

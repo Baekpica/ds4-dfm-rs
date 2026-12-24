@@ -45,6 +45,10 @@ struct ds4_repack_tensor {
     uint64_t elements = 0;
     uint64_t off = 0;
     uint64_t bytes = 0;
+    /* Above 0, this Q8_0 matrix moves to eight bits a weight and its blocks
+     * stay cold: to E4M3, the largest activation the graph feeds it; or
+     * INFINITY, to S8 rows, whose activations bring their own scales. */
+    float x_bound = 0.0f;
 };
 
 /* Aligned-artifact kinds.  Numbering is shared with the weight-server
@@ -57,6 +61,8 @@ enum {
     DS4_REPACK_Q2_K_ALIGNED_MOE = 6,
     DS4_REPACK_MOTIF3_KV_B_VALUE_Q8_0 = 7,
     DS4_REPACK_IQ2_XS_ALIGNED_MOE = 8,
+    DS4_REPACK_Q8_0_E4M3 = 9,
+    DS4_REPACK_Q8_0_ROW_S8 = 10,         /* codes, then an F32 scale per row */
 };
 
 /* GGML type ids past the standard block, as the engine's gguf_types[]
@@ -81,6 +87,7 @@ struct ds4_repack_artifact {
                                              0 for f16 colmajor (the engine's
                                              lazy-cache lookup passes 0) */
     void *dev = nullptr;                  /* device artifact buffer */
+    float longest = 0.0f;                 /* E4M3: no row has a larger norm */
 };
 
 /* Optional device-allocation hooks (weight server VMM backend).  alloc must
@@ -154,6 +161,9 @@ bool ds4_repack_build_iq2_xs_aligned(const ds4_repack_build_args &a,
 bool ds4_repack_build_q2k_aligned(const ds4_repack_build_args &a,
                                   std::vector<ds4_repack_artifact> &out,
                                   uint64_t *repacked_bytes_out);
+bool ds4_repack_build_dense8(const ds4_repack_build_args &a,
+                             std::vector<ds4_repack_artifact> &out,
+                             uint64_t *repacked_bytes_out);
 bool ds4_repack_build_q8_f16(const ds4_repack_build_args &a,
                              std::vector<ds4_repack_artifact> &out,
                              uint64_t *repacked_bytes_out);

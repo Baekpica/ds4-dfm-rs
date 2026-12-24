@@ -5,12 +5,14 @@
  * between the weight-server and in-process producers — the FNV repack-hash
  * lines are the gate. */
 #include "ds4_repack.h"
+#include "../flash_dense.cuh"
 
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 
 #include <atomic>
 #include <cerrno>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -912,6 +914,7 @@ bool ds4_repack_q2k_candidate(const ds4_repack_tensor &t) {
  * it is consumed by row-gather, never by a dense projection.  Unlike the IQ2
  * expert repack these artifacts are ADDITIVE (raw stays served). */
 bool ds4_repack_q8_candidate(const ds4_repack_tensor &t) {
+    if (t.x_bound > 0.0f) { return false; }  /* moves to 8 bits */
     if (t.type != 8u || t.ndim != 2u) return false; /* GGML_TYPE_Q8_0 */
     if (t.dims[0] == 0 || t.dims[1] == 0) return false;
     const bool decode_shape = t.dims[0] % 1024u == 0;
@@ -940,6 +943,7 @@ bool ds4_repack_q8_candidate(const ds4_repack_tensor &t) {
  * admission gate admits more labels, but attn_output_a is the set the ship
  * config actually first-touch-builds on the fast paths. */
 bool ds4_repack_q8_f16_candidate(const ds4_repack_tensor &t) {
+    if (t.x_bound > 0.0f) { return false; }  /* moves to 8 bits */
     if (t.type != 8u || t.ndim != 2u) return false; /* GGML_TYPE_Q8_0 */
     if (t.dims[0] == 0 || t.dims[1] == 0) return false;
     if (t.dims[0] % 32u != 0) return false;
@@ -1256,6 +1260,107 @@ bool ds4_repack_build_q8_aligned(const ds4_repack_build_args &a,
             repack_now_sec() - t0,
             nthreads);
     if (repacked_bytes_out) *repacked_bytes_out = total_bytes;
+    return true;
+}
+
+/* Eight bits a weight for the Q8_0 and F16 matrices the engine marked: E4M3
+ * codes at flash_dense::SCALE, or S8 at a scale per row. They REPLACE the
+ * source, all of them or none, as their kernels hand each other 8-bit rows. A
+ * matrix the format does not fit (a Q8_0 that was never E4M3) leaves it all. */
+bool ds4_repack_build_dense8(const ds4_repack_build_args &a,
+                             std::vector<ds4_repack_artifact> &out,
+                             uint64_t *repacked_bytes_out) {
+    using namespace flash_dense;
+    constexpr float MISS_E4M3 = 0.01f, MISS_OTHER = 0.03f;   /* of the matrix's norm: E4M3 at its source, or BF16 */
+    constexpr uint32_t F16_TYPE = 1u, Q8_0_TYPE = 8u;
+    if (repacked_bytes_out) { *repacked_bytes_out = 0; }
+    ds4_repack_file m;
+    if (!repack_open_source(a, m)) { return false; }
+
+    const double t0 = repack_now_sec();
+    std::vector<repack_job> jobs;
+    bool ok = true;
+    for (const ds4_repack_tensor &t : *a.records) {
+        if (t.x_bound <= 0.0f) { continue; }
+        const bool rows = std::isinf(t.x_bound);
+        const bool half = t.type == F16_TYPE;
+        if ((half ? rows : t.type != Q8_0_TYPE) || t.ndim != 2u || (rows ? t.dims[0] != S8_COLS : t.dims[0] % SPAN != 0) ||
+            t.bytes != t.dims[1] * (half ? t.dims[0] * sizeof(uint16_t) : t.dims[0] / Q8_COLS * Q8_BLOCK) ||
+            t.off > m.size || t.bytes > m.size - t.off) {
+            fprintf(stderr, "%s: %s cannot move to eight bits\n", a.log_prefix, t.name.c_str());
+            ok = false;
+            break;
+        }
+
+        repack_job j;
+        j.chunk = repack_align_up(t.bytes, 64u) + 64u;   /* the blocks, then the sums */
+        j.art.t = &t;
+        j.art.kind = rows ? DS4_REPACK_Q8_0_ROW_S8 : DS4_REPACK_Q8_0_E4M3;
+        j.art.bytes = t.dims[0] * t.dims[1] + (rows ? t.dims[1] * sizeof(float) : 0);
+        j.art.in_dim = t.dims[0];
+        j.art.out_dim = t.dims[1];
+        j.art.group_count = 1u;
+        if (!repack_alloc_artifact(a, "dense 8-bit", &j.art)) {
+            ok = false;
+            break;
+        }
+        jobs.push_back(j);
+    }
+
+    std::atomic<bool> misfit{false};
+    ok = ok && run_repack_jobs(a.log_prefix, "dense 8-bit", m, a.device, jobs,
+        [&m, &a, &misfit](repack_job &j, cudaStream_t stream, unsigned char *stage,
+                          uint64_t stage_bytes, unsigned char *scratch) -> bool {
+        const ds4_repack_tensor &t = *j.art.t;
+        const bool rows = j.art.kind == DS4_REPACK_Q8_0_ROW_S8;
+        const uint64_t cells = t.dims[0] * t.dims[1];
+        sums *seen = (sums *)(scratch + j.chunk - 64u);
+        sums host{};
+        if (cudaMemsetAsync(seen, 0, sizeof host, stream) != cudaSuccess ||
+            !repack_read_upload(a.log_prefix, m, "dense 8-bit", t, stage, stage_bytes, scratch, 0, t.bytes, stream)) {
+            return false;
+        }
+        if (rows) {
+            recode_rows<<<(unsigned)t.dims[1], THREADS, 0, stream>>>(
+                    (int8_t *)j.art.dev, (float *)((char *)j.art.dev + cells), scratch, seen);
+        } else if (t.type == F16_TYPE) {
+            recode<<<(unsigned)(cells / SPAN), THREADS, 0, stream>>>((uint8_t *)j.art.dev, (const __half *)scratch, seen);
+        } else {
+            recode<<<(unsigned)(cells / SPAN), THREADS, 0, stream>>>((uint8_t *)j.art.dev, scratch, seen);
+        }
+        cudaError_t err = cudaGetLastError();
+        if (err == cudaSuccess) { err = cudaMemcpyAsync(&host, seen, sizeof host, cudaMemcpyDeviceToHost, stream); }
+        if (err == cudaSuccess) { err = cudaStreamSynchronize(stream); }
+        if (err != cudaSuccess) {
+            fprintf(stderr, "%s: 8-bit recode failed for %s: %s\n", a.log_prefix, t.name.c_str(), cudaGetErrorString(err));
+            return false;
+        }
+
+        const float miss = sqrtf(host.far / host.all);
+        if (!(miss <= (rows || t.type == F16_TYPE ? MISS_OTHER : MISS_E4M3))) {
+            fprintf(stderr, "%s: %s keeps its type, and with it the rest: %s is %.2f%% away\n", a.log_prefix,
+                    t.name.c_str(), rows ? "S8" : "E4M3", 100.0f * miss);
+            misfit = true;
+        }
+        j.art.longest = sqrtf(host.span * (float)(rows ? 1u : t.dims[0] / SPAN));
+        return true;
+    });
+    repack_close_source(a, m);
+    if (!ok || misfit) {
+        for (repack_job &j : jobs) { repack_free_artifact(a, &j.art); }
+        return ok;
+    }
+
+    uint64_t total = 0;
+    for (const repack_job &j : jobs) {
+        out.push_back(j.art);
+        total += j.art.bytes;
+    }
+    if (!jobs.empty()) {
+        fprintf(stderr, "%s: %zu dense matrices in 8 bits, %.2f GiB in %.1fs\n", a.log_prefix,
+                jobs.size(), (double)total / 1073741824.0, repack_now_sec() - t0);
+    }
+    if (repacked_bytes_out) { *repacked_bytes_out = total; }
     return true;
 }
 

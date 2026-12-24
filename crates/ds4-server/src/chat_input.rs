@@ -13,6 +13,52 @@ pub(crate) fn renders_history(model_id: i32, template: Option<&Template>) -> boo
     template.is_some()
         || model_id == Variant::Ernie55FlashPreviewVq as i32
         || model_id == Variant::NemochonkFlashVq as i32
+        || model_id == Variant::Intellect4 as i32
+}
+
+/// Whether tokens that spell a prompt may stand for its own. A template may
+/// rewrite earlier turns, so there the prompt's tokens decide. INTELLECT-4
+/// repeats a turn byte for byte, however the model split its words.
+#[cfg(any(feature = "native", test))]
+pub(crate) fn same_prompt(
+    model_id: i32,
+    template: Option<&Template>,
+    held: &[i32],
+    prompt: &[i32],
+) -> bool {
+    use ds4_core::intellect4_chat::tags;
+
+    if model_id == Variant::Intellect4 as i32 {
+        return tags(held).eq(tags(prompt));
+    }
+    !renders_history(model_id, template) || held == prompt
+}
+
+/// The tokens that continue `held` to a prompt's end, if the prompt starts
+/// with them: its own, or INTELLECT-4's in the split the model sampled.
+#[cfg(any(feature = "native", test))]
+pub(crate) fn continued(
+    model_id: i32,
+    held: &[i32],
+    text: &[u8],
+    prompt: &[i32],
+    spell: impl Fn(i32) -> Vec<u8>,
+    encode: impl Fn(&[u8]) -> Vec<i32>,
+) -> Option<Vec<i32>> {
+    if prompt.len() > held.len() && prompt.starts_with(held) {
+        return Some(prompt.to_vec());
+    }
+    if model_id != Variant::Intellect4 as i32 {
+        return None;
+    }
+
+    let mut rest = text;
+    for &token in held {
+        rest = rest.strip_prefix(spell(token).as_slice())?;
+    }
+    let mut tokens = held.to_vec();
+    tokens.extend(encode(rest));
+    (!rest.is_empty() && same_prompt(model_id, None, &tokens, prompt)).then_some(tokens)
 }
 
 fn nemo_prompt(parsed: &ParsedRequest) -> Result<ds4_core::nemo_chat::Prompt, GenerateError> {
@@ -32,6 +78,23 @@ fn nemo_prompt(parsed: &ParsedRequest) -> Result<ds4_core::nemo_chat::Prompt, Ge
         .map_err(input_error)?;
     ds4_core::nemo_chat::render(&messages(parsed)?, &tools(parsed)?, effort, &sizes)
         .map_err(input_error)
+}
+
+fn intellect4_prompt(
+    parsed: &ParsedRequest,
+) -> Result<ds4_core::intellect4_chat::Prompt, GenerateError> {
+    let depth = ds4_core::intellect4_chat::depth(chat_mode(parsed.think_mode));
+    ds4_core::intellect4_chat::render(&messages(parsed)?, &tools(parsed)?, depth)
+        .map_err(input_error)
+}
+
+fn chat_mode(mode: ThinkMode) -> ChatThinkMode {
+    match mode {
+        ThinkMode::None => ChatThinkMode::None,
+        ThinkMode::Low => ChatThinkMode::Low,
+        ThinkMode::High => ChatThinkMode::High,
+        ThinkMode::Max => ChatThinkMode::Max,
+    }
 }
 
 fn ernie_prompt(parsed: &ParsedRequest) -> Result<ds4_core::ernie_chat::Prompt, GenerateError> {
@@ -77,6 +140,12 @@ pub(crate) fn render_model(
     }
     if model_id == Variant::NemochonkFlashVq as i32 && parsed.kind == ReqKind::Chat {
         return Ok(nemo_prompt(parsed)?.text.into_bytes());
+    }
+    if model_id == Variant::Intellect4 as i32 {
+        return match parsed.kind {
+            ReqKind::Chat => Ok(intellect4_prompt(parsed)?.text.into_bytes()),
+            ReqKind::Completion => Ok(parsed.prompt_text.clone().unwrap_or_default().into_bytes()),
+        };
     }
     if let Some(template) = template {
         return render(template, model_id, parsed);
@@ -128,12 +197,7 @@ pub fn render(
             .chain(&mut tools)
             .for_each(escape_ling32);
     }
-    let mode = match parsed.think_mode {
-        ThinkMode::None => ChatThinkMode::None,
-        ThinkMode::Low => ChatThinkMode::Low,
-        ThinkMode::High => ChatThinkMode::High,
-        ThinkMode::Max => ChatThinkMode::Max,
-    };
+    let mode = chat_mode(parsed.think_mode);
     let text = template
         .render_chat(&messages, &tools, ChatOptions::new(model_id, mode))
         .map_err(input_error)?;
@@ -206,6 +270,11 @@ pub(crate) fn encode_request(
         let ids = p.encode(ordinary)?;
         return Ok((p.text.into_bytes(), ids));
     }
+    if model_id == Variant::Intellect4 as i32 && parsed.kind == ReqKind::Chat {
+        let p = intellect4_prompt(parsed)?;
+        let ids = p.encode(ordinary)?;
+        return Ok((p.text.into_bytes(), ids));
+    }
     if model_id == Variant::DeepSeek41Flash as i32 && parsed.kind == ReqKind::Chat {
         let (prompt, spans) = v41_prompt(parsed)?;
         let ids = rendered(&prompt, &spans)?;
@@ -219,6 +288,9 @@ pub(crate) fn encode_request(
         }
         if model_id == Variant::NemochonkFlashVq as i32 {
             ids.insert(0, ds4_core::nemo_chat::BOS);
+        }
+        if model_id == Variant::Intellect4 as i32 {
+            ids.insert(0, ds4_core::intellect4_chat::BOS_ID);
         }
         ids
     } else {

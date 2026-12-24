@@ -10,7 +10,7 @@ use std::path::Path;
 use crate::gguf::{GgufError, GgufFile};
 use crate::shape::{
     route_architecture, select_shape_from_metadata, shape_for_variant, ArchRoute, DeepSeekDims,
-    Shape,
+    Shape, SHAPE_FLASH, SHAPE_INTELLECT4,
 };
 
 #[derive(Debug)]
@@ -166,12 +166,22 @@ fn deepseek_dims(g: &GgufFile) -> Result<DeepSeekDims, IdentifyError> {
     Ok(d)
 }
 
+// The dimensions are DeepSeek V4 Flash's; only the vocabulary differs.
+fn intellect4_vocab(g: &GgufFile) -> bool {
+    g.get_array("tokenizer.ggml.tokens")
+        .and_then(|tokens| g.array_strings(&tokens).ok())
+        .is_some_and(|tokens| crate::intellect4_chat::owns_vocab(&tokens))
+}
+
 pub fn identify_file(g: &GgufFile) -> Result<Identified, IdentifyError> {
     let architecture = g.get_string("general.architecture").map(|s| s.to_vec());
     let shape = match route_architecture(architecture.as_deref()) {
         ArchRoute::DeepSeekSelect => {
             let dims = deepseek_dims(g)?;
-            select_shape_from_metadata(&dims).ok_or(IdentifyError::UnsupportedShape)?
+            match select_shape_from_metadata(&dims).ok_or(IdentifyError::UnsupportedShape)? {
+                SHAPE_FLASH if intellect4_vocab(g) => SHAPE_INTELLECT4,
+                shape => shape,
+            }
         }
         ArchRoute::Fixed(v) => shape_for_variant(v),
         ArchRoute::Unsupported => {

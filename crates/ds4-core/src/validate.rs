@@ -2187,6 +2187,7 @@ pub fn dump_validate(path: &std::path::Path) -> String {
                         Variant::IQuestQ1 => crate::shape::SHAPE_IQUEST_Q1,
                         Variant::DeepSeek41Flash => crate::shape::SHAPE_V41_FLASH,
                         Variant::Flash => SHAPE_FLASH,
+                        Variant::Intellect4 => crate::shape::SHAPE_INTELLECT4,
                         Variant::Pro => SHAPE_PRO,
                     };
                     match validate_file(&g, &shape) {

@@ -855,6 +855,7 @@ fn bank_items(
     model: &Model,
     p: &Prompts,
     ctx: i32,
+    grid: u32,
     split: Option<&[i32]>,
 ) -> Vec<(Item, Measured)> {
     let refused = |e: Error| -> Vec<(Item, Measured)> {
@@ -868,7 +869,11 @@ fn bank_items(
         std::env::set_var(key, "1");
     }
     let need = p.u.len() + DECODE_TOKENS + 1;
-    let total = i32::try_from(need * BANKS as usize).unwrap_or(i32::MAX);
+    let mut total = i32::try_from(need * BANKS as usize).unwrap_or(i32::MAX);
+    // V4 sizes its shared graph by this count; like the server, one chunk.
+    if model.family() == ModelFamily::DeepSeek4 && grid > 0 {
+        total = total.min(i32::try_from(grid).unwrap_or(i32::MAX));
+    }
     let batch = match model.batch_ctx_fit(ctx, BANKS, total) {
         Ok(batch) => batch,
         Err(e) => return refused(e),
@@ -995,7 +1000,7 @@ pub fn serving_check(model: &Model, prompt: &[i32], ctx: i32) -> Result<Checklis
         }
     };
     list.rows
-        .extend(bank_items(model, &p, ctx, split.as_deref()));
+        .extend(bank_items(model, &p, ctx, list.grid, split.as_deref()));
     // The MTP row runs only when the drafter is bound: a model served
     // without its sidecar keeps the unchecked placeholder, and a bound one
     // must prove the stream, not just the declaration.
@@ -1214,6 +1219,7 @@ mod tests {
     fn variants() -> Vec<Variant> {
         let all = vec![
             Variant::Flash,
+            Variant::Intellect4,
             Variant::Pro,
             Variant::SolarOpen2_250B,
             Variant::Motif3,
@@ -1246,6 +1252,7 @@ mod tests {
         for v in &all {
             match v {
                 Variant::Flash
+                | Variant::Intellect4
                 | Variant::Pro
                 | Variant::SolarOpen2_250B
                 | Variant::Motif3

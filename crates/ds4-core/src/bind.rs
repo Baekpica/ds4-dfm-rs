@@ -137,7 +137,7 @@ pub fn expected_compress_ratio(variant: Variant, n_layer: u32, il: u32) -> u32 {
         return 0;
     }
     match variant {
-        Variant::Flash => {
+        Variant::Flash | Variant::Intellect4 => {
             if il < 2 {
                 0
             } else if (il & 1) == 0 {
@@ -1539,6 +1539,7 @@ pub fn variant_from_bind_name(s: &str) -> Option<Variant> {
         "xing41_vq" => Some(Variant::Xing41PreviewVq),
         "nemochonk_vq" => Some(Variant::NemochonkFlashVq),
         "flash" => Some(Variant::Flash),
+        "intellect4" => Some(Variant::Intellect4),
         "pro" => Some(Variant::Pro),
         "solar-open2" => Some(Variant::SolarOpen2_250B),
         "motif3" => Some(Variant::Motif3),

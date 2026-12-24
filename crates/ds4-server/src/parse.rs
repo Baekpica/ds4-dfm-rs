@@ -107,6 +107,8 @@ pub struct ToolSchemaOrder {
     pub prop_type_first: Vec<String>,
     /// All declared alternatives for properties with a JSON Schema type array.
     pub prop_type_lists: Vec<(String, Vec<String>)>,
+    /// The whole parameter schema, for formats that follow its references.
+    pub parameters: String,
 }
 
 #[derive(Debug, Clone)]
@@ -1132,7 +1134,8 @@ fn parse_tool_calls_value(p: &mut Json<'_>) -> Option<Vec<ToolCall>> {
         if p.bump() != Some(b'}') {
             return None;
         }
-        if !tc.name.is_empty() && !tc.arguments.is_empty() {
+        // Empty arguments still name a call that its result answers.
+        if !tc.name.is_empty() {
             calls.push(tc);
         }
         p.ws();
@@ -2204,6 +2207,7 @@ fn tool_schema_orders_add_json_wire(
         } else if key == "input_schema" || key == "parameters" {
             if let Some(schema) = json_raw_value(&mut p) {
                 parse_schema_properties(&schema, &mut order);
+                order.parameters = schema;
             } else {
                 return;
             }

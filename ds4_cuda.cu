@@ -36,8 +36,12 @@
 #include "ds4_model_catalog.h" /* memgov D1a-4: unit tables for range stamps */
 #include "ds4_weight_identity.h" /* rider #48: manifest content fingerprint */
 #include "ds4_mem_gov.h"      /* memgov D0b: epoch protocol primitives */
+#include "ds4_flash_run.h"    /* run descriptors shared with the graph */
 #include "ds41_vq_fmt.h"      /* DQVL blob header/slot helpers for the vq-align copy */
 #include "cuda/q4_k.cuh"
+#include "cuda/flash_dense.cuh"
+#include "cuda/flash_index.cuh"
+#include "cuda/hc4_decode.cuh"
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -967,6 +971,11 @@ enum cuda_derived_kind {
     /* Inkling fused-down IQ2_XS: [__half d[nblk]][pad 64][uint8 sc[nblk*8]]
      * [pad 64][uint2 qs[nblk*8]]. REPLACE, same residency as XXS w13. */
     CUDA_DERIVED_IQ2_XS_ALIGNED_MOE = 8,
+    /* A dense Q8_0 or F16 matrix as E4M3 codes (cuda/flash_dense.cuh). REPLACE:
+     * the source stays cold, so consumers look for the codes first. */
+    CUDA_DERIVED_Q8_0_E4M3 = 9,
+    /* One as S8 rows, their F32 scales behind them. Comes with the former. */
+    CUDA_DERIVED_Q8_0_ROW_S8 = 10,
 };
 
 struct cuda_derived_range {
@@ -988,6 +997,7 @@ struct cuda_derived_range {
                                    unit span covers source_offset/_bytes */
     int unit_lo;
     int unit_hi;
+    float x_scale, y_scale;     /* E4M3 kind: codes of a value of 1, in and out */
 };
 
 /* memgov D1a-1: the exact-hit indexes key on (source map, offset) -- a
@@ -1030,6 +1040,16 @@ static cuda_range_index g_q8_f16_by_offset;
 static std::vector<cuda_q8_f32_range> g_q8_f32_ranges;
 static cuda_range_index g_q8_f32_by_offset;
 static std::vector<cuda_derived_range> g_derived_ranges;
+static uint32_t g_dense_fp8_count;      /* dense matrices in 8 bits: all the engine marked, or none */
+
+/* The codes that replaced a dense Q8_0 matrix, or null. */
+static const cuda_derived_range *cuda_dense_fp8(const void *map, uint64_t offset, uint32_t kind = CUDA_DERIVED_Q8_0_E4M3) {
+    if (g_dense_fp8_count == 0) { return nullptr; }
+    for (const cuda_derived_range &r : g_derived_ranges) {
+        if (r.kind == kind && r.source_offset == offset && r.host_base == map) { return &r; }
+    }
+    return nullptr;
+}
 
 /* Index write for model-range entries.  D1a-4: internal to
  * cuda_model_range_publish -- no push site touches the index directly.
@@ -1471,10 +1491,10 @@ static uint64_t g_rr_scratch_bytes = 0;
  * since ksplit scales inversely with out_dim to hit a fixed block target). */
 static float *g_f16_splitk_partials = NULL;
 static uint64_t g_f16_splitk_partials_bytes = 0;
-/* M2-Inc1: scratch for the fused cooperative HC-stage kernel (dot partials,
- * input-sumsq partials, output-sumsq partials).  Eager-init like the split-K
- * partials above so the captured decode graph bakes a stable pointer. */
-static float *g_hc_stage_scratch = NULL;
+/* M2-Inc1: the fused HC stage's posts (cuda/hc4_decode.cuh).  Eager-init like
+ * the split-K partials above so the captured decode graph bakes a stable
+ * pointer. */
+static uint32_t *g_hc_posts = NULL;
 /* M2-Inc1b/2a: dedicated q8 fold sidecar rings (see the ds4_gpu_init
  * comment — cuda_tmp_alloc aliases every caller, so sidecars cannot live
  * there).  Ring index advances per emitting call; 2-deep suffices because
@@ -4356,6 +4376,7 @@ static void cuda_model_range_release_all(void) {
         }
     }
     g_derived_ranges.clear();
+    g_dense_fp8_count = 0;
     g_derived_range_bytes = 0;
     g_derived_artifact_source = CUDA_DERIVED_ARTIFACTS_NONE;
     g_derived_artifact_count = 0;
@@ -4553,16 +4574,14 @@ extern "C" int ds4_gpu_init(void) {
             (void)cudaGetLastError();
         }
     }
-    /* M2-Inc1 fused HC-stage scratch (256 floats covers dots 24*2 + sumsq 32
-     * + out-sumsq 48).  A failure just disables the fused path (the entry
-     * falls back to the unfused chain). */
-    if (g_hc_stage_scratch == NULL) {
+    /* The fused HC stage's posts.  A failure just disables the fused path (the
+     * entry falls back to the unfused chain). */
+    if (g_hc_posts == NULL) {
+        const uint64_t bytes = hc4_decode::POSTS * sizeof(uint32_t);
         void *p = NULL;
-        if (cudaMalloc(&p, 256u * sizeof(float)) == cudaSuccess) {
-            g_hc_stage_scratch = (float *)p;
-            cuda_mem_note_alloc(DS4_MEMC_KERNEL_PARTIALS,
-                                DS4_MEMD_UNIFIED_DEVICE,
-                                256u * sizeof(float), 256u * sizeof(float));
+        if (cudaMalloc(&p, bytes) == cudaSuccess && hc4_decode::clear((uint32_t *)p) == cudaSuccess) {
+            g_hc_posts = (uint32_t *)p;
+            cuda_mem_note_alloc(DS4_MEMC_KERNEL_PARTIALS, DS4_MEMD_UNIFIED_DEVICE, bytes, bytes);
         } else {
             (void)cudaGetLastError();
         }
@@ -4780,11 +4799,11 @@ extern "C" void ds4_gpu_cleanup(void) {
         g_attn_split_partials = NULL;
         g_attn_split_partials_bytes = 0;
     }
-    if (g_hc_stage_scratch) {
-        (void)cudaFree(g_hc_stage_scratch);
-        cuda_mem_note_free(DS4_MEMC_KERNEL_PARTIALS, DS4_MEMD_UNIFIED_DEVICE,
-                           256u * sizeof(float), 256u * sizeof(float));
-        g_hc_stage_scratch = NULL;
+    if (g_hc_posts) {
+        const uint64_t bytes = hc4_decode::POSTS * sizeof(uint32_t);
+        (void)cudaFree(g_hc_posts);
+        cuda_mem_note_free(DS4_MEMC_KERNEL_PARTIALS, DS4_MEMD_UNIFIED_DEVICE, bytes, bytes);
+        g_hc_posts = NULL;
     }
     cuda_norm_q8_release();
     {
@@ -6864,6 +6883,7 @@ typedef struct {
     uint64_t dims[8];
     uint64_t offset;
     uint64_t bytes;
+    float x_bound;
 } ds4_gpu_tensor_record;
 
 static int cuda_derived_artifact_build_device(int *dev_out) {
@@ -6935,7 +6955,9 @@ static int cuda_build_derived_artifacts_from_catalog(
     const bool build_f16 = !(f16_knob && f16_knob[0] == '0' && f16_knob[1] == '\0') &&
                            !outa_own_serves &&
                            cuda_q8_f16_cache_allowed("attn_output_a", 0, 0) != 0;
-    if (!build_moe && !build_q8 && !build_f16) {
+    const bool build_e4m3 = std::any_of(records.begin(), records.end(),
+        [](const ds4_repack_tensor &t) { return t.x_bound > 0.0f; });
+    if (!build_moe && !build_q8 && !build_f16 && !build_e4m3) {
         g_derived_artifact_none_reason = "aligned dispatches disabled by env";
         return 0;
     }
@@ -6969,6 +6991,10 @@ static int cuda_build_derived_artifacts_from_catalog(
     }
     if (ok && build_q8) {
         ok = ds4_repack_build_q8_aligned(a, arts, &part);
+        built_bytes += part;
+    }
+    if (ok && build_e4m3) {
+        ok = ds4_repack_build_dense8(a, arts, &part);
         built_bytes += part;
     }
     if (ok && build_q8) {
@@ -7026,6 +7052,11 @@ static int cuda_build_derived_artifacts_from_catalog(
         cuda_mem_note_alloc_src(DS4_MEMC_WEIGHT_ARTIFACT, DS4_MEMD_UNIFIED_DEVICE,
                                 art.bytes, art.bytes, model_map);
         published++;
+        if (art.t->x_bound > 0.0f) {
+            g_derived_ranges.back().x_scale = flash_dense::fit(art.t->x_bound);
+            g_derived_ranges.back().y_scale = flash_dense::fit(art.t->x_bound * art.longest);
+            g_dense_fp8_count++;
+        }
     }
 
     /* Replace-set completeness: the registration skip must only fire when
@@ -7119,6 +7150,7 @@ extern "C" int ds4_gpu_build_derived_artifacts_from_records(
         }
         t.off = r.offset;
         t.bytes = r.bytes;
+        t.x_bound = r.x_bound;
         records.push_back(std::move(t));
     }
     return cuda_build_derived_artifacts_from_catalog(
@@ -7134,7 +7166,9 @@ extern "C" int ds4_gpu_model_range_replaced(
         const void *model_map,
         uint64_t offset,
         uint64_t bytes) {
-    if (!cuda_model_map_replaces_complete(model_map) || bytes == 0) return 0;
+    if (bytes == 0) return 0;
+    if (cuda_dense_fp8(model_map, offset) || cuda_dense_fp8(model_map, offset, CUDA_DERIVED_Q8_0_ROW_S8)) return 1;
+    if (!cuda_model_map_replaces_complete(model_map)) return 0;
     for (const cuda_derived_range &r : g_derived_ranges) {
         if (r.host_base == model_map &&
             r.source_offset == offset &&
@@ -12612,10 +12646,7 @@ __global__ static void indexer_hadamard_fp4_row_kernel(
          * entry; see fp8_kv_quantize_row_kernel). */
         const uint32_t * __restrict__ row_ptr,
         /* P2 Inc3: optional packed FP4 mirror for the single row *row_ptr.
-         * Same NULL-passthrough + pack layout as indexer_hadamard_fp4_kernel.
-         * NB: this row variant does NOT apply the 1/sqrt(128) normalisation the
-         * batch kernel does -- the pack stores whatever value this kernel
-         * writes, so the asymmetry is preserved by construction. */
+         * Same NULL-passthrough + pack layout as indexer_hadamard_fp4_kernel. */
         unsigned char * __restrict__ codes_base,
         float         * __restrict__ scale_base,
         /* C1 (cont capture): fp4-primary scratch source; see
@@ -12642,7 +12673,9 @@ __global__ static void indexer_hadamard_fp4_row_kernel(
         __syncthreads();
     }
 
-    float v = vals[tid];
+    /* Orthonormal, as in the batch kernel: a larger key would outscore every
+     * prefill row and push the prompt out of the selection. */
+    float v = vals[tid] * 0.08838834764831845f;
     absbuf[tid] = fabsf(v);
     __syncthreads();
 
@@ -17087,54 +17120,6 @@ __global__ static void __launch_bounds__(256, 4) attention_decode_mixed_heads8_o
     }
 }
 
-__device__ static void hc4_split_one(float *out, const float *mix, const float *scale, const float *base, uint32_t sinkhorn_iters, float epsv) {
-    const float pre_scale = scale[0];
-    const float post_scale = scale[1];
-    const float comb_scale = scale[2];
-    for (int i = 0; i < 4; i++) {
-        float z = mix[i] * pre_scale + base[i];
-        out[i] = 1.0f / (1.0f + expf(-z)) + epsv;
-    }
-    for (int i = 0; i < 4; i++) {
-        float z = mix[4 + i] * post_scale + base[4 + i];
-        out[4 + i] = 2.0f / (1.0f + expf(-z));
-    }
-    float c[16];
-    for (int r = 0; r < 4; r++) {
-        float m = -INFINITY;
-        for (int col = 0; col < 4; col++) {
-            float v = mix[8 + r * 4 + col] * comb_scale + base[8 + r * 4 + col];
-            c[r * 4 + col] = v;
-            m = fmaxf(m, v);
-        }
-        float s = 0.0f;
-        for (int col = 0; col < 4; col++) {
-            float v = expf(c[r * 4 + col] - m);
-            c[r * 4 + col] = v;
-            s += v;
-        }
-        for (int col = 0; col < 4; col++) c[r * 4 + col] = c[r * 4 + col] / s + epsv;
-    }
-    for (int col = 0; col < 4; col++) {
-        float s = epsv;
-        for (int r = 0; r < 4; r++) s += c[r * 4 + col];
-        for (int r = 0; r < 4; r++) c[r * 4 + col] /= s;
-    }
-    for (uint32_t iter = 1; iter < sinkhorn_iters; iter++) {
-        for (int r = 0; r < 4; r++) {
-            float s = epsv;
-            for (int col = 0; col < 4; col++) s += c[r * 4 + col];
-            for (int col = 0; col < 4; col++) c[r * 4 + col] /= s;
-        }
-        for (int col = 0; col < 4; col++) {
-            float s = epsv;
-            for (int r = 0; r < 4; r++) s += c[r * 4 + col];
-            for (int r = 0; r < 4; r++) c[r * 4 + col] /= s;
-        }
-    }
-    for (int i = 0; i < 16; i++) out[8 + i] = c[i];
-}
-
 __global__ static void hc_split_sinkhorn_kernel(float *out, const float *mix, const float *scale, const float *base, uint32_t n_rows, uint32_t sinkhorn_iters, float epsv) {
     uint32_t row = blockIdx.x * blockDim.x + threadIdx.x;
     if (row >= n_rows) return;
@@ -17425,214 +17410,6 @@ __global__ static void hc_split_weighted_sum_norm_fused_kernel(
     for (uint32_t col = d; col < n_embd; col += blockDim.x) {
         const float v = out[(uint64_t)t * n_embd + col];
         norm_out[(uint64_t)t * n_embd + col] = v * norm_scale * norm_w[col];
-    }
-}
-
-/* M2-Inc1: fused decode HC stage.  One cooperative kernel replaces the
- * four-launch chain rms_norm_plain -> f16 splitk matmul (16384x24) ->
- * splitk combine -> hc_split_weighted_sum_norm.  The chain is pure latency
- * floor (~40 us for ~800 KB of traffic); a fixed 48-block grid with three
- * grid.sync()s runs it in ~13.5 us (proto_m2_hc.cu sweep, .33).
- *
- * Math note: the rms-normed vector was consumed ONLY by the mix matmul, and
- * the rms scale is a scalar, so the dot products run on the RAW hc input and
- * the scale is applied at combine time (dot(w, x*s) == s*dot(w, x)).  Not
- * bit-identical to the unfused chain (different reduction orders) -- parity
- * gated against a double reference in the proto (error in-family with the
- * baseline's own), formal gate = oracle 3-leg + eval slice.
- *
- * Phases (blocks b, threads d, BLOCKS=48 = 1/SM on GB10):
- *  P1: b -> dot partial (row b/2 of 24, half-segment b&1) on raw x; b<32
- *      also sumsq partial of x over segment b.               grid.sync()
- *  P2: block 0 warp 0: rms scale; mix[24] = scale * partial sums (fixed
- *      ascending order); 16-lane warp-parallel sinkhorn -> split[24].
- *                                                            grid.sync()
- *  P3: all blocks: out[col] = sum_h x[h*n_embd+col]*split[h]; block sumsq
- *      partials.                                             grid.sync()
- *  P4: every block redundantly reduces the 48 sumsq partials (tiny L2
- *      read; cheaper than another barrier), writes norm_out. */
-#define DS4_HC_STAGE_BLOCKS 48u
-#define DS4_HC_STAGE_SUBSEG 2u
-
-__device__ __forceinline__ static float hc16_sum_row(float v) { /* sum over col lanes (bits 0..1) */
-    v += __shfl_xor_sync(0xffffu, v, 1, 16);
-    v += __shfl_xor_sync(0xffffu, v, 2, 16);
-    return v;
-}
-__device__ __forceinline__ static float hc16_sum_col(float v) { /* sum over row lanes (bits 2..3) */
-    v += __shfl_xor_sync(0xffffu, v, 4, 16);
-    v += __shfl_xor_sync(0xffffu, v, 8, 16);
-    return v;
-}
-/* 16-lane port of hc4_split_one (lane = r*4+c).  Same operation sequence per
- * element; row/col sums become shuffle butterflies (different summation
- * order -- covered by the parity gate above). */
-__device__ static void hc4_split_warp16(float *out, const float *mix, const float *scale,
-                                        const float *base, uint32_t sinkhorn_iters, float epsv,
-                                        uint32_t lane) {
-    const float pre_scale = scale[0];
-    const float post_scale = scale[1];
-    const float comb_scale = scale[2];
-    if (lane < 8u) {
-        float z = mix[lane] * (lane < 4u ? pre_scale : post_scale) + base[lane];
-        out[lane] = lane < 4u ? 1.0f / (1.0f + expf(-z)) + epsv
-                              : 2.0f / (1.0f + expf(-z));
-    }
-    float v = mix[8u + lane] * comb_scale + base[8u + lane];
-    float m = v;
-    m = fmaxf(m, __shfl_xor_sync(0xffffu, m, 1, 16));
-    m = fmaxf(m, __shfl_xor_sync(0xffffu, m, 2, 16));
-    float c = expf(v - m);
-    float s = hc16_sum_row(c);
-    c = c / s + epsv;
-    s = hc16_sum_col(c) + epsv;
-    c /= s;
-    for (uint32_t it = 1; it < sinkhorn_iters; it++) {
-        s = hc16_sum_row(c) + epsv;
-        c /= s;
-        s = hc16_sum_col(c) + epsv;
-        c /= s;
-    }
-    out[8u + lane] = c;
-}
-
-__global__ static void hc_stage_fused_coop_kernel(
-        float *out,              /* [n_embd] combined sublayer input */
-        float *norm_out,         /* [n_embd] rms(out) * norm_w */
-        float *split,            /* [24] */
-        float *mix_out,          /* [24] */
-        float *scratch,          /* [24*SUBSEG dots | 32 sumsq | BLOCKS sumsq2] */
-        const __half *w,         /* [24, in_dim] hc fn projection */
-        const float *x,          /* [in_dim] raw hc input (rms source AND residual) */
-        const float *scale3, const float *base, const float *norm_w,
-        int8_t *q80_xq,          /* M2-Inc1b: optional q8_0 codes of norm_out */
-        float *q80_scale,
-        ds4_hc_block_q8_1 *q81,  /* M2-Inc1b: optional q8_1 blocks of norm_out */
-        uint32_t n_embd, uint32_t in_dim,
-        uint32_t sinkhorn_iters, float epsv, float rms_eps, float norm_eps) {
-    cooperative_groups::grid_group hc_grid = cooperative_groups::this_grid();
-    const uint32_t mix_hc = 24u;
-    float *dots = scratch;                                      /* 24*SUBSEG */
-    float *ssq  = scratch + mix_hc * DS4_HC_STAGE_SUBSEG;       /* 32 */
-    float *ssq2 = ssq + 32u;                                    /* BLOCKS */
-    const uint32_t b = blockIdx.x;
-    const uint32_t d = threadIdx.x;
-    const uint32_t nt = blockDim.x;
-
-    /* P1: dot partials on raw x + input sumsq partials */
-    {
-        const uint32_t row = b / DS4_HC_STAGE_SUBSEG;
-        const uint32_t sub = b % DS4_HC_STAGE_SUBSEG;
-        const uint64_t seg_len = in_dim / DS4_HC_STAGE_SUBSEG;
-        if (row < mix_hc) {
-            const uint64_t k0 = (uint64_t)sub * seg_len;
-            const uint64_t k1 = k0 + seg_len;
-            const __half *wr = w + (uint64_t)row * in_dim;
-            float sum = 0.0f;
-            for (uint64_t i = k0 + (uint64_t)d * 8u; i < k1; i += (uint64_t)nt * 8u) {
-                const uint4 wv = *reinterpret_cast<const uint4 *>(wr + i);
-                const float4 xa = *reinterpret_cast<const float4 *>(x + i);
-                const float4 xb = *reinterpret_cast<const float4 *>(x + i + 4);
-                const __half2 *h = reinterpret_cast<const __half2 *>(&wv);
-                const float2 w0 = __half22float2(h[0]);
-                const float2 w1 = __half22float2(h[1]);
-                const float2 w2 = __half22float2(h[2]);
-                const float2 w3 = __half22float2(h[3]);
-                sum += w0.x * xa.x + w0.y * xa.y + w1.x * xa.z + w1.y * xa.w
-                     + w2.x * xb.x + w2.y * xb.y + w3.x * xb.z + w3.y * xb.w;
-            }
-            sum = block_reduce_sum_256(sum);
-            if (d == 0u) dots[(uint64_t)row * DS4_HC_STAGE_SUBSEG + sub] = sum;
-        }
-    }
-    if (b < 32u) {
-        const uint64_t seg32 = in_dim / 32u;
-        const uint64_t k0 = (uint64_t)b * seg32;
-        float ss = 0.0f;
-        for (uint64_t i = k0 + d; i < k0 + seg32; i += nt) { float v = x[i]; ss += v * v; }
-        ss = block_reduce_sum_256(ss);
-        if (d == 0u) ssq[b] = ss;
-    }
-    hc_grid.sync();
-
-    /* P2: block 0, warp 0: rms scale + mix + sinkhorn */
-    if (b == 0u && d < 32u) {
-        float rms_scale;
-        {
-            float ss = 0.0f;
-            for (uint32_t k = 0u; k < 32u; k++) ss += ssq[k];
-            rms_scale = rsqrtf(ss / (float)in_dim + rms_eps);
-        }
-        if (d < mix_hc) {
-            float s = 0.0f;
-            for (uint32_t k = 0u; k < DS4_HC_STAGE_SUBSEG; k++)
-                s += dots[(uint64_t)d * DS4_HC_STAGE_SUBSEG + k];
-            mix_out[d] = s * rms_scale;
-        }
-        __syncwarp();
-        if (d < 16u) hc4_split_warp16(split, mix_out, scale3, base, sinkhorn_iters, epsv, d);
-    }
-    hc_grid.sync();
-
-    /* P3: weighted residual sum + output sumsq partials */
-    {
-        float s0 = split[0], s1 = split[1], s2 = split[2], s3 = split[3];
-        float sum = 0.0f;
-        for (uint32_t col = b * nt + d; col < n_embd; col += DS4_HC_STAGE_BLOCKS * nt) {
-            float acc = x[col] * s0
-                      + x[n_embd + col] * s1
-                      + x[2u * n_embd + col] * s2
-                      + x[3u * n_embd + col] * s3;
-            out[col] = acc;
-            sum += acc * acc;
-        }
-        sum = block_reduce_sum_256(sum);
-        if (d == 0u) ssq2[b] = sum;
-    }
-    hc_grid.sync();
-
-    /* P4: redundant per-block reduce of ssq2 (48 floats from L2), norm_out.
-     * M2-Inc1b: the warp that writes 32 consecutive norm cols also emits the
-     * q8_0/q8_1 codes of those values in-register (bit-exact vs the
-     * standalone quantize kernels: same butterfly reductions, same rounding;
-     * proto_m2_hc.cu V4). */
-    {
-        __shared__ float ns_sh;
-        if (d == 0u) {
-            float ss = 0.0f;
-            for (uint32_t k = 0u; k < DS4_HC_STAGE_BLOCKS; k++) ss += ssq2[k];
-            ns_sh = rsqrtf(ss / (float)n_embd + norm_eps);
-        }
-        __syncthreads();
-        const float ns = ns_sh;
-        const uint32_t lane = d & 31u;
-        for (uint32_t col = b * nt + d; col < n_embd; col += DS4_HC_STAGE_BLOCKS * nt) {
-            const float v = out[col] * ns * norm_w[col];
-            norm_out[col] = v;
-            if (q80_xq || q81) {
-                const uint32_t qb = col >> 5u;
-                float amax = fabsf(v);
-                for (uint32_t off = 16u; off > 0u; off >>= 1u)
-                    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off, 32));
-                if (q80_xq) {
-                    const float d8 = amax / 127.0f;
-                    const float id8 = d8 != 0.0f ? 1.0f / d8 : 0.0f;
-                    int q = (int)lrintf(v * id8);
-                    q = q > 127 ? 127 : (q < -128 ? -128 : q);
-                    q80_xq[(uint64_t)qb * 32u + lane] = (int8_t)q;
-                    if (lane == 0u) q80_scale[qb] = d8;
-                }
-                if (q81) {
-                    float s = v;
-                    for (uint32_t off = 16u; off > 0u; off >>= 1u)
-                        s += __shfl_xor_sync(0xffffffffu, s, off, 32);
-                    const float d1 = amax / 127.0f;
-                    const int8_t q = amax == 0.0f ? (int8_t)0 : (int8_t)roundf(v / d1);
-                    q81[qb].qs[lane] = q;
-                    if (lane == 0u) q81[qb].ds = __floats2half2_rn(d1, s);
-                }
-            }
-        }
     }
 }
 
@@ -22079,8 +21856,8 @@ static int indexer_scores_launch(
                 (uint64_t)n_tokens * n_head,
                 "indexer_score_one_direct.input.weights", 660u + il);
             /* index_comp: n_comp * head_dim floats (large; FNV-1a is fine). */
-            ds4_cuda_dump_hash_at_slot(index_comp,
-                (uint64_t)n_comp * head_dim,
+            ds4_cuda_dump_hash_at_slot(index_fp4 ? index_fp4 : index_comp,
+                (uint64_t)n_comp * (index_fp4 ? head_dim / 2 / sizeof(float) : head_dim),
                 "indexer_score_one_direct.input.index_comp", 720u + il);
             /* scores BEFORE kernel: n_tokens * n_comp floats.  If the
              * captured replay sees stale data in [n_actual, n_comp_max)
@@ -22579,7 +22356,13 @@ extern "C" int ds4_gpu_indexer_topk_tensor(
  * horizon is bit-identical to the classic pair on real activations
  * (e2m1-grid losslessness; 21-layer capture receipts); above it the
  * exact chain IMPROVES on the retired rescore selection.  Escape:
- * DS4_CUDA_NO_INDEXER_MXF4 (classic pair everywhere). */
+ * DS4_CUDA_NO_INDEXER_MXF4 (classic pair everywhere).
+ *
+ * From FLASH_INDEX_MIN tokens the same picks come without the score rows
+ * (cuda/flash_index.cuh), in key order, and `scores` may hold less than
+ * n_tokens x n_comp: a chunk needs no tiles. */
+static constexpr uint32_t FLASH_INDEX_MIN = 64u;
+
 extern "C" int ds4_gpu_indexer_score_select_prefill_tensor(
         ds4_gpu_tensor       *selected,
         ds4_gpu_tensor       *scores,
@@ -22624,7 +22407,6 @@ extern "C" int ds4_gpu_indexer_score_select_prefill_tensor(
         return 1;
     if (cap != cudaStreamCaptureStatusNone) return 1;
 
-    if (scores->bytes < (uint64_t)n_tokens * n_comp * sizeof(float)) return 1;
     if (selected->bytes < (uint64_t)n_tokens * 512u * sizeof(uint32_t)) return 1;
     if (q->bytes < (uint64_t)n_tokens * RR_H * RR_D * sizeof(float)) return 1;
     if (weights->bytes < (uint64_t)n_tokens * RR_H * sizeof(float)) return 1;
@@ -22660,6 +22442,19 @@ extern "C" int ds4_gpu_indexer_score_select_prefill_tensor(
         q_codes->ptr && q_scale4->ptr &&
         q_codes->bytes >= (uint64_t)rows * 64u &&
         q_scale4->bytes >= (uint64_t)rows * 4u * sizeof(float);
+
+    static const char *const index_env = getenv("DS4_FLASH_INDEX");
+    static const bool index_on = !index_env || strcmp(index_env, "0") != 0;
+    if (index_on && use_mirror && n_tokens >= FLASH_INDEX_MIN &&
+        flash_index::run((int32_t *)selected->ptr, scores->ptr, scores->bytes,
+                         {(const uint8_t *)q_codes->ptr, (const float *)q_scale4->ptr,
+                          (const float *)weights->ptr, n_tokens},
+                         {fp4_ptr, fp4_sc_ptr, n_comp, ratio, pos0 + 1u},
+                         (uint32_t)g_cuda_sm_count, ds4_current_stream())) {
+        *engaged = 1;
+        return cuda_ok(cudaGetLastError(), "flash index");
+    }
+    if (scores->bytes < (uint64_t)n_tokens * n_comp * sizeof(float)) return 1;
 
     static int rr_logged = 0;
     if (!rr_logged) {
@@ -23357,9 +23152,11 @@ struct ds4_layer_graph_key {
     void    *index_state_score;
     void    *comp_cache_fp8;   /* Opp C Phase 1A FP8 mirror; NULL when off */
     void    *comp_scale;       /* Opp C Phase 1A per-block scales; NULL when off */
+    void    *indexer_qc;
+    void    *indexer_q_scale;
 };
-static_assert(sizeof(struct ds4_layer_graph_key) == 176u,
-              "ds4_layer_graph_key must match ds4_gpu.h decl (16 B header + 20 ptrs)");
+static_assert(sizeof(struct ds4_layer_graph_key) == 192u,
+              "ds4_layer_graph_key must match ds4_gpu.h decl (16 B header + 22 ptrs)");
 
 struct layer_graph_entry {
     struct ds4_layer_graph_key key;
@@ -25434,6 +25231,77 @@ static int cuda_matmul_q8_0_tensor_labeled(ds4_gpu_tensor *out, const void *mode
     return rc;
 }
 
+/* Dense matrices that moved to 8 bits (cuda/flash_dense.cuh). */
+struct dense_fp8 {
+    const cuda_derived_range *w;
+    float *y;
+};
+static flash_dense::lt g_dense_lt;
+
+/* tokens x in codes at the matrix's activation scale, on the FP8 tensor cores;
+ * E4M3 out has the matrix's y_scale. */
+static int cuda_dense_fp8_codes(const cuda_derived_range *w, void *y, cudaDataType_t type, const uint8_t *codes,
+                                uint32_t tokens) {
+    if (g_dense_lt.mul(y, type, (const uint8_t *)w->device_ptr, codes, w->x_scale, tokens, (uint32_t)w->in_dim,
+                       (uint32_t)w->out_dim, ds4_current_stream(), type == CUDA_R_8F_E4M3 ? w->y_scale : 1.0f)) {
+        return 1;
+    }
+    fprintf(stderr, "ds4: cuBLASLt refused %u x %u x %u\n", tokens, (uint32_t)w->in_dim, (uint32_t)w->out_dim);
+    return 0;
+}
+
+static flash_dense::product cuda_fp8_product(const dense_fp8 &m) {
+    if (!m.w) { return {}; }
+    return {(const uint8_t *)m.w->device_ptr, m.y, (uint32_t)m.w->out_dim};
+}
+
+/* F32 activations as a matrix's codes, in the temporary; null on failure. */
+static const uint8_t *cuda_dense_fp8_encode(const cuda_derived_range *w, const float *x, uint32_t tokens) {
+    using namespace flash_dense;
+    uint8_t *codes = (uint8_t *)cuda_tmp_alloc(tokens * w->in_dim, "E4M3 activations");
+    if (!codes) { return nullptr; }
+    const uint64_t quads = tokens * w->in_dim / 4u;
+    encode<<<(quads + THREADS - 1u) / THREADS, THREADS, 0, ds4_current_stream()>>>(codes, x, quads, w->x_scale);
+    return cuda_ok(cudaGetLastError(), "E4M3 encode launch") ? codes : nullptr;
+}
+
+/* One matrix or two under the same activations. Few tokens keep F32
+ * activations; more take the FP8 tensor cores. */
+static int cuda_dense_fp8_mul(dense_fp8 a, dense_fp8 b, const float *x, uint64_t n_tok) {
+    using namespace flash_dense;
+    const uint32_t tokens = (uint32_t)n_tok;
+    if (tokens <= FEW) {
+        few(tokens, cuda_fp8_product(a), cuda_fp8_product(b), x, (uint32_t)a.w->in_dim, 1u, {}, ds4_current_stream());
+        return cuda_ok(cudaGetLastError(), "E4M3 rows launch");
+    }
+    const uint8_t *codes = cuda_dense_fp8_encode(a.w, x, tokens);
+    return codes && cuda_dense_fp8_codes(a.w, a.y, CUDA_R_32F, codes, tokens) &&
+        (!b.w || cuda_dense_fp8_codes(b.w, b.y, CUDA_R_32F, codes, tokens));
+}
+
+/* One token's product that also lands in the hyper-connection state. */
+static int cuda_dense_fp8_place(dense_fp8 a, const float *x, flash_dense::place to) {
+    flash_dense::few(1u, cuda_fp8_product(a), {}, x, (uint32_t)a.w->in_dim, 1u, to, ds4_current_stream());
+    return cuda_ok(cudaGetLastError(), "E4M3 expand launch");
+}
+
+/* Output projection A in S8 rows for few tokens, F32 in and out: a group's
+ * rows read its own heads. */
+static int cuda_out_a_rows(const cuda_derived_range *a, ds4_gpu_tensor *low, const ds4_gpu_tensor *heads,
+                           uint64_t groups, uint32_t n_tokens) {
+    using namespace flash_dense;
+    if (n_tokens > FEW) { return 0; }
+    const uint8_t *codes = (const uint8_t *)a->device_ptr;
+    const auto *scales = (const float *)(codes + a->in_dim * a->out_dim);
+    few<S8>(n_tokens, {codes, (float *)low->ptr, (uint32_t)a->out_dim, scales}, {}, (const float *)heads->ptr,
+            (uint32_t)a->in_dim, (uint32_t)groups, {}, ds4_current_stream());
+    return cuda_ok(cudaGetLastError(), "S8 rows launch");
+}
+
+/* The same for more, and E4M3 `low` out: cuda/flash_out.cuh. */
+static int cuda_out_a_run(const cuda_derived_range *a, float low_scale, ds4_gpu_tensor *low, const ds4_gpu_tensor *heads,
+                          uint32_t n_tokens);
+
 static int cuda_matmul_q8_0_tensor_labeled_impl(ds4_gpu_tensor *out, const void *model_map, uint64_t model_size, uint64_t weight_offset, uint64_t in_dim, uint64_t out_dim, const ds4_gpu_tensor *x, uint64_t n_tok, const char *label) {
     if (!out || !x || !model_map) return 0;
     uint64_t blocks = (in_dim + 31) / 32;
@@ -25442,6 +25310,9 @@ static int cuda_matmul_q8_0_tensor_labeled_impl(ds4_gpu_tensor *out, const void 
     if (weight_bytes > model_size - weight_offset) return 0;
     if (x->bytes < n_tok * in_dim * sizeof(float) ||
         out->bytes < n_tok * out_dim * sizeof(float)) return 0;
+    if (const cuda_derived_range *fp8 = cuda_dense_fp8(model_map, weight_offset)) {
+        return cuda_dense_fp8_mul({fp8, (float *)out->ptr}, {}, (const float *)x->ptr, n_tok);
+    }
     const char *wptr = cuda_model_range_ptr(model_map, weight_offset, weight_bytes, "q8_0");
     if (!wptr) return 0;
 
@@ -26411,6 +26282,16 @@ extern "C" int ds4_gpu_matmul_q8_0_pair_tensor(
         out1->bytes < n_tok * out1_dim * sizeof(float)) {
         return 0;
     }
+    const cuda_derived_range *fp8_0 = cuda_dense_fp8(model_map, weight0_offset);
+    const cuda_derived_range *fp8_1 = cuda_dense_fp8(model_map, weight1_offset);
+    if (fp8_0 && fp8_1) {
+        return cuda_dense_fp8_mul({fp8_0, (float *)out0->ptr}, {fp8_1, (float *)out1->ptr},
+                                  (const float *)x->ptr, n_tok);
+    }
+    if (fp8_0 || fp8_1) {
+        return ds4_gpu_matmul_q8_0_tensor(out0, model_map, model_size, weight0_offset, in_dim, out0_dim, x, n_tok) &&
+               ds4_gpu_matmul_q8_0_tensor(out1, model_map, model_size, weight1_offset, in_dim, out1_dim, x, n_tok);
+    }
     const char *w0 = cuda_model_range_ptr(
         model_map, weight0_offset, weight0_bytes, "q8_0_pair0");
     const char *w1 = cuda_model_range_ptr(
@@ -26773,6 +26654,11 @@ static int cuda_matmul_q8_0_hc_expand_tensor_labeled_body(
         (block_add && block_add->bytes < out_dim * sizeof(float))) {
         return 0;
     }
+    if (const cuda_derived_range *fp8 = cuda_dense_fp8(model_map, weight_offset)) {
+        return n_hc == 4u && cuda_dense_fp8_place({fp8, (float *)block_out->ptr}, (const float *)x->ptr,
+            {(float *)out_hc->ptr, (const float *)residual_hc->ptr, (const float *)split->ptr,
+             block_add ? (const float *)block_add->ptr : nullptr});
+    }
     const char *wptr = cuda_model_range_ptr(model_map, weight_offset, weight_bytes, label ? label : "q8_0_hc_expand");
     if (!wptr) return 0;
 
@@ -26927,6 +26813,14 @@ static int cuda_matmul_q8_0_hc_expand_n2_split_residual_tensor_labeled(
         out_hc->bytes < 2ull * hc_bytes) {
         return 0;
     }
+    if (const cuda_derived_range *fp8 = cuda_dense_fp8(model_map, weight_offset)) {
+        const uint64_t state = (uint64_t)n_hc * n_embd;
+        return n_hc == 4u &&
+            cuda_dense_fp8_place({fp8, (float *)block_out->ptr}, (const float *)x->ptr,
+                {(float *)out_hc->ptr, (const float *)residual0_hc->ptr, (const float *)split->ptr, nullptr}) &&
+            cuda_dense_fp8_place({fp8, (float *)block_out->ptr + out_dim}, (const float *)x->ptr + in_dim,
+                {(float *)out_hc->ptr + state, (const float *)residual1_hc->ptr, (const float *)split->ptr + 24, nullptr});
+    }
     const char *wptr = cuda_model_range_ptr(model_map, weight_offset, weight_bytes, label ? label : "q8_0_hc_expand_n2");
     if (!wptr) return 0;
 
@@ -26978,6 +26872,9 @@ static int cuda_matmul_f16_tensor_impl(ds4_gpu_tensor *out, const void *model_ma
     if (weight_bytes > model_size - weight_offset) return 0;
     if (x->bytes < n_tok * in_dim * sizeof(float) ||
         out->bytes < n_tok * out_dim * sizeof(float)) return 0;
+    if (const cuda_derived_range *fp8 = cuda_dense_fp8(model_map, weight_offset)) {
+        return cuda_dense_fp8_mul({fp8, (float *)out->ptr}, {}, (const float *)x->ptr, n_tok);
+    }
     const char *wptr = cuda_model_range_ptr(model_map, weight_offset, weight_bytes, "f16");
     if (!wptr) return 0;
     const __half *w = (const __half *)wptr;
@@ -27486,6 +27383,7 @@ extern "C" int ds4_gpu_matmul_f16_preconv_tensor(ds4_gpu_tensor *out, const void
     if (weight_bytes > model_size - weight_offset) return 0;
     if (xh->bytes < n_tok * in_dim * sizeof(__half) ||
         out->bytes < n_tok * out_dim * sizeof(float)) return 0;
+    if (cuda_dense_fp8(model_map, weight_offset)) { return 0; }
     const char *wptr = cuda_model_range_ptr(model_map, weight_offset, weight_bytes, "f16_preconv");
     if (!wptr) return 0;
     const __half *w = (const __half *)wptr;
@@ -27531,6 +27429,13 @@ extern "C" int ds4_gpu_matmul_f16_pair_tensor(
         uint64_t n_tok) {
     if (!out0 || !out1 || !x || !model_map || in_dim == 0 || out_dim == 0 || n_tok == 0) {
         return 0;
+    }
+    const cuda_derived_range *fp8_0 = cuda_dense_fp8(model_map, weight0_offset);
+    const cuda_derived_range *fp8_1 = cuda_dense_fp8(model_map, weight1_offset);
+    if (fp8_0 && fp8_1) {
+        return x->bytes >= n_tok * in_dim * sizeof(float) &&
+            out0->bytes >= n_tok * out_dim * sizeof(float) && out1->bytes >= n_tok * out_dim * sizeof(float) &&
+            cuda_dense_fp8_mul({fp8_0, (float *)out0->ptr}, {fp8_1, (float *)out1->ptr}, (const float *)x->ptr, n_tok);
     }
     /* Default: route each output of the pair through the single-matmul split-K
      * path (ordered_chunks pair kernel is opt-in via DS4_CUDA_ORDERED_F16_MATMUL,
@@ -30433,7 +30338,7 @@ extern "C" int ds4_gpu_compressor_pair_store_fused_tensor(
               getenv("DS4_CUDA_SERIAL_F16_MATMUL") != NULL ||
               getenv("DS4_CUDA_ORDERED_F16_MATMUL") != NULL;
     }
-    if (off) return 0;
+    if (off || cuda_dense_fp8(model_map, w_kv_offset)) return 0;
     if (!kv_cur || !sc_cur || !state_kv || !state_score || !x || !model_map) return 0;
     if (n_tok != 1u || in_dim != 4096u || ratio == 0u ||
         (ape_type != 0u && ape_type != 1u)) return 0;
@@ -30579,7 +30484,7 @@ extern "C" int ds4_gpu_compressor_pair_store_rows_fused_tensor(
               getenv("DS4_CUDA_SERIAL_ROUTER") != NULL ||
               getenv("DS4_CUDA_ORDERED_F16_MATMUL") != NULL;
     }
-    if (off) return 0;
+    if (off || cuda_dense_fp8(model_map, w_kv_offset)) return 0;
     if (!kv_cur || !sc_cur || !x || !model_map) return 0;
     /* Twin bound: the unfused chain is the per-row split-K path only while
      * n_tok <= the native-f16 tier cap (cuda_matmul_f16_tensor_impl). */
@@ -31333,48 +31238,22 @@ extern "C" int ds4_gpu_compressor_prefill_ratio4_replay_tensor(
             prev_start, 0, ratio);
     return cuda_ok(cudaGetLastError(), "compressor replay state launch");
 }
-extern "C" int ds4_gpu_compressor_prefill_state_ratio4_tensor(
-        ds4_gpu_tensor       *state_kv,
-        ds4_gpu_tensor       *state_score,
-        const ds4_gpu_tensor *kv_tail,
-        const ds4_gpu_tensor *sc_tail,
-        const void             *model_map,
-        uint64_t                model_size,
-        uint64_t                ape_offset,
-        uint32_t                ape_type,
-        uint32_t                head_dim,
-        uint32_t                pos0) {
-    if (!state_kv || !state_score || !kv_tail || !sc_tail || !model_map ||
-        head_dim == 0 || (ape_type != 0u && ape_type != 1u)) {
-        return 0;
-    }
-    const uint32_t ratio = 4u;
-    const uint32_t width = 2u * head_dim;
-    const uint32_t state_rows = 8u;
-    const uint64_t elem_ape = ape_type == 1u ? 2u : 4u;
-    const uint64_t tail_bytes = (uint64_t)ratio * width * sizeof(float);
-    const uint64_t state_bytes = (uint64_t)state_rows * width * sizeof(float);
-    const uint64_t ape_bytes = (uint64_t)ratio * width * elem_ape;
-    if (ape_offset > model_size || ape_bytes > model_size - ape_offset ||
-        kv_tail->bytes < tail_bytes || sc_tail->bytes < tail_bytes ||
-        state_kv->bytes < state_bytes || state_score->bytes < state_bytes) {
-        return 0;
-    }
-    const char *ape = cuda_model_range_ptr(model_map, ape_offset, ape_bytes, "compressor_ape");
-    if (!ape) return 0;
-    uint64_t state_n = (uint64_t)state_rows * width;
-    if (!cuda_ok(cudaMemsetAsync(state_kv->ptr, 0, (size_t)(state_n * sizeof(float)), ds4_current_stream()),
-                 "compressor state kv zero")) return 0;
-    fill_f32_kernel<<<(state_n + 255) / 256, 256, 0, ds4_current_stream()>>>((float *)state_score->ptr, state_n, -INFINITY);
-    if (!cuda_ok(cudaGetLastError(), "compressor state score fill launch")) return 0;
-    uint64_t n = (uint64_t)ratio * width;
-    compressor_set_rows_kernel<<<(n + 255) / 256, 256, 0, ds4_current_stream()>>>(
-            (float *)state_kv->ptr, (float *)state_score->ptr,
-            (const float *)kv_tail->ptr, (const float *)sc_tail->ptr,
-            ape, 0, ape_type, width, ratio, pos0,
-            0, 0, ratio);
-    return cuda_ok(cudaGetLastError(), "compressor state set launch");
-}
+/* Up to eight decoded tokens on cuda/flash_attn.cuh, over their picks or, where
+ * topk is null, every compressed row they see. True: launched, result in *rc. */
+static bool flash_attention_few(
+        ds4_gpu_tensor *heads, const float *sinks,
+        const ds4_gpu_tensor *q, const ds4_gpu_tensor *raw_kv,
+        const int32_t *topk, uint32_t top_k,
+        uint32_t n_tokens, uint32_t pos0,
+        uint32_t n_raw, uint32_t raw_cap, uint32_t raw_start,
+        uint32_t n_comp, uint32_t comp_cap, uint32_t window, uint32_t ratio,
+        uint32_t n_head, uint32_t head_dim,
+        const int32_t *pos_dev, const int32_t *seq_dev,
+        const struct ds4_decode_scalars *s_override,
+        const struct ds4_layer_scalars *ls_override,
+        const unsigned char *fp8_codes, const float *fp8_sc,
+        int *rc);
+
 /* v0.6.3 Inc 4 (audit Finding 1): the HG flash-decode tier, factored so the
  * deep dispatch can try it BEFORE the fixed-score-buffer paths.  HG reads
  * live n_raw/raw_start/n_comp from the scalar substrate and has no fixed
@@ -31399,6 +31278,12 @@ static int attention_decode_try_hg(
         const unsigned char *fp8_codes, const float *fp8_sc,
         const char *what_partial, const char *what_combine,
         int *rc) {
+    if (flash_attention_few(heads, sinks, q, raw_kv, NULL, 0u, n_tokens, pos0,
+                            n_raw, raw_cap, raw_start, n_comp, comp_cap,
+                            window, ratio, n_head, head_dim, pos_dev, seq_dev,
+                            s_override, ls_override, fp8_codes, fp8_sc, rc)) {
+        return 1;
+    }
     if (!(head_dim == 512u && (n_head % DS4_ATTN_HG_HEADS) == 0u &&
           g_attn_split_partials != NULL &&
           getenv("DS4_CUDA_NO_ATTN_HG") == NULL))
@@ -32238,6 +32123,14 @@ extern "C" int ds4_gpu_attention_indexed_mixed_batch_heads_tensor(
     const unsigned char *fp8_codes = (comp_fp8  != NULL) ? (const unsigned char *)comp_fp8->ptr  : NULL;
     const float         *fp8_sc    = (comp_scale != NULL) ? (const float        *)comp_scale->ptr : NULL;
     const int32_t *topk_ptr = (const int32_t *)topk->ptr;
+    int few_rc = 0;
+    if (flash_attention_few(heads, sinks, q, raw_kv, topk_ptr, top_k, n_tokens, pos0,
+                            n_raw, raw_cap, raw_start, n_comp, comp_cap,
+                            window, ratio, n_head, head_dim, pos_dev, seq_dev,
+                            (const struct ds4_decode_scalars *)scalars, ls_override,
+                            fp8_codes, fp8_sc, &few_rc)) {
+        return few_rc;
+    }
     /* v0.4 indexed-HG gather (see kernel comment): the cont serving path
      * (per-seq, decode/verify widths <= 8) leaves the predecode+main pair
      * below for the HG skeleton -- and needs neither the tslot predecode
@@ -32949,7 +32842,7 @@ extern "C" int ds4_gpu_attention_output_q8_batch_tensor(
                                                        out_a_offset, out_b_offset,
                                                        group_dim, rank, n_groups,
                                                        out_dim, heads, n_tokens,
-                                                       0, 0u, 0u, 0u, NULL, 0u,
+                                                       /*fuse_inverse_rope=*/0, 0u, 0u, 0u, NULL, 0u,
                                                        0.0f, 0.0f, 0.0f, 0.0f,
                                                        0.0f, 0.0f);
     q8p_end(q8ps, ds4_current_stream());
@@ -33008,7 +32901,7 @@ extern "C" int ds4_gpu_attention_output_q8_batch_inverse_rope_tensor(
                                                        out_a_offset, out_b_offset,
                                                        group_dim, rank, n_groups,
                                                        out_dim, heads, n_tokens,
-                                                       1, head_dim, n_rot,
+                                                       /*fuse_inverse_rope=*/1, head_dim, n_rot,
                                                        pos0, pos_dev, n_ctx_orig,
                                                        freq_base, freq_scale,
                                                        ext_factor, attn_factor,
@@ -33065,6 +32958,16 @@ static int cuda_attention_output_q8_batch_impl(
         low->bytes < (uint64_t)n_tokens * low_dim * sizeof(float) ||
         out->bytes < (uint64_t)n_tokens * out_dim * sizeof(float)) {
         return 0;
+    }
+    if (const cuda_derived_range *a = cuda_dense_fp8(model_map, out_a_offset, CUDA_DERIVED_Q8_0_ROW_S8)) {
+        const cuda_derived_range *b = cuda_dense_fp8(model_map, out_b_offset);
+        if (!b || fuse_inverse_rope) { return 0; }
+        if (n_tokens <= flash_dense::FEW) {
+            return cuda_out_a_rows(a, low, heads, n_groups, n_tokens) &&
+                cuda_dense_fp8_mul({b, (float *)out->ptr}, {}, (const float *)low->ptr, n_tokens);
+        }
+        return cuda_out_a_run(a, b->x_scale, low, heads, n_tokens) &&
+            cuda_dense_fp8_codes(b, out->ptr, CUDA_R_32F, (const uint8_t *)low->ptr, n_tokens);
     }
     const unsigned char *out_a = reinterpret_cast<const unsigned char *>(
             cuda_model_range_ptr(model_map, out_a_offset, out_a_bytes, "attn_out_a"));
@@ -33432,6 +33335,9 @@ static int cuda_attention_output_low_q8_impl(
         low->bytes < low_dim * sizeof(float)) {
         return 0;
     }
+    if (const cuda_derived_range *a = cuda_dense_fp8(model_map, out_a_offset, CUDA_DERIVED_Q8_0_ROW_S8)) {
+        return cuda_out_a_rows(a, low, heads, n_groups, 1u);
+    }
     const unsigned char *out_a = reinterpret_cast<const unsigned char *>(
             cuda_model_range_ptr(model_map, out_a_offset, out_a_bytes, "attn_out_a"));
     if (!out_a) return 0;
@@ -33504,6 +33410,9 @@ extern "C" int ds4_gpu_attention_output_low_q8_batch_tensor(
         heads->bytes < (uint64_t)n_tokens * n_groups * group_dim * sizeof(float) ||
         low->bytes < (uint64_t)n_tokens * low_dim * sizeof(float)) {
         return 0;
+    }
+    if (const cuda_derived_range *a = cuda_dense_fp8(model_map, out_a_offset, CUDA_DERIVED_Q8_0_ROW_S8)) {
+        return cuda_out_a_rows(a, low, heads, n_groups, n_tokens);
     }
     const unsigned char *out_a = reinterpret_cast<const unsigned char *>(
             cuda_model_range_ptr(model_map, out_a_offset, out_a_bytes, "attn_out_a_batch_exact"));
@@ -38050,6 +37959,13 @@ extern "C" int ds4_gpu_glm53_moe_owned(
         experts, used, tokens, clamp, x, 0, nullptr);
 }
 
+// Experts stored as R13+8 vectors (ds4.c DS4_TENSOR_GVE8): the type fixes the
+// geometry, so their strides arrive as zero. Defined with the GVQ kernels below.
+enum : uint32_t { FHVQ_TYPE = 0x47564538u };
+static int flash_hvq_moe(ds4_gpu_tensor *out, ds4_gpu_tensor *gate, ds4_gpu_tensor *mid, ds4_gpu_tensor *down,
+        const void *model_map, uint64_t model_size, const uint64_t offset[3], const ds4_gpu_tensor *selected,
+        const ds4_gpu_tensor *weights, float clamp, const ds4_gpu_tensor *x, uint32_t n_tokens);
+
 static int routed_moe_launch(
         ds4_gpu_tensor *out,
         ds4_gpu_tensor *gate,
@@ -38097,6 +38013,12 @@ static int routed_moe_launch(
         down->bytes < (uint64_t)n_tokens * n_expert * out_dim * sizeof(float) ||
         out->bytes < (uint64_t)n_tokens * out_dim * sizeof(float)) {
         return 0;
+    }
+    if (gate_type == FHVQ_TYPE) {
+        const uint64_t offset[3] = {gate_offset, up_offset, down_offset};
+        return down_type == gate_type && expert_in_dim == 4096u && expert_mid_dim == 2048u && out_dim == 4096u &&
+            n_total_expert == 256u && n_expert == 6u &&
+            flash_hvq_moe(out, gate, mid, down, model_map, model_size, offset, selected, weights, clamp, x, n_tokens);
     }
     const int q4k_path = (gate_type == 12u && down_type == 12u);
     /* Requant tiers (2026-07-07): gate/up and down kernel selection below
@@ -43915,7 +43837,7 @@ extern "C" int ds4_gpu_hc_split_weighted_sum_norm_tensor(
 /* M2-Inc1: fused decode HC stage entry.  Covers the chain
  *   rms_norm_plain(flat, residual) -> f16 matmul (in_dim x 24, splitk) ->
  *   hc_split_weighted_sum_norm(out, norm_out, split, mix, residual)
- * with one cooperative kernel (see hc_stage_fused_coop_kernel).  Any
+ * with one kernel (cuda/hc4_decode.cuh).  Any
  * precondition miss falls back to the exact unfused chain below, so callers
  * treat this as a drop-in for the three-call sequence.  Kill switch:
  * DS4_CUDA_NO_HC_STAGE_FUSED=1.
@@ -43952,8 +43874,7 @@ extern "C" int ds4_gpu_hc_stage_fused_tensor(
      * layer, so resetting here (fused or not) keeps the registry sound. */
     cuda_q8_fold_reset();
     do {
-        if (no_fused || n_hc != 4u || n_embd == 0u ||
-            (in_dim % 256u) != 0u || g_hc_stage_scratch == NULL) break;
+        if (no_fused || n_hc != 4u || !hc4_decode::fits(n_embd) || g_hc_posts == NULL) break;
         if (!out || !norm_out || !split || !mix || !residual_hc || !model_map) break;
         const uint64_t mix_bytes = mix_hc * sizeof(float);
         const uint64_t out_row_bytes = (uint64_t)n_embd * sizeof(float);
@@ -43975,36 +43896,7 @@ extern "C" int ds4_gpu_hc_stage_fused_tensor(
         const float *norm_w = (const float *)cuda_model_range_ptr(model_map, norm_weight_offset,
                 (uint64_t)n_embd * sizeof(float), "hc_norm_weight");
         if (!wp || !scale || !base || !norm_w) break;
-        if (((uintptr_t)wp & 15u) != 0u || ((uintptr_t)residual_hc->ptr & 15u) != 0u) break;
-        /* Coop-launch capability probe.  Cached BEFORE the first layer-graph
-         * capture (the warmup pass runs eager), so a cooperative launch can
-         * never fail for residency reasons mid-capture. */
-        static int coop_ok = -1;
-        if (coop_ok < 0) {
-            int dev = 0, supported = 0, blocks_per_sm = 0, n_sm = 0;
-            (void)cudaGetDevice(&dev);
-            (void)cudaDeviceGetAttribute(&supported, cudaDevAttrCooperativeLaunch, dev);
-            (void)cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-                    &blocks_per_sm, hc_stage_fused_coop_kernel, 256, 0);
-            (void)cudaDeviceGetAttribute(&n_sm, cudaDevAttrMultiProcessorCount, dev);
-            coop_ok = supported != 0 &&
-                      (uint64_t)blocks_per_sm * (uint64_t)n_sm >= DS4_HC_STAGE_BLOCKS;
-            if (coop_ok) {
-                fprintf(stderr, "ds4: M2-Inc1 fused HC stage active (coop %u-blk, in_dim %u)\n",
-                        DS4_HC_STAGE_BLOCKS, (uint32_t)in_dim);
-            } else {
-                fprintf(stderr, "ds4: M2-Inc1 fused HC stage unavailable (coop=%d, co-resident blocks=%d), unfused chain\n",
-                        supported, blocks_per_sm * n_sm);
-            }
-        }
-        if (!coop_ok) break;
-        float *out_p = (float *)out->ptr;
-        float *norm_out_p = (float *)norm_out->ptr;
-        float *split_p = (float *)split->ptr;
-        float *mix_p = (float *)mix->ptr;
-        const __half *w_p = (const __half *)wp;
-        const float *x_p = (const float *)residual_hc->ptr;
-        uint32_t in_dim32 = (uint32_t)in_dim;
+        if (((uintptr_t)wp & 15u) != 0u || ((uintptr_t)norm_w & 15u) != 0u || ((uintptr_t)residual_hc->ptr & 15u) != 0u) break;
         /* M2-Inc1b: q8_0 sidecar for norm_out (same [xq | xscale] layout the
          * consumer preludes allocate).  Alloc failure just skips the fold. */
         /* Sidecars come from the DEDICATED rings — never cuda_tmp_alloc
@@ -44035,18 +43927,11 @@ extern "C" int ds4_gpu_hc_stage_fused_tensor(
             g_q8_fold_q81_idx ^= 1;
             q81 = (ds4_hc_block_q8_1 *)g_q8_fold_q81_buf[g_q8_fold_q81_idx];
         }
-        void *args[] = {
-            (void *)&out_p, (void *)&norm_out_p, (void *)&split_p, (void *)&mix_p,
-            (void *)&g_hc_stage_scratch,
-            (void *)&w_p, (void *)&x_p,
-            (void *)&scale, (void *)&base, (void *)&norm_w,
-            (void *)&q80_xq, (void *)&q80_scale, (void *)&q81,
-            (void *)&n_embd, (void *)&in_dim32,
-            (void *)&sinkhorn_iters, (void *)&eps, (void *)&norm_eps, (void *)&norm_eps };
-        cudaError_t err = cudaLaunchCooperativeKernel(
-                (void *)hc_stage_fused_coop_kernel,
-                dim3(DS4_HC_STAGE_BLOCKS, 1, 1), dim3(256, 1, 1),
-                args, 0, ds4_current_stream());
+        const hc4_decode::input in{(const float *)residual_hc->ptr, (const __half *)wp, scale, base, norm_w,
+            sinkhorn_iters, eps, norm_eps};
+        const hc4_decode::output to{(float *)out->ptr, (float *)norm_out->ptr, (float *)split->ptr, (float *)mix->ptr,
+            q80_xq, q80_scale, (hc4_decode::q8_1 *)q81};
+        const cudaError_t err = hc4_decode::run(n_embd, in, to, g_hc_posts, ds4_current_stream());
         if (err != cudaSuccess) {
             static int warned = 0;
             if (!warned) {
@@ -49762,3 +49647,319 @@ static int ds4_gpu_glm53_matmul_bf16(
 #include "ds4_inkling2_gpu.cuh"
 #include "ds4_hy4_gpu.cuh"
 #include "ds4_k2h_gpu.cuh"
+#include "cuda/flash_hvq.cuh"
+#include "cuda/flash_out.cuh"
+#include "cuda/flash_hc.cuh"
+
+// Rows below which the token-tile kernels keep the run.
+static constexpr uint32_t FLASH_RUN_MIN = 128u;
+
+extern "C" int ds4_gpu_flash_attn_ready(uint32_t n_tokens) {
+    static const bool on = !ax_env_off("DS4_FLASH_ATTN");
+    return on && g_cuda_sm121 && !g_quality_mode && g_dense_fp8_count != 0 && n_tokens >= FLASH_RUN_MIN;
+}
+
+static bool flash_attention_few(ds4_gpu_tensor *heads, const float *sinks, const ds4_gpu_tensor *q, const ds4_gpu_tensor *raw_kv,
+        const int32_t *topk, uint32_t top_k, uint32_t n_tokens, uint32_t pos0, uint32_t n_raw, uint32_t raw_cap,
+        uint32_t raw_start, uint32_t n_comp, uint32_t comp_cap, uint32_t window, uint32_t ratio, uint32_t n_head,
+        uint32_t head_dim, const int32_t *pos_dev, const int32_t *seq_dev, const struct ds4_decode_scalars *s_override,
+        const struct ds4_layer_scalars *ls_override, const unsigned char *fp8_codes, const float *fp8_sc, int *rc) {
+    using namespace flash_attn;
+    static const bool on = !ax_env_off("DS4_FLASH_ATTN");
+    static_assert(offsetof(ds4_decode_scalars, n_raw) == offsetof(ds4_decode_scalars, raw_start) + sizeof(uint32_t));
+    const bool packed = fp8_codes && fp8_sc;
+    if (!on || !g_cuda_sm121 || g_quality_mode || head_dim != DIM || (topk && top_k != TOP) || (n_comp && !packed) ||
+        (pos_dev && window != WINDOW)) {
+        return false;
+    }
+    if (!pos_dev && ratio) { n_comp = std::min(n_comp, (pos0 + 1) / ratio); }
+    const few_rows kv{(const float *)raw_kv->ptr, fp8_codes, fp8_sc, topk, pos_dev, seq_dev,
+        s_override && !pos_dev ? &s_override->raw_start : nullptr, ls_override && packed ? &ls_override->n_comp : nullptr,
+        raw_start, n_raw, n_comp, raw_cap, comp_cap, ratio};
+    if (!decode((float *)heads->ptr, (const float *)q->ptr, sinks, n_head, n_tokens, kv, g_attn_split_partials,
+            g_attn_split_partials ? g_attn_split_partials_bytes : 0, (uint32_t)g_cuda_sm_count, ds4_current_stream())) {
+        return false;
+    }
+    *rc = cuda_ok(cudaGetLastError(), "flash attention of decoded tokens");
+    return true;
+}
+
+extern "C" int ds4_gpu_flash_index_few_tensor(ds4_gpu_tensor *selected, ds4_gpu_tensor *scores, const ds4_gpu_tensor *q_codes,
+        const ds4_gpu_tensor *q_scale, const ds4_gpu_tensor *weights, const ds4_gpu_tensor *index_fp4,
+        const ds4_gpu_tensor *index_scale, uint32_t n_comp, uint32_t comp_cap, uint32_t ratio, uint32_t n_tokens,
+        const ds4_gpu_tensor *positions, const ds4_gpu_tensor *seq_id, uint32_t il) {
+#ifdef DS4_CUDA_HAVE_MXF4
+    using namespace flash_index;
+    static const bool on = !ax_env_off("DS4_FLASH_INDEX");
+    const bool live = il < DS4_LAYER_SCALARS_COUNT;
+    if (!on || g_quality_mode || !q_codes || !q_scale || !index_fp4 || !index_scale || (live && !g_layer_dev) ||
+        selected->bytes < (uint64_t)n_tokens * TOP * sizeof(int32_t)) {
+        return 0;
+    }
+    const queries q{(const uint8_t *)q_codes->ptr, (const float *)q_scale->ptr, (const float *)weights->ptr, n_tokens};
+    const keys k{(const uint8_t *)index_fp4->ptr, (const float *)index_scale->ptr, n_comp, ratio, 0};
+    const lone at{live ? &g_layer_dev[il].n_index_comp : nullptr, positions ? (const int32_t *)positions->ptr : nullptr,
+        seq_id ? (const int32_t *)seq_id->ptr : nullptr, comp_cap};
+    return few((int32_t *)selected->ptr, (float *)scores->ptr, scores->bytes, q, k, at, comp_cap, (uint32_t)g_cuda_sm_count,
+               ds4_current_stream()) &&
+        cuda_ok(cudaGetLastError(), "flash index of decoded tokens");
+#else
+    (void)selected; (void)scores; (void)q_codes; (void)q_scale; (void)weights; (void)index_fp4; (void)index_scale;
+    (void)n_comp; (void)comp_cap; (void)ratio; (void)n_tokens; (void)positions; (void)seq_id; (void)il;
+    return 0;
+#endif
+}
+
+extern "C" int ds4_gpu_flash_q_tensor(ds4_gpu_tensor *q, const void *model_map, uint64_t q_b_offset, const ds4_gpu_tensor *x,
+        uint32_t n_tokens) {
+    const cuda_derived_range *w = cuda_dense_fp8(model_map, q_b_offset);
+    if (!w || x->bytes < n_tokens * w->in_dim * sizeof(float) || q->bytes < n_tokens * w->out_dim) { return 0; }
+    const uint8_t *codes = cuda_dense_fp8_encode(w, (const float *)x->ptr, n_tokens);
+    return codes && cuda_dense_fp8_codes(w, q->ptr, CUDA_R_8F_E4M3, codes, n_tokens);
+}
+
+// S8 heads, and behind them the BF16 scales of their blocks.
+struct flash_heads {
+    int8_t *codes;
+    uint16_t *scales;
+    static uint64_t bytes(uint32_t n_tokens) {
+        return (uint64_t)n_tokens * flash_attn::HEADS * (flash_attn::DIM + flash_attn::DIM / flash_attn::BLOCK * sizeof(uint16_t));
+    }
+    flash_heads(void *at, uint32_t n_tokens) : codes((int8_t *)at),
+        scales((uint16_t *)(codes + (uint64_t)n_tokens * flash_attn::HEADS * flash_attn::DIM)) {}
+};
+
+extern "C" int ds4_gpu_flash_attn_tensor(ds4_gpu_tensor *heads, const ds4_gpu_tensor *q,
+        const ds4_gpu_tensor *raw_kv, const ds4_gpu_tensor *comp_fp8, const ds4_gpu_tensor *comp_scale,
+        const ds4_gpu_tensor *picks, const void *model_map, uint64_t model_size,
+        const ds4_gpu_flash_attn_run *run) {
+    using namespace flash_attn;
+    const cuda_derived_range *q_b = cuda_dense_fp8(model_map, run->q_b_offset);
+    const uint64_t raw_base = (uint64_t)run->bank * run->raw_cap, comp_base = (uint64_t)run->bank * run->comp_cap;
+    if (!q_b || run->n_tokens + WINDOW - 1 > run->raw_cap || run->before >= WINDOW ||
+        heads->bytes < flash_heads::bytes(run->n_tokens) || q->bytes < (uint64_t)run->n_tokens * HEADS * DIM ||
+        raw_kv->bytes < (raw_base + run->raw_cap) * DIM * sizeof(float) ||
+        (run->n_comp && (comp_fp8->bytes < (comp_base + run->n_comp) * PACKED_ROW ||
+            comp_scale->bytes < (comp_base + run->n_comp) * PACKED_SCALES * sizeof(float))) ||
+        (picks && picks->bytes < (uint64_t)run->n_tokens * TOP * sizeof(int32_t))) {
+        return 0;
+    }
+    const auto *sinks = (const float *)cuda_model_range_ptr(model_map, run->sinks_offset, HEADS * sizeof(float), "attn_sinks");
+    static const cudaError_t sized = cudaFuncSetAttribute(tile, cudaFuncAttributeMaxDynamicSharedMemorySize, sizeof(shared));
+    const uint32_t raw_rows = run->n_tokens + WINDOW - 1, first_raw = WINDOW - 1 - run->before;
+    const uint64_t raw_bytes = tt_align256_u64((uint64_t)raw_rows * KV_ROW);
+    const uint64_t comp_bytes = tt_align256_u64((uint64_t)run->n_comp * KV_ROW);
+    auto *work = (uint8_t *)tt_scratch_ensure(raw_bytes + comp_bytes + (uint64_t)run->n_tokens * (ROPE / 2) * sizeof(float2),
+        "flash attention");
+    if (!sinks || !work || !cuda_ok(sized, "flash attention shared memory")) { return 0; }
+
+    constexpr uint32_t warps = 8, threads = warps * 32;
+    cudaStream_t st = ds4_current_stream();
+    auto *turn = (float2 *)(work + raw_bytes + comp_bytes);
+    attention_outa_rope_cs_table_kernel<<<(run->n_tokens * (ROPE / 2) + threads - 1) / threads, threads, 0, st>>>(turn,
+        run->n_tokens, run->pos0, nullptr, run->n_ctx_orig, run->freq_base, run->freq_scale, run->ext_factor,
+        run->attn_factor, run->beta_fast, run->beta_slow);
+    pack_raw<<<(raw_rows + warps - 1) / warps, threads, 0, st>>>(work, (const float *)raw_kv->ptr + raw_base * DIM,
+        run->raw_cap, run->pos0, raw_rows, first_raw, run->unit);
+    if (run->n_comp) {
+        pack_comp<<<(run->n_comp + warps - 1) / warps, threads, 0, st>>>(work + raw_bytes,
+            (const uint8_t *)comp_fp8->ptr + comp_base * PACKED_ROW,
+            (const float *)comp_scale->ptr + comp_base * PACKED_SCALES, run->n_comp, run->unit);
+    }
+    const keys kv{work, work + raw_bytes, picks ? (const int32_t *)picks->ptr : nullptr, first_raw, run->n_comp,
+        run->ratio, run->seen};
+    const flash_heads o(heads->ptr, run->n_tokens);
+    tile<<<run->n_tokens, THREADS, sizeof(shared), st>>>(o.codes, o.scales, (const uint8_t *)q->ptr, sinks, turn, kv,
+        run->pos0, run->unit, run->eps * q_b->y_scale * q_b->y_scale);
+    return cuda_ok(cudaGetLastError(), "flash attention");
+}
+
+static int flash_project(const cuda_derived_range *a, float low_scale, ds4_gpu_tensor *low, const flash_heads &heads, uint32_t n_tokens) {
+    using namespace flash_out;
+    static const cudaError_t sized = cudaFuncSetAttribute(project, cudaFuncAttributeMaxDynamicSharedMemorySize, sizeof(ring));
+    if (a->in_dim != COLS || a->out_dim != LOW || low->bytes < (uint64_t)n_tokens * LOW ||
+        !cuda_ok(sized, "flash output shared memory")) {
+        return 0;
+    }
+    const auto *w = (const int8_t *)a->device_ptr;
+    const run j{heads.codes, heads.scales, w, (const float *)(w + (uint64_t)LOW * COLS), (uint8_t *)low->ptr, low_scale, n_tokens};
+    project<<<std::min(j.items(), (uint32_t)g_cuda_sm_count), THREADS, sizeof(ring), ds4_current_stream()>>>(j);
+    return cuda_ok(cudaGetLastError(), "flash output projection");
+}
+
+static int cuda_out_a_run(const cuda_derived_range *a, float low_scale, ds4_gpu_tensor *low, const ds4_gpu_tensor *heads,
+        uint32_t n_tokens) {
+    void *work = cuda_tmp_alloc(flash_heads::bytes(n_tokens), "S8 heads");
+    if (!work) { return 0; }
+    const flash_heads o(work, n_tokens);
+    flash_out::encode<<<n_tokens * flash_out::GROUPS, flash_out::THREADS, 0, ds4_current_stream()>>>(o.codes, o.scales,
+        (const float *)heads->ptr);
+    return cuda_ok(cudaGetLastError(), "S8 heads launch") && flash_project(a, low_scale, low, o, n_tokens);
+}
+
+extern "C" int ds4_gpu_flash_attn_output_tensor(ds4_gpu_tensor *out, ds4_flash_float type, ds4_gpu_tensor *low,
+        const void *model_map, uint64_t out_a_offset, uint64_t out_b_offset, const ds4_gpu_tensor *heads, uint32_t n_tokens) {
+    const cuda_derived_range *a = cuda_dense_fp8(model_map, out_a_offset, CUDA_DERIVED_Q8_0_ROW_S8);
+    const cuda_derived_range *b = cuda_dense_fp8(model_map, out_b_offset);
+    const uint64_t cell = type == DS4_FLASH_BF16 ? sizeof(__nv_bfloat16) : sizeof(float);
+    if (!a || !b || heads->bytes < flash_heads::bytes(n_tokens) || out->bytes < n_tokens * b->out_dim * cell) { return 0; }
+    return flash_project(a, b->x_scale, low, flash_heads(heads->ptr, n_tokens), n_tokens) &&
+        cuda_dense_fp8_codes(b, out->ptr, type == DS4_FLASH_BF16 ? CUDA_R_16BF : CUDA_R_32F, (const uint8_t *)low->ptr, n_tokens);
+}
+
+static bool flash_hvq_tiles_on(void) {
+    static const bool on = !ax_env_off("DS4_FLASH_HVQ_TILES");
+    return on && g_cuda_sm121;
+}
+
+extern "C" int ds4_gpu_flash_hc_ready(void) {
+    static const bool on = !ax_env_off("DS4_FLASH_HC");
+    return on && flash_hvq_tiles_on() && g_dense_fp8_count != 0;
+}
+
+extern "C" int ds4_gpu_flash_hc_tensor(const void *model_map, uint64_t model_size, const ds4_gpu_flash_hc *hc) {
+    using namespace flash_hc;
+    const uint32_t rows = hc->n_tokens;
+    const uint64_t cells = (uint64_t)rows * DIM, pairs = (uint64_t)rows * USED;
+    if (hc->state->bytes < cells * HC * sizeof(__nv_bfloat16) || hc->mixes->bytes < (uint64_t)rows * MIXES * sizeof(float) ||
+        (hc->open ? hc->open->bytes < cells * HC * sizeof(float) : hc->f->bytes < cells * sizeof(__nv_bfloat16)) ||
+        (hc->close && hc->close->bytes < cells * HC * sizeof(float))) {
+        return 0;
+    }
+
+    block_out out{};
+    if (!hc->open) { out.f = (const __nv_bfloat16 *)hc->f->ptr; }
+    if (hc->ran) {
+        if (hc->ran->rows->bytes < pairs * DIM * sizeof(__nv_bfloat16) || hc->ran->work->bytes < flash_hvq_work_bytes(rows)) { return 0; }
+        out.routed = (const __nv_bfloat16 *)hc->ran->rows->ptr;
+        out.place = flash_hvq_space(hc->ran->work->ptr, rows).place;
+        out.weights = (const float *)hc->ran->weights->ptr;
+    }
+
+    block_in in{};
+    if (!hc->close) {
+        const cuda_derived_range *reader = cuda_dense_fp8(model_map, hc->reader);
+        const auto weights = [&](uint64_t offset, uint64_t bytes, const char *name) {
+            return offset <= model_size && bytes <= model_size - offset ? cuda_model_range_ptr(model_map, offset, bytes, name) : nullptr;
+        };
+        in.fn = (const __half *)weights(hc->fn, (uint64_t)MIXES * HC * DIM * sizeof(__half), "hc_fn");
+        in.scale = (const float *)weights(hc->scale, 3 * sizeof(float), "hc_scale");
+        in.base = (const float *)weights(hc->base, MIXES * sizeof(float), "hc_base");
+        in.norm = (const float *)weights(hc->norm, DIM * sizeof(float), "hc_norm");
+        if (!reader || !in.fn || !in.scale || !in.base || !in.norm || hc->half->bytes < cells * sizeof(__half) ||
+            hc->codes->bytes < cells) {
+            return 0;
+        }
+        in.sinkhorn = hc->sinkhorn;
+        in.hc_eps = hc->hc_eps;
+        in.eps = hc->eps;
+        in.half = (__half *)hc->half->ptr;
+        in.codes = (uint8_t *)hc->codes->ptr;
+        in.scale8 = reader->x_scale;
+    }
+    if (hc->next) {
+        if (hc->next->work->bytes < flash_hvq_work_bytes(rows)) { return 0; }
+        const flash_hvq_space at(hc->next->work->ptr, rows);
+        in.tiles = at.act;
+        in.tiles_scale = at.act_scale;
+    }
+
+    static const cudaError_t sized = [] {
+        cudaError_t err = cudaSuccess;
+        for (const auto kernel : {step<OPEN>, step<STEP>, step<CLOSE>}) {
+            if (err == cudaSuccess) { err = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, sizeof(shared)); }
+        }
+        return err;
+    }();
+    if (!cuda_ok(sized, "flash hyper-connection shared memory")) { return 0; }
+    const auto kernel = hc->open ? step<OPEN> : hc->close ? step<CLOSE> : step<STEP>;
+    kernel<<<(rows + TOKENS - 1) / TOKENS, THREADS, sizeof(shared), ds4_current_stream()>>>((__nv_bfloat16 *)hc->state->ptr,
+        hc->open ? (const float *)hc->open->ptr : nullptr, hc->close ? (float *)hc->close->ptr : nullptr, out, in,
+        (float *)hc->mixes->ptr, rows);
+    return cuda_ok(cudaGetLastError(), "flash hyper-connections");
+}
+
+extern "C" int ds4_gpu_flash_dense_tensor(ds4_gpu_tensor *out, const void *model_map, uint64_t weight_offset,
+        const ds4_gpu_tensor *codes, uint32_t n_tokens) {
+    const cuda_derived_range *w = cuda_dense_fp8(model_map, weight_offset);
+    return w && codes->bytes >= n_tokens * w->in_dim && out->bytes >= n_tokens * w->out_dim * sizeof(float) &&
+        cuda_dense_fp8_codes(w, out->ptr, CUDA_R_32F, (const uint8_t *)codes->ptr, n_tokens);
+}
+
+extern "C" int ds4_gpu_flash_shared_tensor(ds4_gpu_tensor *out, ds4_gpu_tensor *gate, ds4_gpu_tensor *up, ds4_gpu_tensor *mid,
+        const void *model_map, uint64_t gate_offset, uint64_t up_offset, uint64_t down_offset, float clamp,
+        const ds4_gpu_tensor *codes, uint32_t n_tokens) {
+    const cuda_derived_range *g = cuda_dense_fp8(model_map, gate_offset), *u = cuda_dense_fp8(model_map, up_offset),
+        *d = cuda_dense_fp8(model_map, down_offset);
+    if (!g || !u || !d || codes->bytes < n_tokens * g->in_dim || out->bytes < n_tokens * d->out_dim * sizeof(__nv_bfloat16)) { return 0; }
+    const uint64_t cells = n_tokens * d->in_dim;
+    if (gate->bytes < cells * sizeof(__nv_bfloat16) || up->bytes < cells * sizeof(__nv_bfloat16) || mid->bytes < cells) { return 0; }
+
+    using namespace flash_dense;
+    const auto *x = (const uint8_t *)codes->ptr;
+    if (!cuda_dense_fp8_codes(g, gate->ptr, CUDA_R_16BF, x, n_tokens) || !cuda_dense_fp8_codes(u, up->ptr, CUDA_R_16BF, x, n_tokens)) {
+        return 0;
+    }
+    swiglu<<<(cells / 4u + THREADS - 1u) / THREADS, THREADS, 0, ds4_current_stream()>>>((uint8_t *)mid->ptr,
+        (const __nv_bfloat16 *)gate->ptr, (const __nv_bfloat16 *)up->ptr, cells / 4u, clamp, d->x_scale);
+    return cuda_ok(cudaGetLastError(), "flash shared expert") &&
+        cuda_dense_fp8_codes(d, out->ptr, CUDA_R_16BF, (const uint8_t *)mid->ptr, n_tokens);
+}
+
+static bool flash_hvq_weights(flash_hvq_experts &w, const void *model_map, uint64_t model_size, const uint64_t offset[3]) {
+    static const char *const names[3] = {"hvq_gate", "hvq_up", "hvq_down"};
+    for (uint32_t m = 0; m < 3; m++) {
+        const uint64_t bytes = flash_hvq_experts::bytes(m);
+        if (offset[m] > model_size || bytes > model_size - offset[m]) { return false; }
+        w.tensor[m] = (const uint8_t *)cuda_model_range_ptr(model_map, offset[m], bytes, names[m]);
+        if (!w.tensor[m]) { return false; }
+    }
+    return true;
+}
+
+/* Each path stands in for the other: a device without 8-bit tensor cores, or
+ * DS4_FLASH_HVQ_TILES=0, runs a batch token by token; DS4_FLASH_HVQ_ROW=0
+ * runs a single token as a tile. */
+static int flash_hvq_moe(ds4_gpu_tensor *out, ds4_gpu_tensor *gate, ds4_gpu_tensor *mid, ds4_gpu_tensor *down,
+        const void *model_map, uint64_t model_size, const uint64_t offset[3], const ds4_gpu_tensor *selected,
+        const ds4_gpu_tensor *weights, float clamp, const ds4_gpu_tensor *x, uint32_t n_tokens) {
+    static const bool row = !ax_env_off("DS4_FLASH_HVQ_ROW");
+    flash_hvq_experts w;
+    if (!flash_hvq_weights(w, model_map, model_size, offset)) { return 0; }
+    flash_hvq_step step{(const float *)x->ptr, (const int32_t *)selected->ptr, (const float *)weights->ptr,
+        (float *)out->ptr, clamp};
+    __nv_bfloat16 *gate_up = (__nv_bfloat16 *)gate->ptr;
+    const uint32_t sms = (uint32_t)g_cuda_sm_count;
+    cudaStream_t st = ds4_current_stream();
+
+    if (n_tokens > 1 ? flash_hvq_tiles_on() : g_cuda_sm121 && !row) {
+        /* One token's `mid` is too small for the tiles' work space, and just
+         * holds their BF16 output: the two trade places. */
+        const flash_hvq_scratch scratch{down->ptr, nullptr, mid->ptr};
+        return down->bytes >= flash_hvq_work_bytes(n_tokens) &&
+            cuda_ok(flash_hvq_tiles(w, step, n_tokens, scratch, sms, st), "hvq expert tiles");
+    }
+    const flash_hvq_scratch scratch{nullptr, gate_up, nullptr};
+    for (uint32_t t = 0; t < n_tokens; t++) {
+        if (!cuda_ok(flash_hvq_row(w, step, scratch, sms, st), "hvq expert row")) { return 0; }
+        step.x += FHVQ_HIDDEN;
+        step.ids += FHVQ_USED;
+        step.weights += FHVQ_USED;
+        step.out += FHVQ_HIDDEN;
+    }
+    return 1;
+}
+
+extern "C" int ds4_gpu_flash_experts_tensor(const ds4_gpu_flash_experts *x, const void *model_map, uint64_t model_size,
+        const uint64_t offset[3], float clamp, uint32_t n_tokens) {
+    const uint64_t pairs = (uint64_t)n_tokens * FHVQ_USED;
+    flash_hvq_experts w;
+    if (x->work->bytes < flash_hvq_work_bytes(n_tokens) || x->rows->bytes < pairs * FHVQ_HIDDEN * sizeof(__nv_bfloat16) ||
+        !flash_hvq_weights(w, model_map, model_size, offset)) {
+        return 0;
+    }
+    const flash_hvq_step step{nullptr, (const int32_t *)x->selected->ptr, (const float *)x->weights->ptr, nullptr, clamp};
+    const flash_hvq_scratch scratch{x->work->ptr, nullptr, x->rows->ptr};
+    return cuda_ok(flash_hvq_tiles(w, step, n_tokens, scratch, (uint32_t)g_cuda_sm_count, ds4_current_stream()),
+                   "flash experts");
+}

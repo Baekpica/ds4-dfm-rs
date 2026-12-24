@@ -74,7 +74,7 @@ NVCCFLAGS ?= -O3 -g -lineinfo --use_fast_math -std=c++17 $(NVCC_ARCH_FLAGS) -Xco
 # live alongside the vendored common.cuh.
 MMQ_INCLUDES := -Icuda/mmq
 # -lcuda is required for the in-process VMM weight arena (CUDA driver API).
-CUDA_LDLIBS ?= -lm -Xcompiler -pthread -L$(CUDA_HOME)/targets/sbsa-linux/lib -L$(CUDA_HOME)/lib64 -lcudart -lcublas -lcuda
+CUDA_LDLIBS ?= -lm -Xcompiler -pthread -L$(CUDA_HOME)/targets/sbsa-linux/lib -L$(CUDA_HOME)/lib64 -lcudart -lcublas -lcublasLt -lcuda
 MMQ_OBJS := cuda/mmq/ds4_ggml_stubs.o cuda/mmq/ds4_mmq.o cuda/mmq/ds4_mmq_d2r.o cuda/mmq/quantize.o cuda/mmq/mmid.o cuda/mmq/mmvq.o cuda/mmq/ds4_repack.o cuda/mmq/ds4_fattn.o
 QWEN38_PLE_CUDA_OBJ := cuda/qwen38_ple.o
 DS4_CUDA_SUPPORT_OBJS := ds4_ple.o ds4_distributed.o ds4_cuda.o $(MMQ_OBJS) $(QWEN38_PLE_CUDA_OBJ)
@@ -353,7 +353,7 @@ DS4_RS_GCCLIB := $(dir $(shell gcc -print-libgcc-file-name))
 DS4_RS_LIBS := -C link-arg=-L$(CUDA_HOME)/targets/sbsa-linux/lib \
 	-C link-arg=-L$(CUDA_HOME)/lib64 \
 	-C link-arg=-L$(DS4_RS_GCCLIB) \
-	-C link-arg=-lcudart -C link-arg=-lcublas -C link-arg=-lcuda \
+	-C link-arg=-lcudart -C link-arg=-lcublas -C link-arg=-lcublasLt -C link-arg=-lcuda \
 	-C link-arg=-lstdc++ -C link-arg=-latomic -C link-arg=-lgcc \
 	-C link-arg=-ldl -C link-arg=-lm -C link-arg=-lpthread -C link-arg=-lc
 endif
@@ -946,7 +946,7 @@ cuda/mmq/mmvq.o: cuda/mmq/mmvq.cu cuda/mmq/mmvq.cuh cuda/mmq/inkling_mmvq.cuh cu
 # Shared aligned-artifact layout library: compiled into the engine (via
 # MMQ_OBJS) and linked into ds4_weight_server so both producers build
 # bit-identical repack artifacts.
-cuda/mmq/ds4_repack.o: cuda/mmq/ds4_repack.cu cuda/mmq/ds4_repack.h
+cuda/mmq/ds4_repack.o: cuda/mmq/ds4_repack.cu cuda/mmq/ds4_repack.h cuda/flash_dense.cuh
 	$(NVCC) $(NVCCFLAGS) $(DEPFLAGS) -c -o $@ $<
 
 cuda/mmq/ds4_fattn.o: cuda/mmq/ds4_fattn.cu cuda/mmq/common.cuh cuda/mmq/mma.cuh cuda/mmq/ds4_mmq.h cuda/mmq/inkling_attention.cuh
@@ -1110,6 +1110,15 @@ gate-ernie55: tests/test_ernie55_routes tests/test_ernie55_group tests/test_erni
 	cargo test -p ds4-server --lib ernie
 	cargo test -p ds4-server --test parse ernie
 	cargo test -p ds4-server --test grouped_output ernie
+
+# INTELLECT-4: expert kernels against F32, then the host's vocabulary,
+# prompt, tensor type and output protocol.
+.PHONY: gate-intellect4
+gate-intellect4: test-flash-hvq test-flash-attn test-flash-index test-flash-out test-flash-dense test-flash-hc test-v4-rewind
+	cargo test -p ds4-core --lib intellect4
+	cargo test -p ds4-core --lib gve8
+	cargo test -p ds4-server --lib intellect4
+	cargo test -p ds4-server --test intellect4_output
 
 .PHONY: gate-hy4
 gate-hy4: tests/test_hy4_cuda
@@ -2015,7 +2024,7 @@ tests/inkling2_quality: $(DS4_RS_SOURCES) native/bridge/ds4_bridge.o $(CORE_OBJS
 tests/test_hy4_cuda: tests/test_hy4_cuda.cu ds4_hy4.h ds4_gpu.h $(DS4_CUDA_CORE_OBJS)
 	$(NVCC) $(NVCCFLAGS) -std=c++17 -I. -o $@ $< $(DS4_CUDA_CORE_OBJS) $(CUDA_LDLIBS)
 
-tests/minimax_quality tests/gemma4_quality tests/hy4_quality tests/ernie55_quality tests/xing41_quality tests/nemochonk_quality tests/nemochonk_goldens tests/nemochonk_prefill: tests/%: $(DS4_RS_SOURCES) native/bridge/ds4_bridge.o $(CORE_OBJS)
+tests/minimax_quality tests/gemma4_quality tests/hy4_quality tests/ernie55_quality tests/xing41_quality tests/nemochonk_quality tests/nemochonk_goldens tests/nemochonk_prefill tests/intellect4_quality: tests/%: $(DS4_RS_SOURCES) native/bridge/ds4_bridge.o $(CORE_OBJS)
 	cargo rustc -p ds4-cli --example $* --release --features native -- \
 		-C metadata=$(DS4_RS_LINK_FINGERPRINT) \
 		$(patsubst %,-C link-arg=$(DS4_RS_ROOT)/%,$(DS4_RS_LINK_OBJS)) \
@@ -2330,6 +2339,54 @@ test-minimax-mma8w: tests/test_minimax_mma8w
 	DS4_MW_H=4096 DS4_MW_F=2048 DS4_MW_E=288 DS4_MW_USED=8 DS4_MW_CLAMP=gate ./tests/test_minimax_mma8w
 	DS4_MW_H=6144 DS4_MW_F=1792 DS4_MW_E=192 DS4_MW_USED=8 DS4_MW_ROWS=2048 DS4_MW_CLAMP=gate ./tests/test_minimax_mma8w
 
+# DeepSeek V4 Flash's R13+8 experts (INTELLECT-4-VQ) vs a plain F32 evaluation (no model).
+tests/test_flash_hvq: tests/test_flash_hvq.cu cuda/flash_hvq.cuh cuda/flash_tiles.cuh cuda/glm_vq_decode.cuh cuda/minimax_mma8w.cuh cuda/beam_mma8w.cuh cuda/glm_vq_mma8.cuh cuda/glm_vq_mma.cuh cuda/glm_vq_linear.cuh cuda/glm_vq_ops.cuh cuda/glm_vq.cuh
+	$(NVCC) $(NVCCFLAGS) -std=c++17 -I. -o $@ $< -lcublas
+
+.PHONY: test-flash-hvq
+test-flash-hvq: tests/test_flash_hvq
+	./tests/test_flash_hvq
+
+# DeepSeek V4 Flash's prefill attention tile vs a plain F64 evaluation (no model).
+tests/test_flash_attn: tests/test_flash_attn.cu cuda/flash_attn.cuh cuda/flash_dense.cuh cuda/xing41_fa8.cuh cuda/xing41_kernels.cuh cuda/axk2_flash.cuh cuda/l31_flash.cuh cuda/glm_vq_flash.cuh
+	$(NVCC) $(NVCCFLAGS) -std=c++17 -I. -o $@ $< -lcublas
+
+.PHONY: test-flash-attn
+test-flash-attn: tests/test_flash_attn
+	./tests/test_flash_attn
+
+# DeepSeek V4 Flash's key index over a run vs a plain selection (no model).
+tests/test_flash_index: tests/test_flash_index.cu cuda/flash_index.cuh cuda/axk2_topk.cuh
+	$(NVCC) $(NVCCFLAGS) -std=c++17 -I. -o $@ $<
+
+.PHONY: test-flash-index
+test-flash-index: tests/test_flash_index
+	./tests/test_flash_index
+
+# DeepSeek V4 Flash's output projection A in S8 vs a plain F64 evaluation (no model).
+tests/test_flash_out: tests/test_flash_out.cu cuda/flash_out.cuh cuda/flash_attn.cuh cuda/flash_dense.cuh cuda/xing41_fa8.cuh cuda/xing41_kernels.cuh cuda/axk2_flash.cuh cuda/l31_flash.cuh cuda/glm_vq_flash.cuh
+	$(NVCC) $(NVCCFLAGS) -std=c++17 -I. -Icuda -o $@ $< -lcublasLt -lcublas
+
+.PHONY: test-flash-out
+test-flash-out: tests/test_flash_out
+	./tests/test_flash_out
+
+# DeepSeek V4 Flash's dense matrices in 8 bits vs a plain F64 evaluation (no model).
+tests/test_flash_dense: tests/test_flash_dense.cu cuda/flash_dense.cuh
+	$(NVCC) $(NVCCFLAGS) -std=c++17 -I. -o $@ $< -lcublasLt -lcublas
+
+.PHONY: test-flash-dense
+test-flash-dense: tests/test_flash_dense
+	./tests/test_flash_dense
+
+# DeepSeek V4 Flash's fused hyper-connection step vs a plain F64 evaluation (no model).
+tests/test_flash_hc: tests/test_flash_hc.cu cuda/flash_hc.cuh cuda/hc4_decode.cuh cuda/flash_tiles.cuh cuda/hc4_split.cuh cuda/minimax_mma8w.cuh cuda/beam_mma8w.cuh cuda/glm_vq_mma8.cuh cuda/glm_vq_mma.cuh cuda/glm_vq_linear.cuh cuda/glm_vq_ops.cuh cuda/glm_vq.cuh
+	$(NVCC) $(NVCCFLAGS) -std=c++17 -I. -o $@ $< -lcublas
+
+.PHONY: test-flash-hc
+test-flash-hc: tests/test_flash_hc
+	./tests/test_flash_hc
+
 # K2-Horizon hVQ attention (both prefill tiles and both decode splits) vs FP64 over NVFP4 pages (no model).
 tests/test_k2h_attn: tests/test_k2h_attn.cu cuda/k2h_attn.cuh cuda/inkling2_attn.cuh
 	$(NVCC) $(NVCCFLAGS) -std=c++17 -I. -o $@ $<
@@ -2430,6 +2487,7 @@ ds4_cuda.o ds4_cuda_range_test.o: ds4_nemochonk.h ds4_nemochonk_gpu.cuh cuda/nem
 ds4.o ds4_cpu.o: ds4_xing41.h ds4_xing41_bind.inc ds4_xing41_session.inc ds4_xing41_io.h ds4_xing41_payload.inc ds4_xing41_batch.inc ds4_xing41_bank_payload.inc
 ds4_cuda.o ds4_cuda_range_test.o: ds4_xing41.h ds4_xing41_gpu.cuh ds4_xing41_prefill.cuh ds4_xing41_io.h cuda/xing41_kernels.cuh cuda/xing41_fa8.cuh cuda/xing41_spill.cuh cuda/xing41_s8.cuh cuda/xing41_index4.cuh cuda/nvfp4_mma.cuh cuda/axk2_topk.cuh cuda/axk2_flash.cuh cuda/l31_flash.cuh cuda/glm_vq_flash.cuh
 ds4_cuda.o ds4_cuda_range_test.o: ds4_ernie55.h ds4_ernie55_gpu.cuh cuda/ernie55_math.cuh cuda/ernie55_attn.cuh cuda/ernie55_moe.cuh cuda/ernie55_hca.cuh
+ds4_cuda.o ds4_cuda_range_test.o: cuda/flash_hvq.cuh cuda/flash_tiles.cuh cuda/flash_attn.cuh cuda/flash_index.cuh cuda/flash_out.cuh cuda/flash_dense.cuh cuda/flash_hc.cuh cuda/hc4_split.cuh cuda/hc4_decode.cuh ds4_flash_run.h
 
 AXK2_NATIVE_DEPS = ds4_axk2.h ds4_axk2_bind.inc ds4_axk2_graph.inc ds4_axk2_payload.inc ds4_axk2_session.inc \
 	ds4_axk2_batch.inc ds4_axk2_bank_payload.inc
@@ -2601,8 +2659,13 @@ test-glm53-vision: tests/test_glm53_vision
 test-glm53-dsa: tests/test_glm53_dsa
 	./tests/test_glm53_dsa
 
-tests/test_k2_rewind: tests/test_k2_rewind.c ds4.c ds4.h ds4_gpu.h
+tests/test_k2_rewind tests/test_v4_rewind: tests/%: tests/%.c ds4.c ds4.h ds4_gpu.h
 	$(CC) $(CFLAGS) -O0 -ffunction-sections -fdata-sections -I. -Wl,--gc-sections -o $@ $< -lm
+
+# Where a DeepSeek V4 state resumes inside a changed prompt (no model).
+.PHONY: test-v4-rewind
+test-v4-rewind: tests/test_v4_rewind
+	./tests/test_v4_rewind
 
 tests/test_deepseek_budget: tests/test_deepseek_budget.c ds4_server.c ds4.h
 	$(CC) $(CFLAGS) -O0 -ffunction-sections -fdata-sections -I. -Wl,--gc-sections -o $@ $< -lm -pthread
@@ -2960,12 +3023,12 @@ BUILD_PROGRAMS := \
     tests/test_inkling_moe tests/test_inkling_mtp tests/test_inkling_mtp_shared \
     tests/test_inkling_norm tests/test_inkling_payload tests/test_inkling_q8_batch \
     tests/test_inkling_session tests/test_iquest_dispatch tests/test_iquest_prefix \
-    tests/test_gemma4_primitives tests/test_iquest_primitives tests/test_k2_lifecycle tests/test_k2_rewind \
-    tests/test_ling31_flash tests/test_ling31_prefill_attn tests/test_ling31_residual tests/test_ling31_mlp tests/test_glm_vq_index_walk tests/test_axk2_topk tests/test_axk2_flash tests/test_axk2_q8 tests/test_axk2_decode tests/test_axk2_norm tests/test_k2h_attn \
+    tests/test_gemma4_primitives tests/test_iquest_primitives tests/test_k2_lifecycle tests/test_k2_rewind tests/test_v4_rewind \
+    tests/test_ling31_flash tests/test_ling31_prefill_attn tests/test_ling31_residual tests/test_ling31_mlp tests/test_glm_vq_index_walk tests/test_axk2_topk tests/test_axk2_flash tests/test_axk2_q8 tests/test_axk2_decode tests/test_axk2_norm tests/test_k2h_attn tests/test_flash_hvq tests/test_flash_attn tests/test_flash_index tests/test_flash_out tests/test_flash_dense tests/test_flash_hc \
     tests/test_ling31_stop tests/test_ling3vl_matmul tests/test_ling3vl_media tests/test_ling3vl_mla \
     tests/test_ling3vl_mla_expand tests/test_ling3vl_moefuse tests/test_ling3vl_primitives \
     tests/test_ling3vl_q5pair tests/test_ling3vl_vision tests/test_minimax_artifacts \
-    tests/test_xing41_cuda tests/test_xing41_payload tests/xing41_mtp_logits tests/xing41_quality tests/nemochonk_quality tests/nemochonk_goldens tests/nemochonk_prefill tests/test_nemochonk_cuda \
+    tests/test_xing41_cuda tests/test_xing41_payload tests/xing41_mtp_logits tests/xing41_quality tests/nemochonk_quality tests/nemochonk_goldens tests/nemochonk_prefill tests/intellect4_quality tests/test_nemochonk_cuda \
     tests/test_ernie55_routes tests/test_ernie55_group tests/test_ernie55_attention tests/test_minimax_decode tests/test_minimax_mma8w tests/test_minimax_rows tests/test_minimax_reduce tests/test_minimax_payload \
     tests/test_mmid_fast tests/test_mmq_parity tests/test_model_family_kernels \
     tests/test_model_range tests/test_motif3_batch tests/test_motif3_cuda tests/test_motif3_loader \

@@ -22,6 +22,7 @@ mod gemma4_vq;
 mod gguf;
 mod glm_mtp;
 mod glm_vq;
+mod gve8;
 mod hy4;
 mod xing41_vq;
 pub use hy4::media as hy4_media;
@@ -34,6 +35,7 @@ mod inkling_audio;
 mod inkling_media;
 mod inkling_mtp;
 mod instance_lock;
+pub mod intellect4_chat;
 mod iquest;
 mod k2h_vq;
 mod layout;
@@ -2792,6 +2794,17 @@ impl Model {
                 .map_err(|message| Error { code: 1, message })?;
             return Ok(TokenBuffer::from_tokens(prompt.tokens(&self.vocab)));
         }
+        if self.shape().variant == Variant::Intellect4 {
+            // The CLI calls Low "high" and High "max".
+            let mode = match mode {
+                ChatThinkMode::None => ChatThinkMode::None,
+                ChatThinkMode::Low => ChatThinkMode::High,
+                ChatThinkMode::High | ChatThinkMode::Max => ChatThinkMode::Max,
+            };
+            let prompt = intellect4_chat::render(messages, &[], intellect4_chat::depth(mode))
+                .map_err(|message| Error { code: 1, message })?;
+            return Ok(TokenBuffer::from_tokens(prompt.tokens(&self.vocab)));
+        }
         let template = self.chat_template().ok_or_else(|| Error {
             code: 1,
             message: "missing chat_template.jinja or tokenizer.chat_template".into(),
@@ -2837,7 +2850,10 @@ impl Model {
                 })
             }
         };
-        if self.chat_template.is_some() || self.family != ModelFamily::DeepSeek4 {
+        if self.chat_template.is_some()
+            || self.family != ModelFamily::DeepSeek4
+            || self.shape().variant == Variant::Intellect4
+        {
             let text = |bytes| {
                 std::str::from_utf8(bytes).map_err(|e| Error {
                     code: 1,

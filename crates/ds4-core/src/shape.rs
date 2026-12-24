@@ -145,6 +145,7 @@ pub enum Variant {
     Xing41PreviewVq = 28,
     Ling32FlashVq = 29,
     NemochonkFlashVq = 30,
+    Intellect4 = 31,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -451,6 +452,7 @@ pub fn shape_for_variant(v: Variant) -> Shape {
         Variant::Xing41PreviewVq => SHAPE_XING41_VQ,
         Variant::NemochonkFlashVq => SHAPE_NEMOCHONK_VQ,
         Variant::Ernie55FlashPreviewVq => SHAPE_ERNIE55_VQ,
+        Variant::Intellect4 => SHAPE_INTELLECT4,
     }
 }
 
@@ -590,6 +592,14 @@ pub const SHAPE_FLASH: Shape = Shape {
     rope_yarn_beta_slow: DEFAULT_ROPE_YARN_BETA_SLOW,
     compress_rope_freq_base: DEFAULT_COMPRESS_ROPE_FREQ_BASE,
     rope_orig_ctx: DEFAULT_ROPE_ORIG_CTX,
+};
+
+/// DeepSeek V4 Flash post-trained by Prime Intellect: the same graph with
+/// its own protocol tokens and chat format.
+pub const SHAPE_INTELLECT4: Shape = Shape {
+    name: "INTELLECT-4",
+    variant: Variant::Intellect4,
+    ..SHAPE_FLASH
 };
 
 pub const SHAPE_PRO: Shape = Shape {

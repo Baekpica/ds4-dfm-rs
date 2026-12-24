@@ -225,7 +225,7 @@ keep host policy and profiling annotations out of this boundary.
 
 Native Rust builds link the selected Make backend objects plus
 `native/bridge/ds4_bridge.c`. The CUDA Driver API, CUDA Runtime, and
-cuBLAS stay on the native link line (`-lcuda -lcudart -lcublas`).
+cuBLAS stay on the native link line (`-lcuda -lcudart -lcublas -lcublasLt`).
 
 Rust must not add a second CUDA stack (cudarc-driven kernels, a
 second context, a second VMM arena).

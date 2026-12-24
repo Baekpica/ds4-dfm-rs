@@ -36,6 +36,39 @@ eight lanes on one bank and held E4M3 scoring near 56 TFLOP/s. With that
 layout and 16 queries per block reusing the keys in registers, the same
 work took 223 instead of 481 ms, about 120 TFLOP/s.
 
+DeepSeek V4 Flash's index, 64 heads under relu and a top 512, picks
+without score rows from 64 queries, at any key count. Three choices make it hold
+everywhere. Rank by one 64-bit word, the score and then the key: in a text
+of one repeated token every key ties, and a floor on the score alone keeps
+them all. Keep the arithmetic exact: E2M1 codes at powers of two make MXF4
+products exact, so the second pass finds the sampled scores again. Let a
+query whose pairs do not fit compute its scores inside the selection
+instead of asking the host. The 56th of one key in 32 leaves about 1,800
+pairs. Head weights carry a sign, so no partial sum bounds a score and all
+heads run. For 4,096 queries: 114.5 to 52.6 ms at 262,144 keys, 31.9 to
+13.7 at 65,536, 4.7 to 1.5 at 4,096. From 65,536 keys that is 1.3 times
+the products alone. Picks come out in key order. The path serves every V4
+Flash artifact with packed index rows. [INTELLECT-4 round 7](../../evidence/campaigns/2026-12/intellect4-optimization.md#7-index-picks-without-score-rows)
+· [Kernels](../../../cuda/flash_index.cuh) · [Test](../../../tests/test_flash_index.cu) · `DS4_FLASH_INDEX=0`
+
+A decoded token's score and selection wait for memory, not for arithmetic.
+Hold the query's heads in registers as MMA rows and stream the keys past
+them; load 16 scores a thread at once where the selection compares them with
+a sampled floor, and take slots with one atomic a warp. One block then ranks
+what is left and a bitmap puts the picks in key order. On V4 Flash 2,048 keys
+fell from 48–62 to 7.4 µs a layer, 16,384 from about 350 to 15. The first
+version loaded one value a thread and lost to the radix kernel it replaced.
+[INTELLECT-4 round 8](../../evidence/campaigns/2026-12/intellect4-optimization.md#8-a-decoded-tokens-rows-in-spans)
+
+Where prefill and decode pack a cache in different kernels, compare the bytes
+both write for one row. V4's one-row kernel left out the Hadamard transform's
+1/√128, so a generated row's key was 11.3 times too large and outscored the
+prompt. Contexts under 2,048 tokens hide this: there a layer attends to every
+row. Over 4,096 tokens decoded after a 4,096-token prompt, agreement with the
+reference rose from 95.7% to 96.4%, in the last 512 from 92.7% to 94.7%. See
+`check_one_row_pack` in `tests/cuda_long_context_smoke.c` and
+[INTELLECT-4 on GB10](../../evidence/campaigns/2026-12/intellect4-gb10.md#what-the-flash-graph-needed).
+
 Index selection has little recency bias: 26% of a 131K–262K append's
 choices fell outside a 131,072-row ring. Reading each chosen spilled row
 held that append at 247 tok/s. For a wide append, read the layer's whole

@@ -743,7 +743,13 @@ fn run_chat_turn(
                     return Ok(());
                 }
             }
-            chat.transcript.push(eos);
+            // INTELLECT-4 closes a turn with its own tag: the next prompt has it here.
+            let end = if model.model_id() == ds4_core::Variant::Intellect4 as i32 {
+                vocab.eot_id
+            } else {
+                eos
+            };
+            chat.transcript.push(end);
         }
     }
     if interrupted {
@@ -1820,6 +1826,7 @@ fn run_repl(model: &ds4_core::Model, mut args: ShadowArgs) -> Result<i32, String
     let mut chat = repl::ReplChat::new(args.nothink, args.ctx);
     let vocab = model.vocab();
     if model.chat_template().is_some()
+        || model.shape().variant == ds4_core::Variant::Intellect4
         || matches!(
             model.family(),
             ds4_core::ModelFamily::Ernie55Vq | ds4_core::ModelFamily::NemochonkVq

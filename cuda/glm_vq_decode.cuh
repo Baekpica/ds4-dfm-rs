@@ -284,7 +284,8 @@ __device__ __forceinline__ void glmvq_decode_book(uint4 *dst, const uint4 *src, 
 // layer book. E4M3 stays packed: even the 13-bit book needs only 64 KiB.
 template <uint32_t BITS, uint32_t WARPS, glmvq_decode_output OUTPUT, glmvq_decode_gain GAIN = GLMVQ_GAIN_WEIGHT,
           uint32_t FFN = GLMVQ_DEC_FFN, glmvq_clamp CLAMP = GLMVQ_CLAMP_GATE, bool RES = false,
-          uint32_t HIDDEN = GLMVQ_DEC_HIDDEN, glmvq_decode_schedule SCHEDULE = GLMVQ_DEC_FULL>
+          uint32_t HIDDEN = GLMVQ_DEC_HIDDEN, glmvq_decode_schedule SCHEDULE = GLMVQ_DEC_FULL,
+          uint32_t USED = GLMVQ_DEC_USED>
 __global__ void __launch_bounds__(WARPS * 32, 1) glmvq_decode_gu(
         const glmvq_decode_item *items, const uint4 *book, const float *input,
         __nv_bfloat16 *mid, float clamp, float *gate, float *up, const uint4 *book2) {
@@ -306,7 +307,7 @@ __global__ void __launch_bounds__(WARPS * 32, 1) glmvq_decode_gu(
     }
     __syncthreads();
     const uint32_t lane = threadIdx.x & 31, warp = blockIdx.x * WARPS + threadIdx.x / 32;
-    for (uint32_t task = warp; task < GLMVQ_DEC_USED * FFN; task += gridDim.x * WARPS) {
+    for (uint32_t task = warp; task < USED * FFN; task += gridDim.x * WARPS) {
         const uint32_t e = task / FFN, row = task % FFN;
         const glmvq_decode_item item = items[e];
         const uint32_t mw = glmvq_v2<BITS>() ? row * (HIDDEN / 32) : row * HIDDEN * 3 / 64;
@@ -330,7 +331,8 @@ __global__ void __launch_bounds__(WARPS * 32, 1) glmvq_decode_gu(
 }
 
 template <uint32_t BITS, uint32_t WARPS, glmvq_decode_gain GAIN = GLMVQ_GAIN_WEIGHT, uint32_t FFN = GLMVQ_DEC_FFN,
-          bool RES = false, uint32_t HIDDEN = GLMVQ_DEC_HIDDEN, uint32_t GROUP = GLMVQ_DEC_USED>
+          bool RES = false, uint32_t HIDDEN = GLMVQ_DEC_HIDDEN, uint32_t GROUP = GLMVQ_DEC_USED,
+          uint32_t USED = GLMVQ_DEC_USED>
 __global__ void __launch_bounds__(WARPS * 32, 1) glmvq_decode_down(
         const glmvq_decode_item *items, const uint4 *book, const __nv_bfloat16 *mid, float *output,
         const uint4 *book2) {
@@ -341,13 +343,13 @@ __global__ void __launch_bounds__(WARPS * 32, 1) glmvq_decode_down(
     glmvq_pdl_open();
     glmvq_decode_book<BITS, RES>((uint4 *)decode_stage, book, book2);
     glmvq_pdl_wait();
-    if constexpr (GROUP == GLMVQ_DEC_USED) {
-        for (uint32_t i = threadIdx.x; i < GLMVQ_DEC_USED * FFN / 8; i += blockDim.x) {
+    if constexpr (GROUP == USED) {
+        for (uint32_t i = threadIdx.x; i < USED * FFN / 8; i += blockDim.x) {
             ((uint4 *)x)[i] = ((const uint4 *)mid)[i];
         }
         __syncthreads();
         const uint32_t lane = threadIdx.x & 31, warp = blockIdx.x * WARPS + threadIdx.x / 32;
-        for (uint32_t task = warp; task < GLMVQ_DEC_USED * HIDDEN; task += gridDim.x * WARPS) {
+        for (uint32_t task = warp; task < USED * HIDDEN; task += gridDim.x * WARPS) {
             const uint32_t e = task / HIDDEN, row = task % HIDDEN;
             const glmvq_matrix m = items[e].down;
             const auto *main = (const uint32_t *)m.main + (glmvq_v2<BITS>() ? row * (FFN / 32) : row * FFN * 3 / 64);
@@ -362,9 +364,9 @@ __global__ void __launch_bounds__(WARPS * 32, 1) glmvq_decode_down(
     } else {
         // GROUP experts' mid rows at a time: Beam's 13-bit layers cannot stage
         // all eight 2560-wide rows beside the 64 KiB book (106,496 > 101,376 B).
-        static_assert(GLMVQ_DEC_USED % GROUP == 0 && !RES, "expert groups tile the selection; no residual stage");
+        static_assert(USED % GROUP == 0 && !RES, "expert groups tile the selection; no residual stage");
         const uint32_t lane = threadIdx.x & 31, warp = blockIdx.x * WARPS + threadIdx.x / 32;
-        for (uint32_t first = 0; first < GLMVQ_DEC_USED; first += GROUP) {
+        for (uint32_t first = 0; first < USED; first += GROUP) {
             if (first) { __syncthreads(); }
             for (uint32_t i = threadIdx.x; i < GROUP * FFN / 8; i += blockDim.x) {
                 ((uint4 *)x)[i] = ((const uint4 *)(mid + (uint64_t)first * FFN))[i];

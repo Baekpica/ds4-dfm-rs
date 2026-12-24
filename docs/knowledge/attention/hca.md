@@ -27,6 +27,25 @@ output across ring wraps and compressor boundaries. Leave sparse and
 split tiles on their own indexing paths.
 [HCA span measurements](../../evidence/campaigns/2026-12/ernie55-long-context.md#read-hca-as-two-spans)
 
+DeepSeek V4 uses one 512-wide latent per position as key and value for
+all 64 heads, over 128 raw rows and either 512 picked or every compressed
+row. Give a block one token with all its heads and its own key list. A
+four-token union was mostly masked, because neighbours pick different
+rows. Recode the cached E4M3 blocks, whose scales are powers of two, to
+one scale per layer, and divide the coded channels by the sum of the
+rounded probabilities. On GB10 a 4,096-token chunk fell from 24.4 to
+5.1 ms in a 512-pick layer, and 2K–64K prefill rose 21%. Output distance
+equalled the chunk-size floor. See `cuda/flash_attn.cuh` and
+`tests/test_flash_attn.cu`.
+[INTELLECT-4 round 1](../../evidence/campaigns/2026-12/intellect4-optimization.md#1-one-attention-block-per-token)
+
+One decoded token splits the same rows over twelve spans and its heads over
+groups of 16, a warp per 64 channels: `flash_attn::decode`. Rows become F16
+once for both products. A sparse layer's token fell from 217 to 14.5 µs, and
+with round 8's index decode after 256K rose from 13.0 to 20.8 tok/s.
+[INTELLECT-4 round 8](../../evidence/campaigns/2026-12/intellect4-optimization.md#8-a-decoded-tokens-rows-in-spans)
+· [General rule](../kernels/split-k.md)
+
 ## Numerical constraints and performance bound
 
 The scalar prefill replay hit L2 on 99.3% of requests yet issued 686 million global-load sectors. Estimate traffic at the cache level supplying the kernel. The BF16 probability/value tile with FP32 normalization showed relative RMS 0.0021–0.0043 on synthetic rows. The later fused inverse-RoPE and head-mix kernel exceeded its reference mean absolute NLL change at 32K and 64K even though mean NLL improved. Carry that measured cost when considering it for another family.

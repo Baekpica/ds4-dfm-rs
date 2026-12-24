@@ -33,6 +33,8 @@ const MINIMAX_CTX_MAX: u32 = 1_048_576;
 const INKLING2_CTX_MAX: u32 = 1_048_576;
 /// A.X-K2's max_position_embeddings (YaRN x 2 over 131,072).
 const AXK2_CTX_MAX: u32 = 262_144;
+/// INTELLECT-4's max_position_embeddings (YaRN x 16 over 65,536).
+const INTELLECT4_CTX_MAX: u32 = 1_048_576;
 /// K2-Horizon's max_position_embeddings (no RoPE scaling).
 const K2H_CTX_MAX: u32 = 524_288;
 const XING41_CHECK_CTX: u32 = 256;
@@ -684,6 +686,7 @@ pub fn native_ctx_default(caps: ServingCaps) -> Option<u32> {
         | ModelFamily::NemochonkVq
         | ModelFamily::K2hVq => caps.ctx_max,
         ModelFamily::Mimo2 if caps.variant == Variant::Mimo26FlashVq => caps.ctx_max,
+        ModelFamily::DeepSeek4 if caps.variant == Variant::Intellect4 => caps.ctx_max,
         _ => None,
     }
 }
@@ -745,6 +748,29 @@ pub fn serving_caps(family: ModelFamily, variant: Variant) -> ServingCaps {
             ctx_max: None,
             qualified_ctx: Some(32768),
             qualified_banks: Some(1),
+            qualified_prompt: None,
+            media_serial: false,
+        };
+    }
+    // DeepSeek V4 Flash's lanes without a drafter; its experts decode on CUDA.
+    if variant == Variant::Intellect4 {
+        return ServingCaps {
+            family,
+            variant,
+            banks: BankLane::Persistent,
+            bank_support: Support::Qualified,
+            reuse: ReuseKind::Partial,
+            reuse_support: Support::Qualified,
+            disk: Support::Qualified,
+            snapshot: Support::Qualified,
+            mtp: MtpKind::None,
+            mtp_support: Support::None,
+            spec_lane: SpecLane::None,
+            spec_draft_min: 1,
+            host: HostNeed::Cuda,
+            ctx_max: Some(INTELLECT4_CTX_MAX),
+            qualified_ctx: None,
+            qualified_banks: Some(2),
             qualified_prompt: None,
             media_serial: false,
         };
@@ -1854,6 +1880,7 @@ impl ServingCaps {
     fn variant_name(self) -> &'static str {
         match self.variant {
             Variant::Flash => "deepseek4-flash",
+            Variant::Intellect4 => "intellect4",
             Variant::Pro => "deepseek4-pro",
             Variant::SolarOpen2_250B => "solar-open2",
             Variant::Motif3 => "motif3",

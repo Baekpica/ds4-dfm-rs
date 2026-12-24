@@ -50,6 +50,10 @@ name = "nemochonk_quality"
 required-features = ["native"]
 
 [[example]]
+name = "intellect4_quality"
+required-features = ["native"]
+
+[[example]]
 name = "nemochonk_goldens"
 required-features = ["native"]
 

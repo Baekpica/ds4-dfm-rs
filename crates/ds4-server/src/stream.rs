@@ -41,6 +41,7 @@ pub enum ChatFormat {
     Ernie,
     Xing41,
     Nemochonk,
+    Intellect4,
     Beam,
     Minimax,
     Gemma4,
@@ -90,6 +91,7 @@ pub fn think_start(fmt: ChatFormat) -> &'static str {
         ChatFormat::Gemma4 => crate::tools::gemma4::THOUGHT_OPEN,
         ChatFormat::Ernie => "<ernie:think>",
         ChatFormat::Nemochonk => crate::tools::nemochonk::THINK,
+        ChatFormat::Intellect4 => crate::tools::intellect4::USER_END,
         ChatFormat::Hy4 => "<think:opensource>",
         _ => "<think>",
     }
@@ -105,6 +107,7 @@ pub fn think_end(fmt: ChatFormat) -> &'static str {
         ChatFormat::Gemma4 => crate::tools::gemma4::THOUGHT_CLOSE,
         ChatFormat::Ernie => "</ernie:think>",
         ChatFormat::Nemochonk => crate::tools::nemochonk::THINK_END,
+        ChatFormat::Intellect4 => crate::tools::intellect4::USER,
         ChatFormat::Hy4 => "</think:opensource>",
         _ => "</think>",
     }

@@ -263,6 +263,13 @@ Later campaigns carry their own toolchain and clock records.
   vendored MMQ/MMVQ stay at 150–190 GB/s. A BF16 MMA over the exact 4-bit
   integers runs 2–8 tokens at the one-token cost; stage 2,304-byte row
   segments (576-byte ones lost DRAM locality).
+- **Time a one-token product with everything cold.** INTELLECT-4's 33 MB
+  E4M3 products lost 8–10 µs of 137 to weights whose pages a loop over a few
+  copies keeps mapped: rotate through tens of GB. And a value read after the
+  sum, a row scale or the residual the row lands on, is a second DRAM wait
+  that a reused buffer hides: load it with the weights (41 → 33.5 µs for an
+  8 MB product). Rows of 2,048 columns and more split over a CTA's warps
+  keep every SM busy to the end.
 - **Apply the VQ gain after the dot.** Rounding gain·codeword to BF16 per
   weight was half the expert dot's instructions; one FP32 multiply after
   the dot made 2–4-row verify experts 10–13% faster (one row is DRAM-bound).

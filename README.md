@@ -42,6 +42,7 @@ documented whole-model results are omitted.
 | Qwen3.8 Flash Next Q5, FP8 PLE | 1,323.1 | 28.93 | [2K–64K sweep, MTP 2](docs/benchmarks/performance.md#qwen) |
 | Tencent Hy4-flash MXQ | 1,170.10 | 20.97 | [2K–64K incremental, MQ-Q5-Q8, Q8_0 DFly2 depth 2](docs/benchmarks/performance.md#hy4-flash-mxq) |
 | NemoChonk-Flash 422B-A24B Preview hVQ | 1,486.97 | 37.63 | [2K–64K incremental, MTP 3, six frontiers](docs/benchmarks/performance.md#nemochonk-flash-preview-hvq) |
+| INTELLECT-4 hVQ | 2,565.41 | 24.49 | [2K–64K incremental, plain, six frontiers](docs/benchmarks/performance.md#intellect-4-hvq) |
 | Baidu ERNIE 5.5 Flash Preview hVQ | 1,173.73 | 19.92 | [2K–64K incremental, plain target, six frontiers](docs/benchmarks/performance.md#ernie-55-flash-preview-hvq) |
 | Qwen3.8 Uncensored Q5, FP8 PLE | 1,310.8 | 28.96 | [2K–64K sweep, MTP 2](docs/benchmarks/performance.md#qwen-uncensored) |
 | Solar Open2 250B MXQ-v1 | 1,095.61 | 17.43 | [8K + 64, plain](docs/benchmarks/performance.md#solar) |
@@ -177,6 +178,7 @@ and the [mixed-quant collection](https://huggingface.co/collections/Baekpica/ds4
 | Model | GGUF architecture | Artifact | Runtime guide / scope |
 |---|---|---|---|
 | DeepSeek V4 Flash / PRO | `deepseek4` | [antirez GGUF](https://huggingface.co/antirez/deepseek-v4-gguf/tree/main) | Flash live oracle, DeepSeek MTP and DSpark |
+| INTELLECT-4 (284B-A13B) | `deepseek4` (V4 Flash shape, INTELLECT-4 tags) | [Baekpica hVQ R13+8](https://huggingface.co/Baekpica/INTELLECT-4-VQ-GGUF) | [CUDA text, reasoning efforts, tool calls, banks, partial reuse and disk KV; no drafter](docs/models/intellect4-vq.md) |
 | DeepSeek V4.1 Flash | `deepseek4` (V4.1 shape) | [YoungAi VQ GGUF + GR/RB sidecars](https://huggingface.co/wenzhouwu/YoungAi-DeepSeek-V4.1-Flash) + [DeepSeek Engram](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash) | [Port by JLFN (#80)](https://github.com/Baekpica/ds4-dfm-rs/pull/80); [serial CUDA, embedded MTP and limits](docs/models/deepseek41-flash.md) |
 | DeepSeek V4.1 Flash 1017 | `deepseek4` (V4.1 shape) | [VQ](https://huggingface.co/Baekpica/DeepSeek-V4.1-Flash-1017-VQ-GGUF) / [iVQ](https://huggingface.co/Baekpica/DeepSeek-V4.1-Flash-1017-iVQ-GGUF) / [hVQ](https://huggingface.co/Baekpica/DeepSeek-V4.1-Flash-1017-hVQ-GGUF) | [2K–64K sweep measured on the 1017 hVQ release](https://huggingface.co/Baekpica/DeepSeek-V4.1-Flash-1017-hVQ-GGUF#speed) |
 | DeepSeek V4.1 Flash 1214 | `deepseek4` (V4.1 shape) | [hVQ](https://huggingface.co/Baekpica/DeepSeek-V4.1-Flash-1214-VQ-GGUF) | [Spark serving checks](docs/evidence/experiments/deepseek41-1214-spark-2026-12-15.md) |

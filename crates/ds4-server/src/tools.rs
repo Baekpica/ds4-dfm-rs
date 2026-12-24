@@ -18,6 +18,7 @@ pub(crate) mod beam;
 pub(crate) mod ernie;
 pub(crate) mod gemma4;
 pub(crate) mod hy4;
+pub(crate) mod intellect4;
 pub(crate) mod iquest;
 pub(crate) mod minimax;
 pub(crate) mod nemochonk;
@@ -1979,6 +1980,7 @@ pub fn parse_generated_message(
         ModelSyntax::Ernie => Some(ernie::parse(text, require_thinking_closed, orders)),
         ModelSyntax::Xing41 => Some(xing41::parse(text, require_thinking_closed, orders)),
         ModelSyntax::Nemochonk => Some(nemochonk::parse(text, orders)),
+        ModelSyntax::Intellect4 => Some(intellect4::parse(text, orders)),
         ModelSyntax::Hy4 => Some(hy4::parse(text, require_thinking_closed, orders)),
         ModelSyntax::IQuestQ1 => Some(iquest::parse(text, require_thinking_closed, orders)),
         ModelSyntax::MinimaxVq => Some(minimax::parse(text, require_thinking_closed, orders)),
@@ -2051,9 +2053,16 @@ pub fn parse_generated_for_response(
     finish: &str,
 ) -> (ParsedGenerated, &'static str) {
     // Channel-framed output always parses its channels.
-    if matches!(syntax, ModelSyntax::Inkling | ModelSyntax::BeamVq) {
+    if matches!(
+        syntax,
+        ModelSyntax::Inkling | ModelSyntax::BeamVq | ModelSyntax::Intellect4
+    ) {
         let mut parsed =
             parse_generated_message(syntax, text, require_thinking_closed, format, orders);
+        // A call the server cut may lack arguments: publish none of it.
+        if parsed.recovered && finish != "stop" {
+            parsed.calls.pop();
+        }
         if !has_tools {
             parsed.calls.clear();
         }
@@ -2185,6 +2194,7 @@ pub fn find_tool_start(s: &[u8], format: ChatFormat, orders: &[ToolSchemaOrder])
         ChatFormat::Ernie => find_substr(s, ernie::START.as_bytes()),
         ChatFormat::Hy4 => find_substr(s, hy4::START.as_bytes()),
         ChatFormat::Nemochonk => find_substr(s, nemochonk::START.as_bytes()),
+        ChatFormat::Intellect4 => find_substr(s, intellect4::TOOL.as_bytes()),
         ChatFormat::SolarOpen2 => find_substr(s, SOLAR_TOOL_CALLS.as_bytes()),
         ChatFormat::Exaone => find_substr(s, b"<tool_call>"),
         ChatFormat::Qwen4Exp | ChatFormat::Xing41 => {
@@ -2240,6 +2250,7 @@ pub fn find_tool_end(s: &[u8], format: ChatFormat) -> Option<usize> {
         ChatFormat::Hy4 => find_substr(s, hy4::END.as_bytes()),
         // A call ends with the generation.
         ChatFormat::Nemochonk => None,
+        ChatFormat::Intellect4 => find_substr(s, intellect4::TOOL_END.as_bytes()),
         ChatFormat::SolarOpen2 => find_substr(s, SOLAR_TOOL_CALL_END.as_bytes()),
         ChatFormat::Exaone => find_substr(s, b"</tool_call>"),
         ChatFormat::Qwen4Exp | ChatFormat::Xing41 => find_substr(s, QWEN_TOOL_CALL_END.as_bytes()),
@@ -2454,6 +2465,7 @@ fn tool_marker_stream_safe_len(text: &[u8], format: ChatFormat) -> usize {
         ChatFormat::Ernie => &[ernie::START.as_bytes()],
         ChatFormat::Hy4 => &[hy4::START.as_bytes()],
         ChatFormat::Nemochonk => &[nemochonk::START.as_bytes()],
+        ChatFormat::Intellect4 => &[intellect4::TOOL.as_bytes()],
         ChatFormat::SolarOpen2 => &[SOLAR_TOOL_CALLS.as_bytes()],
         ChatFormat::Exaone => &[b"<tool_call>"],
         ChatFormat::Qwen4Exp | ChatFormat::Xing41 => &[QWEN_TOOL_CALL_START.as_bytes()],
@@ -2499,6 +2511,8 @@ pub struct SemAccum {
     cut_tool_syntax: bool,
     think_gates: bool,
     gemma: Option<gemma4::channels::TokenScan>,
+    /// The parser's own scanner, so a tag quoted inside a block opens nothing.
+    intellect4: Option<intellect4::Scanner>,
     chat_format: ChatFormat,
     /// The request's declared tools: the start scan recognises the artifact's
     /// quoted root (`<read_file">`) only for a name some tool declares, the
@@ -2544,9 +2558,13 @@ impl SemAccum {
             think_gates: think_enabled
                 || matches!(
                     format,
-                    ChatFormat::Inkling | ChatFormat::Beam | ChatFormat::Nemochonk
+                    ChatFormat::Inkling
+                        | ChatFormat::Beam
+                        | ChatFormat::Nemochonk
+                        | ChatFormat::Intellect4
                 ),
             gemma: (format == ChatFormat::Gemma4).then(|| gemma4::channels::TokenScan::new(prompt)),
+            intellect4: (format == ChatFormat::Intellect4).then(Default::default),
             chat_format: format,
             tool_orders: Vec::new(),
             thinking_inside: false,
@@ -2575,8 +2593,9 @@ impl SemAccum {
         {
             a.thinking_inside = true;
         }
-        // Harmony opens every reply with its analysis message.
-        if format == ChatFormat::Beam {
+        // Harmony opens every reply with its analysis message, INTELLECT-4
+        // with untagged reasoning.
+        if matches!(format, ChatFormat::Beam | ChatFormat::Intellect4) {
             a.thinking_inside = true;
         }
         a.tool_scan_waiting = a.think_gates && a.thinking_inside;
@@ -2592,6 +2611,11 @@ impl SemAccum {
     }
 
     fn feed_thinking(&mut self, piece: &[u8]) {
+        if let Some(scanner) = &mut self.intellect4 {
+            while scanner.advance(&self.text, false).is_some() {}
+            self.thinking_inside = scanner.reasoning(self.text.len());
+            return;
+        }
         if self.chat_format == ChatFormat::Beam {
             // Analysis closes at `<|end|>` or a bare `<|start|>assistant`;
             // a call header's analysis channel (spaced) opens nothing.
@@ -2689,10 +2713,13 @@ impl SemAccum {
             self.reasoning_tokens += gemma.feed(&self.text, start);
             self.thinking_inside = gemma.scanner.thought;
         } else {
-            if self.think_gates && self.thinking_inside {
+            let before = self.thinking_inside;
+            self.feed_thinking(piece);
+            // INTELLECT-4's reasoning has no opening tag: its first token counts.
+            let opened = self.intellect4.is_some() && self.thinking_inside;
+            if self.think_gates && (before || opened) {
                 self.reasoning_tokens += 1;
             }
-            self.feed_thinking(piece);
         }
         self.completion += 1;
         if self.track_tools && self.chat_format == ChatFormat::DeepSeek {
@@ -2728,14 +2755,17 @@ impl SemAccum {
 
         let mut cut_pos = None;
         if self.track_tools || self.cut_tool_syntax {
-            if let Some(gemma) = &self.gemma {
-                let scanner = &gemma.scanner;
-                f.entered_tool_block = scanner.call_start.is_some() && !self.saw_tool_start;
-                f.tool_block_closed = scanner.call_closed && !self.saw_tool_end;
-                self.saw_tool_start = scanner.call_start.is_some();
-                self.saw_tool_end = scanner.call_closed;
+            let gemma = self.gemma.as_ref().map(|g| &g.scanner);
+            let gemma = gemma.map(|s| (s.call_start, s.call_closed));
+            let intellect4 = self.intellect4.as_ref();
+            let intellect4 = intellect4.map(|s| (s.call_start, s.call_closed));
+            if let Some((start, closed)) = gemma.or(intellect4) {
+                f.entered_tool_block = start.is_some() && !self.saw_tool_start;
+                f.tool_block_closed = closed && !self.saw_tool_end;
+                self.saw_tool_start = start.is_some();
+                self.saw_tool_end = closed;
                 if f.entered_tool_block && self.cut_tool_syntax {
-                    cut_pos = scanner.call_start;
+                    cut_pos = start;
                 }
             } else if self.think_gates && self.thinking_inside {
                 self.tool_scan_waiting = true;
@@ -2807,6 +2837,9 @@ impl SemAccum {
         if let Some((pos, len)) = hit {
             self.matched_stop =
                 Some(String::from_utf8_lossy(&self.text[pos..pos + len]).into_owned());
+            // A call the stop string cuts is no call.
+            let open_call = self.intellect4.as_ref().and_then(|s| s.open_call());
+            let pos = open_call.map_or(pos, |start| pos.min(start));
             self.text.truncate(pos);
             self.verdict = Some("stop");
             f.hit_stop = true;
@@ -2871,10 +2904,16 @@ impl SemAccum {
     }
 
     pub fn sampling_override(&mut self, p: &SamplePolicy<'_>) -> SampleOverride {
+        // INTELLECT-4 reasons freely, then opens a call or a message: a
+        // required call is due where the message ends.
+        let free = match &self.intellect4 {
+            Some(scanner) => !scanner.call_due(self.text.len()),
+            None => self.thinking_inside,
+        };
         let forced = crate::dsml::sampling_override(
             self.track_tools,
             self.saw_tool_start,
-            self.thinking_inside,
+            free,
             &mut self.required_tool_prefix_pos,
             p,
         );

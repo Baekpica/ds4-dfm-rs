@@ -8,6 +8,24 @@ in-process (default) or import it from the `ds4_weight_server` sidecar.
 
 The sections below describe the CUDA defaults and link family-specific controls.
 
+## INTELLECT-4 hVQ
+
+- `DS4_FLASH_HVQ_TILES=0` runs a batch's routed experts token by token.
+  Default On groups them by expert on FP8 tensor-core tiles.
+- `DS4_FLASH_HVQ_ROW=0` runs a single token's experts through the tiles.
+  Default On uses the persistent decode kernels.
+- `DS4_FLASH_ATTN=0` returns prefill runs of 128 rows or more, and for every
+  V4 Flash artifact decoded tokens, to the shared attention kernels. Default On
+  runs the former on E4M3 tiles and splits the latter's rows over the GPU.
+- `DS4_FLASH_DENSE=0` keeps the dense matrices in Q8_0 and F16. Default On
+  moves q_a, q_b, kv, out_b, the shared expert, the compressors and the index
+  query to E4M3 and out_a to S8 at load.
+- `DS4_FLASH_HC=0` keeps the hyper-connection state of those runs in F32,
+  a kernel per step. Default On keeps it in BF16, one kernel per block.
+- `DS4_FLASH_INDEX=0` returns the key index to V4 Flash's shared kernels.
+  Default On picks from runs of 64 rows or more without score rows, and
+  decoded tokens on two kernels of their own, for every V4 Flash artifact.
+
 ## Xing4.1 VQ
 
 The Xing runtime contract lists its prefill, decode, cache and predictor controls. [Xing CUDA runtime controls](../docs/models/xing41-vq.md#runtime-controls)
@@ -920,23 +938,19 @@ The bandwidth figure is informational; we don't tier on it.
   (`--no-repack-iq2-aligned`) for that regime until the gap is closed.
 
 - `DS4_CUDA_NO_HC_STAGE_FUSED=1`. Kill switch for the M2-Inc1 fused decode
-  HC stage. Default ON when preconditions hold (Flash n_hc=4, F16 hc fn
-  projections, decode single row, cooperative launch available): one
-  48-block cooperative kernel with three `grid.sync()`s replaces the
-  four-launch latency-floor chain `rms_norm_plain` -> f16 splitk matmul
-  (16384x24) -> splitk combine -> `hc_split_weighted_sum_norm`, twice per
-  layer (~40 us -> ~13.5 us per chain, proto_m2_hc.cu; ~-2.3 ms/tok
-  projected on GB10 serial decode). Runs the dot products on the RAW hc
-  input and applies the rms scale at combine time (mathematically exact,
-  not bit-identical to the unfused chain — double-ref parity in-family
-  with baseline). One-shot boot log: `M2-Inc1 fused HC stage active`.
+  HC stage. Default ON when preconditions hold (n_hc=4, n_embd 4096 or
+  7168, F16 hc fn projections, decode single row): one kernel
+  (`cuda/hc4_decode.cuh`) replaces the four-launch latency-floor chain
+  `rms_norm_plain` -> f16 splitk matmul (16384x24) -> splitk combine ->
+  `hc_split_weighted_sum_norm`, twice per layer (~40 us -> 7.7 us per
+  chain; the cooperative kernel before it took 14.4). Runs the dot
+  products on the RAW hc input and applies the rms scale at combine time
+  (mathematically exact, not bit-identical to the unfused chain).
   Disabled implicitly under `DS4_METAL_DECODE_STAGE_PROFILE` so stage
-  spans keep their boundaries. Cooperative launches are captured into the
-  per-layer cudaGraphs and replay bit-identically (proto-proven on GB10 /
-  CUDA 13).
+  spans keep their boundaries.
 
 - `DS4_CUDA_NO_HC_Q8_FOLD=1`. Kill switch for ALL producer-emitted q8
-  activation folds. M2-Inc1b: the cooperative HC-stage kernel's final phase
+  activation folds. M2-Inc1b: the HC-stage kernel's final phase
   emits the q8_0 codes of `attn_norm`/`ffn_norm` (bit-exact vs
   `quantize_q8_0_f32_kernel` — same butterfly reductions and rounding,
   proto_m2_hc.cu V4), and the next q8_0 pair consumer (attn q_a+kv, shexp

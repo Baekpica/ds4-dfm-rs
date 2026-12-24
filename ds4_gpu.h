@@ -4,6 +4,8 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "ds4_flash_run.h"
+
 /* Every definition behind this header is C linkage; the guard lets CUDA/C++
  * test drivers include it directly (they link against ds4_cuda.o's
  * extern "C" symbols). */
@@ -401,6 +403,8 @@ struct ds4_layer_graph_key {
      * is off. */
     void    *comp_cache_fp8;
     void    *comp_scale;
+    void    *indexer_qc;       /* the index query as codes, */
+    void    *indexer_q_scale;  /* and their scales */
 };
 
 /* Returns 1 unless DS4_CUDA_LAYER_GRAPHS is set to a disable value
@@ -585,6 +589,10 @@ typedef struct {
     uint64_t dims[8];
     uint64_t offset;
     uint64_t bytes;
+    /* Above 0, this Q8_0 matrix runs on 8-bit codes that replace its blocks:
+     * the largest activation the graph feeds it, or INFINITY where those bring
+     * scales of their own. */
+    float x_bound;
 } ds4_gpu_tensor_record;
 
 /* Self-load aligned artifacts: when BASE is not imported, build
@@ -2420,18 +2428,6 @@ int ds4_gpu_compressor_prefill_ratio4_replay_tensor(
         ds4_gpu_tensor       *comp_cache_fp8,
         ds4_gpu_tensor       *comp_scale);
 
-int ds4_gpu_compressor_prefill_state_ratio4_tensor(
-        ds4_gpu_tensor       *state_kv,
-        ds4_gpu_tensor       *state_score,
-        const ds4_gpu_tensor *kv_tail,
-        const ds4_gpu_tensor *sc_tail,
-        const void             *model_map,
-        uint64_t                model_size,
-        uint64_t                ape_offset,
-        uint32_t                ape_type,
-        uint32_t                head_dim,
-        uint32_t                pos0);
-
 /* Decode-time attention shim (n_tok=1).  `scalars` is the opaque device-side
  * decode_scalars pointer from ds4_gpu_decode_scalars_device_ptr(); when
  * non-NULL the kernel reads n_raw, raw_start, n_comp from the struct at
@@ -2712,6 +2708,93 @@ int ds4_gpu_attention_output_q8_batch_inverse_rope_tensor(
         float                   attn_factor,
         float                   beta_fast,
         float                   beta_slow);
+
+/* The top-512 index rows of up to eight decoded tokens, in row order. Several
+ * tokens need positions; il, where valid, reads that layer's live row count.
+ * 0: not done here, and nothing written but scores. */
+int ds4_gpu_flash_index_few_tensor(
+        ds4_gpu_tensor       *selected,
+        ds4_gpu_tensor       *scores,
+        const ds4_gpu_tensor *q_codes,
+        const ds4_gpu_tensor *q_scale,
+        const ds4_gpu_tensor *weights,
+        const ds4_gpu_tensor *index_fp4,
+        const ds4_gpu_tensor *index_scale,
+        uint32_t                n_comp,
+        uint32_t                comp_cap,
+        uint32_t                ratio,
+        uint32_t                n_tokens,
+        const ds4_gpu_tensor *positions,
+        const ds4_gpu_tensor *seq_id,
+        uint32_t                il);
+
+int ds4_gpu_flash_attn_ready(uint32_t n_tokens);
+
+/* Q as E4M3 codes, from the F32 input of the matrix at that offset. */
+int ds4_gpu_flash_q_tensor(
+        ds4_gpu_tensor       *q,
+        const void             *model_map,
+        uint64_t                q_b_offset,
+        const ds4_gpu_tensor *x,
+        uint32_t                n_tokens);
+
+/* q: those codes, not normalised or turned. heads: turned back, in S8.
+ * picks: 512 compressed rows a token, or NULL for all it may see. */
+int ds4_gpu_flash_attn_tensor(
+        ds4_gpu_tensor       *heads,
+        const ds4_gpu_tensor *q,
+        const ds4_gpu_tensor *raw_kv,
+        const ds4_gpu_tensor *comp_fp8,
+        const ds4_gpu_tensor *comp_scale,
+        const ds4_gpu_tensor *picks,
+        const void             *model_map,
+        uint64_t                model_size,
+        const ds4_gpu_flash_attn_run *run);
+
+/* Output projection of those heads. */
+int ds4_gpu_flash_attn_output_tensor(
+        ds4_gpu_tensor       *out,
+        ds4_flash_float         type,
+        ds4_gpu_tensor       *low,
+        const void             *model_map,
+        uint64_t                out_a_offset,
+        uint64_t                out_b_offset,
+        const ds4_gpu_tensor *heads,
+        uint32_t                n_tokens);
+
+/* A run whose hyper-connection state stays BF16 from layer to layer. */
+int ds4_gpu_flash_hc_ready(void);
+int ds4_gpu_flash_hc_tensor(const void *model_map, uint64_t model_size, const ds4_gpu_flash_hc *hc);
+
+/* The products over the input it leaves: a dense matrix, F32 out; the shared
+ * expert, BF16 out; the routed experts, by gate, up and down offset. */
+int ds4_gpu_flash_dense_tensor(
+        ds4_gpu_tensor       *out,
+        const void             *model_map,
+        uint64_t                weight_offset,
+        const ds4_gpu_tensor *codes,
+        uint32_t                n_tokens);
+
+int ds4_gpu_flash_shared_tensor(
+        ds4_gpu_tensor       *out,
+        ds4_gpu_tensor       *gate,
+        ds4_gpu_tensor       *up,
+        ds4_gpu_tensor       *mid,
+        const void             *model_map,
+        uint64_t                gate_offset,
+        uint64_t                up_offset,
+        uint64_t                down_offset,
+        float                   clamp,
+        const ds4_gpu_tensor *codes,
+        uint32_t                n_tokens);
+
+int ds4_gpu_flash_experts_tensor(
+        const ds4_gpu_flash_experts *experts,
+        const void             *model_map,
+        uint64_t                model_size,
+        const uint64_t          offset[3],
+        float                   clamp,
+        uint32_t                n_tokens);
 
 int ds4_gpu_attention_output_low_q8_tensor(
         ds4_gpu_tensor       *low,
