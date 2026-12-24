@@ -35,6 +35,7 @@ namespace glm54 {
 
 enum { POOL_CLASSES = 2, POOL_IO_THREADS = 8, POOL_PIECE = 1u << 20, POOL_STAGE = 48 };
 static constexpr uint64_t POOL_SEGMENT = 512ull << 20;
+static constexpr double POOL_SLOW_S = 0.4;
 // Bytes of the 13-bit class: 28 of 75 MoE layers, each read twice a token.
 static constexpr double POOL_LOOP_SHARE = 0.42;
 // Tokens after which a use counts half.
@@ -57,6 +58,40 @@ struct pool_piece {
     int fd;
     uint64_t offset, bytes, need;   // need: bytes the file still holds, less than `bytes` in the last record's padding
 };
+
+/* A segment's memory: 2 MiB pages of the host both processors map. Pages from
+ * cudaHostAlloc are shmem to the kernel, which takes them for movable: with
+ * 96 GiB pinned, kcompactd tried to migrate them without end and the memory
+ * guard read a stalled host. The GPU also reads these faster, 232 against
+ * 190 GB/s, and O_DIRECT fills both alike. */
+static uint8_t *segment_alloc(uint64_t bytes) {
+    CUmemAllocationProp prop = {};
+    prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+    prop.location.type = CU_MEM_LOCATION_TYPE_HOST_NUMA;
+    CUmemAccessDesc access[2] = {};
+    access[0].location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    access[1].location = prop.location;
+    access[0].flags = access[1].flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+    CUmemGenericAllocationHandle handle;
+    CUdeviceptr at;
+    if (cuMemCreate(&handle, bytes, &prop, 0) != CUDA_SUCCESS) { return nullptr; }
+    if (cuMemAddressReserve(&at, bytes, 0, 0, 0) != CUDA_SUCCESS) {
+        (void)cuMemRelease(handle);
+        return nullptr;
+    }
+    // The mapping keeps the memory once the handle is gone.
+    const bool mapped = cuMemMap(at, bytes, 0, handle, 0) == CUDA_SUCCESS;
+    (void)cuMemRelease(handle);
+    if (mapped && cuMemSetAccess(at, bytes, access, 2) == CUDA_SUCCESS) { return (uint8_t *)at; }
+    if (mapped) { (void)cuMemUnmap(at, bytes); }
+    (void)cuMemAddressFree(at, bytes);
+    return nullptr;
+}
+
+static void segment_free(uint8_t *ptr, uint64_t bytes) {
+    (void)cuMemUnmap((CUdeviceptr)ptr, bytes);
+    (void)cuMemAddressFree((CUdeviceptr)ptr, bytes);
+}
 
 struct pool_segment {
     uint8_t *ptr;
@@ -121,20 +156,27 @@ public:
         for (auto &t : workers_) { t.join(); }
         for (int fd : fds_) { close(fd); }
         collect();
-        for (auto &s : segments_) { cudaFreeHost(s.ptr); }
+        for (auto &s : segments_) { segment_free(s.ptr, POOL_SEGMENT); }
     }
 
     uint64_t bytes() const { return segments_.size() * POOL_SEGMENT; }
 
     // Allocate segments until the pool holds `target` bytes.
     bool grow(uint64_t target) {
-        while (bytes() + POOL_SEGMENT <= target) {
+        while (!full_ && bytes() + POOL_SEGMENT <= target) {
             unsigned loop = 0;
             for (const auto &s : segments_) { loop += s.cls; }
             const int cls = loop < POOL_LOOP_SHARE * (segments_.size() + 1);
-            void *p = nullptr;
-            if (cudaHostAlloc(&p, POOL_SEGMENT, cudaHostAllocMapped) != cudaSuccess) { return false; }
-            add((uint8_t *)p, cls);
+            const double t = now_s();
+            uint8_t *p = segment_alloc(POOL_SEGMENT);
+            if (!p) { return false; }
+            add(p, cls);
+            // Out of whole 2 MiB blocks the kernel compacts for each page: a
+            // segment takes seconds instead of 50 ms and stalls the host.
+            if (now_s() - t > POOL_SLOW_S) {
+                full_ = true;
+                break;
+            }
         }
         return true;
     }
@@ -145,7 +187,8 @@ public:
         while (bytes() > target) {
             pool_segment s;
             if (!take(&s)) { return false; }
-            cudaFreeHost(s.ptr);
+            segment_free(s.ptr, POOL_SEGMENT);
+            full_ = false;
         }
         return true;
     }
@@ -328,6 +371,7 @@ private:
     std::deque<pool_slot> slots_;
     std::vector<pool_slot *> class_[POOL_CLASSES], free_[POOL_CLASSES];
     std::vector<pool_segment> segments_, lent_;
+    bool full_ = false;   // the host has no more whole blocks
 
     void add(uint8_t *ptr, int cls) {
         pool_segment s{ptr, cls, {}};
