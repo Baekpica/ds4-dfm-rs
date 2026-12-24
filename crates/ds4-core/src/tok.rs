@@ -516,11 +516,11 @@ impl Vocab {
                     return Err(TokError::InvalidTokenizer("IQuest-Q1 vocabulary"));
                 }
             }
-            ModelFamily::Glm53 | ModelFamily::Glm53Vq => {
+            ModelFamily::Glm53 | ModelFamily::Glm53Vq | ModelFamily::Glm54Vq => {
                 self.bos_id = g
                     .get_token_id("tokenizer.ggml.bos_token_id")
                     .unwrap_or_else(|| self.lookup_opt("<sop>"));
-                if self.family == ModelFamily::Glm53Vq {
+                if self.family != ModelFamily::Glm53 {
                     self.bos_id = self.lookup("[gMASK]")?;
                 }
                 self.eos_id = g
@@ -801,6 +801,12 @@ impl Vocab {
                 .map_err(|_| TokError::InvalidTokenizer("GLM VQ release metadata"))?;
             return Self::load_tables(&g, family, Some(glm_vq::tables(path)?));
         }
+        if family == ModelFamily::Glm54Vq {
+            let g = crate::glm54_vq::metadata(path).map_err(|_| glm_vq::invalid())?;
+            let bytes = crate::glm54_vq::asset(path, "tokenizer.json");
+            let bytes = bytes.map_err(|_| glm_vq::invalid())?;
+            return Self::load_tables(&g, family, Some(glm_vq::parse(&bytes)?));
+        }
         if family == ModelFamily::Ling31Vq {
             let g = crate::ling31_vq::metadata(path)
                 .map_err(|_| TokError::InvalidTokenizer("Ling-3.1 release metadata"))?;
@@ -874,6 +880,7 @@ impl Vocab {
             self.family,
             ModelFamily::IQuestQ1
                 | ModelFamily::Glm53Vq
+                | ModelFamily::Glm54Vq
                 | ModelFamily::Ling31Vq
                 | ModelFamily::BeamVq
                 | ModelFamily::MinimaxVq
@@ -915,7 +922,7 @@ impl Vocab {
     /// emitting an approximation.
     fn jinja_only(&self) -> Option<TokError> {
         match self.family {
-            ModelFamily::Glm53Vq => Some(TokError::InvalidTokenizer(
+            ModelFamily::Glm53Vq | ModelFamily::Glm54Vq => Some(TokError::InvalidTokenizer(
                 "GLM VQ chat requires official Jinja",
             )),
             ModelFamily::IQuestQ1 => Some(TokError::InvalidTokenizer(
@@ -976,7 +983,10 @@ impl Vocab {
         }
         if self.family == ModelFamily::ExaoneMoe {
             self.require_chat_ids(&[(self.bos_id, "[BOS]")])?;
-        } else if matches!(self.family, ModelFamily::Glm53 | ModelFamily::Glm53Vq) {
+        } else if matches!(
+            self.family,
+            ModelFamily::Glm53 | ModelFamily::Glm53Vq | ModelFamily::Glm54Vq
+        ) {
             self.require_chat_ids(&[(self.bos_id, "[gMASK]"), (self.sop_id, "<sop>")])?;
         }
         if !matches!(
@@ -988,7 +998,10 @@ impl Vocab {
                 | ModelFamily::Inkling
         ) {
             tokens.push(self.bos_id);
-            if matches!(self.family, ModelFamily::Glm53 | ModelFamily::Glm53Vq) && self.sop_id >= 0
+            if matches!(
+                self.family,
+                ModelFamily::Glm53 | ModelFamily::Glm53Vq | ModelFamily::Glm54Vq
+            ) && self.sop_id >= 0
             {
                 tokens.push(self.sop_id);
             }
@@ -1007,7 +1020,10 @@ impl Vocab {
         if self.is_k2_horizon {
             return;
         }
-        if matches!(self.family, ModelFamily::Glm53 | ModelFamily::Glm53Vq) {
+        if matches!(
+            self.family,
+            ModelFamily::Glm53 | ModelFamily::Glm53Vq | ModelFamily::Glm54Vq
+        ) {
             // The template's own levels: it names low and high and reads
             // everything else as max (chat_template.jinja:2-3), so the port
             // must not fold low into max here either.
@@ -1099,7 +1115,7 @@ impl Vocab {
             | ModelFamily::Xing41Vq => {
                 return Err(self.jinja_only().unwrap());
             }
-            ModelFamily::Glm53 | ModelFamily::Glm53Vq => {
+            ModelFamily::Glm53 | ModelFamily::Glm53Vq | ModelFamily::Glm54Vq => {
                 if role == "system" || role == "developer" {
                     self.require_chat_ids(&[(self.system_id, "<|system|>")])?;
                     tokens.push(self.system_id);
@@ -1307,7 +1323,7 @@ impl Vocab {
             | ModelFamily::Xing41Vq => {
                 return Err(self.jinja_only().unwrap());
             }
-            ModelFamily::Glm53 | ModelFamily::Glm53Vq => {
+            ModelFamily::Glm53 | ModelFamily::Glm53Vq | ModelFamily::Glm54Vq => {
                 self.require_chat_ids(&[
                     (self.assistant_id, "<|assistant|>"),
                     (self.think_start_id, "<think>"),
@@ -1516,7 +1532,7 @@ impl Vocab {
             return true;
         }
         match self.family {
-            ModelFamily::Glm53 | ModelFamily::Glm53Vq => {
+            ModelFamily::Glm53 | ModelFamily::Glm53Vq | ModelFamily::Glm54Vq => {
                 // Official generation_config stops at user/observation too;
                 // a role transition must not leak into assistant content.
                 (self.user_id >= 0 && token == self.user_id)
@@ -1749,7 +1765,10 @@ fn bpe_emit_piece(vocab: &Vocab, raw: &[u8], out: &mut Vec<i32>) {
     // win even when applying the merge table would produce a different split.
     if matches!(
         vocab.family,
-        ModelFamily::Inkling | ModelFamily::Inkling2Vq | ModelFamily::Glm53Vq
+        ModelFamily::Inkling
+            | ModelFamily::Inkling2Vq
+            | ModelFamily::Glm53Vq
+            | ModelFamily::Glm54Vq
     ) {
         if let Some(&id) = vocab.token_to_id.get(&encoded) {
             out.push(id);
@@ -2817,9 +2836,10 @@ fn bpe_tokenize_text(vocab: &Vocab, text: &[u8], out: &mut Vec<i32>) {
         ModelFamily::NemochonkVq => nemochonk::encode(vocab, text, out),
         ModelFamily::Axk2Vq => axk2::encode(vocab, text, out),
         ModelFamily::K2hVq => k2h::encode(vocab, text, out),
-        ModelFamily::Glm53 | ModelFamily::Glm53Vq | ModelFamily::Xing41Vq => {
-            bpe_tokenize_text_glm4(vocab, text, out)
-        }
+        ModelFamily::Glm53
+        | ModelFamily::Glm53Vq
+        | ModelFamily::Glm54Vq
+        | ModelFamily::Xing41Vq => bpe_tokenize_text_glm4(vocab, text, out),
         ModelFamily::Motif3 => bpe_tokenize_text_motif3(vocab, text, out),
         ModelFamily::SolarOpen2 => bpe_tokenize_text_solar(vocab, text, out),
         ModelFamily::Dots3Note => bpe_tokenize_text_dots3(vocab, text, out),
@@ -2840,6 +2860,7 @@ fn special_token_at(vocab: &Vocab, p: &[u8]) -> Option<(i32, usize)> {
             | ModelFamily::Inkling
             | ModelFamily::Inkling2Vq
             | ModelFamily::Glm53Vq
+            | ModelFamily::Glm54Vq
             | ModelFamily::Step37
             | ModelFamily::Ling3Vl
             | ModelFamily::Ling31Vq
@@ -2911,7 +2932,10 @@ fn special_token_at(vocab: &Vocab, p: &[u8]) -> Option<(i32, usize)> {
         ),
         (
             b"[gMASK]",
-            if matches!(vocab.family, ModelFamily::Glm53 | ModelFamily::Glm53Vq) {
+            if matches!(
+                vocab.family,
+                ModelFamily::Glm53 | ModelFamily::Glm53Vq | ModelFamily::Glm54Vq
+            ) {
                 vocab.bos_id
             } else {
                 -1
@@ -2919,7 +2943,10 @@ fn special_token_at(vocab: &Vocab, p: &[u8]) -> Option<(i32, usize)> {
         ),
         (
             b"<sop>",
-            if matches!(vocab.family, ModelFamily::Glm53 | ModelFamily::Glm53Vq) {
+            if matches!(
+                vocab.family,
+                ModelFamily::Glm53 | ModelFamily::Glm53Vq | ModelFamily::Glm54Vq
+            ) {
                 vocab.sop_id
             } else {
                 -1
@@ -2927,7 +2954,10 @@ fn special_token_at(vocab: &Vocab, p: &[u8]) -> Option<(i32, usize)> {
         ),
         (
             b"<|system|>",
-            if matches!(vocab.family, ModelFamily::Glm53 | ModelFamily::Glm53Vq) {
+            if matches!(
+                vocab.family,
+                ModelFamily::Glm53 | ModelFamily::Glm53Vq | ModelFamily::Glm54Vq
+            ) {
                 vocab.system_id
             } else {
                 -1
@@ -2935,7 +2965,10 @@ fn special_token_at(vocab: &Vocab, p: &[u8]) -> Option<(i32, usize)> {
         ),
         (
             b"<|user|>",
-            if matches!(vocab.family, ModelFamily::Glm53 | ModelFamily::Glm53Vq) {
+            if matches!(
+                vocab.family,
+                ModelFamily::Glm53 | ModelFamily::Glm53Vq | ModelFamily::Glm54Vq
+            ) {
                 vocab.user_id
             } else {
                 -1
@@ -2943,7 +2976,10 @@ fn special_token_at(vocab: &Vocab, p: &[u8]) -> Option<(i32, usize)> {
         ),
         (
             b"<|assistant|>",
-            if matches!(vocab.family, ModelFamily::Glm53 | ModelFamily::Glm53Vq) {
+            if matches!(
+                vocab.family,
+                ModelFamily::Glm53 | ModelFamily::Glm53Vq | ModelFamily::Glm54Vq
+            ) {
                 vocab.assistant_id
             } else {
                 -1
@@ -2951,7 +2987,10 @@ fn special_token_at(vocab: &Vocab, p: &[u8]) -> Option<(i32, usize)> {
         ),
         (
             b"<|observation|>",
-            if matches!(vocab.family, ModelFamily::Glm53 | ModelFamily::Glm53Vq) {
+            if matches!(
+                vocab.family,
+                ModelFamily::Glm53 | ModelFamily::Glm53Vq | ModelFamily::Glm54Vq
+            ) {
                 vocab.observation_id
             } else {
                 -1
@@ -2959,7 +2998,10 @@ fn special_token_at(vocab: &Vocab, p: &[u8]) -> Option<(i32, usize)> {
         ),
         (
             b"<|begin_of_image|>",
-            if matches!(vocab.family, ModelFamily::Glm53 | ModelFamily::Glm53Vq) {
+            if matches!(
+                vocab.family,
+                ModelFamily::Glm53 | ModelFamily::Glm53Vq | ModelFamily::Glm54Vq
+            ) {
                 154830
             } else {
                 -1
@@ -2967,7 +3009,10 @@ fn special_token_at(vocab: &Vocab, p: &[u8]) -> Option<(i32, usize)> {
         ),
         (
             b"<|image|>",
-            if matches!(vocab.family, ModelFamily::Glm53 | ModelFamily::Glm53Vq) {
+            if matches!(
+                vocab.family,
+                ModelFamily::Glm53 | ModelFamily::Glm53Vq | ModelFamily::Glm54Vq
+            ) {
                 154854
             } else {
                 -1
@@ -2975,7 +3020,10 @@ fn special_token_at(vocab: &Vocab, p: &[u8]) -> Option<(i32, usize)> {
         ),
         (
             b"<|end_of_image|>",
-            if matches!(vocab.family, ModelFamily::Glm53 | ModelFamily::Glm53Vq) {
+            if matches!(
+                vocab.family,
+                ModelFamily::Glm53 | ModelFamily::Glm53Vq | ModelFamily::Glm54Vq
+            ) {
                 154831
             } else {
                 -1

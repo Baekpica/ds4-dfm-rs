@@ -1006,6 +1006,7 @@ pub fn bind_names(shape: &Shape) -> Vec<BindName> {
         ModelFamily::Axk2Vq => return layout_names(crate::axk2_vq::layouts()),
         ModelFamily::Xing41Vq => return layout_names(crate::xing41_vq::layouts()),
         ModelFamily::NemochonkVq => return layout_names(crate::nemochonk_vq::layouts()),
+        ModelFamily::Glm54Vq => return layout_names(crate::glm54_vq::layouts()),
         ModelFamily::Ernie55Vq => return layout_names(crate::ernie55_vq::layouts()),
         ModelFamily::K2hVq => return layout_names(crate::k2h_vq::layouts()),
         ModelFamily::Gemma4Vq => return layout_names(crate::gemma4_vq::layouts()),
@@ -1246,6 +1247,7 @@ impl BindPlan {
                 | ModelFamily::Axk2Vq
                 | ModelFamily::Inkling2Vq
                 | ModelFamily::Xing41Vq
+                | ModelFamily::Glm54Vq
                 | ModelFamily::K2hVq => {
                     slot.name.contains(".mlp.experts.") && slot.name.ends_with(".gate_proj.weight")
                 }
@@ -1538,6 +1540,7 @@ pub fn variant_from_bind_name(s: &str) -> Option<Variant> {
     match s {
         "xing41_vq" => Some(Variant::Xing41PreviewVq),
         "nemochonk_vq" => Some(Variant::NemochonkFlashVq),
+        "glm54_vq" => Some(Variant::Glm54Vq),
         "flash" => Some(Variant::Flash),
         "intellect4" => Some(Variant::Intellect4),
         "pro" => Some(Variant::Pro),

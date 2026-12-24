@@ -148,6 +148,9 @@ const INKLING2_NATIVE_MAX: u32 = 4096;
 const INKLING2_NATIVE_MIN: u32 = 2048;
 // C ERNIE_PREFILL / ERNIE_MAX_ROWS (ds4_ernie55.h).
 const ERNIE55_PREFILL_CHUNK_ENV: &str = "DS4_ERNIE55_PREFILL_CHUNK";
+const GLM54_CHUNK_ENV: &str = "DS4_GLM54_PREFILL_CHUNK";
+const GLM54_DEFAULT_CHUNK: u32 = 4096;
+const GLM54_NATIVE_MAX: u32 = 4096;
 const XING41_CHUNK_ENV: &str = "DS4_XING41_PREFILL_CHUNK";
 const XING41_DEFAULT_CHUNK: u32 = 4096;
 const XING41_NATIVE_MAX: u32 = 8192;
@@ -672,6 +675,23 @@ fn quote_native_rows(
             let scratch = 8 * MIB + ctx * SIZEOF_F32 + rows;
             let predictor = verify_mtp * (4 * vocab + 4 * 4096 * SIZEOF_F32 + 16);
             (bank, scratch, predictor, 0)
+        }
+        // Every index key stays resident, the latest latent rows too; experts
+        // take what the plan leaves (native sizes its pool after the caches).
+        (ModelFamily::Glm54Vq, Some(s)) => {
+            const INDEX_ROW: u64 = 132;
+            const LATENT_ROW: u64 = 656;
+            const FULL_INDEXERS: u64 = 21;
+            const HOT_ROWS: u64 = 65_536;
+            // Design allowance until the forward's workspace is measured.
+            const WORKSPACE: u64 = 3 << 30;
+            let draft = u64::from(quote_serial_draft(req, caps, facts));
+            let kv = |indexers: u64, layers: u64| {
+                indexers * ctx * INDEX_ROW + layers * ctx.min(HOT_ROWS) * LATENT_ROW
+            };
+            let logits = u64::from(s.n_vocab) * SIZEOF_F32;
+            let bank = kv(FULL_INDEXERS, u64::from(s.n_layer)) + logits + ctx * SIZEOF_I32;
+            (bank, WORKSPACE, draft * kv(1, 1), 0)
         }
         (ModelFamily::NemochonkVq, Some(s)) => {
             let resident = u64::from(env_u32(
@@ -1332,6 +1352,12 @@ pub fn attach_host_quote(
         let part = |draft| crate::nemochonk_vq::resident_bytes(path, draft).unwrap_or(0);
         mtp_bytes = part(true).saturating_sub(part(false));
     }
+    if let Some(path) = model_path
+        .filter(|_| caps.family == ModelFamily::Glm54Vq && quote_serial_draft(req, caps, facts))
+    {
+        let part = |draft| crate::glm54_vq::resident_bytes(path, draft).unwrap_or(0);
+        mtp_bytes = part(true).saturating_sub(part(false));
+    }
     // Inkling-2 maps its drafter part beside the trunk only when drafting.
     if let (ModelFamily::Inkling2Vq, MtpMode::On, Some(path)) =
         (caps.family, req.mtp_mode, model_path)
@@ -1599,6 +1625,9 @@ pub fn gguf_span_bytes(path: &Path, split_count: u32) -> u64 {
         if crate::nemochonk_vq::is_release(path) {
             return crate::nemochonk_vq::resident_bytes(path, false).unwrap_or(0);
         }
+        if crate::glm54_vq::is_release(path) {
+            return crate::glm54_vq::resident_bytes(path, false).unwrap_or(0);
+        }
         if crate::xing41_vq::is_release(path) {
             return crate::xing41_vq::resident_bytes(path, false).unwrap_or(0);
         }
@@ -1796,6 +1825,7 @@ fn family_native_limit(caps: ServingCaps) -> u32 {
         ModelFamily::Inkling2Vq => INKLING2_NATIVE_MAX,
         ModelFamily::Xing41Vq => XING41_NATIVE_MAX,
         ModelFamily::NemochonkVq => NEMOCHONK_NATIVE_MAX,
+        ModelFamily::Glm54Vq => GLM54_NATIVE_MAX,
         ModelFamily::Ernie55Vq => ERNIE55_NATIVE_MAX,
         ModelFamily::Axk2Vq => AXK2_NATIVE_MAX,
         ModelFamily::K2hVq => K2H_NATIVE_MAX,
@@ -1908,6 +1938,7 @@ fn family_native_chunk(caps: ServingCaps, ctx: u32) -> u32 {
             1,
             INKLING2_NATIVE_MAX,
         ),
+        ModelFamily::Glm54Vq => env_u32(GLM54_CHUNK_ENV, GLM54_DEFAULT_CHUNK, 1, GLM54_NATIVE_MAX),
         ModelFamily::Xing41Vq => {
             env_u32(XING41_CHUNK_ENV, XING41_DEFAULT_CHUNK, 1, XING41_NATIVE_MAX)
         }

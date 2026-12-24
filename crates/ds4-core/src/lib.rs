@@ -20,6 +20,7 @@ mod ernie55_vq;
 pub mod ernie_chat;
 mod gemma4_vq;
 mod gguf;
+mod glm54_vq;
 mod glm_mtp;
 mod glm_vq;
 mod gve8;
@@ -360,6 +361,8 @@ const GEMMA4_MTP_DRAFTS: i32 = 6;
 const MINIMAX_MTP_DRAFTS: i32 = 7;
 // Inkling-2 DSpark: a block of eight rows, the anchor and seven proposals.
 const INKLING2_MTP_DRAFTS: i32 = 7;
+// GLM-5.4's reference drafts two tokens from one predictor block.
+const GLM54_MTP_DRAFTS: i32 = 2;
 /// Inkling-2's hidden width: one image row per placeholder.
 const INKLING2_WIDTH: usize = 4608;
 /// ds4_session_inkling2_sync_media: the live state kept fewer rows than
@@ -378,6 +381,8 @@ pub fn check_mtp_draft(family: ModelFamily, draft: i32) -> Result<()> {
         "MTP draft tokens must be positive"
     } else if family == ModelFamily::NemochonkVq && draft > 3 {
         "NemoChonk provides up to three recursive proposals"
+    } else if family == ModelFamily::Glm54Vq && draft > GLM54_MTP_DRAFTS {
+        "GLM-5.4 accepts at most two recursive draft tokens"
     } else if family == ModelFamily::Xing41Vq && draft > 1 {
         "Xing4.1 provides one embedded proposal"
     } else if family == ModelFamily::Hy4 && draft > 5 {
@@ -1484,6 +1489,12 @@ fn open_input_assets(path: &Path, shape: &Shape) -> Result<(GgufFile, Vocab)> {
             message: e.token(),
         })?;
         (g, Vocab::load_path(path, shape.family))
+    } else if shape.family == ModelFamily::Glm54Vq {
+        let g = glm54_vq::metadata(path).map_err(|e| Error {
+            code: 1,
+            message: e.token(),
+        })?;
+        (g, Vocab::load_path(path, shape.family))
     } else if shape.family == ModelFamily::Ernie55Vq {
         let g = ernie55_vq::metadata(path).map_err(|e| Error {
             code: 1,
@@ -1576,6 +1587,8 @@ pub fn probe_model_artifact(path: &str, parts: ProbeParts) -> Result<()> {
         xing41_vq::inventory(Path::new(path), matches!(parts, ProbeParts::WithMtp))
     } else if identified.shape.family == ModelFamily::NemochonkVq {
         nemochonk_vq::inventory(Path::new(path), matches!(parts, ProbeParts::WithMtp))
+    } else if identified.shape.family == ModelFamily::Glm54Vq {
+        glm54_vq::inventory(Path::new(path), matches!(parts, ProbeParts::WithMtp))
     } else if identified.shape.family == ModelFamily::Ernie55Vq {
         ernie55_vq::inventory(Path::new(path), matches!(parts, ProbeParts::WithMtp))
     } else if identified.shape.family == ModelFamily::Inkling2Vq {
@@ -1878,6 +1891,7 @@ impl Model {
                 | ModelFamily::Inkling2Vq
                 | ModelFamily::Xing41Vq
                 | ModelFamily::NemochonkVq
+                | ModelFamily::Glm54Vq
         ) && (backend != Backend::Cuda
             || distributed.is_some()
             || mtp_path.is_some()
@@ -1993,6 +2007,8 @@ impl Model {
                 Path::new(path),
                 nemochonk_vq::drafting(tuning.mtp_draft_tokens),
             )
+        } else if identified.shape.family == ModelFamily::Glm54Vq {
+            glm54_vq::inventory(Path::new(path), glm54_vq::drafting(tuning.mtp_draft_tokens))
         } else if identified.shape.family == ModelFamily::Ernie55Vq {
             ernie55_vq::inventory(
                 Path::new(path),
@@ -2946,6 +2962,7 @@ impl Session<'_> {
                 | ModelFamily::Ernie55Vq
                 | ModelFamily::Xing41Vq
                 | ModelFamily::NemochonkVq
+                | ModelFamily::Glm54Vq
                 | ModelFamily::K2hVq
         ) {
             return;

@@ -33,6 +33,7 @@ pub enum TensorError {
     Ernie55Vq(String),
     Xing41Vq(String),
     NemochonkVq(String),
+    Glm54Vq(String),
     Hy4(String),
     Gve8(&'static str),
 }
@@ -61,6 +62,7 @@ impl TensorError {
             TensorError::Inkling2Vq(reason) => format!("inkling2-vq {reason}"),
             TensorError::Xing41Vq(reason) => format!("xing41-vq {reason}"),
             TensorError::NemochonkVq(reason) => format!("nemochonk-vq {reason}"),
+            TensorError::Glm54Vq(reason) => format!("glm54-vq {reason}"),
             TensorError::Ernie55Vq(reason) => format!("ernie55-vq {reason}"),
             TensorError::K2hVq(reason) => format!("k2h-vq {reason}"),
         }
@@ -345,6 +347,8 @@ fn parse_one(
     // tensors GLM's validator would claim.
     if g.get_string("general.architecture") == Some(b"nemochonk_vq") {
         crate::nemochonk_vq::part_layout(g, &mut tensors, data_pos)?;
+    } else if g.get_string("general.architecture") == Some(b"glm54_vq") {
+        crate::glm54_vq::part_layout(g, &mut tensors, data_pos)?;
     } else if g.get_string("general.architecture") == Some(b"xing41_vq") {
         crate::xing41_vq::part_layout(g, &mut tensors, data_pos)?;
     } else if g.get_string("general.architecture") == Some(b"ernie55_vq") {
@@ -421,6 +425,9 @@ impl TensorInventory {
         if path.is_dir() {
             if crate::nemochonk_vq::is_release(path) {
                 return crate::nemochonk_vq::inventory(path, false);
+            }
+            if crate::glm54_vq::is_release(path) {
+                return crate::glm54_vq::inventory(path, false);
             }
             if crate::xing41_vq::is_release(path) {
                 return crate::xing41_vq::inventory(path, false);

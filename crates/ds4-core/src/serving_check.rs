@@ -1281,6 +1281,7 @@ mod tests {
                 | Variant::Hy4FlashMxq
                 | Variant::Xing41PreviewVq
                 | Variant::NemochonkFlashVq
+                | Variant::Glm54Vq
                 | Variant::Ernie55FlashPreviewVq
                 | Variant::K2HorizonVq => {}
             }

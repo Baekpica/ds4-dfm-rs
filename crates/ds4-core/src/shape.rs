@@ -44,6 +44,7 @@ pub enum ModelFamily {
     Ernie55Vq = 23,
     Xing41Vq = 24,
     NemochonkVq = 25,
+    Glm54Vq = 26,
 }
 
 impl ModelFamily {
@@ -74,6 +75,7 @@ impl ModelFamily {
             "k2_horizon_vq" => Some(Self::K2hVq),
             "xing41_vq" => Some(Self::Xing41Vq),
             "nemochonk_vq" => Some(Self::NemochonkVq),
+            "glm54_vq" => Some(Self::Glm54Vq),
             "ernie55_vq" => Some(Self::Ernie55Vq),
             _ => None,
         }
@@ -106,6 +108,7 @@ impl ModelFamily {
             Self::K2hVq => "k2_horizon_vq",
             Self::Xing41Vq => "xing41_vq",
             Self::NemochonkVq => "nemochonk_vq",
+            Self::Glm54Vq => "glm54_vq",
             Self::Ernie55Vq => "ernie55_vq",
         }
     }
@@ -146,6 +149,7 @@ pub enum Variant {
     Ling32FlashVq = 29,
     NemochonkFlashVq = 30,
     Intellect4 = 31,
+    Glm54Vq = 32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -414,6 +418,7 @@ pub fn route_architecture(arch: Option<&[u8]>) -> ArchRoute {
         Some(b"k2_horizon_vq") => ArchRoute::Fixed(Variant::K2HorizonVq),
         Some(b"xing41_vq") => ArchRoute::Fixed(Variant::Xing41PreviewVq),
         Some(b"nemochonk_vq") => ArchRoute::Fixed(Variant::NemochonkFlashVq),
+        Some(b"glm54_vq") => ArchRoute::Fixed(Variant::Glm54Vq),
         Some(b"ernie55_vq") => ArchRoute::Fixed(Variant::Ernie55FlashPreviewVq),
         Some(_) => ArchRoute::Unsupported,
     }
@@ -451,6 +456,7 @@ pub fn shape_for_variant(v: Variant) -> Shape {
         Variant::K2HorizonVq => SHAPE_K2H_VQ,
         Variant::Xing41PreviewVq => SHAPE_XING41_VQ,
         Variant::NemochonkFlashVq => SHAPE_NEMOCHONK_VQ,
+        Variant::Glm54Vq => SHAPE_GLM54_VQ,
         Variant::Ernie55FlashPreviewVq => SHAPE_ERNIE55_VQ,
         Variant::Intellect4 => SHAPE_INTELLECT4,
     }
@@ -1609,6 +1615,30 @@ pub(crate) const SHAPE_XING41_VQ: Shape = Shape {
     rope_yarn_beta_fast: 32.0,
     rope_yarn_beta_slow: 1.0,
     rope_orig_ctx: 32768,
+    ..SHAPE_AXK2_VQ
+};
+
+// GLM-5.4 config at a546af7b: 78 MLA/DSA layers, of which 26-53 run twice;
+// 21 layers select index keys and the others reuse the last selection.
+pub(crate) const SHAPE_GLM54_VQ: Shape = Shape {
+    name: "GLM-5.4-VQ",
+    family: ModelFamily::Glm54Vq,
+    variant: Variant::Glm54Vq,
+    n_layer: 78,
+    n_embd: 6144,
+    n_vocab: 154_880,
+    n_lora_q: 2048,
+    n_value_dim: 256,
+    n_value_mla: 256,
+    n_ff_dense: 12288,
+    n_indexer_head: 32,
+    n_full_attn_count: 78,
+    n_leading_dense: 3,
+    n_nextn_predict: 1,
+    rms_eps: 1.0e-5,
+    rope_freq_base: 8_000_000.0,
+    rope_scale_factor: 1.0,
+    rope_orig_ctx: 1_048_576,
     ..SHAPE_AXK2_VQ
 };
 

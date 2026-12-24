@@ -383,6 +383,7 @@ fn write_family(family: ModelFamily) -> PathBuf {
         | ModelFamily::NaiveN05
         | ModelFamily::IQuestQ1
         | ModelFamily::Glm53Vq
+        | ModelFamily::Glm54Vq
         | ModelFamily::BeamVq
         | ModelFamily::MinimaxVq
         | ModelFamily::Axk2Vq
@@ -713,6 +714,7 @@ fn family_cases(family: ModelFamily) {
         | ModelFamily::NaiveN05
         | ModelFamily::IQuestQ1
         | ModelFamily::Glm53Vq
+        | ModelFamily::Glm54Vq
         | ModelFamily::BeamVq
         | ModelFamily::MinimaxVq
         | ModelFamily::Axk2Vq
@@ -842,6 +844,7 @@ fn family_cases(family: ModelFamily) {
         | ModelFamily::NaiveN05
         | ModelFamily::IQuestQ1
         | ModelFamily::Glm53Vq
+        | ModelFamily::Glm54Vq
         | ModelFamily::BeamVq
         | ModelFamily::MinimaxVq
         | ModelFamily::Axk2Vq
