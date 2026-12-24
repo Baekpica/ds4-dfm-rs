@@ -158,9 +158,9 @@ const GLM54_INDEXERS: u64 = 21;
 const GLM54_MARK_ROWS: u64 = 4096;
 const GLM54_MARK: u64 = 28 * 128 * GLM54_LATENT_ROW;
 const GLM54_RING: u64 = 28 * 8192 * GLM54_LATENT_ROW;
-const GLM54_WORK_FIXED: u64 = 401_768_064;
-const GLM54_WORK_ROW: u64 = 100_608;
-const GLM54_WORK_ATT_ROW: u64 = 445_056;
+const GLM54_WORK_FIXED: u64 = 998_997_248;
+const GLM54_WORK_ROW: u64 = 100_420;
+const GLM54_WORK_ATT_ROW: u64 = 477_824;
 const GLM54_ATT_ROWS: u64 = 2048;
 // The expert pool's floor. It fills whatever else the plan leaves.
 const GLM54_POOL_MIN: u64 = 16 << 30;
