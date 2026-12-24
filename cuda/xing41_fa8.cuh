@@ -108,9 +108,9 @@ __global__ void pack(uint8_t *out, const uint8_t *src, unsigned rows, float unit
 struct xing_shape { enum { HEADS = 128, KEY = L31_FA_KEY, NOPE = L31_FA_NOPE, LOOP = 0 }; };
 static constexpr uint32_t OWN = 1u << 31;   // key of the second cache
 
-template<bool COMMON, bool RING = false, typename SHAPE = xing_shape>
+template<bool COMMON, bool RING = false, typename SHAPE = xing_shape, typename Q = float>
 __global__ void __launch_bounds__(THREADS, 1) kernel(
-        __nv_bfloat16 *out, const float *q, const __nv_bfloat16 *q_abs, const uint8_t *latent,
+        __nv_bfloat16 *out, const Q *q, const __nv_bfloat16 *q_abs, const uint8_t *latent,
         const uint32_t *selected, uint32_t pos0, float scale, const float2 *phases, float unit,
         const uint8_t *cold = nullptr, unsigned oldest = 0, unsigned hot = 0, unsigned wrap = 0,
         const uint8_t *own = nullptr, unsigned own_rows = 1) {
@@ -144,13 +144,13 @@ __global__ void __launch_bounds__(THREADS, 1) kernel(
     // Pairs (2j, 2j + 1) turn by phase j, as xing41::rope(half_split = false).
     for (uint32_t i = tid; i < GLMVQ_FA_HEADS * (L31_FA_ROPE / 8); i += THREADS) {
         const uint32_t head = i / (L31_FA_ROPE / 8), chunk = i % (L31_FA_ROPE / 8);
-        const float *src = q + (head_row + head) * SHAPE::KEY + SHAPE::NOPE + chunk * 8;
+        const Q *src = q + (head_row + head) * SHAPE::KEY + SHAPE::NOPE + chunk * 8;
         float v[8];
         #pragma unroll
         for (uint32_t p = 0; p < 4; p++) {
             const uint32_t j = chunk * 4 + p;
             const float2 cs = phases ? phases[row * 32 + j] : xing41::yarn_phase(j, position);
-            const float a = src[2 * p], b = src[2 * p + 1];
+            const float a = float(src[2 * p]), b = float(src[2 * p + 1]);
             v[2 * p] = a * cs.x - b * cs.y;
             v[2 * p + 1] = a * cs.y + b * cs.x;
         }

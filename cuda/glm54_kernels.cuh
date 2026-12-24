@@ -153,6 +153,52 @@ struct experts {
     static constexpr glmvq_clamp CLAMP = GLMVQ_CLAMP_SILU;
 };
 
+/* Into the FFN, one block per row: h += the attention's output, then x =
+ * w . rms(h) in BF16 and as the experts' S8 rows. */
+__global__ void enter(float *h, const float *branch, const bf *w, bf *x, byte *codes, float *scales) {
+    constexpr unsigned THREADS = 256, FOURS = GLM54_H / THREADS / 4;
+    __shared__ float2 part[THREADS / 32];   // sum of squares, peak
+    const unsigned t = threadIdx.x;
+    const size_t row = (size_t)blockIdx.x * GLM54_H;
+    float v[FOURS][4], g[FOURS][4], sum = 0.f, peak = 0.f;
+    #pragma unroll
+    for (unsigned i = 0; i < FOURS; i++) {
+        const size_t at = (i * THREADS + t) * 4;
+        const float4 a = *(const float4 *)(h + row + at), b = *(const float4 *)(branch + row + at);
+        *(float4 *)v[i] = make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w);
+        *(float4 *)(h + row + at) = *(const float4 *)v[i];
+        #pragma unroll
+        for (unsigned k = 0; k < 4; k++) {
+            g[i][k] = float(w[at + k]);
+            sum = fmaf(v[i][k], v[i][k], sum);
+            peak = fmaxf(peak, fabsf(v[i][k] * g[i][k]));
+        }
+    }
+    for (unsigned s = 16; s; s >>= 1) {
+        sum += __shfl_xor_sync(~0u, sum, s);
+        peak = fmaxf(peak, __shfl_xor_sync(~0u, peak, s));
+    }
+    if (!(t & 31u)) { part[t / 32] = make_float2(sum, peak); }
+    __syncthreads();
+    sum = 0.f;
+    for (const float2 &p : part) {
+        sum += p.x;
+        peak = fmaxf(peak, p.y);
+    }
+    const float inv = rsqrtf(sum / GLM54_H + 1e-5f), top = fmaxf(peak * inv, flash_tiles::TINY);
+    #pragma unroll
+    for (unsigned i = 0; i < FOURS; i++) {
+        const unsigned at = (i * THREADS + t) * 4;
+        #pragma unroll
+        for (unsigned k = 0; k < 4; k++) { v[i][k] *= inv * g[i][k]; }
+        auto *to = (__nv_bfloat162 *)(x + row + at);
+        to[0] = __floats2bfloat162_rn(v[i][0], v[i][1]);
+        to[1] = __floats2bfloat162_rn(v[i][2], v[i][3]);
+        *(uint32_t *)(codes + row + beam_w_perm(at)) = flash_tiles::code4(v[i], flash_tiles::S8_MAX / top);
+    }
+    if (!t) { scales[blockIdx.x] = top / flash_tiles::S8_MAX; }
+}
+
 // One launch of gate and up, one of down, over pairs grouped by expert.
 struct expert_run {
     mw_item *items;                  // gate's, up's and down's, `capacity` each

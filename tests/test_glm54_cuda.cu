@@ -2,6 +2,7 @@
  * tensors; no model.
  *
  *   experts     12- and 13-bit records through the S8 tiles
+ *   enter       the sum, norm and S8 rows between attention and FFN
  *   one row     a decoded token's eight experts and their weighted sum
  *   attention   a decoded row, before and past 2,048 rows and with its window
  *   phases      which axis turns each rotary pair of an image prompt */
@@ -15,7 +16,7 @@
 #include <vector>
 
 using namespace glm54;
-static constexpr double EXPERT_ERROR = 0.05, ROW_ERROR = 0.005, ATTENTION_ERROR = 0.02, PHASE_ERROR = 1e-6;
+static constexpr double EXPERT_ERROR = 0.05, ROW_ERROR = 0.005, ENCODE_ERROR = 0.03, ATTENTION_ERROR = 0.02, PHASE_ERROR = 1e-6;
 
 #define CK(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) { \
     printf("CUDA %s at line %d\n", cudaGetErrorString(e_), __LINE__); exit(2); } } while (0)
@@ -148,6 +149,38 @@ static void test_experts(unsigned bits) {
         }
     }
     check("expert bits", bits, worst, EXPERT_ERROR);
+}
+
+static void test_enter() {
+    const unsigned rows = 3;
+    const std::vector<float> h = normal((size_t)rows * GLM54_H, 3.f), branch = normal(h.size(), 1.f), gain = normal(GLM54_H, 0.5f);
+    const std::vector<bf> w = rounded(gain);
+    auto *state = device(h);
+    auto *x = device<bf>(h.size());
+    auto *codes = device<byte>(h.size());
+    auto *scales = device<float>(rows);
+    enter<<<rows, 256>>>(state, device(branch), device(w), x, codes, scales);
+    CK(cudaDeviceSynchronize());
+    std::vector<float> want(h.size()), decoded(h.size());
+    const std::vector<float> summed = host(state, h.size()), unit = host(scales, rows);
+    const std::vector<byte> got = host(codes, h.size());
+    const std::vector<bf> normed = host(x, h.size());
+    double state_error = 0;
+    for (size_t r = 0; r < rows; r++) {
+        double sum = 0;
+        for (size_t i = r * GLM54_H; i < (r + 1) * GLM54_H; i++) {
+            state_error = std::max(state_error, (double)fabsf(summed[i] - (h[i] + branch[i])));
+            sum += pow((double)h[i] + branch[i], 2);
+        }
+        for (size_t i = 0; i < GLM54_H; i++) {
+            const size_t at = r * GLM54_H + i;
+            want[at] = (float)((h[at] + branch[at]) / sqrt(sum / GLM54_H + 1e-5) * __bfloat162float(w[i]));
+            decoded[at] = unit[r] * (int8_t)got[r * GLM54_H + beam_w_perm((uint32_t)i)];
+        }
+    }
+    check("enter, state", rows, state_error, PHASE_ERROR);
+    check("enter, BF16", rows, distance(want, normed.data()), ROW_ERROR);
+    check("enter, S8", rows, distance(decoded, normed.data()), ENCODE_ERROR);
 }
 
 // A token's experts from whole records, as the pool holds them.
@@ -285,6 +318,7 @@ int main() {
     if (cublasCreate(&blas) != CUBLAS_STATUS_SUCCESS) { return 2; }
     test_experts(12);
     test_experts(13);
+    test_enter();
     test_one_row<12>();
     test_one_row<13>();
     test_attention(blas, 5, false);

@@ -411,21 +411,32 @@ struct glm54_run {
     int next = -1;                        // layer to look ahead to, or -1
 };
 
+// Rows from which Q4_K projections run on the FP8 tile, which also reads and writes BF16.
+static bool glm54_wide(uint32_t type, int n) {
+#ifdef DS4_CUDA_HAVE_MXF4
+    static const bool fp8 = !ax_env_off("DS4_GLM54_Q4F8") && glmvq_q4f8_init() == cudaSuccess;
+    return fp8 && type == GLM54_Q4_K && n >= GLM54_MIN_WIDE;
+#else
+    return false;
+#endif
+}
+template <typename OUT, typename IN>
+static bool glm54_tile(const glm54_run &r, const uint8_t *const *w, OUT *const *out, const int *m, int count, const IN *x, int n, int k) {
+#ifdef DS4_CUDA_HAVE_MXF4
+    const auto in = glmvq_q4f8_layout(r.v->prep, n, k);
+    if (glmvq_q4f8_prepare(in, x, n, k, r.st) != cudaSuccess) { return false; }
+    for (int i = 0; i < count; i++) {
+        if (glmvq_q4f8_gemm(w[i], in, out[i], m[i], k, n, r.st) != cudaSuccess) { return false; }
+    }
+    return true;
+#else
+    return false;
+#endif
+}
+
 static bool glm54_linear(const glm54_run &r, const uint8_t *const *w, float *const *out, const int *m, int count,
                          uint32_t type, const float *x, int n, int k) {
-    if (type == GLM54_Q4_K && n >= GLM54_MIN_WIDE) {
-#ifdef DS4_CUDA_HAVE_MXF4
-        static const bool fp8 = !ax_env_off("DS4_GLM54_Q4F8") && glmvq_q4f8_init() == cudaSuccess;
-        if (fp8) {
-            const auto in = glmvq_q4f8_layout(r.v->prep, n, k);
-            if (glmvq_q4f8_prepare(in, x, n, k, r.st) != cudaSuccess) { return false; }
-            for (int i = 0; i < count; i++) {
-                if (glmvq_q4f8_gemm(w[i], in, out[i], m[i], k, n, r.st) != cudaSuccess) { return false; }
-            }
-            return true;
-        }
-#endif
-    }
+    if (glm54_wide(type, n)) { return glm54_tile(r, w, out, m, count, x, n, k); }
     const auto *weights = (const void *const *)w;
     if (n > 4) {
         return !(type == GLM54_Q4_K ? ds4_mmq_q4_K_dense_raw_many(weights, out, m, count, x, n, k, r.st)
@@ -439,7 +450,13 @@ static bool glm54_linear(const glm54_run &r, const uint8_t *w, float *out, int m
     return glm54_linear(r, &w, &out, &m, 1, type, x, n, k);
 }
 
-// out [n][m] = x [n][6144] W^T for a BF16 matrix.
+// out [n][m] = x [n][6144] W^T for BF16 matrices.
+static bool glm54_dot16(const uint8_t *w, float *out, int m, const glm54::bf *x, int n) {
+    const float one = 1.f, zero = 0.f;
+    return cublas_ok(cublasGemmEx(g_cublas, CUBLAS_OP_T, CUBLAS_OP_N, m, n, GLM54_H, &one, w, CUDA_R_16BF, GLM54_H, x,
+                                  CUDA_R_16BF, GLM54_H, &zero, out, CUDA_R_32F, m, CUBLAS_COMPUTE_32F,
+                                  CUBLAS_GEMM_DEFAULT_TENSOR_OP), "GLM-5.4 BF16 projection") != 0;
+}
 static bool glm54_dot16(const glm54_run &r, const uint8_t *w, float *out, int m, const float *x, int n) {
     if (n < GLM54_MIN_WIDE) {
         xing41::matvec16<<<dim3((m + 7) / 8, n), 256, 0, r.st>>>(out, (const glm54::bf *)w, x, m, GLM54_H);
@@ -448,31 +465,19 @@ static bool glm54_dot16(const glm54_run &r, const uint8_t *w, float *out, int m,
     auto *xb = (glm54::bf *)r.v->prep;
     const size_t values = (size_t)n * GLM54_H;
     glm54::narrow<<<(unsigned)((values + 255) / 256), 256, 0, r.st>>>(xb, x, values);
-    const float one = 1.f, zero = 0.f;
-    return cublas_ok(cublasGemmEx(g_cublas, CUBLAS_OP_T, CUBLAS_OP_N, m, n, GLM54_H, &one, w, CUDA_R_16BF, GLM54_H, xb,
-                                  CUDA_R_16BF, GLM54_H, &zero, out, CUDA_R_32F, m, CUBLAS_COMPUTE_32F,
-                                  CUBLAS_GEMM_DEFAULT_TENSOR_OP), "GLM-5.4 BF16 projection") != 0;
+    return glm54_dot16(w, out, m, xb, n);
 }
 
 static bool glm54_ready() {
     static const bool ready = [] {
         using namespace glm54;
         constexpr auto SMEM = cudaFuncAttributeMaxDynamicSharedMemorySize;
-        constexpr unsigned b12 = glmvq_decode_books<12, false>(), b13 = glmvq_decode_books<13, false>();
-        return cudaFuncSetAttribute(xing_fa8::kernel<false, false, trunk_shape>, SMEM, xing_fa8::SMEM) == cudaSuccess &&
-               cudaFuncSetAttribute(xing_fa8::kernel<false, false, loop_shape>, SMEM, xing_fa8::SMEM) == cudaSuccess &&
+        return cudaFuncSetAttribute(xing_fa8::kernel<false, false, trunk_shape, bf>, SMEM, xing_fa8::SMEM) == cudaSuccess &&
+               cudaFuncSetAttribute(xing_fa8::kernel<false, false, loop_shape, bf>, SMEM, xing_fa8::SMEM) == cudaSuccess &&
                cudaFuncSetAttribute(ernie_score_fp8<4, false, GLM54_IDX_HEADS>, SMEM,
                                     ernie_score_smem<4, GLM54_IDX_HEADS>()) == cudaSuccess &&
                cudaFuncSetAttribute(ernie_score_fp8<1, false, GLM54_IDX_HEADS>, SMEM,
-                                    ernie_score_smem<1, GLM54_IDX_HEADS>()) == cudaSuccess &&
-               cudaFuncSetAttribute(glmvq_decode_gu<12, 8, GLMVQ_DEC_NORMAL, GLMVQ_GAIN_DOT, 2048, GLMVQ_CLAMP_SILU, false,
-                                                    GLM54_H>, SMEM, b12 + GLM54_H * 2) == cudaSuccess &&
-               cudaFuncSetAttribute(glmvq_decode_gu<13, 8, GLMVQ_DEC_NORMAL, GLMVQ_GAIN_DOT, 2048, GLMVQ_CLAMP_SILU, false,
-                                                    GLM54_H>, SMEM, b13 + GLM54_H * 2) == cudaSuccess &&
-               cudaFuncSetAttribute(glmvq_decode_down<12, 8, GLMVQ_GAIN_DOT, 2048, false, GLM54_H>, SMEM,
-                                    b12 + 8 * 2048 * 2) == cudaSuccess &&
-               cudaFuncSetAttribute(glmvq_decode_down<13, 8, GLMVQ_GAIN_DOT, 2048, false, GLM54_H>, SMEM,
-                                    b13 + 8 * 2048 * 2) == cudaSuccess;
+                                    ernie_score_smem<1, GLM54_IDX_HEADS>()) == cudaSuccess;
     }();
     return ready;
 }
@@ -511,7 +516,7 @@ static bool glm54_select(const glm54_run &r, const glm54_gpu_layer &l, const uin
     return cudaGetLastError() == cudaSuccess;
 }
 
-// h += attention for rows [row, row + n) of the call. `cycle` counts a loop layer's evaluations.
+// branch = attention for rows [row, row + n) of the call. `cycle` counts a loop layer's evaluations.
 static bool glm54_attention(const glm54_run &r, unsigned il, unsigned cycle, unsigned row, unsigned n,
                             uint32_t *selected) {
     using namespace glm54;
@@ -532,7 +537,12 @@ static bool glm54_attention(const glm54_run &r, unsigned il, unsigned cycle, uns
     if (!glm54_linear(r, side_w, side_out, side_m, full ? 2 : 1, l.side, v.x, n, GLM54_H)) { return false; }
     xing41::rms<<<n, 256, 0, r.st>>>(v.qa, v.qa, (const bf *)l.qn, GLM54_QA, eps, GLM54_QA, GLM54_QA);
     xing41::rms<<<n, 256, 0, r.st>>>(v.kv, v.kv, (const bf *)l.kn, GLM54_LATENT_D, eps, GLM54_KV, GLM54_KV);
-    if (!glm54_linear(r, l.qb, v.q, GLM54_Q, l.body, v.qa, n, GLM54_QA)) { return false; }
+    // Many rows keep their queries and values in BF16.
+    const bool wide = glm54_wide(l.body, n);
+    auto *queries = (bf *)(wide ? v.q : v.values);
+    const int q_m = GLM54_Q, o_m = GLM54_H;
+    if (!(wide ? glm54_tile(r, &l.qb, &queries, &q_m, 1, v.qa, n, GLM54_QA)
+               : glm54_linear(r, l.qb, v.q, GLM54_Q, l.body, v.qa, n, GLM54_QA))) { return false; }
     xing41::rope<<<dim3(1, n), 32, 0, r.st>>>(v.kv + GLM54_LATENT_D, GLM54_ROPE, pos, false, GLM54_KV, phases);
 
     auto *latents = (uint8_t *)r.g->latents->ptr + (uint64_t)il * r.g->ctx * GLM54_LATENT;
@@ -571,11 +581,10 @@ static bool glm54_attention(const glm54_run &r, unsigned il, unsigned cycle, uns
         absorb<<<GLM54_HEADS, 256, 0, r.st>>>(qabs, v.q, l.kb);
     } else {
         xing41::bf16_weights<<<GLM54_HEADS * GLM54_KV_B * GLM54_LATENT_D / 256, 256, 0, r.st>>>(v.kv_b, l.kb, GLM54_Q8_0);
-        auto *qb = (bf *)v.values;
         const size_t values = (size_t)n * GLM54_Q;
-        narrow<<<(unsigned)((values + 255) / 256), 256, 0, r.st>>>(qb, v.q, values);
+        if (!wide) { narrow<<<(unsigned)((values + 255) / 256), 256, 0, r.st>>>(queries, v.q, values); }
         if (!cublas_ok(cublasGemmStridedBatchedEx(g_cublas, CUBLAS_OP_N, CUBLAS_OP_N, GLM54_LATENT_D, n, GLM54_NOPE, &one,
-                v.kv_b, CUDA_R_16BF, GLM54_LATENT_D, head, qb, CUDA_R_16BF, GLM54_Q, GLM54_QK, &zero, qabs, CUDA_R_16BF,
+                v.kv_b, CUDA_R_16BF, GLM54_LATENT_D, head, queries, CUDA_R_16BF, GLM54_Q, GLM54_QK, &zero, qabs, CUDA_R_16BF,
                 GLM54_HEADS * GLM54_LATENT_D, GLM54_LATENT_D, GLM54_HEADS, CUBLAS_COMPUTE_32F,
                 CUBLAS_GEMM_DEFAULT_TENSOR_OP), "GLM-5.4 key projection")) { return false; }
     }
@@ -590,34 +599,34 @@ static bool glm54_attention(const glm54_run &r, unsigned il, unsigned cycle, uns
                            v.prep, att + head * GLM54_LATENT_D, g_cuda_sm_count, r.st) != CUBLAS_STATUS_SUCCESS) { return false; }
         }
     } else if (cycle) {
-        xing_fa8::kernel<false, false, loop_shape><<<n, GLMVQ_FA_THREADS, xing_fa8::SMEM, r.st>>>(
-            att, v.q, qabs, latents, selected, pos, MLA_SCALE, phases, 1.f, nullptr, 0, 0, 0, window, GLM54_WINDOW_ROWS);
+        xing_fa8::kernel<false, false, loop_shape, bf><<<n, GLMVQ_FA_THREADS, xing_fa8::SMEM, r.st>>>(
+            att, queries, qabs, latents, selected, pos, MLA_SCALE, phases, 1.f, nullptr, 0, 0, 0, window, GLM54_WINDOW_ROWS);
     } else {
-        xing_fa8::kernel<false, false, trunk_shape><<<n, GLMVQ_FA_THREADS, xing_fa8::SMEM, r.st>>>(
-            att, v.q, qabs, latents, selected, pos, MLA_SCALE, phases, 1.f);
+        xing_fa8::kernel<false, false, trunk_shape, bf><<<n, GLMVQ_FA_THREADS, xing_fa8::SMEM, r.st>>>(
+            att, queries, qabs, latents, selected, pos, MLA_SCALE, phases, 1.f);
     }
     if (n == 1) {
         value<<<dim3(GLM54_VALUE / 8, GLM54_HEADS), 256, 0, r.st>>>(v.values, att, l.kb);
     } else if (!cublas_ok(cublasGemmStridedBatchedEx(g_cublas, CUBLAS_OP_T, CUBLAS_OP_N, GLM54_VALUE, n, GLM54_LATENT_D,
                    &one, v.kv_b + (size_t)GLM54_NOPE * GLM54_LATENT_D, CUDA_R_16BF, GLM54_LATENT_D, head, att, CUDA_R_16BF,
-                   GLM54_HEADS * GLM54_LATENT_D, GLM54_LATENT_D, &zero, v.values, CUDA_R_32F, GLM54_V, GLM54_VALUE,
+                   GLM54_HEADS * GLM54_LATENT_D, GLM54_LATENT_D, &zero, v.values, wide ? CUDA_R_16BF : CUDA_R_32F, GLM54_V, GLM54_VALUE,
                    GLM54_HEADS, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP), "GLM-5.4 value projection")) {
         return false;
     }
-    if (!glm54_linear(r, l.o, v.branch, GLM54_H, l.body, v.values, n, GLM54_V)) { return false; }
-    const size_t values = (size_t)n * GLM54_H;
-    add<<<(unsigned)((values + 255) / 256), 256, 0, r.st>>>(h, v.branch, values);
+    if (!(wide ? glm54_tile(r, &l.o, &v.branch, &o_m, 1, (const bf *)v.values, n, GLM54_V)
+               : glm54_linear(r, l.o, v.branch, GLM54_H, l.body, v.values, n, GLM54_V))) { return false; }
     return cuda_ok(cudaGetLastError(), "GLM-5.4 attention");
 }
 
-// branch = the dense FFN or the shared expert of x.
+// branch = the dense FFN or the shared expert of x, BF16 in a wide call.
 static bool glm54_dense(const glm54_run &r, const glm54_gpu_layer &l, unsigned width, unsigned n) {
     const glm54_views &v = *r.v;
     auto *gate = (float *)v.gate, *up = (float *)v.up;
     const uint8_t *w[] = {l.gate, l.up};
     float *out[] = {gate, up};
     const int m[] = {(int)width, (int)width};
-    if (!glm54_linear(r, w, out, m, 2, l.body, v.x, n, GLM54_H)) { return false; }
+    if (!(glm54_wide(l.body, n) ? glm54_tile(r, w, out, m, 2, (const glm54::bf *)v.x, n, GLM54_H)
+                                : glm54_linear(r, w, out, m, 2, l.body, v.x, n, GLM54_H))) { return false; }
     xing41::swiglu<<<n * width / 256, 256, 0, r.st>>>(gate, up, n * width);
     return glm54_linear(r, l.down, v.branch, GLM54_H, l.body, gate, n, width);
 }
@@ -934,20 +943,29 @@ static bool glm54_eval(const glm54_run &r, unsigned il, unsigned cycle, unsigned
         phases<<<n, 32, 0, r.st>>>((float2 *)v.phases, r.pos + row + r.g->delta,
                                   r.axes ? r.axes + (size_t)(r.pos + row - r.axes_at) * 3 : nullptr);
         if (!glm54_attention(r, il, cycle, row, n, selected)) { return false; }
-        xing41::rms<<<n, 256, 0, r.st>>>(v.x, h, (const bf *)l.fn, GLM54_H, 1e-5f, GLM54_H, GLM54_H);
+        const size_t values = (size_t)n * GLM54_H;
+        const unsigned blocks = (unsigned)((values + 255) / 256);
+        const bool wide = glm54_wide(l.body, n);
+        auto *codes = v.act + (size_t)row * GLM54_H;
+        auto *scales = (float *)v.scales + row;
+        if (wide) {
+            enter<<<n, 256, 0, r.st>>>(h, v.branch, (const bf *)l.fn, (bf *)v.x, codes, scales);
+        } else {
+            add<<<blocks, 256, 0, r.st>>>(h, v.branch, values);
+            xing41::rms<<<n, 256, 0, r.st>>>(v.x, h, (const bf *)l.fn, GLM54_H, 1e-5f, GLM54_H, GLM54_H);
+        }
         if (il >= GLM54_FIRST_MOE) {
-            if (!glm54_dot16(r, l.router, v.router, GLM54_EXPERTS, v.x, n)) { return false; }
+            if (!(wide ? glm54_dot16(l.router, v.router, GLM54_EXPERTS, (const bf *)v.x, n)
+                       : glm54_dot16(r, l.router, v.router, GLM54_EXPERTS, v.x, n))) { return false; }
             const size_t first = (size_t)row * GLM54_USED;
             xing41::route<<<n, GLM54_EXPERTS, 0, r.st>>>((uint32_t *)v.ids + first, (float *)v.weights + first, v.router,
                                                          (const float *)l.bias);
             if (!glm54_foresee(r)) { return false; }
             if (r.n == 1) { return glm54_experts_one(r, il, eval); }
-            flash_tiles::encode<experts><<<n, flash_tiles::ENCODERS, 0, r.st>>>(v.act + (size_t)row * GLM54_H,
-                                                                                (float *)v.scales + row, v.x);
+            if (!wide) { flash_tiles::encode<experts><<<n, flash_tiles::ENCODERS, 0, r.st>>>(codes, scales, v.x); }
         }
         if (!glm54_dense(r, l, il < GLM54_FIRST_MOE ? GLM54_FFN : GLM54_EXPERT_FFN, n)) { return false; }
-        const size_t values = (size_t)n * GLM54_H;
-        add<<<(unsigned)((values + 255) / 256), 256, 0, r.st>>>(h, v.branch, values);
+        add<<<blocks, 256, 0, r.st>>>(h, v.branch, values);
     }
     return il < GLM54_FIRST_MOE || glm54_experts_rows(r, il, eval, lists);
 }
