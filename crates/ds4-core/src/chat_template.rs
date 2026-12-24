@@ -33,7 +33,9 @@ pub struct ChatOptions {
 }
 
 fn glm_model(id: i32) -> bool {
-    id == crate::Variant::Glm53Flash as i32 || id == crate::Variant::Glm53FlashVq as i32
+    id == crate::Variant::Glm53Flash as i32
+        || id == crate::Variant::Glm53FlashVq as i32
+        || id == crate::Variant::Glm54Vq as i32
 }
 
 fn minimax_model(id: i32) -> bool {
@@ -129,6 +131,10 @@ impl Template {
             let gguf = crate::nemochonk_vq::metadata(path).map_err(asset_error)?;
             return Self::load(path, &gguf);
         }
+        if path.is_dir() && crate::glm54_vq::is_release(path) {
+            let gguf = crate::glm54_vq::metadata(path).map_err(asset_error)?;
+            return Self::load(path, &gguf);
+        }
         if path.is_dir() && crate::xing41_vq::is_release(path) {
             let gguf = crate::xing41_vq::metadata(path).map_err(asset_error)?;
             return Self::load(path, &gguf);
@@ -180,6 +186,7 @@ impl Template {
             let ling = crate::ling31_vq::is_release(path);
             let mimo = crate::mimo2_vq::is_release(path);
             let xing = crate::xing41_vq::is_release(path);
+            let glm54 = crate::glm54_vq::is_release(path);
             let inkling2 = crate::inkling2_vq::is_release(path);
             let k2h = crate::k2h_vq::is_release(path);
             for name in ["tokenizer_config.json", "chat_template.jinja"] {
@@ -187,6 +194,8 @@ impl Template {
                     crate::inkling2_vq::asset(path, name).map_err(asset_error)?;
                 } else if k2h {
                     crate::k2h_vq::asset(path, name).map_err(asset_error)?;
+                } else if glm54 {
+                    crate::glm54_vq::asset(path, name).map_err(asset_error)?;
                 } else if xing {
                     crate::xing41_vq::asset(path, name).map_err(asset_error)?;
                 } else if mimo {

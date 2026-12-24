@@ -216,8 +216,9 @@ pub fn syntax_for_model_id(model_id: i32) -> ModelSyntax {
         4 => ModelSyntax::Exaone,
         5 => ModelSyntax::Dots3,
         6 => ModelSyntax::Qwen4Exp,
-        // 17: GLM VQ keeps GLM-5.3's template, tool markers and parser.
-        7 | 17 => ModelSyntax::Glm53,
+        // 17: GLM VQ keeps GLM-5.3's template, tool markers and parser;
+        // 32: GLM-5.4 its markers and parser under its own Jinja template.
+        7 | 17 | 32 => ModelSyntax::Glm53,
         // 26: K2-Horizon VQ keeps K2's IFM think spans, XML tool calls and
         // stops; its input renders through the official Jinja template only.
         8 | 26 => ModelSyntax::K2Horizon,
