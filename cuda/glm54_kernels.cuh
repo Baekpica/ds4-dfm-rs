@@ -163,5 +163,74 @@ struct experts {
 struct trunk_shape { enum { HEADS = GLM54_HEADS, KEY = GLM54_QK, NOPE = GLM54_NOPE, LOOP = 0 }; };
 struct loop_shape { enum { HEADS = GLM54_HEADS, KEY = GLM54_QK, NOPE = GLM54_NOPE, LOOP = GLM54_WINDOW }; };
 
+/* Sparse MLA for a few rows, where xing_fa8 would give each row one SM of 48.
+ * The selected keys, then with LOOP the row's own window, become a dense BF16
+ * matrix; cuBLAS then takes both products on every SM:
+ *
+ *   mla_keys, mla_query -> S = K Q^T -> mla_softmax -> P K */
+enum : unsigned { MLA_SLOTS = GLM54_TOPK + GLM54_WINDOW, MLA_WIDTH = GLM54_LATENT_D + GLM54_ROPE };
+
+struct mla_rows {
+    const byte *latent;
+    const uint32_t *selected;        // of the row, once it sees more than TOPK
+    const byte *own;                 // ring of the row's own window
+    unsigned position, shared, slots;
+    __device__ __forceinline__ const byte *at(unsigned slot) const {
+        if (slot < shared) { return latent + (size_t)(position < GLM54_TOPK ? slot : selected[slot]) * GLM54_LATENT; }
+        return own + (size_t)((position - (slot - shared)) % GLM54_WINDOW_ROWS) * GLM54_LATENT;
+    }
+};
+
+__global__ void mla_keys(bf *out, mla_rows rows) {
+    constexpr unsigned WORDS = MLA_WIDTH / 4;
+    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < rows.slots * WORDS; i += gridDim.x * blockDim.x) {
+        const unsigned slot = i / WORDS, w = i % WORDS;
+        const byte *row = rows.at(slot);
+        uint2 *to = (uint2 *)(out + (size_t)slot * MLA_WIDTH) + w;
+        if (w >= GLM54_LATENT_D / 4) {
+            *to = ((const uint2 *)(row + GLM54_LATENT_D + 16))[w - GLM54_LATENT_D / 4];
+            continue;
+        }
+        const uint32_t codes = ((const uint32_t *)row)[w];
+        const float scale = ((const float *)(row + GLM54_LATENT_D))[w / 32];
+        #pragma unroll
+        for (unsigned k = 0; k < 4; k++) { ((bf *)to)[k] = __float2bfloat16_rn(xing41::f8(codes >> 8 * k) * scale); }
+    }
+}
+
+__global__ void mla_query(bf *out, const float *q, const bf *qabs, const float2 *phases) {
+    const unsigned h = blockIdx.x, k = threadIdx.x;
+    out += (size_t)h * MLA_WIDTH;
+    for (unsigned i = k; i < GLM54_LATENT_D; i += blockDim.x) { out[i] = qabs[(size_t)h * GLM54_LATENT_D + i]; }
+    if (k >= GLM54_ROPE / 2) { return; }
+    const float *pair = q + (size_t)h * GLM54_QK + GLM54_NOPE + 2 * k;
+    const float2 turn = phases[k];
+    out[GLM54_LATENT_D + 2 * k] = __float2bfloat16_rn(pair[0] * turn.x - pair[1] * turn.y);
+    out[GLM54_LATENT_D + 2 * k + 1] = __float2bfloat16_rn(pair[0] * turn.y + pair[1] * turn.x);
+}
+
+// A head per block of 256.
+__global__ void mla_softmax(bf *out, const float *scores, unsigned slots) {
+    __shared__ float parts[8];
+    const unsigned t = threadIdx.x, lane = t % 32;
+    scores += (size_t)blockIdx.x * slots;
+    out += (size_t)blockIdx.x * slots;
+    const auto fold = [&](float v, auto op) {
+        for (unsigned d = 16; d; d /= 2) { v = op(v, __shfl_xor_sync(~0u, v, d)); }
+        if (!lane) { parts[t / 32] = v; }
+        __syncthreads();
+        v = parts[0];
+        for (unsigned w = 1; w < 8; w++) { v = op(v, parts[w]); }
+        __syncthreads();
+        return v;
+    };
+    float top = -INFINITY, sum = 0.f;
+    for (unsigned i = t; i < slots; i += 256) { top = fmaxf(top, scores[i]); }
+    top = fold(top, [](float a, float b) { return fmaxf(a, b); });
+    for (unsigned i = t; i < slots; i += 256) { sum += expf(scores[i] - top); }
+    sum = fold(sum, [](float a, float b) { return a + b; });
+    for (unsigned i = t; i < slots; i += 256) { out[i] = __float2bfloat16_rn(expf(scores[i] - top) / sum); }
+}
+
 } // namespace glm54
 #endif

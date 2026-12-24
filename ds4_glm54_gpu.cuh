@@ -58,6 +58,7 @@ enum { GLM54_BOOK = 8192 * 8 };   // every codebook in the 13-bit kernels' size
     X(ids, GLM54_USED * 4) X(weights, GLM54_USED * 4)                                                                  \
     X(selected, GLM54_LOOP_CHAINS * GLM54_TOPK * 4)
 
+enum { GLM54_FEW = 6 };   // rows that attend one by one, each on every SM
 enum { GLM54_PAIRS = 32768, GLM54_ALIGN = 256, GLM54_MIN_WIDE = 128 };
 enum { GLM54_COPIES = 64, GLM54_ITEM = flash_tiles::PAIRS };   // records a batch keeps in device memory, pairs an item
 enum { GLM54_MAP_ROWS = 4096, GLM54_ATT_ROWS = 2048 };   // rows mapped, and rows attending, at a time
@@ -506,6 +507,27 @@ static bool glm54_select(const glm54_run &r, const glm54_gpu_layer &l, const uin
     return cudaGetLastError() == cudaSuccess;
 }
 
+// att [row][64][512] of one row of the call.
+static bool glm54_attend_row(const glm54_run &r, const glm54::mla_rows &rows, unsigned row, glm54::bf *att) {
+    using namespace glm54;
+    const glm54_views &v = *r.v;
+    const int slots = rows.slots, width = MLA_WIDTH, heads = GLM54_HEADS;
+    auto *scores = (float *)v.prep;
+    bf *keys = (bf *)(scores + (size_t)heads * MLA_SLOTS), *share = keys + (size_t)MLA_SLOTS * width;
+    bf *query = share + (size_t)heads * MLA_SLOTS;
+    mla_keys<<<4 * g_cuda_sm_count, 256, 0, r.st>>>(keys, rows);
+    mla_query<<<heads, 128, 0, r.st>>>(query, v.q + (size_t)row * GLM54_Q, (const bf *)v.qabs + (size_t)row * heads * GLM54_LATENT_D,
+                                      (const float2 *)v.phases + (size_t)row * (GLM54_ROPE / 2));
+    const float scale = MLA_SCALE, one = 1.f, zero = 0.f;
+    if (!cublas_ok(cublasGemmEx(g_cublas, CUBLAS_OP_T, CUBLAS_OP_N, slots, heads, width, &scale, keys, CUDA_R_16BF, width, query,
+                                CUDA_R_16BF, width, &zero, scores, CUDA_R_32F, slots, CUBLAS_COMPUTE_32F,
+                                CUBLAS_GEMM_DEFAULT_TENSOR_OP), "GLM-5.4 attention scores")) { return false; }
+    mla_softmax<<<heads, 256, 0, r.st>>>(share, scores, slots);
+    return cublas_ok(cublasGemmEx(g_cublas, CUBLAS_OP_N, CUBLAS_OP_N, GLM54_LATENT_D, heads, slots, &one, keys, CUDA_R_16BF, width,
+                                  share, CUDA_R_16BF, slots, &zero, att + (size_t)row * heads * GLM54_LATENT_D, CUDA_R_16BF,
+                                  GLM54_LATENT_D, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP), "GLM-5.4 attention") != 0;
+}
+
 // h += attention for rows [row, row + n) of the call. `cycle` counts a loop layer's evaluations.
 static bool glm54_attention(const glm54_run &r, unsigned il, unsigned cycle, unsigned row, unsigned n,
                             uint32_t *selected) {
@@ -574,7 +596,15 @@ static bool glm54_attention(const glm54_run &r, unsigned il, unsigned cycle, uns
                 GLM54_HEADS * GLM54_LATENT_D, GLM54_LATENT_D, GLM54_HEADS, CUBLAS_COMPUTE_32F,
                 CUBLAS_GEMM_DEFAULT_TENSOR_OP), "GLM-5.4 key projection")) { return false; }
     }
-    if (cycle) {
+    static const bool spread = !ax_env_off("DS4_GLM54_SPREAD");
+    if (n <= GLM54_FEW && spread) {
+        for (unsigned i = 0; i < n; i++) {
+            const unsigned seen = pos + i + 1, shared = std::min<unsigned>(seen, GLM54_TOPK);
+            const mla_rows rows{latents, selected + (size_t)i * GLM54_TOPK, window, pos + i, shared,
+                                shared + (cycle ? std::min<unsigned>(seen, GLM54_WINDOW) : 0)};
+            if (!glm54_attend_row(r, rows, i, att)) { return false; }
+        }
+    } else if (cycle) {
         xing_fa8::kernel<false, false, loop_shape><<<n, GLMVQ_FA_THREADS, xing_fa8::SMEM, r.st>>>(
             att, v.q, qabs, latents, selected, pos, MLA_SCALE, phases, 1.f, nullptr, 0, 0, 0, window, GLM54_WINDOW_ROWS);
     } else {
