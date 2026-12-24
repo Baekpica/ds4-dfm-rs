@@ -681,13 +681,14 @@ static const uint8_t *glm54_part_of(const uint8_t *record, unsigned bits, unsign
 /* Most of a layer's routes show in the hidden rows one layer early. The next
  * router reads them now, its ids leave with this layer's, and the absent
  * experts are on their way while this layer runs. */
-enum { GLM54_MISSES = 4 };   // of the last call, from which looking ahead pays for its kernels
+enum { GLM54_MISSES = 4 };   // of the last call, from which a token's look-ahead pays for its kernels
 static bool glm54_foresee(const glm54_run &r) {
     if (r.next < 0) { return true; }
     const glm54_views &v = *r.v;
     const glm54_gpu_layer &l = r.w->layer[r.next];
     const size_t rows = r.n;
-    auto *x = (float *)v.prep, *scores = x + rows * GLM54_H, *weights = scores + rows * GLM54_EXPERTS;
+    // glm54_dot16 rounds its input at the start of `prep`.
+    auto *x = v.prep + rows * GLM54_H / 2, *scores = x + rows * GLM54_H, *weights = scores + rows * GLM54_EXPERTS;
     xing41::rms<<<rows, 256, 0, r.st>>>(x, (const float *)v.h, (const glm54::bf *)l.fn, GLM54_H, 1e-5f, GLM54_H, GLM54_H);
     if (!glm54_dot16(r, l.router, scores, GLM54_EXPERTS, x, r.n)) { return false; }
     xing41::route<<<rows, GLM54_EXPERTS, 0, r.st>>>((uint32_t *)v.ids + rows * GLM54_USED, weights, scores, (const float *)l.bias);
@@ -1132,7 +1133,7 @@ extern "C" bool ds4_gpu_glm54_rows(glm54_gpu_graph *g, const int *ids, uint32_t 
     unsigned lists = 0, eval = 0;
     bool ok = true;
     static const bool ahead = !ax_env_off("DS4_GLM54_AHEAD");
-    const bool foresee = ahead && n <= GLM54_FEW && g->misses >= GLM54_MISSES;
+    const bool foresee = ahead && !r.stream && 2 * n <= g->s->cap && (n > GLM54_FEW || g->misses >= GLM54_MISSES);
     const uint64_t missed = w->pool->stats.misses;
     const size_t chain = (size_t)g->s->cap * GLM54_TOPK;
     for (const auto &s : schedule) {

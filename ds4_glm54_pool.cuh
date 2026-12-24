@@ -35,8 +35,8 @@
 namespace glm54 {
 
 enum { POOL_CLASSES = 2, POOL_IO_THREADS = 8, POOL_PIECE = 1u << 20, POOL_STAGE = 128 };
-static constexpr uint64_t POOL_SEGMENT = 512ull << 20;
-static constexpr double POOL_SLOW_S = 0.4;
+static constexpr uint64_t POOL_SEGMENT = 512ull << 20, POOL_BLOCK = 32ull << 20;
+static constexpr double POOL_SLOW_S = 0.1;
 // Bytes of the 13-bit class: 28 of 75 MoE layers, each read twice a token.
 static constexpr double POOL_LOOP_SHARE = 0.42;
 // Tokens after which a use counts half.
@@ -60,12 +60,27 @@ struct pool_piece {
     uint64_t offset, bytes, need;   // need: bytes the file still holds, less than `bytes` in the last record's padding
 };
 
+static double now_s() {
+    timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec + t.tv_nsec * 1e-9;
+}
+
 /* A segment's memory: 2 MiB pages of the host both processors map. Pages from
  * cudaHostAlloc are shmem to the kernel, which takes them for movable: with
  * 96 GiB pinned, kcompactd tried to migrate them without end and the memory
  * guard read a stalled host. The GPU also reads these faster, 232 against
- * 190 GB/s, and O_DIRECT fills both alike. */
-static uint8_t *segment_alloc(uint64_t bytes) {
+ * 190 GB/s, and O_DIRECT fills both alike.
+ *
+ * Once the kernel is out of whole 2 MiB blocks it compacts for each page and
+ * stalls the host: a block of 32 MiB takes a second instead of 3 ms. The
+ * first slow one ends the segment (null) and with it the pool's growth. */
+static void segment_free(uint8_t *ptr, uint64_t bytes) {
+    for (uint64_t at = 0; at < bytes; at += POOL_BLOCK) { (void)cuMemUnmap((CUdeviceptr)ptr + at, POOL_BLOCK); }
+    (void)cuMemAddressFree((CUdeviceptr)ptr, POOL_SEGMENT);
+}
+
+static uint8_t *segment_alloc() {
     CUmemAllocationProp prop = {};
     prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
     prop.location.type = CU_MEM_LOCATION_TYPE_HOST_NUMA;
@@ -73,25 +88,23 @@ static uint8_t *segment_alloc(uint64_t bytes) {
     access[0].location.type = CU_MEM_LOCATION_TYPE_DEVICE;
     access[1].location = prop.location;
     access[0].flags = access[1].flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-    CUmemGenericAllocationHandle handle;
-    CUdeviceptr at;
-    if (cuMemCreate(&handle, bytes, &prop, 0) != CUDA_SUCCESS) { return nullptr; }
-    if (cuMemAddressReserve(&at, bytes, 0, 0, 0) != CUDA_SUCCESS) {
+    CUdeviceptr base;
+    if (cuMemAddressReserve(&base, POOL_SEGMENT, 0, 0, 0) != CUDA_SUCCESS) { return nullptr; }
+    uint64_t held = 0;
+    bool ok = true;
+    while (ok && held < POOL_SEGMENT) {
+        const double t = now_s();
+        CUmemGenericAllocationHandle handle;
+        if (cuMemCreate(&handle, POOL_BLOCK, &prop, 0) != CUDA_SUCCESS) { break; }
+        // The mapping keeps the memory once the handle is gone.
+        ok = cuMemMap(base + held, POOL_BLOCK, 0, handle, 0) == CUDA_SUCCESS;
         (void)cuMemRelease(handle);
-        return nullptr;
+        held += ok ? POOL_BLOCK : 0;
+        ok = ok && now_s() - t < POOL_SLOW_S;
     }
-    // The mapping keeps the memory once the handle is gone.
-    const bool mapped = cuMemMap(at, bytes, 0, handle, 0) == CUDA_SUCCESS;
-    (void)cuMemRelease(handle);
-    if (mapped && cuMemSetAccess(at, bytes, access, 2) == CUDA_SUCCESS) { return (uint8_t *)at; }
-    if (mapped) { (void)cuMemUnmap(at, bytes); }
-    (void)cuMemAddressFree(at, bytes);
+    if (ok && held == POOL_SEGMENT && cuMemSetAccess(base, POOL_SEGMENT, access, 2) == CUDA_SUCCESS) { return (uint8_t *)base; }
+    segment_free((uint8_t *)base, held);
     return nullptr;
-}
-
-static void segment_free(uint8_t *ptr, uint64_t bytes) {
-    (void)cuMemUnmap((CUdeviceptr)ptr, bytes);
-    (void)cuMemAddressFree((CUdeviceptr)ptr, bytes);
 }
 
 struct pool_segment {
@@ -104,12 +117,6 @@ struct pool_stats {
     uint64_t hits = 0, misses = 0, ahead = 0, streamed = 0, bytes = 0;
     double wait = 0;
 };
-
-static double now_s() {
-    timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return t.tv_sec + t.tv_nsec * 1e-9;
-}
 
 class expert_pool {
 public:
@@ -169,18 +176,11 @@ public:
             unsigned loop = 0;
             for (const auto &s : segments_) { loop += s.cls; }
             const int cls = loop < POOL_LOOP_SHARE * (segments_.size() + 1);
-            const double t = now_s();
-            uint8_t *p = segment_alloc(POOL_SEGMENT);
-            if (!p) { return false; }
-            add(p, cls);
-            // Out of whole 2 MiB blocks the kernel compacts for each page: a
-            // segment takes seconds instead of 50 ms and stalls the host.
-            if (now_s() - t > POOL_SLOW_S) {
-                full_ = true;
-                break;
-            }
+            uint8_t *p = segment_alloc();
+            full_ = !p;
+            if (p) { add(p, cls); }
         }
-        return true;
+        return bytes() >= GLM54_POOL_MIN / 2;
     }
 
     // Free the least used segments until the pool is at most `target` bytes.
