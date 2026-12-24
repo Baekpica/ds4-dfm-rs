@@ -20,6 +20,7 @@
 #include <atomic>
 #include <cmath>
 #include <cerrno>
+#include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
@@ -100,7 +101,7 @@ struct pool_segment {
 };
 
 struct pool_stats {
-    uint64_t hits = 0, misses = 0, ahead = 0, ahead_used = 0, streamed = 0, bytes = 0;
+    uint64_t hits = 0, misses = 0, ahead = 0, streamed = 0, bytes = 0;
     double wait = 0;
 };
 
@@ -216,6 +217,14 @@ public:
         }
     }
 
+    // Wait until every read asked for has landed.
+    bool settle() {
+        for (const auto &s : slots_) {
+            while (s.pending.load(std::memory_order_acquire) > 0 && !failed_.load()) { std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
+        }
+        return !failed_.load();
+    }
+
     void tick(double tokens) { clock_ += tokens; }
 
     void touch(int key) {
@@ -239,6 +248,9 @@ public:
     }
 
     bool resident(int key) const { return slot_of_[key] != nullptr; }
+
+    // Start reading an expert the next layer may route to; it stays until that layer has run.
+    void expect(int key) { (void)get(key, serial + 1, urgency::ahead); }
 
     bool wait(pool_slot *s) {
         if (s->pending.load(std::memory_order_acquire) > 0) {

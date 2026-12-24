@@ -4,6 +4,8 @@
 #include <cuda_runtime.h>
 #include "../ds4_glm54.h"
 #include "xing41_fa8.cuh"
+#include "flash_tiles.cuh"
+#include <cublas_v2.h>
 
 namespace glm54 {
 using byte = uint8_t;
@@ -160,6 +162,35 @@ struct experts {
     static constexpr glmvq_clamp CLAMP = GLMVQ_CLAMP_SILU;
 };
 
+// One launch of gate and up, one of down, over pairs grouped by expert.
+struct expert_run {
+    mw_item *items;                  // gate's, up's and down's, `capacity` each
+    unsigned capacity;
+    const uint32_t *count;
+    const uint32_t *book;
+    const byte *x;                   // S8 rows and scales by token, as encode leaves them
+    const float *x_scale;
+    const uint32_t *token;           // of a pair
+    byte *mid;
+    float *mid_scale, *part_scale;
+    bf *out;                         // [pair][6144]
+};
+static cudaError_t run_experts(const expert_run &r, unsigned sms, cudaStream_t st) {
+    using namespace flash_tiles;
+    static const cudaError_t ready = [] {
+        const cudaError_t err = cudaFuncSetAttribute(project<HIDDEN, experts>, cudaFuncAttributeMaxDynamicSharedMemorySize, ring::BYTES);
+        return err != cudaSuccess ? err
+            : cudaFuncSetAttribute(project<DOWN, experts>, cudaFuncAttributeMaxDynamicSharedMemorySize, ring::BYTES);
+    }();
+    if (ready != cudaSuccess) { return ready; }
+    // The activation is not clamped.
+    project<HIDDEN, experts><<<sms, THREADS, ring::BYTES, st>>>(job{r.items, r.items + r.capacity, r.count, r.book, r.x, r.x_scale,
+        r.token, r.mid, r.mid_scale, r.part_scale, INFINITY});
+    project<DOWN, experts><<<sms, THREADS, ring::BYTES, st>>>(job{r.items + 2 * r.capacity, nullptr, r.count, r.book, r.mid,
+        r.mid_scale, nullptr, nullptr, nullptr, nullptr, 0.f, r.out});
+    return cudaGetLastError();
+}
+
 struct trunk_shape { enum { HEADS = GLM54_HEADS, KEY = GLM54_QK, NOPE = GLM54_NOPE, LOOP = 0 }; };
 struct loop_shape { enum { HEADS = GLM54_HEADS, KEY = GLM54_QK, NOPE = GLM54_NOPE, LOOP = GLM54_WINDOW }; };
 
@@ -230,6 +261,23 @@ __global__ void mla_softmax(bf *out, const float *scores, unsigned slots) {
     for (unsigned i = t; i < slots; i += 256) { sum += expf(scores[i] - top); }
     sum = fold(sum, [](float a, float b) { return a + b; });
     for (unsigned i = t; i < slots; i += 256) { out[i] = __float2bfloat16_rn(expf(scores[i] - top) / sum); }
+}
+
+// att [64][512] of one row: `work` holds the scores, keys, shares and queries.
+static cublasStatus_t attend_row(cublasHandle_t blas, const mla_rows &rows, const float *q, const bf *qabs, const float2 *phases,
+                                 float *work, bf *att, unsigned sms, cudaStream_t st) {
+    const int slots = rows.slots, width = MLA_WIDTH, heads = GLM54_HEADS;
+    bf *keys = (bf *)(work + (size_t)heads * MLA_SLOTS), *share = keys + (size_t)MLA_SLOTS * width;
+    bf *query = share + (size_t)heads * MLA_SLOTS;
+    mla_keys<<<4 * sms, 256, 0, st>>>(keys, rows);
+    mla_query<<<heads, 128, 0, st>>>(query, q, qabs, phases);
+    const float scale = MLA_SCALE, one = 1.f, zero = 0.f;
+    const cublasStatus_t scored = cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, slots, heads, width, &scale, keys, CUDA_R_16BF, width,
+        query, CUDA_R_16BF, width, &zero, work, CUDA_R_32F, slots, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+    if (scored != CUBLAS_STATUS_SUCCESS) { return scored; }
+    mla_softmax<<<heads, 256, 0, st>>>(share, work, slots);
+    return cublasGemmEx(blas, CUBLAS_OP_N, CUBLAS_OP_N, GLM54_LATENT_D, heads, slots, &one, keys, CUDA_R_16BF, width, share,
+        CUDA_R_16BF, slots, &zero, att, CUDA_R_16BF, GLM54_LATENT_D, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
 }
 
 } // namespace glm54

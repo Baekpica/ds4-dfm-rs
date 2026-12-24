@@ -223,7 +223,8 @@ extern "C" bool ds4_gpu_glm54_provision(glm54_gpu_weights *w, uint64_t budget, c
     if (usage) { std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return usage[a] > usage[b]; }); }
     for (int &k : order) { k += GLM54_FIRST_MOE * GLM54_EXPERTS; }
     w->pool->seed(order);
-    return true;
+    // A prompt that came first would share the SSD with 90 GiB of these.
+    return w->pool->settle();
 }
 // What the pool and the mapped rows hold now.
 extern "C" uint64_t ds4_gpu_glm54_held(const glm54_gpu_weights *w) { return w && w->pool ? w->pool->bytes() + w->rows : 0; }
@@ -405,6 +406,7 @@ struct glm54_run {
     bool chosen;                          // keys were selected by the caller
     const int *axes;                      // [][3] rope positions from row axes_at, or NULL past the images
     unsigned axes_at;
+    int next = -1;                        // layer to look ahead to, or -1
 };
 
 static bool glm54_linear(const glm54_run &r, const uint8_t *const *w, float *const *out, const int *m, int count,
@@ -507,27 +509,6 @@ static bool glm54_select(const glm54_run &r, const glm54_gpu_layer &l, const uin
     return cudaGetLastError() == cudaSuccess;
 }
 
-// att [row][64][512] of one row of the call.
-static bool glm54_attend_row(const glm54_run &r, const glm54::mla_rows &rows, unsigned row, glm54::bf *att) {
-    using namespace glm54;
-    const glm54_views &v = *r.v;
-    const int slots = rows.slots, width = MLA_WIDTH, heads = GLM54_HEADS;
-    auto *scores = (float *)v.prep;
-    bf *keys = (bf *)(scores + (size_t)heads * MLA_SLOTS), *share = keys + (size_t)MLA_SLOTS * width;
-    bf *query = share + (size_t)heads * MLA_SLOTS;
-    mla_keys<<<4 * g_cuda_sm_count, 256, 0, r.st>>>(keys, rows);
-    mla_query<<<heads, 128, 0, r.st>>>(query, v.q + (size_t)row * GLM54_Q, (const bf *)v.qabs + (size_t)row * heads * GLM54_LATENT_D,
-                                      (const float2 *)v.phases + (size_t)row * (GLM54_ROPE / 2));
-    const float scale = MLA_SCALE, one = 1.f, zero = 0.f;
-    if (!cublas_ok(cublasGemmEx(g_cublas, CUBLAS_OP_T, CUBLAS_OP_N, slots, heads, width, &scale, keys, CUDA_R_16BF, width, query,
-                                CUDA_R_16BF, width, &zero, scores, CUDA_R_32F, slots, CUBLAS_COMPUTE_32F,
-                                CUBLAS_GEMM_DEFAULT_TENSOR_OP), "GLM-5.4 attention scores")) { return false; }
-    mla_softmax<<<heads, 256, 0, r.st>>>(share, scores, slots);
-    return cublas_ok(cublasGemmEx(g_cublas, CUBLAS_OP_N, CUBLAS_OP_N, GLM54_LATENT_D, heads, slots, &one, keys, CUDA_R_16BF, width,
-                                  share, CUDA_R_16BF, slots, &zero, att + (size_t)row * heads * GLM54_LATENT_D, CUDA_R_16BF,
-                                  GLM54_LATENT_D, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP), "GLM-5.4 attention") != 0;
-}
-
 // h += attention for rows [row, row + n) of the call. `cycle` counts a loop layer's evaluations.
 static bool glm54_attention(const glm54_run &r, unsigned il, unsigned cycle, unsigned row, unsigned n,
                             uint32_t *selected) {
@@ -602,7 +583,9 @@ static bool glm54_attention(const glm54_run &r, unsigned il, unsigned cycle, uns
             const unsigned seen = pos + i + 1, shared = std::min<unsigned>(seen, GLM54_TOPK);
             const mla_rows rows{latents, selected + (size_t)i * GLM54_TOPK, window, pos + i, shared,
                                 shared + (cycle ? std::min<unsigned>(seen, GLM54_WINDOW) : 0)};
-            if (!glm54_attend_row(r, rows, i, att)) { return false; }
+            const size_t head = (size_t)i * GLM54_HEADS;
+            if (attend_row(g_cublas, rows, v.q + head * GLM54_QK, qabs + head * GLM54_LATENT_D, phases + (size_t)i * (GLM54_ROPE / 2),
+                           v.prep, att + head * GLM54_LATENT_D, g_cuda_sm_count, r.st) != CUBLAS_STATUS_SUCCESS) { return false; }
         }
     } else if (cycle) {
         xing_fa8::kernel<false, false, loop_shape><<<n, GLMVQ_FA_THREADS, xing_fa8::SMEM, r.st>>>(
@@ -699,6 +682,32 @@ static void glm54_decode_experts(const glm54_run &r, const glm54_gpu_layer &l, c
     glm54::combine<<<GLM54_H / 256, 256, 0, r.st>>>((float *)v.h, v.branch, (const float *)v.down, (const float *)v.weights);
 }
 
+/* Most of a layer's routes show in the hidden rows one layer early. The next
+ * router reads them now, its ids leave with this layer's, and the absent
+ * experts are on their way while this layer runs. */
+enum { GLM54_MISSES = 4 };   // of the last call, from which looking ahead pays for its kernels
+static bool glm54_foresee(const glm54_run &r) {
+    if (r.next < 0) { return true; }
+    const glm54_views &v = *r.v;
+    const glm54_gpu_layer &l = r.w->layer[r.next];
+    const size_t rows = r.n;
+    auto *x = (float *)v.prep, *scores = x + rows * GLM54_H, *weights = scores + rows * GLM54_EXPERTS;
+    xing41::rms<<<rows, 256, 0, r.st>>>(x, (const float *)v.h, (const glm54::bf *)l.fn, GLM54_H, 1e-5f, GLM54_H, GLM54_H);
+    if (!glm54_dot16(r, l.router, scores, GLM54_EXPERTS, x, r.n)) { return false; }
+    xing41::route<<<rows, GLM54_EXPERTS, 0, r.st>>>((uint32_t *)v.ids + rows * GLM54_USED, weights, scores, (const float *)l.bias);
+    return true;
+}
+// The routes of the call's rows, then the foreseen ones, to the host.
+static bool glm54_fetch_ids(const glm54_run &r, uint32_t *ids) {
+    const size_t rows = r.next < 0 ? r.n : 2 * r.n;
+    return cudaMemcpyAsync(ids, r.v->ids, rows * GLM54_USED * 4, cudaMemcpyDeviceToHost, r.st) == cudaSuccess;
+}
+static void glm54_expect(const glm54_run &r, const uint32_t *ids) {
+    for (unsigned i = r.n * GLM54_USED; r.next >= 0 && i < 2 * r.n * GLM54_USED; i++) {
+        if (ids[i] < GLM54_EXPERTS) { r.w->pool->expect(glm54::expert_pool::key_of(r.next, ids[i])); }
+    }
+}
+
 // One row's experts. The shared expert runs while the host resolves the routes.
 static bool glm54_experts_one(const glm54_run &r, unsigned il, unsigned eval) {
     const glm54_views &v = *r.v;
@@ -706,7 +715,7 @@ static bool glm54_experts_one(const glm54_run &r, unsigned il, unsigned eval) {
     const glm54_pinned p = glm54_pinned_view(r.g->s);
     glm54::expert_pool &pool = *r.w->pool;
     cudaEvent_t routed = glm54_event(eval);
-    if (cudaMemcpyAsync(p.ids, v.ids, GLM54_USED * 4, cudaMemcpyDeviceToHost, r.st) != cudaSuccess ||
+    if (!glm54_fetch_ids(r, p.ids) ||
         cudaEventRecord(routed, r.st) != cudaSuccess || !glm54_dense(r, l, GLM54_EXPERT_FFN, 1) || !glm54_wait(routed)) {
         return false;
     }
@@ -724,6 +733,7 @@ static bool glm54_experts_one(const glm54_run &r, unsigned il, unsigned eval) {
                     glm54_matrix(glm54_part_of(slot[k]->ptr, bits, 1), bits, GLM54_EXPERT_FFN, GLM54_H),
                     glm54_matrix(glm54_part_of(slot[k]->ptr, bits, 2), bits, GLM54_H, GLM54_EXPERT_FFN), k};
     }
+    glm54_expect(r, p.ids);
     for (auto *s : slot) {
         if (!pool.wait(s)) { return false; }
     }
@@ -813,17 +823,8 @@ static bool glm54_run_batch(const glm54_run &r, unsigned il, const glm54_routes 
     tokens[b.pairs] = nitems;
     if (!send(v.runs, runs, nruns * sizeof(token_run)) || !send(v.refs, refs, b.pairs * sizeof(pair_ref)) ||
         !send(v.tokens, tokens, (b.pairs + 1) * 4)) { return false; }
-    using namespace flash_tiles;
-    static const bool ready =
-        cudaFuncSetAttribute(project<HIDDEN, experts>, cudaFuncAttributeMaxDynamicSharedMemorySize, ring::BYTES) == cudaSuccess &&
-        cudaFuncSetAttribute(project<DOWN, experts>, cudaFuncAttributeMaxDynamicSharedMemorySize, ring::BYTES) == cudaSuccess;
-    if (!ready) { return false; }
-    const auto *book = (const uint32_t *)l.book;
-    const uint32_t *device_count = v.tokens + b.pairs;
-    project<HIDDEN, experts><<<g_cuda_sm_count, THREADS, ring::BYTES, r.st>>>(job{v.items, v.items + capacity, device_count, book,
-        (const uint8_t *)v.act, (const float *)v.scales, v.tokens, v.mid, v.mid_scale, v.part_scale, INFINITY});
-    project<DOWN, experts><<<g_cuda_sm_count, THREADS, ring::BYTES, r.st>>>(job{v.items + 2 * capacity, nullptr, device_count,
-        book, v.mid, v.mid_scale, nullptr, nullptr, nullptr, nullptr, 0.f, v.down});
+    if (run_experts({v.items, capacity, v.tokens + b.pairs, (const uint32_t *)l.book, (const uint8_t *)v.act, (const float *)v.scales,
+                     v.tokens, v.mid, v.mid_scale, v.part_scale, v.down}, g_cuda_sm_count, r.st) != cudaSuccess) { return false; }
     scatter<<<dim3(GLM54_H / 256, nruns), 256, 0, r.st>>>((float *)v.h, v.down, v.runs, v.refs);
     b.experts.clear();
     b.pairs = b.copies = 0;
@@ -839,7 +840,7 @@ static bool glm54_experts_rows(const glm54_run &r, unsigned il, unsigned eval, u
     expert_pool &pool = *r.w->pool;
     const unsigned pairs = r.n * GLM54_USED;
     cudaEvent_t routed = glm54_event(eval);
-    if (cudaMemcpyAsync(p.ids, v.ids, (size_t)pairs * 4, cudaMemcpyDeviceToHost, r.st) != cudaSuccess ||
+    if (!glm54_fetch_ids(r, p.ids) ||
         cudaMemcpyAsync(p.weights, v.weights, (size_t)pairs * 4, cudaMemcpyDeviceToHost, r.st) != cudaSuccess ||
         cudaEventRecord(routed, r.st) != cudaSuccess || !glm54_wait(routed)) { return false; }
     pool.serial++;
@@ -886,6 +887,7 @@ static bool glm54_experts_rows(const glm54_run &r, unsigned il, unsigned eval, u
             slot[e] = pool.get(expert_pool::key_of(il, e), pool.serial, urgency::now);
             if (!slot[e]) { return false; }
         }
+        glm54_expect(r, p.ids);
         for (unsigned e = 0; e < GLM54_EXPERTS; e++) {
             if (!slot[e]) { continue; }
             if (!put(e, slot[e]->ptr)) { return false; }
@@ -953,6 +955,7 @@ static bool glm54_eval(const glm54_run &r, unsigned il, unsigned cycle, unsigned
             const size_t first = (size_t)row * GLM54_USED;
             xing41::route<<<n, GLM54_EXPERTS, 0, r.st>>>((uint32_t *)v.ids + first, (float *)v.weights + first, v.router,
                                                          (const float *)l.bias);
+            if (!glm54_foresee(r)) { return false; }
             if (r.n == 1) { return glm54_experts_one(r, il, eval); }
             flash_tiles::encode<experts><<<n, flash_tiles::ENCODERS, 0, r.st>>>(v.act + (size_t)row * GLM54_H,
                                                                                 (float *)v.scales + row, v.x);
@@ -1125,18 +1128,25 @@ extern "C" bool ds4_gpu_glm54_rows(glm54_gpu_graph *g, const int *ids, uint32_t 
     }
     unsigned lists = 0, eval = 0;
     bool ok = true;
+    static const bool ahead = !ax_env_off("DS4_GLM54_AHEAD");
+    const bool foresee = ahead && n <= GLM54_FEW && g->misses >= GLM54_MISSES;
+    const uint64_t missed = w->pool->stats.misses;
     const size_t chain = (size_t)g->s->cap * GLM54_TOPK;
     for (const auto &s : schedule) {
         const bool loop = s.layer >= GLM54_LOOP_FIRST && s.layer < GLM54_LOOP_END;
         if (loop && s.layer == GLM54_LOOP_FIRST) { narrow<<<blocks, 256, 0, st>>>((bf *)v.entry, (const float *)v.h, values); }
         // Cycle 1 reads the selections cycle 0 made: one buffer per chain of the loop.
         uint32_t *selected = (uint32_t *)v.selected + (loop ? (s.layer - GLM54_LOOP_FIRST) / 4 * chain : 0);
+        const int next = eval + 1 < schedule.size() ? schedule[eval + 1].layer : -1;
+        r.next = foresee && next >= GLM54_FIRST_MOE ? next : -1;
         ok = glm54_eval(r, s.layer, s.cycle, eval++, selected, &lists);
         if (!ok) { break; }
         if (loop && s.layer + 1 == GLM54_LOOP_END) {
             damp<<<n, 256, 0, st>>>((float *)v.h, (const bf *)v.entry, (const bf *)w->loop_gate[s.cycle], (const bf *)w->loop_bias[s.cycle]);
         }
     }
+    r.next = -1;
+    g->misses = w->pool->stats.misses - missed;
     if (ok && want) {
         const float *last = (const float *)v.h + (size_t)(n - want) * GLM54_H;
         xing41::rms<<<want, 256, 0, st>>>(v.x, last, (const bf *)w->norm, GLM54_H, 1e-5f, GLM54_H, GLM54_H);

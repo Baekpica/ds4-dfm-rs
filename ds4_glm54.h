@@ -189,6 +189,7 @@ struct glm54_gpu_graph {
     unsigned trial_n;
     glm54_media image;                    // while an image prompt is read
     int delta;
+    unsigned misses;                      // experts the last call had to wait for
     bool mtp, owner, media;
 };
 
