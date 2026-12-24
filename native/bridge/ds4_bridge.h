@@ -130,6 +130,7 @@ typedef struct {
     const ds4_host_tensor_dir *mtp_tensors;
     const ds4_host_tensor_dir *dspark_tensors;
     const ds4_host_hy4 *hy4;
+    const uint64_t *expert_usage; /* optional GLM-5.4 routes, 76 layers x 256 experts; copied */
 } ds4_bridge_model_open_options;
 
 typedef struct {
@@ -268,12 +269,15 @@ int ds4_bridge_ernie_trial(ds4_bridge_session *s, int32_t first, int32_t max_tok
 
 int ds4_bridge_nemo_trial(ds4_bridge_session *s, int32_t first, int32_t max_tokens,
                               int32_t *tokens, int32_t *target, int32_t cap, char *err, size_t errlen);
+int ds4_bridge_glm54_trial(ds4_bridge_session *s, int32_t first, int32_t max_tokens,
+                              int32_t *tokens, int32_t *target, int32_t cap, char *err, size_t errlen);
 int ds4_bridge_xing41_mtp_logits(ds4_bridge_session *s, float *out, int32_t count);
 int ds4_bridge_xing41_commit(ds4_bridge_session *s, int32_t keep, char *err, size_t errlen);
 
 int ds4_bridge_ernie_commit(ds4_bridge_session *s, int32_t keep, char *err, size_t errlen);
 
 int ds4_bridge_nemo_commit(ds4_bridge_session *s, int32_t keep, char *err, size_t errlen);
+int ds4_bridge_glm54_commit(ds4_bridge_session *s, int32_t keep, char *err, size_t errlen);
 int ds4_bridge_inkling2_trial(ds4_bridge_session *s, int32_t first, int32_t max_tokens,
                               int32_t *tokens, int32_t *target, int32_t cap, char *err, size_t errlen);
 int ds4_bridge_inkling2_commit(ds4_bridge_session *s, int32_t keep, char *err, size_t errlen);

@@ -2095,7 +2095,12 @@ static const char *cuda_model_range_resolve(const void *model_map,
     return NULL;
 }
 
+// A model file staged whole for one call: its offsets resolve there first.
+static const void *g_staged_map;
+static const char *g_staged_ptr;
+
 static const char *cuda_model_range_ptr(const void *model_map, uint64_t offset, uint64_t bytes, const char *what) {
+    if (g_staged_map && model_map == g_staged_map) { return g_staged_ptr + offset; }
     if (bytes == 0) return cuda_model_ptr(model_map, offset);
 
     /* A current whole-model device copy is authoritative.  A later model map
@@ -49644,6 +49649,7 @@ static int ds4_gpu_glm53_matmul_bf16(
 #include "ds4_xing41_gpu.cuh"
 #include "ds4_xing41_prefill.cuh"
 #include "ds4_nemochonk_gpu.cuh"
+#include "ds4_glm54_gpu.cuh"
 #include "ds4_inkling2_gpu.cuh"
 #include "ds4_hy4_gpu.cuh"
 #include "ds4_k2h_gpu.cuh"

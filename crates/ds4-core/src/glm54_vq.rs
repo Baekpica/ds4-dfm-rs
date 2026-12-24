@@ -29,6 +29,7 @@ const SCHEMA: &str = "glm54_vq-release-v1";
 const BODY: &str = "body-nonexpert.gguf";
 const BODY_TENSORS: u64 = 1197;
 const SMALL_MAX: u64 = 64 << 10;
+const USAGE_MAX: u64 = 1 << 20;
 // tokenizer.json is 20.2 MB.
 const TOKENIZER_MAX: u64 = 32 << 20;
 
@@ -257,7 +258,8 @@ pub(crate) fn part_layout(g: &GgufFile, tensors: &mut [TensorInfo], data_pos: u6
             return Err(TensorError::OutsideFile);
         }
     }
-    if end.next_multiple_of(ALIGN) != file.len() as u64 {
+    // The last tensor's padding may be left out.
+    if ![end, end.next_multiple_of(ALIGN)].contains(&(file.len() as u64)) {
         return Err(fail("part length"));
     }
     Ok(())
@@ -306,6 +308,31 @@ fn verify(path: &Path, part: &Part, g: &GgufFile) -> Result<()> {
     cache.retain(|s| s.0 != path);
     cache.push(before);
     Ok(())
+}
+
+/// Calibration routes per expert, layers 3 to 78: what the pool loads before
+/// any request ranks them. A missing or malformed file leaves them unranked.
+pub(crate) fn expert_usage(root: &Path) -> Option<Vec<u64>> {
+    #[derive(Deserialize)]
+    struct Usage {
+        counts: std::collections::BTreeMap<String, Vec<u64>>,
+    }
+    let bytes = read_asset(&root.join("expert-usage.json"), USAGE_MAX).ok()?;
+    let usage: Usage = serde_json::from_slice(&bytes).ok()?;
+    let mut total = vec![0u64; ((DRAFT_LAYER + 1 - FIRST_MOE) * EXPERTS) as usize];
+    // Keys are layer.cycle: both cycles read the same experts.
+    for (key, counts) in &usage.counts {
+        let layer: u32 = key.split('.').next()?.parse().ok()?;
+        let at = (layer.checked_sub(FIRST_MOE)? * EXPERTS) as usize;
+        let row = total.get_mut(at..at + EXPERTS as usize)?;
+        if counts.len() != row.len() {
+            return None;
+        }
+        for (sum, count) in row.iter_mut().zip(counts) {
+            *sum = sum.saturating_add(*count);
+        }
+    }
+    Some(total)
 }
 
 /// The verified vision part: mapped on demand, never in the main inventory.

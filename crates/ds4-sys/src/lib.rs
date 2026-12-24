@@ -428,6 +428,7 @@ pub struct ds4_bridge_model_open_options {
     pub mtp_tensors: *const ds4_host_tensor_dir,
     pub dspark_tensors: *const ds4_host_tensor_dir,
     pub hy4: *const ds4_host_hy4,
+    pub expert_usage: *const u64,
 }
 
 #[repr(C)]
@@ -980,6 +981,17 @@ extern "C" {
         errlen: usize,
     ) -> c_int;
 
+    pub fn ds4_bridge_glm54_trial(
+        s: *mut ds4_bridge_session,
+        first: i32,
+        max_tokens: i32,
+        tokens: *mut i32,
+        target: *mut i32,
+        cap: i32,
+        err: *mut c_char,
+        errlen: usize,
+    ) -> c_int;
+
     pub fn ds4_bridge_xing41_mtp_logits(
         s: *mut ds4_bridge_session,
         out: *mut f32,
@@ -1001,6 +1013,13 @@ extern "C" {
     ) -> c_int;
 
     pub fn ds4_bridge_nemo_commit(
+        s: *mut ds4_bridge_session,
+        keep: i32,
+        err: *mut c_char,
+        errlen: usize,
+    ) -> c_int;
+
+    pub fn ds4_bridge_glm54_commit(
         s: *mut ds4_bridge_session,
         keep: i32,
         err: *mut c_char,

@@ -1010,6 +1010,8 @@ pub fn serving_check(model: &Model, prompt: &[i32], ctx: i32) -> Result<Checklis
             && model.drafter_path().is_some())
         || (model.family() == ModelFamily::NemochonkVq
             && crate::nemochonk_vq::drafting(model.mtp_draft_tokens()))
+        || (model.family() == ModelFamily::Glm54Vq
+            && crate::glm54_vq::drafting(model.mtp_draft_tokens()))
         || (model.family() == ModelFamily::Ernie55Vq
             && crate::ernie55_vq::drafting(model.mtp_draft_tokens()))
     {

@@ -439,8 +439,12 @@ fn replay_verify_rows(
         let start_rng = rng;
         let expected = (budget.min(run.ctx() - run.pos()) - 1)
             .clamp(0, model.mtp_draft_tokens().max(0)) as u64;
-        let drafts =
-            (gemma || model.family() == ModelFamily::NemochonkVq).then(crate::snapshot_spec);
+        let drafts = (gemma
+            || matches!(
+                model.family(),
+                ModelFamily::NemochonkVq | ModelFamily::Glm54Vq
+            ))
+        .then(crate::snapshot_spec);
         let tokens =
             run.eval_speculative(first, budget, eos, sampler, &mut rng, &mut |p| p.len())?;
         if tokens.is_empty() || tokens[0] != first {
@@ -579,6 +583,7 @@ pub(super) fn sidecar_gate(model: &Model, prompt: &[i32], ctx: i32, n: usize) ->
             | ModelFamily::Hy4
             | ModelFamily::Ernie55Vq
             | ModelFamily::NemochonkVq
+            | ModelFamily::Glm54Vq
             | ModelFamily::Xing41Vq
     ) {
         Some((

@@ -1,0 +1,144 @@
+#ifndef DS4_GLM54_KERNELS_CUH
+#define DS4_GLM54_KERNELS_CUH
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+#include "../ds4_glm54.h"
+#include "xing41_fa8.cuh"
+
+namespace glm54 {
+using byte = uint8_t;
+using bf = __nv_bfloat16;
+
+constexpr double ROPE_THETA = 8e6;
+constexpr float MLA_SCALE = 1.f / 16.f;   // 256^-0.5
+
+// Multimodal rope: the 32 frequencies split 8 / 12 / 12 over time, height and width.
+enum { MROPE_T = 8, MROPE_H = 12 };
+
+// cos and sin of each row's 32 rotary pairs. Without `media`, row r sits at pos + r on all three axes.
+__global__ void phases(float2 *out, unsigned pos, const int *media) {
+    const unsigned j = threadIdx.x, r = blockIdx.x, axis = j < MROPE_T ? 0 : j < MROPE_T + MROPE_H ? 1 : 2;
+    const double p = media ? double(media[r * 3 + axis]) : double(pos + r);
+    double sine, cosine;
+    sincos(p * pow(ROPE_THETA, -double(j) / 32.), &sine, &cosine);
+    out[r * 32 + j] = make_float2(float(cosine), float(sine));
+}
+
+__global__ void widen(float *out, const bf *in, size_t n) {
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) {
+        out[i] = float(in[i]);
+    }
+}
+__global__ void narrow(bf *out, const float *in, size_t n) {
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) {
+        out[i] = __float2bfloat16_rn(in[i]);
+    }
+}
+__global__ void add(float *x, const float *y, size_t n) {
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) {
+        x[i] += y[i];
+    }
+}
+
+/* End of a loop cycle, one block per row:
+ *   h = in + sigmoid(gate . rms(in) + bias) (h - in)
+ * The weightless norm widens its BF16 input first: its epsilon is F32's. */
+__global__ void damp(float *h, const bf *in, const bf *gate, const bf *bias) {
+    __shared__ float2 part[256];
+    const unsigned t = threadIdx.x;
+    h += (size_t)blockIdx.x * GLM54_H;
+    in += (size_t)blockIdx.x * GLM54_H;
+    float sq = 0.f, dot = 0.f;
+    for (unsigned i = t; i < GLM54_H; i += 256) {
+        const float x = float(in[i]);
+        sq = fmaf(x, x, sq);
+        dot = fmaf(x, float(gate[i]), dot);
+    }
+    part[t] = make_float2(sq, dot);
+    __syncthreads();
+    for (unsigned d = 128; d; d /= 2) {
+        if (t < d) {
+            part[t].x += part[t + d].x;
+            part[t].y += part[t + d].y;
+        }
+        __syncthreads();
+    }
+    constexpr float EPS = 1.1920929e-7f;
+    const float z = part[0].y * rsqrtf(part[0].x / GLM54_H + EPS) + float(bias[0]);
+    const float beta = 1.f / (1.f + expf(-z));
+    for (unsigned i = t; i < GLM54_H; i += 256) {
+        const float x = float(in[i]);
+        h[i] = x + beta * (h[i] - x);
+    }
+}
+
+// Q8_0 value i of a row-major matrix whose rows are whole blocks.
+__device__ __forceinline__ float q8(const byte *row, unsigned k) {
+    const byte *block = row + k / 32 * 34;
+    return __half2float(*(const __half *)block) * float(((const int8_t *)(block + 2))[k % 32]);
+}
+enum { KV_B_ROW = GLM54_LATENT_D / 32 * 34 };
+
+// One row's Q through kv_b's key rows: [heads][512] BF16. A warp owns 32 latent columns.
+__global__ void __launch_bounds__(256) absorb(bf *out, const float *q, const byte *w) {
+    const unsigned h = blockIdx.x, warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    #pragma unroll
+    for (unsigned half = 0; half < 2; half++) {
+        const unsigned k = (warp + 8 * half) * 32 + lane;
+        float sum = 0.f;
+        for (unsigned j = 0; j < GLM54_NOPE; j++) {
+            const byte *row = w + ((size_t)h * GLM54_KV_B + j) * KV_B_ROW;
+            sum = fmaf(q8(row, k), q[h * GLM54_QK + j], sum);
+        }
+        out[h * GLM54_LATENT_D + k] = __float2bfloat16_rn(sum);
+    }
+}
+// Attention output through kv_b's value rows: [heads][256] F32, a warp per row.
+__global__ void value(float *out, const bf *latent, const byte *w) {
+    const unsigned h = blockIdx.y, r = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32, lane = threadIdx.x % 32;
+    const byte *row = w + ((size_t)h * GLM54_KV_B + GLM54_NOPE + r) * KV_B_ROW;
+    float sum = 0.f;
+    #pragma unroll
+    for (unsigned b = 0; b < GLM54_LATENT_D / 32; b++) {
+        sum = fmaf(q8(row, b * 32 + lane), float(latent[h * GLM54_LATENT_D + b * 32 + lane]), sum);
+    }
+    sum = xing41::warp_sum(sum);
+    if (!lane) { out[h * GLM54_VALUE + r] = sum; }
+}
+
+// h += shared + sum_k w_k part_k for one row's eight experts.
+__global__ void combine(float *h, const float *shared, const float *parts, const float *weights) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    float v = 0.f;
+    #pragma unroll
+    for (unsigned k = 0; k < GLM54_USED; k++) { v = fmaf(weights[k], parts[(size_t)k * GLM54_H + i], v); }
+    h[i] += v + shared[i];
+}
+
+// Routed pairs of one token inside a batch: `count` entries of `pairs` from `first`.
+struct token_run { uint32_t token, first, count; };
+struct pair_ref { uint32_t row; float weight; };
+
+// h[token] += sum weight * down[pair], one block column per run.
+__global__ void scatter(float *h, const bf *down, const token_run *runs, const pair_ref *pairs) {
+    const token_run r = runs[blockIdx.y];
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    float v = 0.f;
+    for (unsigned k = 0; k < r.count; k++) {
+        const pair_ref p = pairs[r.first + k];
+        v = fmaf(p.weight, float(down[(size_t)p.row * GLM54_H + i]), v);
+    }
+    h[(size_t)r.token * GLM54_H + i] += v;
+}
+
+__global__ void count_ids(uint32_t *out, unsigned first) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    out[i] = first + i;
+}
+__global__ void set_id(uint32_t *out, unsigned id) { *out = id; }
+
+struct trunk_shape { enum { HEADS = GLM54_HEADS, KEY = GLM54_QK, NOPE = GLM54_NOPE, LOOP = 0 }; };
+struct loop_shape { enum { HEADS = GLM54_HEADS, KEY = GLM54_QK, NOPE = GLM54_NOPE, LOOP = GLM54_WINDOW }; };
+
+} // namespace glm54
+#endif

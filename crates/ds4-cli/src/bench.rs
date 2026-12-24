@@ -252,6 +252,7 @@ fn use_mtp_spec(family: ModelFamily, mtp: Option<&str>, draft: i32) -> bool {
             | ModelFamily::MinimaxVq
             | ModelFamily::Inkling2Vq
             | ModelFamily::NemochonkVq
+            | ModelFamily::Glm54Vq
             | ModelFamily::Ernie55Vq
     ) {
         return mtp.is_none()

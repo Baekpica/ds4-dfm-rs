@@ -158,6 +158,7 @@ static int model_open_impl(ds4_bridge_model **out,
     eopt.host_policy = true; /* ds4-core Model::open owns process policy */
     eopt.audio_path = opt->audio_path;
     eopt.hy4 = opt->hy4;
+    eopt.expert_usage = opt->expert_usage;
     eopt.power_percent = opt->power_percent;
     eopt.warm_weights = opt->warm_weights != 0;
     eopt.quality = opt->quality != 0;
@@ -396,7 +397,7 @@ int ds4_bridge_session_sync_vision(ds4_bridge_session *s,
     /* Ling encodes inside the session so its projected rows stay on device;
      * GLM materializes an embedding per image on the host first. */
     const int id = ds4_engine_model_id(s->model->engine);
-    if (id == DS4_MODEL_ID_LING30_FLASH_VL || id == DS4_MODEL_ID_NEMOCHONK_VQ) {
+    if (id == DS4_MODEL_ID_LING30_FLASH_VL || id == DS4_MODEL_ID_NEMOCHONK_VQ || id == DS4_MODEL_ID_GLM54_VQ) {
         ds4_ling3vl_image_input native[4] = {0};
         for (uint32_t i = 0; i < image_count; i++) {
             if (!images[i].patches && (!images[i].data || images[i].data_len == 0u)) {
@@ -412,6 +413,9 @@ int ds4_bridge_session_sync_vision(ds4_bridge_session *s,
         }
         if (id == DS4_MODEL_ID_NEMOCHONK_VQ)
             return ds4_session_sync_nemo(s->session, &prompt, native, image_count, err, errlen);
+        if (id == DS4_MODEL_ID_GLM54_VQ) {
+            return ds4_session_sync_glm54(s->session, &prompt, native, image_count, err, errlen);
+        }
         return ds4_session_sync_ling3vl(s->session, &prompt, native, image_count,
                                         err, errlen);
     }
@@ -775,6 +779,16 @@ int ds4_bridge_nemo_trial(ds4_bridge_session *s, int32_t first, int32_t max_toke
     return ds4_session_nemo_trial(s->session, first, max_tokens, tokens, target, cap, err, errlen);
 }
 
+int ds4_bridge_glm54_trial(ds4_bridge_session *s, int32_t first, int32_t max_tokens,
+                              int32_t *tokens, int32_t *target, int32_t cap, char *err, size_t errlen)
+{
+    if (!s || !s->session) {
+        set_err(err, errlen, "session is NULL");
+        return -1;
+    }
+    return ds4_session_glm54_trial(s->session, first, max_tokens, tokens, target, cap, err, errlen);
+}
+
 int ds4_bridge_xing41_mtp_logits(ds4_bridge_session *s, float *out, int32_t count)
 {
     return s && s->session ? ds4_session_xing41_mtp_logits(s->session,out,count) : 0;
@@ -805,6 +819,15 @@ int ds4_bridge_nemo_commit(ds4_bridge_session *s, int32_t keep, char *err, size_
         return 1;
     }
     return ds4_session_nemo_commit(s->session, keep, err, errlen);
+}
+
+int ds4_bridge_glm54_commit(ds4_bridge_session *s, int32_t keep, char *err, size_t errlen)
+{
+    if (!s || !s->session) {
+        set_err(err, errlen, "session is NULL");
+        return 1;
+    }
+    return ds4_session_glm54_commit(s->session, keep, err, errlen);
 }
 
 int ds4_bridge_inkling2_trial(ds4_bridge_session *s, int32_t first, int32_t max_tokens,

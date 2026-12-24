@@ -1106,22 +1106,22 @@ pub fn serving_caps(family: ModelFamily, variant: Variant) -> ServingCaps {
         ModelFamily::Glm54Vq => ServingCaps {
             family,
             variant,
-            banks: BankLane::Serial,
-            bank_support: Support::None,
-            reuse: ReuseKind::None,
-            reuse_support: Support::None,
-            disk: Support::None,
-            snapshot: Support::None,
-            mtp: MtpKind::BoundOnly,
-            mtp_support: Support::None,
-            spec_lane: SpecLane::None,
+            banks: BankLane::OptIn,
+            bank_support: Support::Present,
+            reuse: ReuseKind::Partial,
+            reuse_support: Support::Present,
+            disk: Support::Present,
+            snapshot: Support::Present,
+            mtp: MtpKind::Embedded,
+            mtp_support: Support::Present,
+            spec_lane: SpecLane::Serial,
             spec_draft_min: 2,
             host: HostNeed::Cuda,
             ctx_max: Some(1_048_576),
             qualified_ctx: None,
             qualified_banks: None,
             qualified_prompt: None,
-            media_serial: false,
+            media_serial: true,
         },
         // K2-Horizon keeps position-indexed full GQA pages in every layer.
         ModelFamily::K2hVq => ServingCaps {
@@ -1408,6 +1408,7 @@ pub(crate) fn bank_opt_in_env(family: ModelFamily) -> Option<&'static str> {
         ModelFamily::Inkling2Vq => Some("DS4_INKLING2_BATCH"),
         ModelFamily::Xing41Vq => Some("DS4_XING41_BATCH"),
         ModelFamily::NemochonkVq => Some("DS4_NEMOCHONK_BATCH"),
+        ModelFamily::Glm54Vq => Some("DS4_GLM54_BATCH"),
         ModelFamily::Ernie55Vq => Some("DS4_ERNIE55_BATCH"),
         _ => None,
     }
@@ -2016,6 +2017,7 @@ impl ResolvedPlan {
                         | ModelFamily::Inkling2Vq
                         | ModelFamily::Xing41Vq
                         | ModelFamily::NemochonkVq
+                        | ModelFamily::Glm54Vq
                         | ModelFamily::Ernie55Vq
                 )
             })
@@ -2545,6 +2547,7 @@ fn partial_block(
             ModelFamily::Ernie55Vq
                 | ModelFamily::Xing41Vq
                 | ModelFamily::NemochonkVq
+                | ModelFamily::Glm54Vq
                 | ModelFamily::Gemma4Vq
         ))
         .then_some(PartialBlock::Lane);

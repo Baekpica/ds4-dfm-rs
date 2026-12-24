@@ -178,6 +178,12 @@ int ds4_session_sync_nemo(ds4_session *s, const ds4_tokens *prompt,
     (void)s; (void)prompt; (void)images; (void)image_count; (void)err; (void)errlen;
     STUB("ds4_session_sync_nemo");
 }
+int ds4_session_sync_glm54(ds4_session *s, const ds4_tokens *prompt,
+                             const ds4_ling3vl_image_input *images,
+                             uint32_t image_count, char *err, size_t errlen) {
+    (void)s; (void)prompt; (void)images; (void)image_count; (void)err; (void)errlen;
+    STUB("ds4_session_sync_glm54");
+}
 int ds4_session_sync_ling3vl(ds4_session *s, const ds4_tokens *prompt,
                              const ds4_ling3vl_image_input *images,
                              uint32_t image_count, char *err, size_t errlen) {
@@ -402,6 +408,12 @@ int ds4_session_nemo_trial(ds4_session *s, int first, int max_tokens,
     (void)err; (void)errlen;
     STUB("ds4_session_nemo_trial");
 }
+int ds4_session_glm54_trial(ds4_session *s, int first, int max_tokens,
+                               int *tokens, int *target, int cap, char *err, size_t errlen) {
+    (void)s; (void)first; (void)max_tokens; (void)tokens; (void)target; (void)cap;
+    (void)err; (void)errlen;
+    STUB("ds4_session_glm54_trial");
+}
 int ds4_session_ernie_trial(ds4_session *s, int first, int max_tokens,
                                int *tokens, int *target, int cap, char *err, size_t errlen) {
     (void)s; (void)first; (void)max_tokens; (void)tokens; (void)target; (void)cap;
@@ -416,6 +428,10 @@ int ds4_session_xing41_commit(ds4_session *s, int keep, char *err, size_t errlen
 int ds4_session_nemo_commit(ds4_session *s, int keep, char *err, size_t errlen) {
     (void)s; (void)keep; (void)err; (void)errlen;
     STUB("ds4_session_nemo_commit");
+}
+int ds4_session_glm54_commit(ds4_session *s, int keep, char *err, size_t errlen) {
+    (void)s; (void)keep; (void)err; (void)errlen;
+    STUB("ds4_session_glm54_commit");
 }
 int ds4_session_ernie_commit(ds4_session *s, int keep, char *err, size_t errlen) {
     (void)s; (void)keep; (void)err; (void)errlen;

@@ -20,7 +20,7 @@ typedef struct {
     uint64_t down_bias;
 } ds4_glm53_vision_layer_weights;
 
-typedef struct {
+typedef struct ds4_glm53_vision_weights {
     uint64_t patch_weight;
     uint64_t patch_bias;
     uint64_t post_norm;
@@ -32,6 +32,7 @@ typedef struct {
     uint64_t merger_gate;
     uint64_t merger_up;
     uint64_t merger_down;
+    uint32_t out_width;   /* the text hidden size */
     ds4_glm53_vision_layer_weights layer[DS4_GLM53_VISION_LAYERS];
 } ds4_glm53_vision_weights;
 #endif
@@ -291,6 +292,9 @@ extern "C" int ds4_gpu_glm53_vision_encode(
     const uint64_t row3072 = (uint64_t)rows * 3072u;
     const uint64_t row4096 = (uint64_t)rows * 4096u;
     const uint64_t merged10240 = (uint64_t)merged_rows * 10240u;
+    const uint32_t width = weights->out_width;
+    const uint64_t merged_out = (uint64_t)merged_rows * width;
+    const uint64_t state = row1024 > merged_out ? row1024 : merged_out;
     if (row4096 > SIZE_MAX / sizeof(float) ||
         merged10240 > SIZE_MAX / sizeof(float) ||
         merged10240 > UINT32_MAX) return 0;
@@ -308,8 +312,8 @@ extern "C" int ds4_gpu_glm53_vision_encode(
         if (!(name_)) goto cleanup; \
     } while (0)
     VISION_ALLOC(patch, (uint64_t)rows * 1176u);
-    VISION_ALLOC(a, row1024);
-    VISION_ALLOC(b, row1024);
+    VISION_ALLOC(a, state);
+    VISION_ALLOC(b, state);
     VISION_ALLOC(qkv, row3072);
     VISION_ALLOC(q, row1024);
     VISION_ALLOC(k, row1024);
@@ -469,50 +473,50 @@ extern "C" int ds4_gpu_glm53_vision_encode(
     }
     if (ok) ok = ds4_gpu_glm53_matmul_bf16(
             tmp, model_map, model_size, weights->downsample_weight,
-            4096u, 4096u, cur, merged_rows);
+            4096u, width, cur, merged_rows);
     if (ok) {
         bias = glm53_vision_weight(model_map, model_size,
-                weights->downsample_bias, 4096u, "vision downsample bias");
+                weights->downsample_bias, width, "vision downsample bias");
         if (!bias) ok = 0;
     }
     if (ok) {
         glm53_vision_bias_kernel<<<
-            (unsigned)((merged4096 + 255u) / 256u), 256u, 0,
+            (unsigned)((merged_out + 255u) / 256u), 256u, 0,
             DS4_GLM53_VISION_STREAM>>>(
-                (float *)tmp->ptr, bias, NULL, merged4096, 4096u);
+                (float *)tmp->ptr, bias, NULL, merged_out, width);
         ok = glm53_vision_launch_ok("GLM-5.3 vision downsample bias");
     }
     if (ok) ok = ds4_gpu_glm53_matmul_bf16(
             cur, model_map, model_size, weights->merger_proj,
-            4096u, 4096u, tmp, merged_rows);
+            width, width, tmp, merged_rows);
     if (ok) {
         merger_norm = glm53_vision_weight(model_map, model_size,
-                weights->merger_norm, 4096u, "vision merger norm");
+                weights->merger_norm, width, "vision merger norm");
         merger_bias = glm53_vision_weight(model_map, model_size,
-                weights->merger_norm_bias, 4096u, "vision merger norm bias");
+                weights->merger_norm_bias, width, "vision merger norm bias");
         if (!merger_norm || !merger_bias) ok = 0;
     }
     if (ok) {
         glm53_vision_layernorm_gelu_kernel<<<merged_rows, 256u, 0,
             DS4_GLM53_VISION_STREAM>>>(
                 (float *)tmp->ptr, (const float *)cur->ptr,
-                merger_norm, merger_bias, 4096u, 1.0e-5f);
+                merger_norm, merger_bias, width, 1.0e-5f);
         ok = glm53_vision_launch_ok("GLM-5.3 vision merger norm");
     }
     if (ok) ok = ds4_gpu_glm53_matmul_bf16(
             gate, model_map, model_size, weights->merger_gate,
-            4096u, 10240u, tmp, merged_rows);
+            width, 10240u, tmp, merged_rows);
     if (ok) ok = ds4_gpu_glm53_matmul_bf16(
             up, model_map, model_size, weights->merger_up,
-            4096u, 10240u, tmp, merged_rows);
+            width, 10240u, tmp, merged_rows);
     if (ok) ok = ds4_gpu_swiglu_tensor(
             mid, gate, up, (uint32_t)merged10240, 10.0f, 1.0f);
     if (ok) ok = ds4_gpu_glm53_matmul_bf16(
             cur, model_map, model_size, weights->merger_down,
-            10240u, 4096u, mid, merged_rows);
+            10240u, width, mid, merged_rows);
     if (ds4_gpu_end_commands() == 0) ok = 0;
     if (ok) ok = ds4_gpu_tensor_read(
-            cur, 0, out, merged4096 * sizeof(float));
+            cur, 0, out, merged_out * sizeof(float));
 
 cleanup:
     ds4_gpu_tensor_free(mid);

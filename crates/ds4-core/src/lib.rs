@@ -985,7 +985,9 @@ fn vit_tower(family: ModelFamily) -> Option<vit_image::Tower> {
     match family {
         ModelFamily::Qwen4Exp => Some(vit_image::Tower::Qwen),
         ModelFamily::Ling3Vl => Some(vit_image::Tower::Ling),
-        ModelFamily::Glm53 | ModelFamily::Glm53Vq => Some(vit_image::Tower::Glm),
+        ModelFamily::Glm53 | ModelFamily::Glm53Vq | ModelFamily::Glm54Vq => {
+            Some(vit_image::Tower::Glm)
+        }
         _ => None,
     }
 }
@@ -2306,8 +2308,15 @@ impl Model {
                 })?
                 .map(|p| p.to_string_lossy().into_owned());
         }
+        let mut expert_usage = None;
         if identified.shape.family == ModelFamily::NemochonkVq {
             tuning.vision_path = nemochonk_vq::vision_path(Path::new(path))
+                .ok()
+                .map(|p| p.to_string_lossy().into_owned());
+        }
+        if identified.shape.family == ModelFamily::Glm54Vq {
+            expert_usage = glm54_vq::expert_usage(Path::new(path));
+            tuning.vision_path = glm54_vq::vision_path(Path::new(path))
                 .ok()
                 .map(|p| p.to_string_lossy().into_owned());
         }
@@ -2430,6 +2439,7 @@ impl Model {
             mtp_tensors: mtp_dir.as_mut().map_or(ptr::null(), |d| d.as_c()),
             dspark_tensors: dspark_dir.as_mut().map_or(ptr::null(), |d| d.as_c()),
             hy4: hy4_feed.as_ref().map_or(ptr::null(), std::ptr::from_ref),
+            expert_usage: expert_usage.as_ref().map_or(ptr::null(), |u| u.as_ptr()),
         };
         let mut ffi_distributed = distributed.map(pack_distributed).transpose()?;
         // Every native draw (serial, banks, verify rows) is the Rust sampler.
@@ -2617,7 +2627,7 @@ impl Model {
         const GLM_IMAGE_TOKEN: i32 = 154854;
         let marker = match self.family {
             ModelFamily::Inkling | ModelFamily::Inkling2Vq => INKLING_IMAGE_TOKEN,
-            ModelFamily::Glm53 | ModelFamily::Glm53Vq => GLM_IMAGE_TOKEN,
+            ModelFamily::Glm53 | ModelFamily::Glm53Vq | ModelFamily::Glm54Vq => GLM_IMAGE_TOKEN,
             ModelFamily::Ling3Vl => ling3vl::IMAGE_TOKEN as i32,
             _ => {
                 return Err(Error {
@@ -4072,6 +4082,11 @@ impl Session<'_> {
                 first, max_tokens, eos, limit,
             );
         }
+        if self.host.family == ModelFamily::Glm54Vq {
+            return self.eval_block_argmax::<{ GLM54_MTP_DRAFTS as usize + 1 }>(
+                first, max_tokens, eos, limit,
+            );
+        }
         if self.host.family == ModelFamily::Xing41Vq {
             return self.eval_block_argmax::<2>(first, max_tokens, eos, limit);
         }
@@ -5028,6 +5043,20 @@ mod tests {
     }
 
     #[no_mangle]
+    extern "C" fn ds4_bridge_glm54_trial(
+        _s: *mut ds4_bridge_session,
+        first: i32,
+        _max: i32,
+        tokens: *mut i32,
+        target: *mut i32,
+        _cap: i32,
+        _err: *mut c_char,
+        _errlen: usize,
+    ) -> i32 {
+        ds4_bridge_hy4_trial(_s, first, _max, tokens, target, _cap, _err, _errlen)
+    }
+
+    #[no_mangle]
     extern "C" fn ds4_bridge_xing41_commit(
         _s: *mut ds4_bridge_session,
         _keep: i32,
@@ -5049,6 +5078,16 @@ mod tests {
 
     #[no_mangle]
     extern "C" fn ds4_bridge_nemo_commit(
+        _s: *mut ds4_bridge_session,
+        _keep: i32,
+        _err: *mut c_char,
+        _errlen: usize,
+    ) -> i32 {
+        ds4_bridge_hy4_commit(_s, _keep, _err, _errlen)
+    }
+
+    #[no_mangle]
+    extern "C" fn ds4_bridge_glm54_commit(
         _s: *mut ds4_bridge_session,
         _keep: i32,
         _err: *mut c_char,

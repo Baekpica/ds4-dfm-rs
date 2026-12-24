@@ -149,8 +149,21 @@ const INKLING2_NATIVE_MIN: u32 = 2048;
 // C ERNIE_PREFILL / ERNIE_MAX_ROWS (ds4_ernie55.h).
 const ERNIE55_PREFILL_CHUNK_ENV: &str = "DS4_ERNIE55_PREFILL_CHUNK";
 const GLM54_CHUNK_ENV: &str = "DS4_GLM54_PREFILL_CHUNK";
-const GLM54_DEFAULT_CHUNK: u32 = 4096;
-const GLM54_NATIVE_MAX: u32 = 4096;
+const GLM54_DEFAULT_CHUNK: u32 = 16_384;
+const GLM54_NATIVE_MAX: u32 = 32_768;
+// Row and scratch sizes in ds4_glm54.h and ds4_glm54_gpu.cuh.
+const GLM54_LATENT_ROW: u64 = 656;
+const GLM54_KEY_ROW: u64 = 132;
+const GLM54_INDEXERS: u64 = 21;
+const GLM54_MARK_ROWS: u64 = 4096;
+const GLM54_MARK: u64 = 28 * 128 * GLM54_LATENT_ROW;
+const GLM54_RING: u64 = 28 * 8192 * GLM54_LATENT_ROW;
+const GLM54_WORK_FIXED: u64 = 401_768_064;
+const GLM54_WORK_ROW: u64 = 100_608;
+const GLM54_WORK_ATT_ROW: u64 = 445_056;
+const GLM54_ATT_ROWS: u64 = 2048;
+// The expert pool's floor. It fills whatever else the plan leaves.
+const GLM54_POOL_MIN: u64 = 16 << 30;
 const XING41_CHUNK_ENV: &str = "DS4_XING41_PREFILL_CHUNK";
 const XING41_DEFAULT_CHUNK: u32 = 4096;
 const XING41_NATIVE_MAX: u32 = 8192;
@@ -676,22 +689,25 @@ fn quote_native_rows(
             let predictor = verify_mtp * (4 * vocab + 4 * 4096 * SIZEOF_F32 + 16);
             (bank, scratch, predictor, 0)
         }
-        // Every index key stays resident, the latest latent rows too; experts
-        // take what the plan leaves (native sizes its pool after the caches).
+        // A full context's rows. The expert pool holds their memory until they
+        // are written.
         (ModelFamily::Glm54Vq, Some(s)) => {
-            const INDEX_ROW: u64 = 132;
-            const LATENT_ROW: u64 = 656;
-            const FULL_INDEXERS: u64 = 21;
-            const HOT_ROWS: u64 = 65_536;
-            // Design allowance until the forward's workspace is measured.
-            const WORKSPACE: u64 = 3 << 30;
             let draft = u64::from(quote_serial_draft(req, caps, facts));
-            let kv = |indexers: u64, layers: u64| {
-                indexers * ctx * INDEX_ROW + layers * ctx.min(HOT_ROWS) * LATENT_ROW
-            };
             let logits = u64::from(s.n_vocab) * SIZEOF_F32;
-            let bank = kv(FULL_INDEXERS, u64::from(s.n_layer)) + logits + ctx * SIZEOF_I32;
-            (bank, WORKSPACE, draft * kv(1, 1), 0)
+            let row = u64::from(s.n_layer) * GLM54_LATENT_ROW + GLM54_INDEXERS * GLM54_KEY_ROW;
+            let bank =
+                ctx * (row + SIZEOF_I32) + ctx / GLM54_MARK_ROWS * GLM54_MARK + GLM54_RING + logits;
+            let cap = u64::from(native).min(ctx);
+            let scratch = GLM54_WORK_FIXED
+                + cap * GLM54_WORK_ROW
+                + cap.min(GLM54_ATT_ROWS) * GLM54_WORK_ATT_ROW
+                + GLM54_POOL_MIN;
+            (
+                bank,
+                scratch,
+                draft * ctx * (GLM54_LATENT_ROW + GLM54_KEY_ROW),
+                0,
+            )
         }
         (ModelFamily::NemochonkVq, Some(s)) => {
             let resident = u64::from(env_u32(
