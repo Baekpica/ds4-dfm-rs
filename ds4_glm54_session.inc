@@ -78,8 +78,10 @@ int ds4_session_glm54_trial(ds4_session *s, int first, int max_tokens, int *toke
     if (n < 2) { return 0; }
     if (!s->glm54_trial) { s->glm54_trial = xmalloc((size_t)GLM54_VERIFY * GLM54_VOCAB * sizeof(float)); }
     tokens[0] = first;
-    bool ok = ds4_gpu_glm54_draft(g, first, tokens + 1, n - 1) == n - 1 &&
-              ds4_gpu_glm54_rows(g, tokens, (uint32_t)n, s->glm54_trial, (uint32_t)n);
+    n = ds4_gpu_glm54_draft(g, first, tokens + 1, n - 1) + 1;
+    // Without a draft worth a row the caller takes an ordinary step.
+    if (n == 1) { return 0; }
+    bool ok = n > 1 && ds4_gpu_glm54_rows(g, tokens, (uint32_t)n, s->glm54_trial, (uint32_t)n);
     for (int i = 0; ok && i < n; i++) { ok = glm54_finite_row(s->glm54_trial + (size_t)i * GLM54_VOCAB); }
     if (!ok) {
         ds4_session_invalidate(s);

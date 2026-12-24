@@ -58,7 +58,8 @@ enum { GLM54_BOOK = 8192 * 8 };   // every codebook in the 13-bit kernels' size
     X(ids, GLM54_USED * 4) X(weights, GLM54_USED * 4)                                                                  \
     X(selected, GLM54_LOOP_CHAINS * GLM54_TOPK * 4)
 
-enum { GLM54_FEW = 6 };   // rows that attend one by one, each on every SM
+enum { GLM54_FEW = 6 };   // rows that attend and route one by one, each on every SM
+enum { GLM54_DIRECT = 3 };   // rows that each read kv_b as stored: past them one BF16 copy costs less
 enum { GLM54_PAIRS = 32768, GLM54_ALIGN = 256, GLM54_MIN_WIDE = 128 };
 enum { GLM54_COPIES = 64, GLM54_ITEM = flash_tiles::PAIRS };   // records a batch keeps in device memory, pairs an item
 enum { GLM54_MAP_ROWS = 4096, GLM54_ATT_ROWS = 2048 };   // rows mapped, and rows attending, at a time
@@ -577,8 +578,10 @@ static bool glm54_attention(const glm54_run &r, unsigned il, unsigned cycle, uns
     const float one = 1.f, zero = 0.f;
     constexpr long long head = (long long)GLM54_KV_B * GLM54_LATENT_D;
     auto *qabs = (bf *)v.qabs, *att = (bf *)v.att;
-    if (n == 1) {
-        absorb<<<GLM54_HEADS, 256, 0, r.st>>>(qabs, v.q, l.kb);
+    if (n <= GLM54_DIRECT) {
+        for (size_t i = 0; i < n; i++) {
+            absorb<<<GLM54_HEADS, 256, 0, r.st>>>(qabs + i * GLM54_HEADS * GLM54_LATENT_D, v.q + i * GLM54_Q, l.kb);
+        }
     } else {
         xing41::bf16_weights<<<GLM54_HEADS * GLM54_KV_B * GLM54_LATENT_D / 256, 256, 0, r.st>>>(v.kv_b, l.kb, GLM54_Q8_0);
         const size_t values = (size_t)n * GLM54_Q;
@@ -605,8 +608,10 @@ static bool glm54_attention(const glm54_run &r, unsigned il, unsigned cycle, uns
         xing_fa8::kernel<false, false, trunk_shape, bf><<<n, GLMVQ_FA_THREADS, xing_fa8::SMEM, r.st>>>(
             att, queries, qabs, latents, selected, pos, MLA_SCALE, phases, 1.f);
     }
-    if (n == 1) {
-        value<<<dim3(GLM54_VALUE / 8, GLM54_HEADS), 256, 0, r.st>>>(v.values, att, l.kb);
+    if (n <= GLM54_DIRECT) {
+        for (size_t i = 0; i < n; i++) {
+            value<<<dim3(GLM54_VALUE / 8, GLM54_HEADS), 256, 0, r.st>>>(v.values + i * GLM54_V, att + i * GLM54_HEADS * GLM54_LATENT_D, l.kb);
+        }
     } else if (!cublas_ok(cublasGemmStridedBatchedEx(g_cublas, CUBLAS_OP_T, CUBLAS_OP_N, GLM54_VALUE, n, GLM54_LATENT_D,
                    &one, v.kv_b + (size_t)GLM54_NOPE * GLM54_LATENT_D, CUDA_R_16BF, GLM54_LATENT_D, head, att, CUDA_R_16BF,
                    GLM54_HEADS * GLM54_LATENT_D, GLM54_LATENT_D, &zero, v.values, wide ? CUDA_R_16BF : CUDA_R_32F, GLM54_V, GLM54_VALUE,
@@ -705,35 +710,43 @@ static void glm54_expect(const glm54_run &r, const uint32_t *ids) {
     }
 }
 
-// One row's experts. The shared expert runs while the host resolves the routes.
-static bool glm54_experts_one(const glm54_run &r, unsigned il, unsigned eval) {
+/* The experts of a few rows, a row at a time. The shared expert runs while the
+ * host resolves the routes. Reading the records bounds both paths, and for 3
+ * rows the tiles below take twice the time. */
+static bool glm54_experts_few(const glm54_run &r, unsigned il, unsigned eval) {
     const glm54_views &v = *r.v;
     const glm54_gpu_layer &l = r.w->layer[il];
     const glm54_pinned p = glm54_pinned_view(r.g->s);
     glm54::expert_pool &pool = *r.w->pool;
     cudaEvent_t routed = glm54_event(eval);
     if (!glm54_fetch_ids(r, p.ids) ||
-        cudaEventRecord(routed, r.st) != cudaSuccess || !glm54_dense(r, l, GLM54_EXPERT_FFN, 1) || !glm54_wait(routed)) {
+        cudaEventRecord(routed, r.st) != cudaSuccess || !glm54_dense(r, l, GLM54_EXPERT_FFN, r.n) || !glm54_wait(routed)) {
         return false;
     }
     pool.serial++;
-    const unsigned bits = glm54_bits(il);
-    glm54::pool_slot *slot[GLM54_USED];
-    glm54::one_row::job job{{}, (const uint8_t *)l.book, v.x, v.gate, v.branch, (const float *)v.weights, (float *)v.h};
-    for (unsigned k = 0; k < GLM54_USED; k++) {
-        if (p.ids[k] >= GLM54_EXPERTS) { return false; }
-        const int key = glm54::expert_pool::key_of(il, p.ids[k]);
-        slot[k] = pool.get(key, pool.serial, glm54::urgency::now);
-        if (!slot[k]) { return false; }
+    glm54::pool_slot *slot[GLM54_FEW * GLM54_USED];
+    const unsigned pairs = r.n * GLM54_USED;
+    for (unsigned i = 0; i < pairs; i++) {
+        if (p.ids[i] >= GLM54_EXPERTS) { return false; }
+        const int key = glm54::expert_pool::key_of(il, p.ids[i]);
+        slot[i] = pool.get(key, pool.serial, glm54::urgency::now);
+        if (!slot[i]) { return false; }
         pool.touch(key);
-        job.record[k] = slot[k]->ptr;
     }
     glm54_expect(r, p.ids);
-    for (auto *s : slot) {
-        if (!pool.wait(s)) { return false; }
+    const auto run = glm54_bits(il) == 13 ? glm54::one_row::run<13> : glm54::one_row::run<12>;
+    for (unsigned row = 0; row < r.n; row++) {
+        const size_t at = (size_t)row * GLM54_H;
+        glm54::one_row::job job{{}, (const uint8_t *)l.book, v.x + at, v.gate, v.branch + at,
+                                (const float *)v.weights + row * GLM54_USED, (float *)v.h + at};
+        for (unsigned k = 0; k < GLM54_USED; k++) {
+            auto *s = slot[row * GLM54_USED + k];
+            if (!pool.wait(s)) { return false; }
+            job.record[k] = s->ptr;
+        }
+        if (!cuda_ok(run(job, g_cuda_sm_count, r.st), "GLM-5.4 experts")) { return false; }
     }
-    const auto run = bits == 13 ? glm54::one_row::run<13> : glm54::one_row::run<12>;
-    return cuda_ok(run(job, g_cuda_sm_count, r.st), "GLM-5.4 experts");
+    return true;
 }
 
 /* A batch of experts over the whole call: host-built work lists, then gate,
@@ -962,7 +975,7 @@ static bool glm54_eval(const glm54_run &r, unsigned il, unsigned cycle, unsigned
             xing41::route<<<n, GLM54_EXPERTS, 0, r.st>>>((uint32_t *)v.ids + first, (float *)v.weights + first, v.router,
                                                          (const float *)l.bias);
             if (!glm54_foresee(r)) { return false; }
-            if (r.n == 1) { return glm54_experts_one(r, il, eval); }
+            if (r.n <= GLM54_FEW) { return glm54_experts_few(r, il, eval); }
             if (!wide) { flash_tiles::encode<experts><<<n, flash_tiles::ENCODERS, 0, r.st>>>(codes, scales, v.x); }
         }
         if (!glm54_dense(r, l, il < GLM54_FIRST_MOE ? GLM54_FFN : GLM54_EXPERT_FFN, n)) { return false; }
@@ -1173,21 +1186,29 @@ extern "C" bool ds4_gpu_glm54_rows(glm54_gpu_graph *g, const int *ids, uint32_t 
     return true;
 }
 
-/* Up to DRAFTS tokens after `first`, the token at the frontier.
+/* A verified row costs over half a token's time, its misses included: a draft
+ * goes on while the predictor expects it and those before it to be accepted
+ * more often than that. On three held-out chats 0.5 to 0.65 gave 1-15% over
+ * plain decode, every draft 0 to 16% less. */
+static constexpr float GLM54_SURE = 0.65f;
+
+/* Up to DRAFTS tokens after `first`, the token at the frontier. Returns how
+ * many it is sure of.
  *
  *   step 1   rows drafted .. position - 1 with the trunk's states
  *   step 2   row position with step 1's state, at step 1's selection */
 extern "C" int ds4_gpu_glm54_draft(glm54_gpu_graph *g, int first, int *out, int count) {
     using namespace glm54;
     if (!g || !g->mtp || !g->held || !out || count < 1 || count > GLM54_DRAFTS || g->position >= g->ctx ||
-        !glm54_begin(g) || !ds4_gpu_glm54_map(g, g->position + 1)) { return 0; }
+        !glm54_begin(g) || !ds4_gpu_glm54_map(g, g->position + 1)) { return -1; }
     const auto st = ds4_current_stream();
     const glm54_views &v = g->s->v;
     const glm54_pinned p = glm54_pinned_view(g->s);
     const glm54_gpu_layer &l = g->w->layer[GLM54_DRAFT];
     glm54_run r{g, g->w, &v, st, 0, 0, false, false, nullptr, 0};
     unsigned lists = 0, rows = g->held, pos = g->drafted;
-    int next[GLM54_CARRY];
+    int next[GLM54_CARRY], kept = 0;
+    float sure = 1.f;   // that every draft so far is accepted
     for (unsigned i = 0; i < rows; i++) { next[i] = i + 1 < rows ? g->carry_ids[i + 1] : first; }
     const auto *states = (const bf *)g->carry->ptr;
     for (int d = 0; d < count; d++) {
@@ -1198,7 +1219,11 @@ extern "C" int ds4_gpu_glm54_draft(glm54_gpu_graph *g, int first, int *out, int 
         if (!glm54_linear(r, g->w->lm, v.logits, GLM54_VOCAB, GLM54_Q4_K, v.x, 1, GLM54_H) ||
             cudaMemcpyAsync(p.logits, v.logits, (size_t)GLM54_VOCAB * 4, cudaMemcpyDeviceToHost, st) != cudaSuccess ||
             cudaStreamSynchronize(st) != cudaSuccess) { return -1; }
-        out[d] = (int)(std::max_element(p.logits, p.logits + GLM54_VOCAB) - p.logits);
+        const float *top = std::max_element(p.logits, p.logits + GLM54_VOCAB);
+        float sum = 0.f;
+        for (unsigned i = 0; i < GLM54_VOCAB; i++) { sum += expf(p.logits[i] - *top); }
+        sure /= sum;
+        if (sure >= GLM54_SURE) { out[kept++] = (int)(top - p.logits); }
         if (!d) {
             // Step 2 keeps step 1's selection and sees its own row.
             const unsigned self = pos + rows;
@@ -1215,13 +1240,14 @@ extern "C" int ds4_gpu_glm54_draft(glm54_gpu_graph *g, int first, int *out, int 
             g->drafted = g->position;
             g->held = 0;
         }
+        if (kept <= d) { break; }
         states = (const bf *)v.entry;
         next[0] = out[d];
         pos += rows;
         rows = 1;
     }
     g->w->pool->serial++;
-    return count;
+    return kept;
 }
 
 extern "C" bool ds4_gpu_glm54_vision(glm54_gpu_weights *w, const ds4_glm53_vision_weights *tower, const void *map, int fd,
