@@ -42,8 +42,8 @@ fn pinned_input_vectors() {
         };
         let text = case["text"].as_str().unwrap();
         assert_eq!(render(mode), text, "{}", case["name"]);
-        // Off keeps the default effort and closes the opened think span.
-        if mode == ChatThinkMode::Max {
+        // Off asks for the least effort and closes the opened think span.
+        if mode == ChatThinkMode::Low {
             assert_eq!(render(ChatThinkMode::None), format!("{text}</think>"));
         }
     }

@@ -53,6 +53,9 @@ impl ChatOptions {
             (6, High | Max) => "xhigh",
             (2, Low) => "medium",
             (2, Max) => "xhigh",
+            // GLM-5.4 told to reason at max and then denied its think span
+            // falls into repetition; at low it answers.
+            (id, None) if id == crate::Variant::Glm54Vq as i32 => "low",
             (id, None | Max) if glm_model(id) => "max",
             // The existing K2 output parser handles its default think channel.
             (id, _) if k2_model(id) => "high",
