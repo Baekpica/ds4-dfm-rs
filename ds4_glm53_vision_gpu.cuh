@@ -33,6 +33,7 @@ typedef struct ds4_glm53_vision_weights {
     uint64_t merger_up;
     uint64_t merger_down;
     uint32_t out_width;   /* the text hidden size */
+    float clamp;          /* bound of the SwiGLU inputs, FLT_MAX for none */
     ds4_glm53_vision_layer_weights layer[DS4_GLM53_VISION_LAYERS];
 } ds4_glm53_vision_weights;
 #endif
@@ -42,7 +43,30 @@ typedef struct ds4_glm53_vision_weights {
 #define DS4_GLM53_VISION_STREAM 0
 #endif
 
+#include <functional>
 #include "cuda/glm53_vision_norm.cuh"
+#if !defined(__HIP_PLATFORM_AMD__)
+#include "cuda/inkling2_vit_attn.cuh"
+
+// Q, K and V rows packed as the flash tile reads them.
+__global__ static void glm53_vision_pack_kernel(
+        __nv_bfloat16 *qkv, const float *q, const float *k, const float *v, uint64_t count) {
+    const uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) { return; }
+    const uint64_t at = i / 1024u * 3072u + i % 1024u;
+    qkv[at] = __float2bfloat16_rn(q[i]);
+    qkv[at + 1024u] = __float2bfloat16_rn(k[i]);
+    qkv[at + 2048u] = __float2bfloat16_rn(v[i]);
+}
+
+static bool glm53_vision_flash(void) {
+    static const bool on = [] {
+        const char *v = getenv("DS4_GLM53_VIT_FLASH");
+        return !v || v[0] != '0';
+    }();
+    return on;
+}
+#endif
 
 __global__ static void glm53_vision_bias_kernel(
         float          *x,
@@ -206,13 +230,14 @@ __global__ static void glm53_vision_swiglu_bias_kernel(
         const float    *up,
         const uint16_t *up_bias,
         uint64_t        count,
-        uint32_t        width) {
+        uint32_t        width,
+        float           clamp) {
     const uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= count) return;
     const uint32_t d = (uint32_t)(i % width);
-    const float g = fminf(gate[i] + glm53_vision_bf16(gate_bias + d), 10.0f);
+    const float g = fminf(gate[i] + glm53_vision_bf16(gate_bias + d), clamp);
     const float u = fminf(fmaxf(up[i] + glm53_vision_bf16(up_bias + d),
-                                -10.0f), 10.0f);
+                                -clamp), clamp);
     out[i] = (g / (1.0f + expf(-g))) * u;
 }
 
@@ -271,6 +296,34 @@ static const uint16_t *glm53_vision_weight(
 #endif
 }
 
+// The encoder's buffers, from the device or, when a caller lends, packed into its segments.
+struct glm53_vision_loan {
+    std::function<uint8_t *()> more;
+    uint64_t segment;
+    std::vector<ds4_gpu_tensor> held;
+    std::vector<uint64_t> used;
+};
+static glm53_vision_loan *g_glm53_vision_loan;
+
+static ds4_gpu_tensor *glm53_vision_alloc(uint64_t bytes) {
+    glm53_vision_loan *l = g_glm53_vision_loan;
+    if (!l) { return ds4_gpu_tensor_alloc(bytes); }
+    bytes = (bytes + 255u) / 256u * 256u;
+    if (bytes > l->segment) { return NULL; }
+    size_t i = 0;
+    while (i < l->held.size() && bytes > l->segment - l->used[i]) { i++; }
+    if (i == l->held.size()) {
+        ds4_gpu_tensor t = {};
+        t.ptr = l->more();
+        t.bytes = l->segment;
+        if (!t.ptr) { return NULL; }
+        l->held.push_back(t);
+        l->used.push_back(0);
+    }
+    l->used[i] += bytes;
+    return ds4_gpu_tensor_view(&l->held[i], l->used[i] - bytes, bytes);
+}
+
 static int glm53_vision_launch_ok(const char *label) {
     return cuda_ok(cudaGetLastError(), label);
 }
@@ -308,7 +361,7 @@ extern "C" int ds4_gpu_glm53_vision_encode(
     const uint64_t merged4096 = (uint64_t)merged_rows * 4096u;
     int ok = 0;
 #define VISION_ALLOC(name_, count_) do { \
-        name_ = ds4_gpu_tensor_alloc((count_) * sizeof(float)); \
+        name_ = glm53_vision_alloc((count_) * sizeof(float)); \
         if (!(name_)) goto cleanup; \
     } while (0)
     VISION_ALLOC(patch, (uint64_t)rows * 1176u);
@@ -375,7 +428,18 @@ extern "C" int ds4_gpu_glm53_vision_encode(
                     rows, grid_w, 1.0e-5f);
             ok = glm53_vision_launch_ok("GLM-5.3 vision QKV");
         }
-        if (ok) {
+        bool attended = false;
+#if !defined(__HIP_PLATFORM_AMD__)
+        if (ok && glm53_vision_flash()) {
+            // The projected QKV is spent; its F32 buffer holds the packed rows.
+            __nv_bfloat16 *packed = (__nv_bfloat16 *)qkv->ptr;
+            glm53_vision_pack_kernel<<<(unsigned)((row1024 + 255u) / 256u), 256u, 0, DS4_GLM53_VISION_STREAM>>>(
+                    packed, (const float *)q->ptr, (const float *)k->ptr, (const float *)v->ptr, row1024);
+            attended = ink2_vit_flash((float *)attn->ptr, packed, rows, 0u, rows, DS4_GLM53_VISION_STREAM) == cudaSuccess;
+            ok = glm53_vision_launch_ok("GLM-5.3 vision flash attention") && attended;
+        }
+#endif
+        if (ok && !attended) {
             glm53_vision_attention_kernel<<<dim3(rows, 16u, 1u), 32u, 0,
                 DS4_GLM53_VISION_STREAM>>>(
                     (float *)attn->ptr, (const float *)q->ptr,
@@ -431,7 +495,8 @@ extern "C" int ds4_gpu_glm53_vision_encode(
                 (unsigned)((row4096 + 255u) / 256u), 256u, 0,
                 DS4_GLM53_VISION_STREAM>>>(
                     (float *)mid->ptr, (const float *)gate->ptr, gate_bias,
-                    (const float *)up->ptr, up_bias, row4096, 4096u);
+                    (const float *)up->ptr, up_bias, row4096, 4096u,
+                    weights->clamp);
             ok = glm53_vision_launch_ok("GLM-5.3 vision SwiGLU");
         }
         if (ok) ok = ds4_gpu_glm53_matmul_bf16(
@@ -510,7 +575,7 @@ extern "C" int ds4_gpu_glm53_vision_encode(
             up, model_map, model_size, weights->merger_up,
             width, 10240u, tmp, merged_rows);
     if (ok) ok = ds4_gpu_swiglu_tensor(
-            mid, gate, up, (uint32_t)merged10240, 10.0f, 1.0f);
+            mid, gate, up, (uint32_t)merged10240, weights->clamp, 1.0f);
     if (ok) ok = ds4_gpu_glm53_matmul_bf16(
             cur, model_map, model_size, weights->merger_down,
             10240u, width, mid, merged_rows);

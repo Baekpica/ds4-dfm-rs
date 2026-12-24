@@ -84,6 +84,13 @@ public:
     static int class_of(int key) { return glm54_bits(key / GLM54_EXPERTS) == 13; }
     static uint64_t pitch(int cls) { return glm54_expert_bytes(cls ? 13 : 12); }
 
+    // A descriptor of our own past the page cache: O_DIRECT is a property of the open file.
+    static int direct(int file) {
+        const std::string path = "/proc/self/fd/" + std::to_string(file);
+        const int fd = ::open(path.c_str(), O_RDONLY | O_DIRECT);
+        return fd < 0 ? ::open(path.c_str(), O_RDONLY) : fd;
+    }
+
     bool open(const glm54_weights *w, const glm54_part *parts, unsigned count) {
         at_.assign(POOL_KEYS, {-1, 0, 0});
         slot_of_.assign(POOL_KEYS, nullptr);
@@ -92,10 +99,7 @@ public:
             for (unsigned p = 0; p < count; p++) {
                 const uint64_t first = w->layer[il].expert[0];
                 if (first < parts[p].base || first >= parts[p].base + parts[p].bytes) { continue; }
-                // A descriptor of our own: O_DIRECT is a property of the open file.
-                const std::string path = "/proc/self/fd/" + std::to_string(parts[p].fd);
-                int fd = ::open(path.c_str(), O_RDONLY | O_DIRECT);
-                if (fd < 0) { fd = ::open(path.c_str(), O_RDONLY); }
+                const int fd = direct(parts[p].fd);
                 if (fd < 0) { return false; }
                 fds_.push_back(fd);
                 for (unsigned e = 0; e < GLM54_EXPERTS; e++) {
@@ -116,6 +120,7 @@ public:
         ready_.notify_all();
         for (auto &t : workers_) { t.join(); }
         for (int fd : fds_) { close(fd); }
+        collect();
         for (auto &s : segments_) { cudaFreeHost(s.ptr); }
     }
 
@@ -129,14 +134,7 @@ public:
             const int cls = loop < POOL_LOOP_SHARE * (segments_.size() + 1);
             void *p = nullptr;
             if (cudaHostAlloc(&p, POOL_SEGMENT, cudaHostAllocMapped) != cudaSuccess) { return false; }
-            pool_segment s{(uint8_t *)p, cls, {}};
-            for (uint64_t i = 0; i < POOL_SEGMENT / pitch(cls); i++) {
-                slots_.emplace_back();
-                slots_.back().ptr = s.ptr + i * pitch(cls);
-                s.slots.push_back(&slots_.back());
-                class_[cls].push_back(&slots_.back());
-            }
-            segments_.push_back(std::move(s));
+            add((uint8_t *)p, cls);
         }
         return true;
     }
@@ -145,32 +143,25 @@ public:
     // Kernels launched before the call must have finished, and no stream runs.
     bool shrink(uint64_t target) {
         while (bytes() > target) {
-            int best = -1;
-            double low = INFINITY;
-            unsigned in_class[POOL_CLASSES] = {};
-            for (const auto &s : segments_) { in_class[s.cls]++; }
-            const double share = (double)in_class[1] / segments_.size();
-            for (int i = 0; i < (int)segments_.size(); i++) {
-                const auto &s = segments_[i];
-                // Keep the classes near their shares.
-                if (s.cls != (share > POOL_LOOP_SHARE) || in_class[s.cls] < 2) { continue; }
-                double sum = 0;
-                for (const auto *c : s.slots) { sum += c->key < 0 ? 0 : exp2(heat_[c->key] - clock_ / POOL_HALF_LIFE); }
-                if (sum < low) { low = sum; best = i; }
-            }
-            if (best < 0) { return false; }
-            cancel(segments_[best]);
-            for (auto *c : segments_[best].slots) {
-                if (c->key >= 0) { slot_of_[c->key] = nullptr; }
-                c->key = -1;
-                c->dead = true;
-            }
-            auto &list = class_[segments_[best].cls];
-            list.erase(std::remove_if(list.begin(), list.end(), [](const pool_slot *c) { return c->dead; }), list.end());
-            cudaFreeHost(segments_[best].ptr);
-            segments_.erase(segments_.begin() + best);
+            pool_segment s;
+            if (!take(&s)) { return false; }
+            cudaFreeHost(s.ptr);
         }
         return true;
+    }
+
+    // Lend the least used segment as plain memory, under shrink's conditions.
+    // Freeing it and allocating anew stalls a full host in reclaim.
+    uint8_t *lend() {
+        pool_segment s;
+        if (bytes() <= GLM54_POOL_MIN / 2 || !take(&s)) { return nullptr; }
+        lent_.push_back({s.ptr, s.cls, {}});
+        return s.ptr;
+    }
+
+    void collect() {
+        for (const auto &s : lent_) { add(s.ptr, s.cls); }
+        lent_.clear();
     }
 
     // Fill empty slots with the given experts, most used first.
@@ -234,19 +225,22 @@ public:
         return !failed_.load();
     }
 
-    // Read a whole file into `dst`.
-    bool file(uint8_t *dst, int fd, uint64_t bytes) {
+    // Read `bytes` of a file at `offset` into `dst`, which has room up to the next page.
+    bool file(uint8_t *dst, int file, uint64_t offset, uint64_t bytes) {
+        const int fd = direct(file);
+        if (fd < 0) { return false; }
         std::atomic<int> pending{0};
         {
             std::lock_guard<std::mutex> l(mutex_);
             for (uint64_t at = 0; at < bytes; at += POOL_PIECE) {
                 const uint64_t n = std::min<uint64_t>(POOL_PIECE, bytes - at);
                 pending.fetch_add(1);
-                urgent_.push_back({&pending, dst + at, fd, at, n, n});
+                urgent_.push_back({&pending, dst + at, fd, offset + at, (n + 4095) / 4096 * 4096, n});
             }
         }
         ready_.notify_all();
         while (pending.load(std::memory_order_acquire) > 0) { std::this_thread::yield(); }
+        close(fd);
         return !failed_.load();
     }
 
@@ -333,7 +327,47 @@ private:
     double clock_ = 0;
     std::deque<pool_slot> slots_;
     std::vector<pool_slot *> class_[POOL_CLASSES], free_[POOL_CLASSES];
-    std::vector<pool_segment> segments_;
+    std::vector<pool_segment> segments_, lent_;
+
+    void add(uint8_t *ptr, int cls) {
+        pool_segment s{ptr, cls, {}};
+        for (uint64_t i = 0; i < POOL_SEGMENT / pitch(cls); i++) {
+            slots_.emplace_back();
+            slots_.back().ptr = ptr + i * pitch(cls);
+            s.slots.push_back(&slots_.back());
+            class_[cls].push_back(&slots_.back());
+        }
+        segments_.push_back(std::move(s));
+    }
+
+    // Empty the least used segment and hand it over.
+    bool take(pool_segment *out) {
+        int best = -1;
+        double low = INFINITY;
+        unsigned in_class[POOL_CLASSES] = {};
+        for (const auto &s : segments_) { in_class[s.cls]++; }
+        const double share = (double)in_class[1] / segments_.size();
+        for (int i = 0; i < (int)segments_.size(); i++) {
+            const auto &s = segments_[i];
+            // Keep the classes near their shares.
+            if (s.cls != (share > POOL_LOOP_SHARE) || in_class[s.cls] < 2) { continue; }
+            double sum = 0;
+            for (const auto *c : s.slots) { sum += c->key < 0 ? 0 : exp2(heat_[c->key] - clock_ / POOL_HALF_LIFE); }
+            if (sum < low) { low = sum; best = i; }
+        }
+        if (best < 0) { return false; }
+        cancel(segments_[best]);
+        for (auto *c : segments_[best].slots) {
+            if (c->key >= 0) { slot_of_[c->key] = nullptr; }
+            c->key = -1;
+            c->dead = true;
+        }
+        auto &list = class_[segments_[best].cls];
+        list.erase(std::remove_if(list.begin(), list.end(), [](const pool_slot *c) { return c->dead; }), list.end());
+        *out = std::move(segments_[best]);
+        segments_.erase(segments_.begin() + best);
+        return true;
+    }
     std::vector<int> fds_, queue_;
     size_t next_ = 0;
     std::deque<pool_slot *> staged_;

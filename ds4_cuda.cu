@@ -2095,12 +2095,17 @@ static const char *cuda_model_range_resolve(const void *model_map,
     return NULL;
 }
 
-// A model file staged whole for one call: its offsets resolve there first.
+// A model file staged for one call: its offsets resolve there first. Piece i
+// starts at i * STAGED_STRIDE and overlaps the next, so no tensor straddles.
+enum : uint64_t { STAGED_PIECE = 512ull << 20, STAGED_STRIDE = 384ull << 20 };
 static const void *g_staged_map;
-static const char *g_staged_ptr;
+static std::vector<const char *> g_staged;
 
 static const char *cuda_model_range_ptr(const void *model_map, uint64_t offset, uint64_t bytes, const char *what) {
-    if (g_staged_map && model_map == g_staged_map) { return g_staged_ptr + offset; }
+    if (g_staged_map && model_map == g_staged_map) {
+        return bytes <= STAGED_PIECE - STAGED_STRIDE && offset / STAGED_STRIDE < g_staged.size()
+                   ? g_staged[offset / STAGED_STRIDE] + offset % STAGED_STRIDE : nullptr;
+    }
     if (bytes == 0) return cuda_model_ptr(model_map, offset);
 
     /* A current whole-model device copy is authoritative.  A later model map

@@ -12,13 +12,22 @@ using bf = __nv_bfloat16;
 constexpr double ROPE_THETA = 8e6;
 constexpr float MLA_SCALE = 1.f / 16.f;   // 256^-0.5
 
-// Multimodal rope: the 32 frequencies split 8 / 12 / 12 over time, height and width.
-enum { MROPE_T = 8, MROPE_H = 12 };
+// Multimodal rope: the 32 frequencies go to time, height and width in turn
+// until each has its 8, 12 or 12; a spent axis passes its turn on.
+__device__ constexpr unsigned mrope_axis(unsigned pair) {
+    unsigned left[3] = {8, 12, 12}, axis = 0;
+    for (unsigned j = 0; j <= pair; j++) {
+        axis = j % 3;
+        while (!left[axis]) { axis = (axis + 1) % 3; }
+        left[axis]--;
+    }
+    return axis;
+}
 
 // cos and sin of each row's 32 rotary pairs. Without `media`, row r sits at pos + r on all three axes.
 __global__ void phases(float2 *out, unsigned pos, const int *media) {
-    const unsigned j = threadIdx.x, r = blockIdx.x, axis = j < MROPE_T ? 0 : j < MROPE_T + MROPE_H ? 1 : 2;
-    const double p = media ? double(media[r * 3 + axis]) : double(pos + r);
+    const unsigned j = threadIdx.x, r = blockIdx.x;
+    const double p = media ? double(media[r * 3 + mrope_axis(j)]) : double(pos + r);
     double sine, cosine;
     sincos(p * pow(ROPE_THETA, -double(j) / 32.), &sine, &cosine);
     out[r * 32 + j] = make_float2(float(cosine), float(sine));

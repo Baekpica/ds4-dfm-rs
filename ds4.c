@@ -9618,6 +9618,7 @@ static void config_validate_model(const ds4_model *m) {
 
 #ifndef DS4_NO_GPU
 enum { GLM53_VISION_OUT = 4096 };
+#define GLM53_VISION_CLAMP 10.0f   /* swiglu_limit */
 static ds4_tensor *glm53_vision_required_tensor(
         const ds4_model *m,
         const char      *name,
@@ -9682,7 +9683,7 @@ static void glm53_vision_validate_sidecar(const ds4_model *m) {
 
 // `root`: the tensor prefix. `width`: the text hidden size the merger writes.
 static void glm53_vision_weights_bind(
-        ds4_glm53_vision_weights *w, const ds4_model *m, const char *root, uint32_t width) {
+        ds4_glm53_vision_weights *w, const ds4_model *m, const char *root, uint32_t width, float clamp) {
 
     static const uint64_t d1024[] = {1024u};
     static const uint64_t d4096[] = {4096u};
@@ -9701,6 +9702,7 @@ static void glm53_vision_weights_bind(
 
     memset(w, 0, sizeof(*w));
     w->out_width = width;
+    w->clamp = clamp;
     char name[160];
 #define VISION_OFFSET(suffix_, rank_, dims_) \
     (snprintf(name, sizeof(name), "%svisual.%s", root, suffix_), \
@@ -75048,7 +75050,7 @@ int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt) {
 #ifndef DS4_NO_GPU
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_GLM53_VQ) {
         /* Rust validates the logical patch geometry and token IDs in the release. */
-        glm53_vision_weights_bind(&e->vision_weights, &e->model, "model.", GLM53_VISION_OUT);
+        glm53_vision_weights_bind(&e->vision_weights, &e->model, "model.", GLM53_VISION_OUT, GLM53_VISION_CLAMP);
         e->vision_image_token = 154854;
         e->vision_start_token = 154830;
         e->vision_end_token = 154831;
@@ -75114,7 +75116,7 @@ int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt) {
             e->vision_image_token = NEMO_IMG;
         } else if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_GLM54_VQ) {
             // GLM-5.3's tower with a 6144-wide merger, read from its part per request.
-            glm53_vision_weights_bind(&e->vision_weights, &e->vision_model, "", GLM54_H);
+            glm53_vision_weights_bind(&e->vision_weights, &e->vision_model, "", GLM54_H, FLT_MAX);
             e->vision_image_token = GLM54_IMAGE;
             e->vision_start_token = GLM54_IMAGE_START;
             e->vision_end_token = GLM54_IMAGE_END;
@@ -75146,7 +75148,7 @@ int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt) {
             e->vision_end_token = 128002;
         } else {
             glm53_vision_validate_sidecar(&e->vision_model);
-            glm53_vision_weights_bind(&e->vision_weights, &e->vision_model, "model.", GLM53_VISION_OUT);
+            glm53_vision_weights_bind(&e->vision_weights, &e->vision_model, "model.", GLM53_VISION_OUT, GLM53_VISION_CLAMP);
             e->vision_image_token = (int)required_u32(
                     &e->vision_model, "glm5-next-vision.image_token_id");
             e->vision_start_token = (int)required_u32(

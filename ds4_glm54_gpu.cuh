@@ -1167,20 +1167,24 @@ extern "C" bool ds4_gpu_glm54_vision(glm54_gpu_weights *w, const ds4_glm53_visio
                                      uint64_t bytes, const glm54_picture *pictures, uint32_t count, uint16_t *out) {
     if (!w || !w->pool || !tower || !pictures || !count || !out || !glm54_ready() ||
         cudaStreamSynchronize(ds4_current_stream()) != cudaSuccess) { return false; }
-    // The encoder's working rows (ds4_gpu_glm53_vision_encode) and the tower itself.
-    constexpr uint64_t PATCH = (1176 + 8 * 1024 + 3 * 4096) * sizeof(float);
+    // The tower and the encoder's rows sit in segments the pool lends.
+    static_assert(glm54::POOL_SEGMENT == STAGED_PIECE);
+    glm54::expert_pool &pool = *w->pool;
+    bool ok = true;
     uint64_t most = 0;
     for (uint32_t i = 0; i < count; i++) { most = std::max(most, (uint64_t)pictures[i].grid_h * pictures[i].grid_w); }
-    const uint64_t loan = bytes + most * PATCH, held = w->pool->bytes();
-    if (held < GLM54_POOL_MIN / 2 + loan || !w->pool->shrink(held - loan)) { return false; }
-
-    void *stage = nullptr;
-    bool ok = cudaHostAlloc(&stage, bytes, cudaHostAllocMapped) == cudaSuccess && w->pool->file((uint8_t *)stage, fd, bytes);
-    std::vector<float> rows(ok ? most / 4 * GLM54_H : 0);
-    g_staged_ptr = (const char *)stage;
+    std::vector<float> rows(most / 4 * GLM54_H);
+    for (uint64_t at = 0; ok && at < bytes; at += STAGED_STRIDE) {
+        uint8_t *piece = pool.lend();
+        ok = piece && pool.file(piece, fd, at, std::min<uint64_t>(STAGED_PIECE, bytes - at));
+        g_staged.push_back((const char *)piece);
+    }
+    glm53_vision_loan loan{[&] { return pool.lend(); }, STAGED_PIECE, {}, {}};
+    g_glm53_vision_loan = &loan;
     g_staged_map = map;
     for (uint32_t i = 0; ok && i < count; i++) {
         const glm54_picture &p = pictures[i];
+        std::fill(loan.used.begin(), loan.used.end(), 0);
         ok = ds4_gpu_glm53_vision_encode(rows.data(), p.patches, p.grid_h, p.grid_w, map, bytes, tower) != 0;
         const size_t values = (size_t)p.grid_h * p.grid_w / 4 * GLM54_H;
         for (size_t k = 0; ok && k < values; k++) {
@@ -1189,8 +1193,9 @@ extern "C" bool ds4_gpu_glm54_vision(glm54_gpu_weights *w, const ds4_glm53_visio
         }
     }
     g_staged_map = nullptr;
+    g_staged.clear();
+    g_glm53_vision_loan = nullptr;
     ok = cudaStreamSynchronize(ds4_current_stream()) == cudaSuccess && ok;
-    if (stage) { cudaFreeHost(stage); }
-    // The pool takes its memory back a segment per call.
+    pool.collect();
     return ok;
 }
