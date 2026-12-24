@@ -59,6 +59,7 @@ enum { GLM54_BOOK = 8192 * 8 };   // every codebook in the 13-bit kernels' size
     X(selected, GLM54_LOOP_CHAINS * GLM54_TOPK * 4)
 
 enum { GLM54_PAIRS = 16384, GLM54_ALIGN = 256, GLM54_MIN_WIDE = 128 };
+enum { GLM54_COPIES = 32 };   // records a batch keeps in device memory
 enum { GLM54_MAP_ROWS = 4096, GLM54_ATT_ROWS = 2048 };   // rows mapped, and rows attending, at a time
 static_assert(GLM54_WINDOW_ROWS % GLM54_MARK_ROWS == 0 && GLM54_ATT_ROWS + GLM54_WINDOW <= GLM54_MARK_ROWS);
 
@@ -77,6 +78,7 @@ struct glm54_views {
     glm54::pair_ref *refs;
     uint32_t *tokens;
     mw_item *items;
+    uint8_t *copies;
 };
 
 struct glm54_scratch {
@@ -114,6 +116,7 @@ static uint64_t glm54_lay(glm54_views *v, uint8_t *base, unsigned cap, unsigned 
     take(v->refs, pairs * sizeof(glm54::pair_ref));
     take(v->tokens, pairs * 4);
     take(v->items, 3 * (GLM54_EXPERTS + pairs / MW_BT) * sizeof(mw_item));
+    take(v->copies, (uint64_t)GLM54_COPIES * glm54_expert_bytes(13));
     return at;
 }
 
@@ -640,11 +643,7 @@ static cudaEvent_t glm54_event(unsigned slot) {
     });
     return events[slot % 256];
 }
-static bool glm54_wait(cudaEvent_t e) {
-    cudaError_t rc;
-    while ((rc = cudaEventQuery(e)) == cudaErrorNotReady) {}
-    return rc == cudaSuccess;
-}
+static bool glm54_wait(cudaEvent_t e) { return cudaEventSynchronize(e) == cudaSuccess; }
 
 static glmvq_matrix glm54_matrix(const uint8_t *p, unsigned bits, unsigned rows, unsigned cols) {
     const uint8_t *gain = p + GLM54_GVQ_HEAD, *low = gain + rows * sizeof(__half);
@@ -702,13 +701,15 @@ static bool glm54_experts_one(const glm54_run &r, unsigned il, unsigned eval) {
 }
 
 /* A batch of experts over the whole call: host-built work lists, then gate,
- * up, SwiGLU, down and the weighted scatter into h.
+ * up, SwiGLU, down and the weighted scatter into h. The GPU's L2 does not
+ * hold pinned host memory (4 MiB re-read at 231 GB/s, 1,600 from device
+ * memory), so a record that several items read is copied over first.
  *
  *   pairs of the batch, grouped by expert -> items of at most 64 pairs
  *   pairs of the batch, grouped by token  -> runs */
 struct glm54_batch {
     std::vector<std::pair<unsigned, const uint8_t *>> experts;   // id, record
-    unsigned pairs = 0;
+    unsigned pairs = 0, copies = 0;
 };
 
 struct glm54_routes {
@@ -734,9 +735,14 @@ static bool glm54_run_batch(const glm54_run &r, unsigned il, const glm54_routes 
     const auto *zero = (const uint8_t *)r.w->plane->ptr;
     static thread_local std::vector<uint32_t> count;
     count.assign(r.n + 1, 0);
-    unsigned pair = 0, nitems = 0;
-    for (const auto &[e, record] : b.experts) {
+    unsigned pair = 0, nitems = 0, copies = 0;
+    for (auto &[e, record] : b.experts) {
         const unsigned begin = routes.first[e], total = routes.first[e + 1] - begin;
+        if (total > MW_BT) {
+            uint8_t *copy = v.copies + (size_t)copies++ * glm54_expert_bytes(13);
+            copy_record<<<8 * g_cuda_sm_count, 256, 0, r.st>>>((uint4 *)copy, (const uint4 *)record, glm54_expert_bytes(bits) / 16);
+            record = copy;
+        }
         for (unsigned a = 0; a < total; a += MW_BT) {
             for (unsigned m = 0; m < 3; m++) {
                 const glmvq_matrix x = glm54_matrix(glm54_part_of(record, bits, m), bits, m == 2 ? GLM54_H : GLM54_EXPERT_FFN,
@@ -789,7 +795,7 @@ static bool glm54_run_batch(const glm54_run &r, unsigned il, const glm54_routes 
                                          nullptr, v.down, GLM54_H, GLM54_EXPERT_FFN, sms, r.st) != cudaSuccess) { return false; }
     scatter<<<dim3(GLM54_H / 256, nruns), 256, 0, r.st>>>((float *)v.h, v.down, v.runs, v.refs);
     b.experts.clear();
-    b.pairs = 0;
+    b.pairs = b.copies = 0;
     return cudaEventRecord(done, r.st) == cudaSuccess && cuda_ok(cudaGetLastError(), "GLM-5.4 routed experts");
 }
 
@@ -830,9 +836,10 @@ static bool glm54_experts_rows(const glm54_run &r, unsigned il, unsigned eval, u
     auto put = [&](unsigned e, const uint8_t *record) {
         const unsigned count = routes.first[e + 1] - routes.first[e];
         // An expert hotter than a batch cannot occur below PAIRS rows.
-        if (b.pairs + count > GLM54_PAIRS && !launch()) { return false; }
+        if ((b.pairs + count > GLM54_PAIRS || b.copies == GLM54_COPIES) && !launch()) { return false; }
         b.experts.push_back({e, record});
         b.pairs += count;
+        b.copies += count > MW_BT;
         return true;
     };
     // Only the last rows say what decode will route to.
@@ -874,7 +881,7 @@ static bool glm54_experts_rows(const glm54_run &r, unsigned il, unsigned eval, u
         const bool resident = pool.resident(key);
         if (resident && !count) { continue; }
         // Staging slots come back only from launched batches.
-        if (b.pairs + count > GLM54_PAIRS || held.size() >= GROUP) {
+        if (b.pairs + count > GLM54_PAIRS || b.copies == GLM54_COPIES || held.size() >= GROUP) {
             if (!flush()) { return false; }
         }
         pool_slot *s = resident ? pool.get(key, pool.serial, urgency::now) : pool.stream_next(il);
