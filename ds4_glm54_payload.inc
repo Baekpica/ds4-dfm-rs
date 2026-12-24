@@ -12,7 +12,7 @@ static uint64_t glm54_payload_body(const glm54_gpu_graph *g, uint32_t n) {
 }
 
 static uint64_t glm54_payload_bytes(const glm54_gpu_graph *g, uint32_t n) {
-    if (!g || g->media || g->trial_n || !n || n > g->ctx || g->position != n) { return 0; }
+    if (!g || g->seen_n || g->trial_n || !n || n > g->ctx || g->position != n) { return 0; }
     return DS4_SESSION_PAYLOAD_U32_FIELDS * sizeof(uint32_t) + glm54_payload_body(g, n);
 }
 

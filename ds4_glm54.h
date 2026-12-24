@@ -125,6 +125,13 @@ typedef struct {
     uint32_t rows;
 } glm54_media;
 
+// An image's placeholder run in the live rows and a hash of its pixels.
+enum { GLM54_IMAGES = 4 };
+typedef struct {
+    uint32_t start, count;
+    uint64_t tag;
+} glm54_image;
+
 typedef struct {
     glm54_layer layer[GLM54_ALL_LAYERS];
     glm54_span norm, lm, embed, loop_gate[GLM54_CYCLES], loop_bias[GLM54_CYCLES];
@@ -188,9 +195,11 @@ struct glm54_gpu_graph {
     int trial[GLM54_VERIFY];              // rows run but not committed
     unsigned trial_n;
     glm54_media image;                    // while an image prompt is read
+    glm54_image seen[GLM54_IMAGES];       // images of the live rows, in order
+    unsigned seen_n;
     int delta;
     unsigned misses;                      // experts the last call had to wait for
-    bool mtp, owner, media;
+    bool mtp, owner;
 };
 
 #ifdef __cplusplus

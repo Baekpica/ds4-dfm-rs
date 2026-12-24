@@ -1,9 +1,28 @@
 /* Rows are positional: a prompt that leaves the live history resumes at the
  * common prefix, or at the last window mark below it (ds4_glm54.h). */
-static uint32_t glm54_sync_keep(ds4_session *s, const ds4_tokens *p) {
+static uint32_t glm54_media_keep(ds4_session *s, const ds4_tokens *p, const glm54_image *images, uint32_t count) {
     const glm54_gpu_graph *g = s->glm54;
-    if (!p || p->len <= 0 || !g || g->media || !s->checkpoint_valid || g->position != (uint32_t)s->checkpoint.len) { return 0; }
-    return ds4_gpu_glm54_keep(g, session_keep_prefix(s, p));
+    if (!p || p->len <= 0 || !g || !s->checkpoint_valid || g->position != (uint32_t)s->checkpoint.len) { return 0; }
+    // Placeholders do not name pixels: cut at the first image not shared.
+    uint32_t keep = session_keep_prefix(s, p);
+    for (uint32_t i = 0; i < g->seen_n || i < count; i++) {
+        const uint32_t held = i < g->seen_n ? g->seen[i].start : UINT32_MAX, asked = i < count ? images[i].start : UINT32_MAX;
+        if (held == asked && g->seen[i].count == images[i].count && g->seen[i].tag == images[i].tag) { continue; }
+        const uint32_t first = held < asked ? held : asked;
+        keep = keep < first ? keep : first;
+        break;
+    }
+    return ds4_gpu_glm54_keep(g, keep);
+}
+static uint32_t glm54_sync_keep(ds4_session *s, const ds4_tokens *p) { return glm54_media_keep(s, p, NULL, 0); }
+
+// Leave `start` rows live, or none if they cannot be resumed.
+static uint32_t glm54_resume(ds4_session *s, uint32_t start) {
+    if (start && start < s->glm54->position) {
+        if (ds4_gpu_glm54_rewind(s->glm54, start)) { session_rewound(s, start); } else { start = 0; }
+    }
+    if (!start) { ds4_session_invalidate(s); }
+    return start;
 }
 
 static int glm54_rows(ds4_session *s, const int *tokens, uint32_t rows, bool read_logits, char *err, size_t errlen) {
@@ -45,10 +64,10 @@ static int glm54_session_sync(ds4_session *s, const ds4_tokens *p, char *err, si
     uint32_t start = glm54_sync_keep(s, p);
     const uint32_t end = (uint32_t)p->len;
     if (start == end && start == g->position) { return 0; }
-    if (start && start < g->position) {
-        if (ds4_gpu_glm54_rewind(g, start)) { session_rewound(s, start); } else { start = 0; }
-    }
-    if (!start) { ds4_session_invalidate(s); }
+    start = glm54_resume(s, start);
+    // The kept rows end below the first image.
+    g->seen_n = 0;
+    g->delta = 0;
     return glm54_prefill(s, p, start, err, errlen);
 }
 
@@ -124,16 +143,17 @@ int ds4_session_glm54_commit(ds4_session *s, int keep, char *err, size_t len) {
  * after it goes on past the larger. */
 static int glm54_image_sync(ds4_session *s, const ds4_tokens *p, const ds4_ling3vl_image_input *images, uint32_t count,
                             char *err, size_t len) {
-    enum { MAX_IMAGES = 4, MAX_TOKENS = 8000, PATCH = 1176 };
+    enum { MAX_TOKENS = 8000, PATCH = 1176 };
     ds4_engine *e = s ? s->engine : NULL;
     if (!ds4_session_is_glm54(s) || !e->vision_model.map || !e->vision_weights.out_width || !p || p->len <= 0 ||
-        p->len > s->ctx_size || !images || !count || count > MAX_IMAGES) {
+        p->len > s->ctx_size || !images || !count || count > GLM54_IMAGES) {
         payload_set_err(err, len, "invalid GLM-5.4 image input or encoder");
         return 1;
     }
     int *feature = xmalloc((size_t)p->len * sizeof(int)), *axes = xmalloc((size_t)p->len * 3 * sizeof(int));
     uint16_t *rows = NULL;
-    glm54_picture pictures[MAX_IMAGES];
+    glm54_picture pictures[GLM54_IMAGES];
+    glm54_image seen[GLM54_IMAGES];
     uint32_t total = 0;
     int at = 0, pos = 0, rc = 1;
     const char *why = "invalid GLM-5.4 patch grid or image span";
@@ -155,6 +175,9 @@ static int glm54_image_sync(ds4_session *s, const ds4_tokens *p, const ds4_ling3
         for (size_t k = 0; k < (size_t)h * w * 4 * PATCH; k++) {
             if (!isfinite(images[i].patches[k])) { goto done; }
         }
+        // Equal pixels in another grid are another image.
+        const uint64_t grid = (uint64_t)h << 32 | w;
+        seen[i] = (glm54_image){(uint32_t)at, h * w, hash_bytes(images[i].patches, (uint64_t)h * w * 4 * PATCH * sizeof(float)) ^ grid};
         for (uint32_t k = 0; k < h * w; k++, at++) {
             if (p->v[at] != GLM54_IMAGE) { goto done; }
             feature[at] = (int)total++;
@@ -166,18 +189,30 @@ static int glm54_image_sync(ds4_session *s, const ds4_tokens *p, const ds4_ling3
         pictures[i] = (glm54_picture){images[i].patches, images[i].grid_h, images[i].grid_w};
     }
     if (ds4_session_ensure_graph(s, err, len)) { why = NULL; goto done; }
-    rows = malloc((size_t)total * GLM54_H * sizeof(*rows));
-    if (!rows || !ds4_gpu_glm54_vision(e->weights.glm54->device, &e->vision_weights, e->vision_model.map, e->vision_model.fd,
-                                       e->vision_model.size, pictures, count, rows)) {
+    const uint32_t start = glm54_media_keep(s, p, seen, count);
+    // The predictor embeds up to CARRY rows below `start` again.
+    uint32_t skip = 0, held = 0;
+    while (skip < count && seen[skip].start + seen[skip].count + GLM54_CARRY <= start) { held += seen[skip++].count; }
+    rows = malloc((size_t)(total - held + 1) * GLM54_H * sizeof(*rows));
+    if (!rows || (skip < count && !ds4_gpu_glm54_vision(e->weights.glm54->device, &e->vision_weights, e->vision_model.map,
+                                                        e->vision_model.fd, e->vision_model.size, pictures + skip, count - skip,
+                                                        rows))) {
         why = "GLM-5.4 image encoding failed";
         goto done;
     }
-    // Equal token grids can carry other pixels: an image prompt starts cold.
-    ds4_session_invalidate(s);
-    s->glm54->image = (glm54_media){rows, feature, axes, (uint32_t)p->len};
-    s->glm54->delta = pos - p->len;
-    s->glm54->media = true;
-    rc = glm54_prefill(s, p, 0, err, len);
+    for (int i = 0; i < p->len; i++) { feature[i] = feature[i] < (int)held ? -1 : feature[i] - (int)held; }
+    const uint32_t from = glm54_resume(s, start);
+    if (from != start) {
+        // Only a failed device copy ends here; the encoded rows no longer cover the prompt.
+        why = "GLM-5.4 image prefix could not be resumed";
+        goto done;
+    }
+    glm54_gpu_graph *g = s->glm54;
+    g->image = (glm54_media){rows, feature, axes, (uint32_t)p->len};
+    g->delta = pos - p->len;
+    memcpy(g->seen, seen, count * sizeof(*seen));
+    g->seen_n = count;
+    rc = glm54_prefill(s, p, start, err, len);
     s->glm54->image = (glm54_media){0};
     why = NULL;
 done:

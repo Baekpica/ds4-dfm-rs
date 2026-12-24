@@ -297,7 +297,7 @@ static void glm54_unmap(glm54_gpu_graph *g, unsigned rows) {
 extern "C" void ds4_gpu_glm54_reset(glm54_gpu_graph *g) {
     if (!g) { return; }
     g->position = g->low = g->high = g->drafted = g->held = g->trial_n = 0;
-    g->media = false;
+    g->seen_n = 0;
     g->delta = 0;
     g->image = {};
 }
