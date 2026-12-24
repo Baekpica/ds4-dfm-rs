@@ -793,7 +793,8 @@ static bool glm54_run_batch(const glm54_run &r, unsigned il, const glm54_routes 
     return cudaEventRecord(done, r.st) == cudaSuccess && cuda_ok(cudaGetLastError(), "GLM-5.4 routed experts");
 }
 
-// The routed experts of every row of the call: resident ones first, then the absent as they arrive.
+/* The routed experts of every row of the call, in id order whatever is
+ * resident: the same prompt then gives the same logits on every run. */
 static bool glm54_experts_rows(const glm54_run &r, unsigned il, unsigned eval, unsigned *lists) {
     using namespace glm54;
     const glm54_views &v = *r.v;
@@ -834,58 +835,60 @@ static bool glm54_experts_rows(const glm54_run &r, unsigned il, unsigned eval, u
         b.pairs += count;
         return true;
     };
-    std::vector<unsigned> absent;
-    for (unsigned e = 0; e < GLM54_EXPERTS; e++) {
-        if (routes.first[e + 1] == routes.first[e]) { continue; }
-        const int key = expert_pool::key_of(il, e);
-        if (!pool.resident(key)) { absent.push_back(e); continue; }
-        pool_slot *s = pool.get(key, pool.serial, urgency::now);
-        if (!put(e, s->ptr)) { return false; }
-        due.push_back(s);
-    }
     // Only the last rows say what decode will route to.
     for (unsigned i = r.n > GLM54_WINDOW ? pairs - GLM54_WINDOW * GLM54_USED : 0; i < pairs; i++) {
         pool.touch(expert_pool::key_of(il, p.ids[i]));
     }
-    if (!launch()) { return false; }
 
     if (!r.stream) {
-        for (unsigned e : absent) {
-            pool_slot *s = pool.get(expert_pool::key_of(il, e), pool.serial, urgency::now);
-            if (!s) {
-                // Every slot serves this layer: finish its kernels and reuse them.
-                if (!launch() || cudaStreamSynchronize(r.st) != cudaSuccess) { return false; }
-                pool.serial++;
-                s = pool.get(expert_pool::key_of(il, e), pool.serial, urgency::now);
-                if (!s) { return false; }
-            }
-            if (!put(e, s->ptr)) { return false; }
-            due.push_back(s);
+        // A class holds more slots than a layer has experts. Ask for all, then wait for each.
+        pool_slot *slot[GLM54_EXPERTS] = {};
+        for (unsigned e = 0; e < GLM54_EXPERTS; e++) {
+            if (routes.first[e + 1] == routes.first[e]) { continue; }
+            slot[e] = pool.get(expert_pool::key_of(il, e), pool.serial, urgency::now);
+            if (!slot[e]) { return false; }
+        }
+        for (unsigned e = 0; e < GLM54_EXPERTS; e++) {
+            if (!slot[e]) { continue; }
+            if (!put(e, slot[e]->ptr)) { return false; }
+            due.push_back(slot[e]);
         }
         return launch();
     }
-    std::vector<pool_slot *> held;
+
+    std::vector<pool_slot *> held;   // staging slots the open batch reads
     static unsigned retire_events = 0;
     auto flush = [&] {
         if (!launch()) { return false; }
+        if (held.empty()) { return true; }
         cudaEvent_t done = glm54_event(160 + retire_events++ % 96);
         if (cudaEventRecord(done, r.st) != cudaSuccess) { return false; }
         for (auto *s : held) { pool.stream_retire(s, done); }
         held.clear();
         return true;
     };
-    enum { GROUP = 12 };
-    while (pool_slot *s = pool.stream_next(il)) {
-        const unsigned e = s->key % GLM54_EXPERTS, count = routes.first[e + 1] - routes.first[e];
-        if (!count) { pool.wait(s); pool.stream_retire(s, nullptr); continue; }
-        if (s->pending.load() > 0 && !held.empty() && !flush()) { return false; }
+    enum { GROUP = 16 };
+    for (unsigned e = 0; e < GLM54_EXPERTS; e++) {
+        const unsigned count = routes.first[e + 1] - routes.first[e];
+        const int key = expert_pool::key_of(il, e);
+        const bool resident = pool.resident(key);
+        if (resident && !count) { continue; }
+        // Staging slots come back only from launched batches.
+        if (b.pairs + count > GLM54_PAIRS || held.size() >= GROUP) {
+            if (!flush()) { return false; }
+        }
+        pool_slot *s = resident ? pool.get(key, pool.serial, urgency::now) : pool.stream_next(il);
+        if (!s || s->key != key) { return false; }
+        if (s->pending.load() > 0 && b.pairs && !flush()) { return false; }
         if (!pool.wait(s)) { return false; }
-        if (b.pairs + count > GLM54_PAIRS && !flush()) { return false; }
+        if (!count) {
+            pool.stream_retire(s, nullptr);
+            continue;
+        }
         if (!put(e, s->ptr)) { return false; }
-        held.push_back(s);
-        if (held.size() >= GROUP && !flush()) { return false; }
+        if (!resident) { held.push_back(s); }
     }
-    return held.empty() || flush();
+    return flush();
 }
 
 static bool glm54_eval(const glm54_run &r, unsigned il, unsigned cycle, unsigned eval, uint32_t *selected, unsigned *lists) {

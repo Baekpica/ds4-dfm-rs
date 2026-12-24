@@ -128,16 +128,18 @@ __global__ void combine(float *h, const float *shared, const float *parts, const
 struct token_run { uint32_t token, first, count; };
 struct pair_ref { uint32_t row; float weight; };
 
-// h[token] += sum weight * down[pair], one block column per run.
+// h[token] += weight * down[pair], pair after pair: how a layer's experts
+// split into batches leaves the sum alone. One block column per run.
 __global__ void scatter(float *h, const bf *down, const token_run *runs, const pair_ref *pairs) {
     const token_run r = runs[blockIdx.y];
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
-    float v = 0.f;
+    h += (size_t)r.token * GLM54_H + i;
+    float v = *h;
     for (unsigned k = 0; k < r.count; k++) {
         const pair_ref p = pairs[r.first + k];
         v = fmaf(p.weight, float(down[(size_t)p.row * GLM54_H + i]), v);
     }
-    h[(size_t)r.token * GLM54_H + i] += v;
+    *h = v;
 }
 
 __global__ void count_ids(uint32_t *out, unsigned first) {
