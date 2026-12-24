@@ -4,7 +4,7 @@
 #include <cuda_runtime.h>
 #include "../ds4_glm54.h"
 #include "xing41_fa8.cuh"
-#include "flash_tiles.cuh"
+#include "flash_hvq.cuh"
 #include <cublas_v2.h>
 
 namespace glm54 {
@@ -122,15 +122,6 @@ __global__ void value(float *out, const bf *latent, const byte *w) {
     if (!lane) { out[h * GLM54_VALUE + r] = sum; }
 }
 
-// h += shared + sum_k w_k part_k for one row's eight experts.
-__global__ void combine(float *h, const float *shared, const float *parts, const float *weights) {
-    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
-    float v = 0.f;
-    #pragma unroll
-    for (unsigned k = 0; k < GLM54_USED; k++) { v = fmaf(weights[k], parts[(size_t)k * GLM54_H + i], v); }
-    h[i] += v + shared[i];
-}
-
 // Routed pairs of one token inside a batch: `count` entries of `pairs` from `first`.
 struct token_run { uint32_t token, first, count; };
 struct pair_ref { uint32_t row; float weight; };
@@ -190,6 +181,130 @@ static cudaError_t run_experts(const expert_run &r, unsigned sms, cudaStream_t s
         r.mid_scale, nullptr, nullptr, nullptr, nullptr, 0.f, r.out});
     return cudaGetLastError();
 }
+
+/* One token's experts, as flash_row runs INTELLECT-4's: books by cp.async,
+ * 2,048 weights at a time and AHEAD blocks asked for while one is summed. A
+ * row of gate or up takes three blocks, a row of down one. */
+namespace one_row {
+using namespace flash_row;
+enum { BOOKS = 8192 * GLMVQ_VECTOR, ROW_BLOCKS = GLM54_H / BLOCK, HIDDEN_SLOTS = 2 * ROW_BLOCKS };
+
+struct job {
+    const byte *record[GLM54_USED];
+    const byte *book;
+    const float *x;                  // gate's and up's input
+    bf *mid;                         // [8][2048]
+    const float *shared, *weights;   // the shared expert's output and the routes'
+    float *h;
+};
+struct hidden_room { byte books[BOOKS]; bf x[GLM54_H]; };
+struct down_room { byte books[BOOKS]; bf x[GLM54_USED * GLM54_EXPERT_FFN], y[]; };   // `total` rounds y to BF16
+
+// Bytes from gate to up and from up to down, as glm54_record_part has them.
+template <uint32_t BITS> constexpr uint64_t PART =
+    (GLM54_GVQ_HEAD + 2ull * GLM54_EXPERT_FFN + (uint64_t)GLM54_H * GLM54_EXPERT_FFN / 64 * BITS + GLM54_RECORD_ALIGN - 1) /
+    GLM54_RECORD_ALIGN * GLM54_RECORD_ALIGN;
+
+// Block b of projection m, gate, up or down, of a record.
+template <uint32_t BITS>
+__device__ __forceinline__ piece ask(const byte *record, uint32_t m, uint32_t b) {
+    constexpr uint32_t WEIGHTS = GLM54_H * GLM54_EXPERT_FFN;
+    const uint32_t rows = m == 2 ? GLM54_H : GLM54_EXPERT_FFN;
+    const byte *gain = record + m * PART<BITS> + GLM54_GVQ_HEAD, *low = gain + 2 * rows, *high = low + WEIGHTS / 16 * 3;
+    return {glmvq_decode_load<BITS>((const uint32_t *)low + b * 96, (const uint32_t *)high + b * 8),
+            ((const __half *)gain)[m == 2 ? b : b / ROW_BLOCKS]};
+}
+
+__device__ __forceinline__ float dot(const glmvq_decode_block &b, const byte *book, const bf *x, float sum) {
+    #pragma unroll
+    for (uint32_t k = 0; k < BLOCK / 256; k++) {
+        const uint4 values = *(const uint4 *)(x + k * 256 + (threadIdx.x & 31u) * GLMVQ_VECTOR);
+        sum = glmvq_decode_word8<GLMVQ_GAIN_DOT>(((const uint2 *)book)[index(b, k)], values, 1.f, sum);
+    }
+    return sum;
+}
+
+// SwiGLU of gate and up: 8 x 2,048 hidden values. A task is a row of both.
+template <uint32_t BITS>
+__global__ void __launch_bounds__(THREADS, 1) hidden(job j) {
+    extern __shared__ __align__(16) byte room[];
+    auto &at = *(hidden_room *)room;
+    fetch(at.books, j.book, BOOKS);
+    for (uint32_t i = threadIdx.x; i < GLM54_H; i += THREADS) { at.x[i] = __float2bfloat16_rn(j.x[i]); }
+    asm volatile("cp.async.wait_all;" ::: "memory");
+    __syncthreads();
+
+    constexpr uint32_t TASKS = GLM54_USED * GLM54_EXPERT_FFN;
+    const uint32_t stride = gridDim.x * WARPS;
+    const auto next = [&](uint32_t task, uint32_t i) {
+        return ask<BITS>(j.record[task / GLM54_EXPERT_FFN], i / ROW_BLOCKS, task % GLM54_EXPERT_FFN * ROW_BLOCKS + i % ROW_BLOCKS);
+    };
+    uint32_t task = blockIdx.x * WARPS + (threadIdx.x >> 5);
+    piece slot[HIDDEN_SLOTS];
+    #pragma unroll
+    for (uint32_t i = 0; i < AHEAD; i++) { slot[i] = next(task, i); }
+    for (; task < TASKS; task += stride) {
+        float y[2] = {};
+        #pragma unroll
+        for (uint32_t i = 0; i < HIDDEN_SLOTS; i++) {
+            const uint32_t then = i + AHEAD, of = then < HIDDEN_SLOTS ? task : task + stride;
+            if (of < TASKS) { slot[then % HIDDEN_SLOTS] = next(of, then % HIDDEN_SLOTS); }
+            float &sum = y[i / ROW_BLOCKS];
+            sum = dot(slot[i].index, at.books, at.x + i % ROW_BLOCKS * BLOCK, sum);
+            if (i % ROW_BLOCKS == ROW_BLOCKS - 1) { sum = total(sum, slot[i].gain); }
+        }
+        if (!(threadIdx.x & 31u)) { j.mid[task] = __float2bfloat16_rn(glmvq_swiglu_value<GLMVQ_CLAMP_SILU>(y[0], y[1], INFINITY)); }
+    }
+}
+
+// h += shared + the hidden values through down, by route weight. Products are dealt as in flash_row::down.
+template <uint32_t BITS>
+__global__ void __launch_bounds__(THREADS, 1) down(job j) {
+    extern __shared__ __align__(16) byte room[];
+    auto &at = *(down_room *)room;
+    fetch(at.books, j.book, BOOKS);
+    fetch(at.x, j.mid, sizeof at.x);
+    asm volatile("cp.async.wait_all;" ::: "memory");
+    __syncthreads();
+
+    const uint32_t rows = (GLM54_H - 1 - blockIdx.x) / gridDim.x + 1, products = rows * GLM54_USED;
+    const auto next = [&](uint32_t p) { return ask<BITS>(j.record[p % GLM54_USED], 2, blockIdx.x + p / GLM54_USED * gridDim.x); };
+    uint32_t p = threadIdx.x >> 5;
+    piece slot[SLOTS];
+    #pragma unroll
+    for (uint32_t i = 0; i < AHEAD; i++) { slot[i] = next(p + i * WARPS); }
+    while (p < products) {
+        #pragma unroll
+        for (uint32_t i = 0; i < SLOTS && p < products; i++, p += WARPS) {
+            if (p + AHEAD * WARPS < products) { slot[(i + AHEAD) % SLOTS] = next(p + AHEAD * WARPS); }
+            const float y = total(dot(slot[i].index, at.books, at.x + p % GLM54_USED * GLM54_EXPERT_FFN, 0.f), slot[i].gain);
+            if (!(threadIdx.x & 31u)) { at.y[p] = __float2bfloat16_rn(y); }
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x >= rows) { return; }
+    const uint32_t row = blockIdx.x + threadIdx.x * gridDim.x;
+    float sum = 0.f;
+    #pragma unroll
+    for (uint32_t k = 0; k < GLM54_USED; k++) { sum = fmaf(j.weights[k], __bfloat162float(at.y[threadIdx.x * GLM54_USED + k]), sum); }
+    j.h[row] += sum + j.shared[row];
+}
+
+template <uint32_t BITS>
+static cudaError_t run(const job &j, unsigned sms, cudaStream_t st) {
+    // A block's share of down's rows has to fit its shared memory and its threads.
+    const unsigned blocks = sms > DOWN_BLOCKS ? sms : (unsigned)DOWN_BLOCKS;
+    const unsigned bytes = sizeof(down_room) + ((GLM54_H - 1) / blocks + 1) * GLM54_USED * sizeof(bf);
+    static const cudaError_t ready = [&] {
+        const cudaError_t err = cudaFuncSetAttribute(hidden<BITS>, cudaFuncAttributeMaxDynamicSharedMemorySize, sizeof(hidden_room));
+        return err != cudaSuccess ? err : cudaFuncSetAttribute(down<BITS>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
+    }();
+    if (ready != cudaSuccess) { return ready; }
+    hidden<BITS><<<sms, THREADS, sizeof(hidden_room), st>>>(j);
+    down<BITS><<<blocks, THREADS, bytes, st>>>(j);
+    return cudaGetLastError();
+}
+}  // namespace one_row
 
 struct trunk_shape { enum { HEADS = GLM54_HEADS, KEY = GLM54_QK, NOPE = GLM54_NOPE, LOOP = 0 }; };
 struct loop_shape { enum { HEADS = GLM54_HEADS, KEY = GLM54_QK, NOPE = GLM54_NOPE, LOOP = GLM54_WINDOW }; };

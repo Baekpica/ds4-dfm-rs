@@ -161,6 +161,7 @@ public:
     }
 
     uint64_t bytes() const { return segments_.size() * POOL_SEGMENT; }
+    bool full() const { return full_; }   // the host ran out of whole blocks before `grow` was done
 
     // Allocate segments until the pool holds `target` bytes.
     bool grow(uint64_t target) {

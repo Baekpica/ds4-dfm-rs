@@ -216,6 +216,8 @@ extern "C" bool ds4_gpu_glm54_provision(glm54_gpu_weights *w, uint64_t budget, c
     const uint64_t target = budget - w->rows;
     if (w->pool->bytes() > target) { return w->pool->shrink(target); }
     if (!w->pool->grow(target)) { return false; }
+    // Later rows then need the pool's blocks too: the host has only fragments left.
+    if (w->pool->full()) { w->budget = w->pool->bytes() + w->rows; }
     std::vector<int> order;
     for (int k = 0; k < GLM54_MOE_LAYERS * GLM54_EXPERTS; k++) {
         if (k < (GLM54_LAYERS - GLM54_FIRST_MOE) * GLM54_EXPERTS || w->mtp) { order.push_back(k); }
@@ -642,8 +644,6 @@ static glm54_pinned glm54_pinned_view(const glm54_scratch *s) {
     at += glm54_round((uint64_t)s->cap * GLM54_USED * 8);
     p.logits = (float *)at;
     at += (uint64_t)GLM54_VERIFY * GLM54_VOCAB * 4;
-    p.items = (glmvq_decode_item *)at;
-    at += 1048576;
     p.lists = at;
     p.list_bytes = s->pinned + s->pinned_bytes - at;
     return p;
@@ -667,19 +667,6 @@ static glmvq_matrix glm54_matrix(const uint8_t *p, unsigned bits, unsigned rows,
 // Gate, up and down inside a record.
 static const uint8_t *glm54_part_of(const uint8_t *record, unsigned bits, unsigned m) {
     return record + m * glm54_record_part(bits, GLM54_EXPERT_FFN);
-}
-
-template <unsigned BITS>
-static void glm54_decode_experts(const glm54_run &r, const glm54_gpu_layer &l, const glmvq_decode_item *items) {
-    constexpr unsigned book = glmvq_decode_books<BITS, false>();
-    const glm54_views &v = *r.v;
-    const unsigned sms = g_cuda_sm_count;
-    auto *mid = v.gate;
-    glmvq_decode_gu<BITS, 8, GLMVQ_DEC_NORMAL, GLMVQ_GAIN_DOT, 2048, GLMVQ_CLAMP_SILU, false, GLM54_H>
-        <<<sms, 256, book + GLM54_H * 2, r.st>>>(items, (const uint4 *)l.book, v.x, mid, INFINITY, nullptr, nullptr, nullptr);
-    glmvq_decode_down<BITS, 8, GLMVQ_GAIN_DOT, 2048, false, GLM54_H><<<sms, 256, book + 8 * 2048 * 2, r.st>>>(
-        items, (const uint4 *)l.book, mid, (float *)v.down, nullptr);
-    glm54::combine<<<GLM54_H / 256, 256, 0, r.st>>>((float *)v.h, v.branch, (const float *)v.down, (const float *)v.weights);
 }
 
 /* Most of a layer's routes show in the hidden rows one layer early. The next
@@ -720,25 +707,23 @@ static bool glm54_experts_one(const glm54_run &r, unsigned il, unsigned eval) {
         return false;
     }
     pool.serial++;
-    glmvq_decode_item *items = p.items + (eval % 128) * GLM54_USED;
     const unsigned bits = glm54_bits(il);
     glm54::pool_slot *slot[GLM54_USED];
+    glm54::one_row::job job{{}, (const uint8_t *)l.book, v.x, v.gate, v.branch, (const float *)v.weights, (float *)v.h};
     for (unsigned k = 0; k < GLM54_USED; k++) {
         if (p.ids[k] >= GLM54_EXPERTS) { return false; }
         const int key = glm54::expert_pool::key_of(il, p.ids[k]);
         slot[k] = pool.get(key, pool.serial, glm54::urgency::now);
         if (!slot[k]) { return false; }
         pool.touch(key);
-        items[k] = {glm54_matrix(glm54_part_of(slot[k]->ptr, bits, 0), bits, GLM54_EXPERT_FFN, GLM54_H),
-                    glm54_matrix(glm54_part_of(slot[k]->ptr, bits, 1), bits, GLM54_EXPERT_FFN, GLM54_H),
-                    glm54_matrix(glm54_part_of(slot[k]->ptr, bits, 2), bits, GLM54_H, GLM54_EXPERT_FFN), k};
+        job.record[k] = slot[k]->ptr;
     }
     glm54_expect(r, p.ids);
     for (auto *s : slot) {
         if (!pool.wait(s)) { return false; }
     }
-    if (bits == 13) { glm54_decode_experts<13>(r, l, items); } else { glm54_decode_experts<12>(r, l, items); }
-    return cuda_ok(cudaGetLastError(), "GLM-5.4 experts");
+    const auto run = bits == 13 ? glm54::one_row::run<13> : glm54::one_row::run<12>;
+    return cuda_ok(run(job, g_cuda_sm_count, r.st), "GLM-5.4 experts");
 }
 
 /* A batch of experts over the whole call: host-built work lists, then gate,

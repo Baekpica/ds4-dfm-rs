@@ -2,6 +2,7 @@
  * tensors; no model.
  *
  *   experts     12- and 13-bit records through the S8 tiles
+ *   one row     a decoded token's eight experts and their weighted sum
  *   attention   a decoded row, before and past 2,048 rows and with its window
  *   phases      which axis turns each rotary pair of an image prompt */
 #include "cuda/glm54_kernels.cuh"
@@ -14,7 +15,7 @@
 #include <vector>
 
 using namespace glm54;
-static constexpr double EXPERT_ERROR = 0.05, ATTENTION_ERROR = 0.02, PHASE_ERROR = 1e-6;
+static constexpr double EXPERT_ERROR = 0.05, ROW_ERROR = 0.005, ATTENTION_ERROR = 0.02, PHASE_ERROR = 1e-6;
 
 #define CK(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) { \
     printf("CUDA %s at line %d\n", cudaGetErrorString(e_), __LINE__); exit(2); } } while (0)
@@ -149,6 +150,46 @@ static void test_experts(unsigned bits) {
     check("expert bits", bits, worst, EXPERT_ERROR);
 }
 
+// A token's experts from whole records, as the pool holds them.
+template <unsigned BITS>
+static void test_one_row() {
+    std::vector<byte> codes(8192 * 8);
+    for (auto &b : codes) { b = code(); }
+    std::vector<float> book(codes.size());
+    std::transform(codes.begin(), codes.end(), book.begin(), e4m3);
+    const std::vector<float> x = normal(GLM54_H, 1.f), shared = normal(GLM54_H, 0.5f), before = normal(GLM54_H, 1.f);
+    std::vector<float> rounded_x(x.size()), weights, want(before);
+    for (size_t i = 0; i < x.size(); i++) { rounded_x[i] = __bfloat162float(__float2bfloat16(x[i])); want[i] += shared[i]; }
+    one_row::job job{{}, device(codes), device(x), device<bf>(GLM54_USED * GLM54_EXPERT_FFN), device(shared), nullptr, device(before)};
+    for (unsigned k = 0; k < GLM54_USED; k++) {
+        const matrix part[3] = {{GLM54_EXPERT_FFN, GLM54_H, BITS}, {GLM54_EXPERT_FFN, GLM54_H, BITS}, {GLM54_H, GLM54_EXPERT_FFN, BITS}};
+        std::vector<byte> record(glm54_expert_bytes(BITS));
+        for (unsigned m = 0; m < 3; m++) {
+            byte *to = &record[m * glm54_record_part(BITS, GLM54_EXPERT_FFN) + GLM54_GVQ_HEAD];
+            memcpy(to, part[m].gain.data(), part[m].rows * 2);
+            memcpy(to += part[m].rows * 2, part[m].low.data(), part[m].low.size());
+            if (BITS == 13) { memcpy(to + part[m].low.size(), part[m].high.data(), part[m].high.size()); }
+        }
+        job.record[k] = device(record);
+        weights.push_back(0.1f + 0.1f * k);
+        std::vector<float> gate = part[0](book, rounded_x.data());
+        const std::vector<float> up = part[1](book, rounded_x.data());
+        for (size_t i = 0; i < gate.size(); i++) { gate[i] = gate[i] / (1.f + expf(-gate[i])) * up[i]; }
+        const std::vector<float> y = part[2](book, gate.data());
+        for (size_t i = 0; i < y.size(); i++) { want[i] += weights[k] * y[i]; }
+    }
+    job.weights = device(weights);
+    CK(one_row::run<BITS>(job, sms, 0));
+    CK(cudaDeviceSynchronize());
+    const std::vector<float> got = host(job.h, GLM54_H);
+    double diff = 0, norm = 0;
+    for (size_t i = 0; i < got.size(); i++) {
+        diff += pow((double)got[i] - want[i], 2);
+        norm += (double)want[i] * want[i];
+    }
+    check("one row, bits", BITS, sqrt(diff / norm), ROW_ERROR);
+}
+
 static void test_attention(cublasHandle_t blas, unsigned position, bool window) {
     const unsigned count = position + 1;
     const auto rows_of = [&](unsigned n, std::vector<float> *values) {
@@ -244,6 +285,8 @@ int main() {
     if (cublasCreate(&blas) != CUBLAS_STATUS_SUCCESS) { return 2; }
     test_experts(12);
     test_experts(13);
+    test_one_row<12>();
+    test_one_row<13>();
     test_attention(blas, 5, false);
     test_attention(blas, 1500, true);
     test_attention(blas, 5000, false);
