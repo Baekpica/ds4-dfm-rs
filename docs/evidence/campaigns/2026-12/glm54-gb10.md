@@ -6,7 +6,7 @@ Driver 620.70.10, CUDA 13.5.79, SM 121a, clock service at 300–2,200 MHz, model
 
 ## The pool
 
-One record is a whole expert: 6.8 MiB with 12-bit indices, 7.3 MiB with 13-bit. 95.5 GiB of them fit at short contexts, 73% of the release.
+One record is a whole expert: 6.8 MiB with 12-bit indices, 7.3 MiB with 13-bit. 94–95.5 GiB of them fit at short contexts, up to 73% of the release.
 
 | | |
 |---|---:|
@@ -40,11 +40,13 @@ Warm 8K prefill has its experts settled in the pool; decode is given with every 
 | Drafts gated, one-row kernels in the verify, 2K–64K decode | 4.89 | 6.79 |
 | Index keys picked without score rows, 256K → 512K prefill | 305.6 | 402.4 |
 
-Prompts of 512 rows and more visit nearly every absent expert, so a cold 2K or 4K prompt reads 62 GB and waits about 10 s for it. That bounds 2K at about 210 tok/s; from 8K on the GPU is the limit.
+Prompts of 512 rows and more visit nearly every absent expert, so a cold 2K or 4K prompt reads 62 GB and waits about 10 s for it. That bounds 2K at about 200 tok/s; from 8K on the GPU is the limit.
 
 **Index picks.** Each of 22 layers scores every new row against every key. Past 64K keys the score rows leave the L2 cache, and the ranking read them five times. A sample of one key in 32 now gives a row its floor, and only the 3,800 or so pairs above it reach memory. Over 393,216 keys, 2,048 rows took 47.0 ms instead of 110.6, with the same picks.
 
 **Rejected.** Reading two layers ahead: its routers cost what it saved. More 13-bit slots for the loop: 9% less read in a prompt, 2% slower decode. Fetching by route from 512 rows on: 12.1 s against 10.8 for the stream. Reading in, after a long prompt, the absent experts its last 128 tokens used most: decode averaged 7.02 tok/s with it and 7.08 without.
+
+**Staging slots.** The last batches of every prompt used to keep their staging slots, 2 to 74 of about 7 MiB a call: 1.8 GiB over a sweep to 64K. They now go back to the pool.
 
 ## MTP
 
@@ -80,29 +82,29 @@ At `Reasoning Effort: Max` with the think span closed, the model repeated itself
 
 ## Throughput
 
-`ds4-bench` at `83930a2a`: `tests/long_context_story_prompt.txt` repeated, 16,384-row chunks, 64 greedy tokens a point, a fresh process per run. Each point adds its new tokens to the context before it.
+`ds4-bench` at `eb8101b4`: `tests/long_context_story_prompt.txt` repeated, 16,384-row chunks, 64 greedy tokens a point, a fresh process per run. Each point adds its new tokens to the context before it.
 
 | Context | New tokens | Prefill tok/s, MTP 2 | Decode tok/s, MTP 2 | Prefill, plain | Decode, plain |
 |---:|---:|---:|---:|---:|---:|
-| 2K | 2K | 210.4 | 7.44 | 232.1 | 5.98 |
-| 4K | 2K | 211.7 | 8.64 | 218.4 | 5.59 |
-| 8K | 4K | 386.4 | 8.87 | 395.6 | 6.20 |
-| 16K | 8K | 496.0 | 5.58 | 503.8 | 6.16 |
-| 32K | 16K | 525.7 | 6.18 | 535.6 | 4.97 |
-| 64K | 32K | 515.9 | 6.63 | 525.2 | 5.15 |
-| 128K | 64K | 497.3 | 6.96 | | |
-| 256K | 128K | 458.3 | 6.66 | | |
-| 512K | 256K | 393.1 | 2.99 | | |
+| 2K | 2K | 197.2 | 7.20 | 209.1 | 5.93 |
+| 4K | 2K | 199.9 | 8.55 | 210.9 | 5.51 |
+| 8K | 4K | 379.9 | 8.71 | 389.0 | 6.10 |
+| 16K | 8K | 495.8 | 5.46 | 502.5 | 6.12 |
+| 32K | 16K | 529.4 | 6.11 | 533.3 | 4.92 |
+| 64K | 32K | 518.4 | 6.58 | 525.0 | 5.21 |
+| 128K | 64K | 500.5 | 7.17 | | |
+| 256K | 128K | 463.9 | 7.12 | | |
+| 512K | 256K | 396.9 | 3.27 | | |
 
-The first six average 391.01 and 7.22 tok/s with drafts, 401.78 and 5.67 without. Two more runs with drafts gave 389.74 / 7.20 and 390.18 / 7.14, one without 401.04 / 5.65. The last three rows come from one process with a 1M allocation, which read 524,288 tokens in 20.2 minutes, 433 tok/s. The host lost power during the step to 1M, 35 minutes into the run, with 5.6 GiB free, no memory pressure and the GPU at up to 83 C. The step was not repeated, so 1M is allocated but unmeasured.
+The first six average 386.76 and 7.10 tok/s with drafts, 394.96 and 5.63 without. Two more runs with drafts gave 387.36 / 7.03 and 385.63 / 7.10, one without 394.95 / 5.67. The last three rows come from one process with a 1M allocation, which read 524,288 tokens in 20.0 minutes, 437 tok/s. An earlier run at `83930a2a` went on to 1M: the host lost power 35 minutes in, with 5.6 GiB free, no memory pressure and the GPU at up to 83 C. The step was not repeated, so 1M is allocated but unmeasured.
 
 Past 256K the K/V rows leave the pool too little room for the experts decode needs.
 
-[Records](../../../../speed-bench/gb10_spark_glm54_hvq_83930a2a_mtp2.meta.txt) · [Long contexts](../../../../speed-bench/gb10_spark_glm54_hvq_83930a2a_mtp2_long.meta.txt)
+[Records](../../../../speed-bench/gb10_spark_glm54_hvq_eb8101b4_mtp2.meta.txt) · [Long contexts](../../../../speed-bench/gb10_spark_glm54_hvq_eb8101b4_mtp2_long.meta.txt)
 
 ## Serving checks
 
-`ds4 --serving-check --mtp-draft 2` at `32ede778`, a prompt of 8,292 tokens: works 11, FAIL 0, WRONG 0, undeclared 0. It covers prefix, rewind and continued reuse, disk, snapshot, two banks (warm, fork, partial, disk, width) and MTP replay, greedy and sampled.
+`ds4 --serving-check --mtp-draft 2` at `eb8101b4`, a prompt of 8,292 tokens: works 11, FAIL 0, WRONG 0, undeclared 0. It covers prefix, rewind and continued reuse, disk, snapshot, two banks (warm, fork, partial, disk, width) and MTP replay, greedy and sampled.
 
 `ds4-server` with `--mtp-mode on --mtp-draft 2` and a disk KV directory, at `b6eca6f8`:
 
@@ -110,6 +112,8 @@ Past 256K the K/V rows leave the pool too little room for the experts decode nee
 - A tool call came back as an OpenAI call, and the turn with its result was answered.
 - After a restart the conversation resumed from disk with 3,032 of 3,043 tokens.
 - Chart, text and shape images were read correctly, on a first turn and in follow-ups.
+
+At `2e6af7eb` a key placed 40% into a prompt of 119,981 tokens was returned exactly.
 
 ## Limits
 

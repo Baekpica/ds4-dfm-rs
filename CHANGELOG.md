@@ -13,7 +13,7 @@ for exact provenance. Historical entries retain their original scope.
   to 95 GiB in a pool, streams the rest from the SSD in prefill and reads
   them a layer ahead in decode. Text, images, tool calls, two banks, disk
   KV and gated MTP are supported. On one GB10 six frontiers from 2K to 64K
-  averaged 391 prefill and 7.2 decode tok/s. Decode slows past 256K tokens,
+  averaged 387 prefill and 7.1 decode tok/s. Decode slows past 256K tokens,
   where K/V rows displace experts.
   [PR #184](https://github.com/Baekpica/ds4-dfm-rs/pull/184) · [Rounds, fidelity and serving](docs/evidence/campaigns/2026-12/glm54-gb10.md)
 

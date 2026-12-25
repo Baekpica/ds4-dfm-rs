@@ -42,7 +42,7 @@ documented whole-model results are omitted.
 | Qwen3.8 Flash Next Q5, FP8 PLE | 1,323.1 | 28.93 | [2K–64K sweep, MTP 2](docs/benchmarks/performance.md#qwen) |
 | Tencent Hy4-flash MXQ | 1,170.10 | 20.97 | [2K–64K incremental, MQ-Q5-Q8, Q8_0 DFly2 depth 2](docs/benchmarks/performance.md#hy4-flash-mxq) |
 | NemoChonk-Flash 422B-A24B Preview hVQ | 1,486.97 | 37.63 | [2K–64K incremental, MTP 3, six frontiers](docs/benchmarks/performance.md#nemochonk-flash-preview-hvq) |
-| GLM-5.4 hVQ, experts partly on SSD | 391.01 | 7.22 | [2K–64K incremental, MTP 2, six frontiers](docs/benchmarks/performance.md#glm-54-hvq) |
+| GLM-5.4 hVQ, experts partly on SSD | 386.76 | 7.10 | [2K–64K incremental, MTP 2, six frontiers](docs/benchmarks/performance.md#glm-54-hvq) |
 | INTELLECT-4 hVQ | 2,565.41 | 24.49 | [2K–64K incremental, plain, six frontiers](docs/benchmarks/performance.md#intellect-4-hvq) |
 | Baidu ERNIE 5.5 Flash Preview hVQ | 1,173.73 | 19.92 | [2K–64K incremental, plain target, six frontiers](docs/benchmarks/performance.md#ernie-55-flash-preview-hvq) |
 | Qwen3.8 Uncensored Q5, FP8 PLE | 1,310.8 | 28.96 | [2K–64K sweep, MTP 2](docs/benchmarks/performance.md#qwen-uncensored) |

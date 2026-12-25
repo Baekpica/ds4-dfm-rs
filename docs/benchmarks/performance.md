@@ -61,19 +61,19 @@ The published [Qwen3.8 Flash Next Base FP8-PLE measurements](../models/qwen38-pl
 
 ## GLM-5.4 hVQ
 
-One GB10 at `83930a2a`, 16,384-row chunks, up to two MTP drafts and 64 greedy
+One GB10 at `eb8101b4`, 16,384-row chunks, up to two MTP drafts and 64 greedy
 tokens per point. The release's 131 GiB of experts do not fit: up to 95 GiB
 stay in memory and the rest is read from the SSD. Six incremental frontiers
-from 2K to 64K averaged **391.01 prefill and 7.22 decode tok/s**; without
-drafts, 401.78 and 5.67. The 2K and 4K steps are bound by the SSD at about
-210 tok/s, 64K runs at 516. In a 1M allocation the steps to 128K, 256K and
-512K ran at 497, 458 and 393 prefill and 7.0, 6.7 and 3.0 decode tok/s. At 512K the
+from 2K to 64K averaged **386.76 prefill and 7.10 decode tok/s**; without
+drafts, 394.96 and 5.63. The 2K and 4K steps are bound by the SSD at about
+200 tok/s, 64K runs at 518. In a 1M allocation the steps to 128K, 256K and
+512K ran at 501, 464 and 397 prefill and 7.2, 7.1 and 3.3 decode tok/s. At 512K the
 K/V rows have taken over a quarter of the expert pool. The step to 1M was not
 completed.
 
-![GLM-5.4 text throughput from 2K to 512K on GB10](../../speed-bench/gb10_spark_glm54_hvq_83930a2a_ts.svg)
+![GLM-5.4 text throughput from 2K to 512K on GB10](../../speed-bench/gb10_spark_glm54_hvq_eb8101b4_ts.svg)
 
-[CSV](../../speed-bench/gb10_spark_glm54_hvq_83930a2a_mtp2.csv) · [Run details](../../speed-bench/gb10_spark_glm54_hvq_83930a2a_mtp2.meta.txt) · [Repeats](../../speed-bench/gb10_spark_glm54_hvq_83930a2a_mtp2_repeat.csv) · [Plain](../../speed-bench/gb10_spark_glm54_hvq_83930a2a_plain.csv) · [64K–512K CSV](../../speed-bench/gb10_spark_glm54_hvq_83930a2a_mtp2_long.csv) · [Run details](../../speed-bench/gb10_spark_glm54_hvq_83930a2a_mtp2_long.meta.txt) ·
+[CSV](../../speed-bench/gb10_spark_glm54_hvq_eb8101b4_mtp2.csv) · [Run details](../../speed-bench/gb10_spark_glm54_hvq_eb8101b4_mtp2.meta.txt) · [Repeats](../../speed-bench/gb10_spark_glm54_hvq_eb8101b4_mtp2_repeat.csv) · [Plain](../../speed-bench/gb10_spark_glm54_hvq_eb8101b4_plain.csv) · [64K–512K CSV](../../speed-bench/gb10_spark_glm54_hvq_eb8101b4_mtp2_long.csv) · [Run details](../../speed-bench/gb10_spark_glm54_hvq_eb8101b4_mtp2_long.meta.txt) ·
 [Rounds, fidelity and limits](../evidence/campaigns/2026-12/glm54-gb10.md)
 
 ## INTELLECT-4 hVQ

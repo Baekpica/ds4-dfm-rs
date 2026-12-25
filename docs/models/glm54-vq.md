@@ -24,7 +24,7 @@ indices, 13-bit in the loop, one codebook per layer.
 
 The experts take 131.1 GiB, more than GB10 has free. They sit in a pool that
 fills the memory the fixed weights, the K/V rows and an 8 GiB host reserve
-leave over, 95.5 GiB at short contexts. An expert is resident or absent
+leave over, 94–95.5 GiB at short contexts. An expert is resident or absent
 as a whole:
 
 | | Resident expert | Absent expert |
