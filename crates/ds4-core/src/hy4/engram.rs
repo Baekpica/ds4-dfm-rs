@@ -1,5 +1,7 @@
-//! HYV4FlashEngramLayer (Transformers c2ec8505). The release packs 41
-//! independent 98-byte rows into each 4 KiB page of a layer-local file.
+//! HYV4FlashEngramLayer (Transformers c2ec8505). The release packs
+//! independent rows into each 4 KiB page of a layer-local file: 41 of 98
+//! bytes (Hy4-flash, E4M3 codes and a scale) or 21 of 192 (Hy4.1-flash, the
+//! checkpoint's BF16 values).
 use std::fs::File;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
@@ -13,14 +15,11 @@ use crate::uring::{Req, Ring, ERING_CAP};
 use crate::TensorError;
 
 const PAGE: usize = 4096;
-const PER_PAGE: u64 = 41;
-const RECORD: usize = 98;
 const HEADS: usize = 16;
 const LAYERS: usize = 4;
 const PAD: i32 = 120002;
 const IMAGE: i32 = 120120;
 const VIDEO: i32 = 120124;
-const LAYER_BYTES: usize = HEADS * RECORD;
 
 #[derive(Deserialize)]
 struct Manifest {
@@ -59,6 +58,8 @@ struct Read {
 }
 
 pub(crate) struct Engram {
+    record: usize,
+    per_page: u64,
     map: Vec<u32>,
     layers: Vec<Layer>,
     ring: Option<Ring>,
@@ -84,7 +85,7 @@ fn gguf_u64s(g: &GgufFile, key: &str, expected: &[u64]) -> bool {
         .all(|(b, v)| b == v.to_le_bytes())
 }
 
-fn open_table(path: &Path, table: Table) -> Result<Layer, TensorError> {
+fn open_table(path: &Path, table: Table, per_page: u64) -> Result<Layer, TensorError> {
     let mut options = File::options();
     options.read(true);
     #[cfg(target_os = "linux")]
@@ -97,7 +98,7 @@ fn open_table(path: &Path, table: Table) -> Result<Layer, TensorError> {
         .open(&path)
         .map_err(|e| error(format!("{}: {e}", path.display())))?;
     let size = file.metadata().map_err(|e| error(e.to_string()))?.len();
-    if table.rows.div_ceil(PER_PAGE) * PAGE as u64 != size || size != table.file_bytes {
+    if table.rows.div_ceil(per_page) * PAGE as u64 != size || size != table.file_bytes {
         return Err(error(format!("Engram file length {}", path.display())));
     }
     Ok(Layer { file, table })
@@ -105,9 +106,12 @@ fn open_table(path: &Path, table: Table) -> Result<Layer, TensorError> {
 
 impl Engram {
     pub(crate) fn open(path: &Path, g: &GgufFile) -> Result<Self, TensorError> {
-        let path = super::release::root(path)?;
-        let manifest: Manifest = serde_json::from_slice(&super::release::table_manifest(path)?)
-            .map_err(|e| error(e.to_string()))?;
+        let release = super::recipe(path)?.release();
+        let root = super::release::root(path)?;
+        let manifest: Manifest =
+            serde_json::from_slice(&super::release::table_manifest(root, release)?)
+                .map_err(|e| error(e.to_string()))?;
+        let path = &super::release::common(root)?;
         let a = g
             .get_array("hy_v4_flash.engram.token_map")
             .filter(|a| a.typ == GGUF_VALUE_INT32 && a.len == 120832)
@@ -159,10 +163,12 @@ impl Engram {
                 if t.layer != 1 + 10 * i as u32 {
                     return Err(error("Engram layer order"));
                 }
-                open_table(&path.join("engram"), t)
+                open_table(&path.join("engram"), t, release.engram_per_page())
             })
             .collect::<Result<_, _>>()?;
         Ok(Self {
+            record: release.engram_record(),
+            per_page: release.engram_per_page(),
             map,
             layers,
             ring: Ring::open(ERING_CAP),
@@ -180,10 +186,12 @@ impl Engram {
         layers: std::ops::Range<usize>,
         dst: &mut [u8],
     ) -> Result<(), TensorError> {
+        let (record, per_page) = (self.record, self.per_page);
+        let layer_bytes = HEADS * record;
         if history.len() > 2
             || layers.is_empty()
             || layers.end > self.layers.len()
-            || tokens.len().checked_mul(layers.len() * LAYER_BYTES) != Some(dst.len())
+            || tokens.len().checked_mul(layers.len() * layer_bytes) != Some(dst.len())
             || tokens.len() > super::PREFILL_MAX as usize
             || history
                 .iter()
@@ -208,17 +216,17 @@ impl Engram {
             previous = [ids[0], ids[1]];
             for layer in layers.clone() {
                 let l = &self.layers[layer];
-                let dest = ((layer - layers.start) * tokens.len() + i) * LAYER_BYTES;
+                let dest = ((layer - layers.start) * tokens.len() + i) * layer_bytes;
                 if matches!(token, PAD | IMAGE | VIDEO) {
-                    dst[dest..dest + HEADS * RECORD].fill(0);
+                    dst[dest..dest + layer_bytes].fill(0);
                     continue;
                 }
                 for (head, row) in hash_rows(&l.table, ids).into_iter().enumerate() {
                     self.reads.push(Read {
                         layer,
-                        page: row / PER_PAGE,
-                        within: (row % PER_PAGE) as usize * RECORD,
-                        dest: dest + head * RECORD,
+                        page: row / per_page,
+                        within: (row % per_page) as usize * record,
+                        dest: dest + head * record,
                     });
                 }
             }
@@ -241,9 +249,9 @@ impl Engram {
                 requests.push(Req {
                     fd: self.layers[r.layer].file.as_raw_fd(),
                     direct: true,
-                    len: RECORD as u32,
+                    len: record as u32,
                     off: r.page * PAGE as u64 + r.within as u64,
-                    dst: dst[r.dest..r.dest + RECORD].as_mut_ptr(),
+                    dst: dst[r.dest..r.dest + record].as_mut_ptr(),
                 });
             }
             if !ring.submit() || !ring.wait() {
@@ -253,7 +261,7 @@ impl Engram {
             for group in records {
                 let (first, rest) = group.split_first().unwrap();
                 for r in rest {
-                    dst.copy_within(first.dest..first.dest + RECORD, r.dest);
+                    dst.copy_within(first.dest..first.dest + record, r.dest);
                 }
             }
             return Ok(());
@@ -278,8 +286,8 @@ impl Engram {
             }
             for (group, page) in batch.iter().zip(&self.pages) {
                 for r in *group {
-                    dst[r.dest..r.dest + RECORD]
-                        .copy_from_slice(&page.0[r.within..r.within + RECORD]);
+                    dst[r.dest..r.dest + record]
+                        .copy_from_slice(&page.0[r.within..r.within + record]);
                 }
             }
         }
@@ -318,13 +326,15 @@ pub(crate) unsafe extern "C" fn read_rows(
         || n_layers == 0
         || n_layers > LAYERS as u32
         || first_layer > LAYERS as u32 - n_layers
-        || bytes != count as usize * n_layers as usize * LAYER_BYTES
     {
         return 0;
     }
     // The Model owns the boxed reader until native closes. Its single
     // execution thread lends disjoint input/output slices for this call.
     let reader = unsafe { &mut *user.cast::<Engram>() };
+    if bytes != count as usize * n_layers as usize * HEADS * reader.record {
+        return 0;
+    }
     let prev = if n_previous == 0 {
         &[]
     } else {
@@ -365,15 +375,20 @@ mod tests {
             "../../../../tests/fixtures/hy4/engram-rows.json"
         ))
         .unwrap();
+        // The fixture's row numbers hold for both releases; the bytes are
+        // each release's own.
+        let (record, per_page) = (reader.record, reader.per_page);
+        let layer_bytes = HEADS * record;
+        let tables = super::super::release::common(&root).unwrap().join("engram");
         let files: Vec<_> = reader
             .layers
             .iter()
-            .map(|l| File::open(root.join("engram").join(&l.table.file)).unwrap())
+            .map(|l| File::open(tables.join(&l.table.file)).unwrap())
             .collect();
         for width in [1, 2, 5, vectors.tokens.len()] {
             for (chunk, ids) in vectors.tokens.chunks(width).enumerate() {
                 let start = chunk * width;
-                let mut result = vec![0xff; ids.len() * LAYER_BYTES * LAYERS];
+                let mut result = vec![0xff; ids.len() * layer_bytes * LAYERS];
                 reader
                     .gather(
                         &vectors.tokens[start.saturating_sub(2)..start],
@@ -382,7 +397,7 @@ mod tests {
                         &mut result,
                     )
                     .unwrap();
-                let mut staged = vec![0; ids.len() * LAYER_BYTES];
+                let mut staged = vec![0; ids.len() * layer_bytes];
                 for layer in 0..LAYERS {
                     reader
                         .gather(
@@ -400,18 +415,18 @@ mod tests {
                 for (r, rows) in vectors.rows[start..start + ids.len()].iter().enumerate() {
                     for (il, file) in files.iter().enumerate() {
                         for h in 0..HEADS {
-                            let mut expected = [0u8; RECORD];
+                            let mut expected = vec![0u8; record];
                             if let Some(table) = rows {
                                 let id = table[il][h];
                                 file.read_exact_at(
                                     &mut expected,
-                                    id / PER_PAGE * PAGE as u64 + id % PER_PAGE * RECORD as u64,
+                                    id / per_page * PAGE as u64 + id % per_page * record as u64,
                                 )
                                 .unwrap();
                             }
-                            let off = ((il * ids.len() + r) * HEADS + h) * RECORD;
+                            let off = ((il * ids.len() + r) * HEADS + h) * record;
                             assert_eq!(
-                                result[off..off + RECORD],
+                                result[off..off + record],
                                 expected,
                                 "row {r} head {h} layer {il}"
                             );

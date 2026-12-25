@@ -232,7 +232,7 @@ unsafe extern "C" fn tramp_admit(ud: *mut c_void, req: *mut ds4_bridge_cont_requ
     r.step_accept = Some(if t.family == crate::ModelFamily::IQuestQ1 {
         crate::iquest::accept_banked
     } else if t.family == crate::ModelFamily::Hy4 {
-        crate::step37_mtp::accept_banked::<6>
+        crate::step37_mtp::accept_banked::<8>
     } else if t.family == crate::ModelFamily::NaiveN05 {
         crate::naive_mtp::accept_banked
     } else {

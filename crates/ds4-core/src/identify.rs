@@ -183,6 +183,10 @@ pub fn identify_file(g: &GgufFile) -> Result<Identified, IdentifyError> {
                 shape => shape,
             }
         }
+        // Both Hy4 releases name the same architecture.
+        ArchRoute::Fixed(crate::Variant::Hy4FlashMxq) if crate::hy4::hy41(g) => {
+            crate::shape::SHAPE_HY41
+        }
         ArchRoute::Fixed(v) => shape_for_variant(v),
         ArchRoute::Unsupported => {
             return Err(IdentifyError::UnsupportedArch(

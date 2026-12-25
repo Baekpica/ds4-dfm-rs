@@ -2183,6 +2183,7 @@ pub fn dump_validate(path: &std::path::Path) -> String {
                         Variant::Axk2Vq => crate::shape::SHAPE_AXK2_VQ,
                         Variant::Gemma4A4bVq => crate::shape::SHAPE_GEMMA4_A4B_VQ,
                         Variant::Hy4FlashMxq => crate::shape::SHAPE_HY4,
+                        Variant::Hy41FlashVq => crate::shape::SHAPE_HY41,
                         Variant::Xing41PreviewVq => crate::shape::SHAPE_XING41_VQ,
                         Variant::NemochonkFlashVq => crate::shape::SHAPE_NEMOCHONK_VQ,
                         Variant::Glm54Vq => crate::shape::SHAPE_GLM54_VQ,

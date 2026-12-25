@@ -1244,6 +1244,7 @@ mod tests {
             Variant::Mimo26FlashVq,
             Variant::Inkling2SmallVq,
             Variant::Hy4FlashMxq,
+            Variant::Hy41FlashVq,
             Variant::K2HorizonVq,
         ];
         // Gemma-4 VQ has no forward in this tree yet and declares no serving
@@ -1278,6 +1279,7 @@ mod tests {
                 | Variant::Gemma4A4bVq
                 | Variant::Inkling2SmallVq
                 | Variant::Hy4FlashMxq
+                | Variant::Hy41FlashVq
                 | Variant::Xing41PreviewVq
                 | Variant::NemochonkFlashVq
                 | Variant::Glm54Vq

@@ -1,5 +1,7 @@
 //! GGUF dimensions (input width first) of the MQ-Q5-SSD-ENGRAM-FP8 recipe
-//! and its MQ-Q5-Q8 derivation.
+//! and its MQ-Q5-Q8 derivation. The two Hy4.1 bodies repeat them without
+//! the expert stacks, which become one `HSS4` span and six books per layer.
+use super::Release;
 use crate::{LayoutSpec, TypeClass};
 
 const F32: u32 = 0;
@@ -55,7 +57,7 @@ fn derived(name: &str) -> Option<u32> {
     name.ends_with(".ffn_gate_inp.weight").then_some(BF16)
 }
 
-pub(crate) fn layouts() -> Vec<LayoutSpec> {
+pub(crate) fn layouts(release: Release) -> Vec<LayoutSpec> {
     let mut out = vec![
         tensor("token_embd.weight".into(), BF16, &[3072, 120832]),
         tensor("output.weight".into(), BF16, &[3072, 120832]),
@@ -130,6 +132,17 @@ pub(crate) fn layouts() -> Vec<LayoutSpec> {
             add("ffn_gate_shexp.weight", BF16, &[3072, 1536]);
             add("ffn_up_shexp.weight", BF16, &[3072, 1536]);
             add("ffn_down_shexp.weight", BF16, &[1536, 3072]);
+            if release == Release::Hy41 {
+                for projection in ["gate", "up", "down"] {
+                    let book = format!("ffn_{projection}_exps.ss_book");
+                    add(&book, super::vq::BOOK, &[4, 4096]);
+                    let book = format!("ffn_{projection}_exps.ss_residual_book");
+                    add(&book, super::vq::BOOK, &[4, 16]);
+                }
+                // Expert-major: gate, up and down of expert 0, then expert 1.
+                add("ffn_exps.weight", super::vq::HSS4, &[1536, 1536, 3 * 512]);
+                continue;
+            }
             add("ffn_gate_exps.weight", gate, &[1536, 1536, 512]);
             add("ffn_up_exps.weight", gate, &[1536, 1536, 512]);
             add("ffn_down_exps.weight", Q5_K, &[1536, 1536, 512]);

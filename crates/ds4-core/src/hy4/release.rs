@@ -3,11 +3,12 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-use super::Recipe;
+use super::{vq, Recipe};
 use crate::tensors::align_up;
 use crate::{GgufError, GgufFile, Identified, IdentifyError, TensorError, TensorInventory};
 
-const MANIFEST: &str = "release.json";
+pub(super) const MANIFEST: &str = "release.json";
+const FORMAT: &str = "hy4-mxq-release";
 const EMBEDDING: &str = "embed-tokens-bf16.gguf";
 // Each recipe's manifest pins the part filenames, their digests, placement
 // and the original model revision. MQ-Q5: public release 94cdace5.
@@ -21,6 +22,10 @@ const RELEASE_SHA: [(Recipe, &str); 2] = [
 // MQ-Q5-Q8: derived from 94cdace5 by `reproduction/derive_q8.py`.
 const Q8_RELEASE_SHA: &str = "889d2a6a8622a230e294dfc568caf5f80a7c557d0a8e38644432ee6f9abcbfbd";
 const ENGRAM_SHA: &str = "fa3c6e9917a66e6ebb71cf03200605790551e130d23b524e7d83612f2ab50f6e";
+const ENGRAM_SHA_41: &str = "12f1a36909cb75d64cabe315f392246d1aa7c8d36f8cdde1d8d4bffb16678850";
+// A Hy4.1 release keeps everything but the expert parts under this folder.
+const COMMON: &str = "common";
+const BODIES: [&str; 2] = ["body-q8_0-all.gguf", "body-q8_0.gguf"];
 
 type Result<T> = std::result::Result<T, TensorError>;
 
@@ -30,9 +35,9 @@ struct Part {
 }
 
 #[derive(Deserialize)]
-struct PartFile {
-    path: String,
-    bytes: u64,
+pub(super) struct PartFile {
+    pub(super) path: String,
+    pub(super) bytes: u64,
 }
 
 #[derive(Deserialize)]
@@ -48,7 +53,7 @@ struct Release {
     parts: Parts,
 }
 
-fn fail(message: impl Into<String>) -> TensorError {
+pub(super) fn fail(message: impl Into<String>) -> TensorError {
     TensorError::Hy4(message.into())
 }
 
@@ -78,30 +83,51 @@ pub(super) fn pinned(path: &Path, sha: &str) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+fn format(root: &Path) -> Option<String> {
+    let bytes = small_file(&root.join(MANIFEST)).ok()?;
+    let v: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    Some(v["format"].as_str()?.to_owned())
+}
+
 pub(crate) fn is_release(root: &Path) -> bool {
-    small_file(&root.join(MANIFEST))
-        .ok()
-        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-        .is_some_and(|v| v["format"] == "hy4-mxq-release")
+    format(root).is_some_and(|f| f == FORMAT || f == vq::FORMAT)
+}
+
+fn hy41(root: &Path) -> bool {
+    format(root).is_some_and(|f| f == vq::FORMAT)
 }
 
 fn first(recipe: Recipe) -> String {
     format!("Hy4-flash-{}-00001-of-00004.gguf", recipe.name())
 }
 
+/// The directory holding `release.json`: the path itself, the parent of a
+/// Hy4-flash first shard, or two above a Hy4.1 `common/body-*.gguf`.
 pub(crate) fn root(path: &Path) -> Result<&Path> {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let parent = path.parent().unwrap_or(Path::new("."));
     if path.is_dir() {
         Ok(path)
-    } else if Recipe::ALL.iter().any(|&r| {
-        path.file_name()
-            .is_some_and(|n| n.to_str() == Some(first(r).as_str()))
-    }) {
-        Ok(path.parent().unwrap_or(Path::new(".")))
+    } else if [Recipe::Mq5, Recipe::Mq5Q8]
+        .iter()
+        .any(|&r| first(r) == name)
+    {
+        Ok(parent)
+    } else if BODIES.contains(&name) && parent.file_name().is_some_and(|n| n == COMMON) {
+        Ok(parent.parent().unwrap_or(Path::new(".")))
     } else {
-        Err(fail(
-            "expected Hy4 release directory or its first trunk shard",
-        ))
+        Err(fail("expected Hy4 release directory or its trunk file"))
     }
+}
+
+/// Where the template, tokenizer files, Engram tables and sidecars live.
+pub(crate) fn common(path: &Path) -> Result<PathBuf> {
+    let root = root(path)?;
+    Ok(if hy41(root) {
+        root.join(COMMON)
+    } else {
+        root.to_owned()
+    })
 }
 
 fn manifest(root: &Path) -> Result<(Release, Recipe)> {
@@ -117,7 +143,7 @@ fn manifest(root: &Path) -> Result<(Release, Recipe)> {
         .map(|&(r, _)| r)
         .ok_or_else(|| fail(format!("manifest digest {}", path.display())))?;
     let release: Release = serde_json::from_slice(&bytes).map_err(|e| fail(e.to_string()))?;
-    if release.format != "hy4-mxq-release" {
+    if release.format != FORMAT {
         return Err(fail("release format"));
     }
     Ok((release, recipe))
@@ -125,41 +151,52 @@ fn manifest(root: &Path) -> Result<(Release, Recipe)> {
 
 /// The trunk recipe a release directory (or its first shard) holds.
 pub(crate) fn recipe(path: &Path) -> Result<Recipe> {
-    Ok(manifest(root(path)?)?.1)
+    let root = root(path)?;
+    if hy41(root) {
+        return vq::Release::load(root)?.recipe(path);
+    }
+    Ok(manifest(root)?.1)
 }
 
 pub(crate) fn trunk_bytes(path: &Path) -> Result<u64> {
-    let (release, _) = manifest(root(path)?)?;
+    let root = root(path)?;
+    if hy41(root) {
+        return vq::Release::load(root)?.trunk_bytes(path);
+    }
+    let (release, _) = manifest(root)?;
     Ok(release.parts.trunk.files.iter().map(|f| f.bytes).sum())
 }
 
 /// External inputs that affect a Hy4 text snapshot, beyond its GGUF shards.
 pub fn snapshot_inputs(path: &Path) -> Result<Vec<PathBuf>> {
     let root = root(path)?;
-    let mut files: Vec<_> = manifest(root)?
-        .0
-        .parts
-        .engram
-        .files
-        .into_iter()
-        .map(|f| root.join(f.path))
-        .collect();
+    let mut files = if hy41(root) {
+        vq::Release::load(root)?.tables(root)
+    } else {
+        let tables = manifest(root)?.0.parts.engram.files.into_iter();
+        tables.map(|f| root.join(f.path)).collect()
+    };
+    let common = common(root)?;
+    files.push(root.join(MANIFEST));
     files.extend(
         [
-            MANIFEST,
             "engram/engram-manifest.json",
             "chat_template.jinja",
             "tokenizer_config.json",
         ]
-        .map(|name| root.join(name)),
+        .map(|name| common.join(name)),
     );
     Ok(files)
 }
 
 pub(crate) fn metadata(path: &Path) -> Result<GgufFile> {
     let root = root(path)?;
-    let (_, recipe) = manifest(root)?;
-    let g = GgufFile::open(&root.join(first(recipe)))?;
+    let trunk = if hy41(root) {
+        vq::Release::load(root)?.body_path(root, path)?
+    } else {
+        root.join(first(manifest(root)?.1))
+    };
+    let g = GgufFile::open(&trunk)?;
     super::validate(&g).map_err(|e| fail(e.token()))?;
     Ok(g)
 }
@@ -169,11 +206,15 @@ pub(crate) fn identify(path: &Path) -> std::result::Result<Identified, IdentifyE
     crate::identify_file(&g)
 }
 
-pub(super) fn table_manifest(root: &Path) -> Result<Vec<u8>> {
-    pinned(&root.join("engram/engram-manifest.json"), ENGRAM_SHA)
+pub(super) fn table_manifest(root: &Path, release: super::Release) -> Result<Vec<u8>> {
+    let (dir, sha) = match release {
+        super::Release::Hy4 => ("engram", ENGRAM_SHA),
+        super::Release::Hy41 => ("common/engram", ENGRAM_SHA_41),
+    };
+    pinned(&root.join(dir).join("engram-manifest.json"), sha)
 }
 
-fn check_size(root: &Path, file: &PartFile) -> Result<PathBuf> {
+pub(super) fn check_size(root: &Path, file: &PartFile) -> Result<PathBuf> {
     let path = root.join(&file.path);
     let m = std::fs::metadata(&path).map_err(|e| fail(format!("{}: {e}", path.display())))?;
     if !m.is_file() || m.len() != file.bytes {
@@ -184,8 +225,11 @@ fn check_size(root: &Path, file: &PartFile) -> Result<PathBuf> {
 
 pub(crate) fn inventory(path: &Path) -> Result<TensorInventory> {
     let root = root(path)?;
+    if hy41(root) {
+        return vq::inventory(root, path);
+    }
     let (release, recipe) = manifest(root)?;
-    table_manifest(root)?;
+    table_manifest(root, super::Release::Hy4)?;
     for f in release
         .parts
         .trunk
@@ -237,13 +281,15 @@ pub(crate) fn inventory(path: &Path) -> Result<TensorInventory> {
     Ok(inv)
 }
 
-pub(crate) fn chat_assets(root: &Path) -> Result<()> {
+/// `dir` is the release's `common` directory.
+pub(crate) fn chat_assets(dir: &Path, release: super::Release) -> Result<()> {
+    let template = match release {
+        super::Release::Hy4 => "63ddd5de294df36f10c8f2c8e5f7b2a9dc2011c8481335422f04554256aee4ad",
+        super::Release::Hy41 => "11b12531403da5726b7e1f6003f479043b05999e6746d39af949cbcdfd715c35",
+    };
+    pinned(&dir.join("chat_template.jinja"), template)?;
     pinned(
-        &root.join("chat_template.jinja"),
-        "63ddd5de294df36f10c8f2c8e5f7b2a9dc2011c8481335422f04554256aee4ad",
-    )?;
-    pinned(
-        &root.join("tokenizer_config.json"),
+        &dir.join("tokenizer_config.json"),
         "99454b593e1f893db010ab3d8968d32ff886e3711051e3e52243f0f6fc3b92dc",
     )?;
     Ok(())

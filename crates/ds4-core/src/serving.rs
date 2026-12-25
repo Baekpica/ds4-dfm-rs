@@ -1568,7 +1568,7 @@ pub fn resolve_plan(
             | ModelFamily::Glm54Vq
             | ModelFamily::Ernie55Vq
     ) {
-        if let Err(failure) = crate::check_mtp_draft(caps.family, draft as i32) {
+        if let Err(failure) = crate::check_draft(caps.variant, caps.family, draft as i32) {
             issues.push(error("mtp_draft", failure.message));
         }
     }
@@ -1925,6 +1925,7 @@ impl ServingCaps {
             Variant::Inkling2SmallVq => "inkling2_vq",
             Variant::K2HorizonVq => "k2_horizon_vq",
             Variant::Hy4FlashMxq => "hy_v4_flash",
+            Variant::Hy41FlashVq => "hy41_vq",
             Variant::K2Horizon375B => "k2-horizon",
             Variant::InklingSmall => "inkling",
             Variant::Step37Flash => "step35",
