@@ -595,20 +595,23 @@ static bool glm54_attention(const glm54_run &r, unsigned il, unsigned cycle, uns
     const float one = 1.f, zero = 0.f;
     constexpr long long head = (long long)GLM54_KV_B * GLM54_LATENT_D;
     auto *qabs = (bf *)v.qabs, *att = (bf *)v.att;
+    // Everyone but `attend_row` reads the queries in BF16; `values` holds them until the output.
+    static const bool spread = !ax_env_off("DS4_GLM54_SPREAD");
+    if (!wide && (n > GLM54_DIRECT || !spread)) {
+        const size_t values = (size_t)n * GLM54_Q;
+        narrow<<<(unsigned)((values + 255) / 256), 256, 0, r.st>>>(queries, v.q, values);
+    }
     if (n <= GLM54_DIRECT) {
         for (size_t i = 0; i < n; i++) {
             absorb<<<GLM54_HEADS, 256, 0, r.st>>>(qabs + i * GLM54_HEADS * GLM54_LATENT_D, v.q + i * GLM54_Q, l.kb);
         }
     } else {
         xing41::bf16_weights<<<GLM54_HEADS * GLM54_KV_B * GLM54_LATENT_D / 256, 256, 0, r.st>>>(v.kv_b, l.kb, GLM54_Q8_0);
-        const size_t values = (size_t)n * GLM54_Q;
-        if (!wide) { narrow<<<(unsigned)((values + 255) / 256), 256, 0, r.st>>>(queries, v.q, values); }
         if (!cublas_ok(cublasGemmStridedBatchedEx(g_cublas, CUBLAS_OP_N, CUBLAS_OP_N, GLM54_LATENT_D, n, GLM54_NOPE, &one,
                 v.kv_b, CUDA_R_16BF, GLM54_LATENT_D, head, queries, CUDA_R_16BF, GLM54_Q, GLM54_QK, &zero, qabs, CUDA_R_16BF,
                 GLM54_HEADS * GLM54_LATENT_D, GLM54_LATENT_D, GLM54_HEADS, CUBLAS_COMPUTE_32F,
                 CUBLAS_GEMM_DEFAULT_TENSOR_OP), "GLM-5.4 key projection")) { return false; }
     }
-    static const bool spread = !ax_env_off("DS4_GLM54_SPREAD");
     if (n <= GLM54_FEW && spread) {
         for (unsigned i = 0; i < n; i++) {
             const unsigned seen = pos + i + 1, shared = std::min<unsigned>(seen, GLM54_TOPK);
