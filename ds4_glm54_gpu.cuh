@@ -300,8 +300,15 @@ static void glm54_unmap(glm54_gpu_graph *g, unsigned rows) {
     g->w->rows -= before - glm54_resident(g);
 }
 
+// Give back the rows past a new frontier, unless they are few enough to be stepped over again soon.
+static void glm54_trim(glm54_gpu_graph *g, unsigned rows) {
+    if (g->mapped <= rows + 2 * GLM54_MAP_ROWS) { return; }
+    if (cudaStreamSynchronize(ds4_current_stream()) == cudaSuccess) { glm54_unmap(g, rows); }
+}
+
 extern "C" void ds4_gpu_glm54_reset(glm54_gpu_graph *g) {
     if (!g) { return; }
+    glm54_trim(g, 0);
     g->position = g->low = g->high = g->drafted = g->held = g->trial_n = 0;
     g->seen_n = 0;
     g->delta = 0;
@@ -402,6 +409,7 @@ extern "C" bool ds4_gpu_glm54_rewind(glm54_gpu_graph *g, uint32_t pos) {
     } else {
         g->held = pos - g->drafted;
     }
+    glm54_trim(g, pos);
     return true;
 }
 
