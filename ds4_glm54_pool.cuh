@@ -363,6 +363,7 @@ public:
     void stream_end() {
         for (auto &r : retiring_) {
             if (r.done) { cudaEventSynchronize(r.done); }
+            free_[class_of(r.slot->key)].push_back(r.slot);
         }
         retiring_.clear();
         for (auto *s : staged_) {
