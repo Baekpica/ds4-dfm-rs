@@ -76,6 +76,8 @@ fn xing41_preserves_incomplete_call() {
 #[test]
 fn reasoning_and_parallel_calls_at_byte_boundaries() {
     check_chat(25, "think:opensource", HY4_GROUP, "뒤", "앞뒤");
+    // 33, Hy4.1-flash, keeps Hy4-flash's tokenizer and output protocol.
+    assert!(syntax_for_model_id(33) == syntax_for_model_id(25));
 }
 
 #[test]
@@ -166,7 +168,9 @@ fn check_chat(id: i32, think: &str, group: &str, suffix: &str, answer: &str) {
 
 #[test]
 fn messages_and_responses_keep_grouped_calls_out_of_text() {
-    check_other_streams(25, "</think:opensource>", HY4_GROUP, "뒤", "앞뒤");
+    for id in [25, 33] {
+        check_other_streams(id, "</think:opensource>", HY4_GROUP, "뒤", "앞뒤");
+    }
 }
 
 #[test]
