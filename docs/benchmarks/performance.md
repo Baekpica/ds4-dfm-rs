@@ -59,6 +59,14 @@ Tencent Hy4-flash MXQ's `MQ-Q5-Q8` recipe on one DGX Spark processed **1,170.10 
 
 The published [Qwen3.8 Flash Next Base FP8-PLE measurements](../models/qwen38-ple-fp8.md) used the same novel, frontiers and generation length. Hy4 reached **88.4%** of Qwen's 1,323.1 prefill tok/s and **72.5%** of its 28.93 decode tok/s (MQ-Q5: 89.7% and 67.4%). The Qwen reference takes the median of three run means and used its 2 GiB PLE cache, an 8,192-token chunk cap and embedded MTP. Hy4's single run used SSD Engram and the separate DFly2. An MQ-Q5-Q8 decode token reads 11.17 GB of weights (MQ-Q5: 13.45 GB), which bounds plain decode at 21.5 tok/s on this host. [Hy4 optimization and quality measurements](../evidence/campaigns/2026-11/hy4-optimization-2026-11-19.md).
 
+## Hy4.1-flash VQ
+
+Tencent Hy4.1-flash VQ on one DGX Spark processed **1,107.99 prefill and 19.82 decode tok/s**. One process reused its KV across 32 frontiers from 2K to 64K, with 2,048 new tokens and 128 greedy outputs at each frontier. The engine used 2,048-row chunks, direct SSD reads for Engram, FP8 sparse latent KV and the Q8_0 DFly2.1 at draft depth two. Prefill ranged from 1,076.29 to 1,133.85 tok/s. Decode ranged from 16.79 to 24.21, averaging 1.64 output tokens per verification. Without the drafter the same build measured 1,102.17 / 17.91 tok/s. [Raw CSV](../../speed-bench/gb10_spark_hy41_vq_74f2909a.csv) · [Binary and artifact receipt](../../speed-bench/gb10_spark_hy41_vq_74f2909a.meta.txt)
+
+![Hy4.1-flash VQ incremental prefill and DFly2.1 decode](../../speed-bench/gb10_spark_hy41_vq_74f2909a_ts.svg)
+
+A decoded token reads 10.20 GB of weights, 2.98 GB of them routed experts, which bounds plain decode near 23.5 tok/s on this host. Each verify row adds its own 2.98 GB. [Kernel, drafter and serving measurements](../evidence/campaigns/2026-12/hy41-flash-gb10.md).
+
 ## GLM-5.4 hVQ
 
 One GB10 at `eb8101b4`, 16,384-row chunks, up to two MTP drafts and 64 greedy

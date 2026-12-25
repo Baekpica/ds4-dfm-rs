@@ -2,7 +2,7 @@
 
 ## Applicability and state
 
-Hy4 hashes each token with its two predecessors. At four layers, it reads 16 selected records per token. Each record has 96 E4M3 values and a BF16 scale. A 4 KiB page contains 41 records. Preserve the vocabulary mapping and preceding tokens across chunk and turn boundaries.
+Hy4 hashes each token with its two predecessors. At four layers, it reads 16 selected records per token. Each record has 96 E4M3 values and a BF16 scale. A 4 KiB page contains 41 records. Hy4.1 stores the 96 values in BF16: 192 bytes a record, 21 per page, normalized once on the GPU. Take the record size from the release. Preserve the vocabulary mapping and preceding tokens across chunk and turn boundaries.
 
 ## Prefill and decode
 

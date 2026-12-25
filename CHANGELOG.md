@@ -8,6 +8,16 @@ for exact provenance. Historical entries retain their original scope.
 
 ## Unreleased
 
+- Baekpica added [Hy4.1-flash VQ](docs/models/hy41-flash-vq.md) to the CUDA
+  hosts. The Hy4 graph now reads `HSS4` sign-split hVQ experts at 5.125
+  bits a weight, BF16 Engram rows and the DFly2.1 drafter with its logit
+  correction. Text, images, video, tool calls, text banks, disk KV and
+  drafting are supported. On one GB10, 32 frontiers from 2K to 64K averaged
+  1,108 prefill and 19.8 decode tok/s with two drafts, 17.9 without.
+  A 1,048,147-token request returned its planted reference after a cold
+  prefill at 762 tok/s.
+  [PR #185](https://github.com/Baekpica/ds4-dfm-rs/pull/185) · [Kernel, drafter and serving](docs/evidence/campaigns/2026-12/hy41-flash-gb10.md)
+
 - Baekpica added [GLM-5.4 hVQ](docs/models/glm54-vq.md) to the CUDA hosts.
   Its 131 GiB of routed experts exceed a GB10's memory. The runtime keeps up
   to 95 GiB in a pool, streams the rest from the SSD in prefill and reads

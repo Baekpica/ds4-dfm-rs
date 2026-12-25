@@ -12,6 +12,8 @@ Populate the tapped context during target forwards. Beam embeds the anchor and m
 
 Beam's selector margin can shorten an expensive verify. In 521 ungated trials, proposals below margin 1 were accepted 33% of the time, above margin 6 at 98%. On five chat prompts at `391b0bf1`, draft 7 with margin 2 reached 32.03 tok/s against 26.23 without the drafter. Misses clustered too weakly for a back-off policy, which lost 7% on chat. Raw prose also gave a different tradeoff. [Measurements and limits](../../models/beam-vq.md)
 
+Price a verify row in weight bytes before raising depth. Hy4.1's DFly2.1 accepted 2.20 of seven drafts per trial on held-out text, yet depth two decoded fastest: 19.85 tok/s against 19.03 at three, 16.37 at four and 17.91 without the drafter. Each verify row streams its own 16 experts per layer, 2.98 GB. [Hy4.1-flash on GB10](../../evidence/campaigns/2026-12/hy41-flash-gb10.md#dfly21)
+
 ## Numerical constraints and performance bound
 
 Compare committed tokens against target rows at the same width, then score the generated sequence with a teacher-forced one-row target against its own measured numerical variability. Measure the extra tap cost during prefill. At `dab8bd75`, Beam's 12–15 ms draft plus 70–130 ms verify had to amortize against an ordinary ~44 ms step. Verify cost rises with the union of routed experts. [Beam gate and timing](../../models/beam-vq.md)
