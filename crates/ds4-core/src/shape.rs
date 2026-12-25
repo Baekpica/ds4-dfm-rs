@@ -150,6 +150,7 @@ pub enum Variant {
     NemochonkFlashVq = 30,
     Intellect4 = 31,
     Glm54Vq = 32,
+    Hy41FlashVq = 33,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -452,6 +453,7 @@ pub fn shape_for_variant(v: Variant) -> Shape {
         Variant::Mimo26FlashVq => SHAPE_MIMO26_FLASH_VQ,
         Variant::Gemma4A4bVq => SHAPE_GEMMA4_A4B_VQ,
         Variant::Hy4FlashMxq => SHAPE_HY4,
+        Variant::Hy41FlashVq => SHAPE_HY41,
         Variant::Inkling2SmallVq => SHAPE_INKLING2_VQ,
         Variant::K2HorizonVq => SHAPE_K2H_VQ,
         Variant::Xing41PreviewVq => SHAPE_XING41_VQ,
@@ -1450,6 +1452,13 @@ pub(crate) const SHAPE_BEAM_VQ: Shape = Shape {
     rope_freq_base: 10_000.0,
     rope_orig_ctx: 1_048_576,
     ..SHAPE_K2_HORIZON_375B
+};
+
+/// Hy4.1-flash VQ keeps the graph; its experts, Engram rows and drafter differ.
+pub(crate) const SHAPE_HY41: Shape = Shape {
+    name: "Hy4.1-flash-VQ",
+    variant: Variant::Hy41FlashVq,
+    ..SHAPE_HY4
 };
 
 // Twelve IndexPool MLA blocks (0, 1, then every fourth), 30 SWA-512 blocks.

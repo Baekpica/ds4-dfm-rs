@@ -353,6 +353,8 @@ fn parse_one(
         crate::xing41_vq::part_layout(g, &mut tensors, data_pos)?;
     } else if g.get_string("general.architecture") == Some(b"ernie55_vq") {
         crate::ernie55_vq::part_layout(g, &mut tensors, data_pos)?;
+    } else if g.get_u32("hy41_vq.format_version").is_some() {
+        crate::hy4::part_layout(g, &mut tensors, data_pos)?;
     } else if crate::k2h_vq::requested(g) {
         crate::k2h_vq::validate_part(g, &mut tensors, pos, data_pos)?;
     } else if crate::inkling2_vq::requested(g) {
@@ -471,7 +473,7 @@ impl TensorInventory {
             return crate::glm_vq::open_dir(path);
         }
         let g = GgufFile::open(path)?;
-        if g.get_string("hy4_mxq.part") == Some(b"trunk") {
+        if [g.get_string("hy4_mxq.part"), g.get_string("hy41_vq.part")].contains(&Some(b"trunk")) {
             return crate::hy4::inventory(path);
         }
         Self::from_file(path, &g)

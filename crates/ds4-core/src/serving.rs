@@ -1568,7 +1568,7 @@ pub fn resolve_plan(
             | ModelFamily::Glm54Vq
             | ModelFamily::Ernie55Vq
     ) {
-        if let Err(failure) = crate::check_mtp_draft(caps.family, draft as i32) {
+        if let Err(failure) = crate::check_draft(caps.variant, caps.family, draft as i32) {
             issues.push(error("mtp_draft", failure.message));
         }
     }
@@ -1925,6 +1925,7 @@ impl ServingCaps {
             Variant::Inkling2SmallVq => "inkling2_vq",
             Variant::K2HorizonVq => "k2_horizon_vq",
             Variant::Hy4FlashMxq => "hy_v4_flash",
+            Variant::Hy41FlashVq => "hy41_vq",
             Variant::K2Horizon375B => "k2-horizon",
             Variant::InklingSmall => "inkling",
             Variant::Step37Flash => "step35",
@@ -3096,6 +3097,9 @@ fn qualified_note(caps: ServingCaps) -> &'static str {
     match caps.variant {
         Variant::Xing41PreviewVq => "Q8_0 and Q4_K passed the 256-position checklist with two target banks and one serial proposal at 22 input tokens. Q8_0 also passed at 93. One-bank HTTP tool turns reached 220 input tokens at 4K with one proposal and partial reuse. A separate target-only Q4_K request processed 1,048,480 cold tokens and returned the source sentence containing the code. The code-only check failed",
         Variant::Ernie55FlashPreviewVq => "at native 1M and 2,048-row chunks, cold serial HTTP retrieval passed at 1,048,512 tokens with two DSpark proposals and 65,536 with the target alone. Disk-backed turns reached 391 tokens with two target banks and 359 with three serial proposals. The 4K checklist covers a 2,750-token prompt and width-matched greedy and sampled trials at depths two and three. The earlier 512-row build also measured depths four through seven on the 2K story",
+        Variant::Hy41FlashVq => {
+            "1M serial with Q8_0 DFly2.1 at depth 2 and disk KV returned a planted reference from a 1,048,147-token HTTP request without the aligned Q8 copies. 8K with two text banks passed HTTP reuse, serial image/video and tool turns. The 4K checklist covers snapshot, disk, fork and the drafter's target rows"
+        }
         Variant::Hy4FlashMxq => {
             "8K with two text banks and Q8_0 DFly2 at depth 2 passed HTTP reuse, serial image/video and tool turns. The 4K checklist covers snapshot, disk and fork. The source context is 1M"
         }

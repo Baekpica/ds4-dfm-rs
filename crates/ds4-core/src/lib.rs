@@ -376,6 +376,18 @@ struct Inkling2Spans {
     tags: Vec<u64>,
 }
 
+/// `check_mtp_draft` for a known artifact: Hy4-flash's DFly2 has five slots
+/// where Hy4.1-flash's DFly2.1 has seven.
+pub fn check_draft(variant: Variant, family: ModelFamily, draft: i32) -> Result<()> {
+    if variant == Variant::Hy4FlashMxq && draft > 5 {
+        return Err(Error {
+            code: 1,
+            message: "Hy4 DFly2 provides five proposals per block".into(),
+        });
+    }
+    check_mtp_draft(family, draft)
+}
+
 pub fn check_mtp_draft(family: ModelFamily, draft: i32) -> Result<()> {
     let message = if draft <= 0 {
         "MTP draft tokens must be positive"
@@ -385,8 +397,8 @@ pub fn check_mtp_draft(family: ModelFamily, draft: i32) -> Result<()> {
         "GLM-5.4 accepts at most two recursive draft tokens"
     } else if family == ModelFamily::Xing41Vq && draft > 1 {
         "Xing4.1 provides one embedded proposal"
-    } else if family == ModelFamily::Hy4 && draft > 5 {
-        "Hy4 DFly2 provides five proposals per block"
+    } else if family == ModelFamily::Hy4 && draft > 7 {
+        "Hy4.1 DFly2.1 provides seven proposals per block"
     } else if family == ModelFamily::IQuestQ1 && draft > iquest::DRAFT_SLOTS as i32 {
         "IQuest-Q1 accepts at most seven recursive draft tokens"
     } else if matches!(family, ModelFamily::Glm53 | ModelFamily::Glm53Vq)
@@ -1911,7 +1923,11 @@ impl Model {
         ssd::check_tuning(&tuning, Some(identified.shape.family), backend, distributed)?;
         // Refuse impossible IQuest widths before tensor validation or native
         // open, which would otherwise hide the requested width behind a clamp.
-        check_mtp_draft(identified.shape.family, tuning.mtp_draft_tokens)?;
+        check_draft(
+            identified.shape.variant,
+            identified.shape.family,
+            tuning.mtp_draft_tokens,
+        )?;
         if identified.shape.family == ModelFamily::Glm53
             && (backend != Backend::Cuda
                 || distributed.is_some()
@@ -1962,7 +1978,7 @@ impl Model {
             let root = std::path::PathBuf::from(path);
             let path = std::path::Path::new(mtp_path.unwrap());
             if identified.shape.family == ModelFamily::Hy4 {
-                hy4::sidecar::draft(path)?;
+                hy4::sidecar::draft(path, hy4::Release::of(identified.shape.variant))?;
             } else if identified.shape.family == ModelFamily::BeamVq {
                 beam_vq::dflash2::inspect(path).map_err(|message| Error { code: 1, message })?;
             } else if identified.shape.variant == Variant::Mimo26FlashVq {
@@ -2274,16 +2290,12 @@ impl Model {
             sibling::probe_vision_sidecar(identified.shape, backend, distributed, vision)?;
         }
         if identified.shape.family == ModelFamily::Hy4 && tuning.vision_path.is_none() {
-            let root = hy4::release_root(Path::new(path)).map_err(|e| Error {
-                code: 1,
-                message: e.token(),
-            })?;
-            let tower = root.join(hy4::sidecar::VISION_FILE);
+            let tower = hy4::sidecar::vision_file(Path::new(path))?;
             if tower.try_exists().map_err(|e| Error {
                 code: 1,
                 message: e.to_string(),
             })? {
-                hy4::sidecar::vision(&tower)?;
+                hy4::sidecar::vision(&tower, hy4::Release::of(identified.shape.variant))?;
                 tuning.vision_path = Some(tower.to_string_lossy().into_owned());
             }
         }
@@ -4094,7 +4106,7 @@ impl Session<'_> {
             return self.eval_block_argmax::<8>(first, max_tokens, eos, limit);
         }
         if self.host.family == ModelFamily::Hy4 {
-            return self.eval_block_argmax::<6>(first, max_tokens, eos, limit);
+            return self.eval_block_argmax::<8>(first, max_tokens, eos, limit);
         }
         if self.host.family == ModelFamily::Dots3Note {
             return self.eval_dots3_argmax(first, max_tokens, eos, limit);

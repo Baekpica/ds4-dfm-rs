@@ -1,0 +1,81 @@
+# Tencent Hy4.1-flash VQ
+
+Hy4.1-flash keeps Hy4-flash's trunk: 42 layers, four residual streams, sparse MLA with IndexPool on twelve layers and a 512-token window on thirty, 512 routed experts per layer with 16 per token, four Engram tables and a SigLIP2 tower. The CUDA hosts run the [Hy4 graph](hy4-flash-mxq.md) on it and replace three parts: the routed experts, stored as a 4-dimensional sign-split hVQ at 5.125 bits a weight; the Engram rows, kept in BF16; and the drafter, DFly2.1. [VQ release](https://huggingface.co/Baekpica/Hy4.1-flash-VQ-GGUF) · [Tencent source at `e0835510`](https://huggingface.co/tencent/Hy4.1-flash/tree/e08355106a4203e212bc512c809912a28d2509ff)
+
+## Model and format
+
+| Part | Size | Access |
+|---|---:|---|
+| `common/body-q8_0-all.gguf`: the trunk without routed experts, Q8_0 dense projections and head, BF16 routers | 6.72 GiB | Resident on the GPU |
+| `hVQ/layer-01-experts.gguf` to `layer-41-experts.gguf`: 512 experts each | 88.89 GiB | Resident on the GPU |
+| `common/engram/engram-bf16-layer-{01,11,21,31}.bin` | 119.89 GiB | SSD page reads at layers 1, 11, 21 and 31 |
+| `common/embed-tokens-bf16.gguf` | 0.69 GiB | Host reads the sampled and prompt rows |
+| `common/mmproj-Hy4.1-flash-BF16.gguf` | 0.87 GiB | Host mapping, staged per layer during visual requests |
+| `common/dfly21-q8_0.gguf` / `dfly21-bf16.gguf` | 0.91 / 1.59 GiB | One optional `--mtp` file |
+
+Pass the release directory or a body file as the model. `release.json` selects the release by its SHA-256 and names `common/body-q8_0-all.gguf` as the default body. Passing `common/body-q8_0.gguf` runs the alternative that keeps the head and the dense projections in BF16: 2.13 GiB more memory and 2.28 GB more weight per token. The host checks the manifest, the source revision, the body's tensor layout and every expert part's tensor directory and first matrix header. It does not hash the payload: run `sha256sum -c --ignore-missing SHA256SUMS` in the release directory. `hVQ/dense-overlay.gguf` is not served.
+
+An expert part aligns its tensors to 4 KiB. Six books come first, a magnitude book `[4096, 4]` and a residual book `[16, 4]` of E4M3 values for each of gate, up and down. Then follow 1,536 `HSS4` matrices (GGUF type `0x48535334`) in the order expert, then gate, up, down. A matrix is a 128-byte header, one F16 gain per row and 128 columns, one 16-bit word per four weights and one nibble per four weights:
+
+```
+W[r, 4j + d] = gain[r, 4j / 128] · (±C[word & 4095][d] + R[nibble][d])      bit 12 + d of the word is the sign of weight d
+```
+
+The host binds a layer's matrices as one span, so the kernel finds expert `e`'s gate at `e · 4,546,560` bytes. [Format checks](../../crates/ds4-core/src/hy4/vq.rs)
+
+Engram rows are the checkpoint's 96 BF16 values, 192 bytes each, 21 to a 4 KiB page. The source sets `engram_fp8_embedding` to false, so a row is normalized once from those values. Hy4-flash's rows hold E4M3 codes and a scale.
+
+## Execution on GB10
+
+The Hy4 graph runs unchanged outside the experts. A layer's routed pairs are grouped by expert and run on the Hy4 FP16 tile kernel at every width, one token included: `HSS4` has no MMQ form. Producer warps look the magnitude word up in a book staged in shared memory as E4M3, flip its four signs with one XOR, convert to FP16, add the residual codeword and multiply with the gain, which carries the 2^6 tile scale. Consumers, the fused SwiGLU and the BF16 down rows are Hy4's. The gate and up tile stages two books (33 KiB) and keeps two tile stages; the down tile keeps three.
+
+On a released layer with skewed routes, 2,048 tokens take 14.8 ms for gate, up and down. One token with fresh experts takes 0.40 ms a layer, 184 GB/s; eight rows reach 255 GB/s. Against the conversion's FP32 expert outputs the relative error is 0.4 %: 0.05 % from FP16 weights and operands, the rest from Hy4's BF16 SwiGLU boundaries.
+
+DFly2.1 proposes up to seven tokens from one forward of `N` rows: the last accepted token and `N − 1` mask tokens. The fusion of the target's hidden row and the token embedding enters rows 0, 1 and 2 through three gates. After the five blocks one head pass gives base logits for all rows. Slot `s` adds a rank-128 correction, `slot_scale[s] · out_proj · down(silu(gate z) ⊙ up z)` with `z = [hidden_norm(H[s]); embed_norm(E(previous))]`, and takes the argmax as the next draft. The confidence head is not read: the target verifies every draft.
+
+## Output protocol
+
+The release ships Hy4-flash's tokenizer and a template with two reasoning efforts, `no_think` and `high`. Every enabled effort renders `high`. Thinking, grouped tool calls, images and MP4 video follow the [Hy4 page](hy4-flash-mxq.md). [Reference renders](../../tests/fixtures/hy41/chat-input.json)
+
+## Serving
+
+```sh
+model=Hy4.1-flash-VQ-GGUF
+./ds4-server --cuda -m "$model" --check-config
+./ds4-server --cuda -m "$model" --mtp "$model/common/dfly21-q8_0.gguf" --mtp-mode on --mtp-draft 2 --host 127.0.0.1
+```
+
+Context defaults to the source's 1,048,576 tokens. Text banks, prefix reuse, snapshots and disk KV use the common `--max-seqs`, `--prefix-reuse`, `--kv-disk-dir` and `--kv-disk-space` options and Hy4's payloads; a snapshot's identity includes the manifest, the Engram tables, the chat template and the tokenizer configuration. Visual requests use the serial lane.
+
+`--mtp` takes one DFly2.1 file and `--mtp-draft` one to seven drafts. Depth two decodes fastest on GB10: each verify row streams its own 2.98 GB of experts. The Q8_0 file is 0.68 GiB smaller than BF16 and reproduced the reference's draft slots within 3 %.
+
+One native-context history fits beside the weights. A 1,048,147-token request returned a reference string planted near token 262,274: cold prefill 762.0 tok/s, 20.1 decode tok/s, at least 8.61 GiB available. That run set `DS4_CUDA_NO_Q8_ALIGNED=1`, which drops the 5.76 GiB of aligned Q8 projection copies (plan 118.85 GB against 125.04 GB with them); the throughput records below keep the copies at 64K context. `ds4 --serving-check` passes all items with and without the drafter. [Serving checks](../evidence/campaigns/2026-12/hy41-flash-gb10.md#serving-checks)
+
+## Performance
+
+One process, 32 incremental frontiers from 2K to 64K, 2,048 new and 128 greedy tokens each, 2,048-row chunks:
+
+| Configuration | Prefill tok/s | Decode tok/s | Tokens per verify |
+|---|---:|---:|---:|
+| Q8_0 DFly2.1, depth 2 | 1,107.99 | 19.82 | 1.64 |
+| Target alone | 1,102.17 | 17.91 | |
+
+A decoded token reads 10.20 GB of weights, which bounds plain decode near 23.5 tok/s at GB10's 240 GB/s. [Graph and receipts](../benchmarks/performance.md#hy41-flash-vq) · [Profiles, depths and kernel rates](../evidence/campaigns/2026-12/hy41-flash-gb10.md)
+
+## Quality
+
+The conversion measured this configuration against the original weights in an FP32 forward: top-token agreement 93.1 %, NLL +0.0116 ± 0.0038 over 26 held-out documents. On the same 50,159 positions the engine's teacher-forced NLL is 2.85840, against 2.86214 for that reference and 2.85053 for the original weights. The difference from the reference, −0.0037, is the size of the arithmetic noise the conversion reports (±0.0035). [Reference measurements](https://huggingface.co/Baekpica/Hy4.1-flash-VQ-GGUF#whole-model-measurements) · [Engine measurements](../evidence/campaigns/2026-12/hy41-flash-gb10.md#engine-against-the-reference)
+
+`make tests/hy4_quality` builds the teacher-forcing gate of the [Hy4 page](hy4-flash-mxq.md#reproducing-the-checks); with a DFly2.1 file and a depth it also records the accepted drafts.
+
+## Diagnostic switches
+
+The [Hy4 switches](hy4-flash-mxq.md) apply. `DS4_HY4_FP16_MOE=0` and the MMQ expert switches have no effect on `HSS4` experts.
+
+## Limits
+
+- One row of routed experts streams below the DRAM rate (163–184 GB/s). A direct one-row kernel is not built.
+- Depths above three are untuned: verify rows of five and more use cuBLAS for the BF16 projections.
+- DFly2.1's confidence head is not read.
+- `common/body-q8_0.gguf` loads but was not measured. `hVQ/dense-overlay.gguf` is not served.
+- Linux video input requires FFmpeg and FFprobe with the `fd` input protocol.

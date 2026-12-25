@@ -656,9 +656,14 @@ fn quote_native_rows(
             0,
         ),
         (ModelFamily::Hy4, Some(s)) => {
-            let (kv, scratch) = crate::hy4::serving_bytes(ctx, native);
-            // Each speculating bank retains all six target logits until commit.
-            let logits_rows = if mtp_on { 7 } else { 1 };
+            let release = crate::hy4::Release::of(caps.variant);
+            let (kv, scratch) = crate::hy4::serving_bytes(ctx, native, release);
+            // Each speculating bank retains the block's target logits until commit.
+            let logits_rows = if mtp_on {
+                1 + u64::from(release.draft_block())
+            } else {
+                1
+            };
             let bank = kv + logits_rows * u64::from(s.n_vocab) * SIZEOF_F32 + ctx * SIZEOF_I32;
             (bank, scratch, 0, 0)
         }
@@ -1119,7 +1124,8 @@ fn quote_native_rows(
         // Media prep prices actual frame geometry before decoding. Banks and
         // a lazy serial graph can coexist, so reserve that graph at startup.
         if (host.vision || facts.vision_loaded) && quote_batch_alloc(req, caps, facts) {
-            let (kv, scratch) = crate::hy4::serving_bytes(ctx, native);
+            let release = crate::hy4::Release::of(caps.variant);
+            let (kv, scratch) = crate::hy4::serving_bytes(ctx, native, release);
             kv + scratch
         } else {
             0
@@ -1294,7 +1300,10 @@ pub fn attach_host_quote(
         // MQ-Q5-Q8 adds the Q8_0 matrices the repack admits: 42 q_a, five
         // 3072 x 1536 FFN projections in 41 layers, four engram_kv, the
         // leading FFN's gate/up and the head (kv_a and k_b/v_b are not).
-        if model_path.and_then(|p| crate::hy4::recipe(p).ok()) == Some(crate::hy4::Recipe::Mq5Q8) {
+        if model_path
+            .and_then(|p| crate::hy4::recipe(p).ok())
+            .is_some_and(|r| r.q8_dense())
+        {
             weights_bytes += (42 * 3072 * 1024
                 + 41 * 5 * 3072 * 1536
                 + 4 * 1536 * 15360
@@ -1397,10 +1406,12 @@ pub fn attach_host_quote(
     // MiMo VQ releases map their own vision and audio parts (the open's
     // `media_paths`): price them and their media workspace without `--vision`.
     let release_media = match (caps.variant, model_path) {
-        (Variant::Hy4FlashMxq, Some(path)) => crate::hy4::release_root(path)
-            .ok()
-            .filter(|root| root.join(crate::hy4::sidecar::VISION_FILE).is_file())
-            .map(|_| 0),
+        (Variant::Hy4FlashMxq | Variant::Hy41FlashVq, Some(path)) => {
+            crate::hy4::sidecar::vision_file(path)
+                .ok()
+                .filter(|tower| tower.is_file())
+                .map(|_| 0)
+        }
         (Variant::Mimo26FlashVq, Some(path)) => match crate::mimo2_vq::media_paths(path) {
             (Some(v), Some(a)) => {
                 Some(artifact_span_bytes(Some(&v)) + artifact_span_bytes(Some(&a)))
@@ -1599,6 +1610,11 @@ fn artifact_span_bytes(path: Option<&Path>) -> u64 {
 pub fn gguf_span_bytes(path: &Path, split_count: u32) -> u64 {
     // A GVQ1 release directory maps its named parts; an unreadable listing
     // prices 0 here and fails validation when the model opens.
+    // A Hy4 trunk file stands for its release: Hy4.1's expert parts load
+    // with the body it names.
+    if let (false, Ok(bytes)) = (path.is_dir(), crate::hy4::trunk_bytes(path)) {
+        return bytes;
+    }
     if path.is_dir() {
         if crate::hy4::is_release(path) {
             return crate::hy4::trunk_bytes(path).unwrap_or(0);

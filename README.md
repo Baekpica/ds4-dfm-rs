@@ -41,6 +41,7 @@ documented whole-model results are omitted.
 |---|---:|---:|---|
 | Qwen3.8 Flash Next Q5, FP8 PLE | 1,323.1 | 28.93 | [2K–64K sweep, MTP 2](docs/benchmarks/performance.md#qwen) |
 | Tencent Hy4-flash MXQ | 1,170.10 | 20.97 | [2K–64K incremental, MQ-Q5-Q8, Q8_0 DFly2 depth 2](docs/benchmarks/performance.md#hy4-flash-mxq) |
+| Tencent Hy4.1-flash VQ | 1,107.99 | 19.82 | [2K–64K incremental, Q8_0 DFly2.1 depth 2](docs/benchmarks/performance.md#hy41-flash-vq) |
 | NemoChonk-Flash 422B-A24B Preview hVQ | 1,486.97 | 37.63 | [2K–64K incremental, MTP 3, six frontiers](docs/benchmarks/performance.md#nemochonk-flash-preview-hvq) |
 | GLM-5.4 hVQ, experts partly on SSD | 386.76 | 7.10 | [2K–64K incremental, MTP 2, six frontiers](docs/benchmarks/performance.md#glm-54-hvq) |
 | INTELLECT-4 hVQ | 2,565.41 | 24.49 | [2K–64K incremental, plain, six frontiers](docs/benchmarks/performance.md#intellect-4-hvq) |
@@ -192,6 +193,7 @@ and the [mixed-quant collection](https://huggingface.co/collections/Baekpica/ds4
 | Qwen3.8 Flash Next | `qwen4exp` | [Baekpica Q5 + SSD-PLE](https://huggingface.co/Baekpica/Qwen3.8-Flash-Next-Mixed-Quant-SSD-PLE-GGUF) | [BF16/FP8 PLE, embedded MTP, banks and images](docs/models/families.md#qwen-release-scope) |
 | Xing4.1-Preview (285B-A17B) | `xing41_vq` | [R13+8 Q8_0](https://huggingface.co/Baekpica/Xing4.1-Preview-VQ-GGUF) · [Q4_K](https://huggingface.co/Baekpica/Xing4.1-Preview-VQ-Q4K-GGUF) | [CUDA text, DSA/MLA cache, tool calls, two banks and serial predictor](docs/models/xing41-vq.md) |
 | Tencent Hy4-flash | `hy_v4_flash` | [Baekpica Q5 and Q5-Q8 + SSD Engram](https://huggingface.co/Baekpica/Hy4-flash-Mixed-Quant-GGUF) | [CUDA, SSD embeddings and Engram, visual inputs and DFly2](docs/models/hy4-flash-mxq.md) |
+| Tencent Hy4.1-flash | `hy_v4_flash` | [Baekpica sign-split hVQ + SSD Engram](https://huggingface.co/Baekpica/Hy4.1-flash-VQ-GGUF) | [CUDA, 5.125-bit experts, BF16 SSD Engram, visual inputs and DFly2.1](docs/models/hy41-flash-vq.md) |
 | NemoChonk-Flash 422B-A24B Preview | `nemochonk_vq` | [Baekpica hVQ](https://huggingface.co/Baekpica/NemoChonk-Flash-422B-A24B-Preview-VQ-GGUF) | [CUDA, GDP, DSA, Pixtral, serial MTP and text banks](docs/models/nemochonk-vq.md) |
 | Baidu ERNIE 5.5 Flash Preview | `ernie55_vq` | [Baekpica hVQ R13+8](https://huggingface.co/Baekpica/ERNIE-5.5-Flash-Preview-VQ-GGUF) | [CUDA, HCA/DSA, host-read embedding and DSpark](docs/models/ernie55-vq.md) |
 | Qwen3.8 Flash Next Uncensored | `qwen4exp` | [Baekpica Q5 + SSD-PLE](https://huggingface.co/Baekpica/Qwen3.8-Flash-Next-Uncensored-Mixed-Quant-SSD-PLE-GGUF) | [Separate Base/Uncensored gates](docs/models/qwen38-ple-fp8.md) |

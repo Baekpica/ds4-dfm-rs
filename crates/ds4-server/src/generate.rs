@@ -577,7 +577,12 @@ fn try_store_live(
         return Ok(false);
     }
     // Hy4's image and video placeholders carry no pixel identity in a text KV key.
-    if model_id == ds4_core::Variant::Hy4FlashMxq as u8
+    if [
+        ds4_core::Variant::Hy4FlashMxq,
+        ds4_core::Variant::Hy41FlashVq,
+    ]
+    .iter()
+    .any(|&v| model_id == v as u8)
         && live
             .iter()
             .any(|&t| matches!(t, ds4_core::hy4_media::IMAGE | ds4_core::hy4_media::VIDEO))
@@ -4568,7 +4573,7 @@ fn serial_mtp_ready(family: ds4_core::ModelFamily, sidecar: bool, dots3: bool, d
         }
         ds4_core::ModelFamily::Dots3Note => dots3,
         ds4_core::ModelFamily::Xing41Vq => draft == 1,
-        ds4_core::ModelFamily::Hy4 => sidecar && (1..=5).contains(&draft),
+        ds4_core::ModelFamily::Hy4 => sidecar && ds4_core::check_mtp_draft(family, draft).is_ok(),
         ds4_core::ModelFamily::Inkling
         | ds4_core::ModelFamily::Step37
         | ds4_core::ModelFamily::NaiveN05 => sidecar,

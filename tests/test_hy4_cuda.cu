@@ -1,6 +1,7 @@
 // Group selection, learned sinks, causal DFly tail, the three rotary axes,
-// verify-width BF16 rows against one-row decode and MQ-Q5-Q8's re-typed
-// router and per-head projections.
+// verify-width BF16 rows against one-row decode, MQ-Q5-Q8's re-typed
+// router and per-head projections, and Hy4.1's HSS4 experts, BF16 Engram
+// rows and logit correction.
 #include "../ds4_gpu.h"
 #include "../ds4_hy4.h"
 #include <cuda_bf16.h>
@@ -349,6 +350,200 @@ static void q8_wide() {
     }
 }
 
+static double e4m3(uint8_t b) {
+    const int e = (b >> 3) & 15, m = b & 7;
+    const double v = e ? std::ldexp(1. + m / 8., e - 7) : std::ldexp(m / 8., -6);
+    return b & 0x80 ? -v : v;
+}
+/* Hy4.1's HSS4 experts against the format in FP64:
+ *
+ *   W[r][4j + d] = gain[r][j / 32] * ((s_d ? -C[i][d] : C[i][d]) + R[k][d])
+ *   y = W_down (silu(min(W_gate x, 10)) * clamp(W_up x, -10, 10))
+ *
+ * at decode, verify and tile-spanning widths. Three experts stand for 512. */
+static void hss_experts() {
+    constexpr unsigned dim = 1536, experts = 3, used = 16, groups = dim / 128, head = 128, hss4 = 0x48535334;
+    constexpr size_t words = head + (size_t)dim * groups * 2, nibbles = words + (size_t)dim * dim / 2,
+                     matrix = (nibbles + (size_t)dim * dim / 8 + 4095) / 4096 * 4096;
+    std::vector<uint8_t> span(experts * 3 * matrix), book(3 * 4096 * 4), residual(3 * 16 * 4);
+    uint32_t seed = 41;
+    auto rnd = [&] { return (seed = seed * 1664525u + 1013904223u) >> 8; };
+    for (auto &b : book) {
+        b = 0x20 + rnd() % 0x30;
+    }
+    for (auto &b : residual) {
+        b = (0x08 + rnd() % 0x18) | (rnd() & 1 ? 0x80 : 0);
+    }
+    for (size_t m = 0; m < experts * 3; m++) {
+        uint8_t *p = span.data() + m * matrix;
+        for (size_t i = 0; i < (size_t)dim * groups; i++) {
+            const __half gain = __float2half(0.01f + float(rnd() % 1000) / 40000.f);
+            std::memcpy(p + head + 2 * i, &gain, 2);
+        }
+        for (size_t i = words; i < nibbles + (size_t)dim * dim / 8; i++) {
+            p[i] = (uint8_t)rnd();
+        }
+    }
+    const uint8_t *books[3], *residuals[3];
+    for (unsigned k = 0; k < 3; k++) {
+        books[k] = book.data() + k * 4096 * 4;
+        residuals[k] = residual.data() + k * 16 * 4;
+    }
+    auto *tables = ds4_gpu_hy4_books(books, residuals);
+    check(tables && ds4_gpu_set_model_map(span.data(), span.size()), "HSS4 map");
+    // Row r of matrix `kind` (gate, up, down) of an expert times v.
+    auto dot = [&](unsigned expert, unsigned kind, unsigned r, const std::vector<double> &v) {
+        const uint8_t *p = span.data() + (expert * 3 + kind) * matrix;
+        double acc = 0;
+        for (unsigned j = 0; j < dim / 4; j++) {
+            uint16_t word;
+            __half gain;
+            std::memcpy(&word, p + words + ((size_t)r * (dim / 4) + j) * 2, 2);
+            std::memcpy(&gain, p + head + ((size_t)r * groups + j / 32) * 2, 2);
+            const unsigned k = (p[nibbles + (size_t)r * (dim / 8) + j / 2] >> (4 * (j & 1))) & 15;
+            for (unsigned d = 0; d < 4; d++) {
+                const double c = e4m3(books[kind][(word & 4095) * 4 + d]);
+                acc += __half2float(gain) * ((word >> (12 + d) & 1 ? -c : c) + e4m3(residuals[kind][k * 4 + d])) *
+                       v[4 * j + d];
+            }
+        }
+        return acc;
+    };
+    for (unsigned n : {1u, 3u, 70u}) {
+        const unsigned rows = n * used;
+        std::vector<float> x((size_t)n * dim);
+        std::vector<int> route(rows);
+        for (auto &v : x) {
+            v = float(int(rnd() % 4001) - 2000) / 1000.f;
+        }
+        for (unsigned i = 0; i < rows; i++) {
+            route[i] = int((i / used + i) % experts);
+        }
+        auto *gate = tensor((size_t)rows * dim * 4), *up = tensor((size_t)rows * dim * 4),
+             *mid = tensor((size_t)rows * dim * 4), *xt = tensor(x.size() * 4), *ids = tensor(rows * 4);
+        upload(xt, x);
+        upload(ids, route);
+        const ds4_hy4_experts w = {{0}, {span.size()}, {hss4}, tables};
+        check(ds4_gpu_hy4_experts(gate, up, mid, xt, ids, span.data(), span.size(), &w, n) == DS4_HY4_ROWS_BF16,
+              "HSS4 experts");
+        std::vector<__nv_bfloat16> got((size_t)rows * dim);
+        check(ds4_gpu_tensor_read(gate, 0, got.data(), got.size() * 2), "read HSS4 rows");
+        // Every row of the narrow widths, a sample of the wide one.
+        for (unsigned i = 0; i < rows; i += n > 3 ? 37 : 1) {
+            const std::vector<double> in(x.begin() + (size_t)(i / used) * dim, x.begin() + (size_t)(i / used + 1) * dim);
+            std::vector<double> act(dim);
+            for (unsigned r = 0; r < dim; r++) {
+                const double g = std::min(dot(route[i], 0, r, in), 10.), u = dot(route[i], 1, r, in);
+                act[r] = g / (1. + std::exp(-g)) * std::max(-10., std::min(u, 10.));
+            }
+            double err = 0, norm = 0;
+            for (unsigned r = 0; r < dim; r++) {
+                const double ref = dot(route[i], 2, r, act);
+                err += (__bfloat162float(got[(size_t)i * dim + r]) - ref) * (__bfloat162float(got[(size_t)i * dim + r]) - ref);
+                norm += ref * ref;
+            }
+            // FP16 weights and operands, BF16 SwiGLU and output: 0.4 % on released experts.
+            check(err <= 1e-4 * norm, "HSS4 expert = format formula");
+        }
+        for (auto *t : {gate, up, mid, xt, ids}) {
+            ds4_gpu_tensor_free(t);
+        }
+    }
+    ds4_gpu_tensor_free(tables);
+}
+// Hy4.1's BF16 Engram rows: one BF16 rounding of rms(row) * weight.
+static void engram_bf16() {
+    constexpr unsigned n = 2, values = n * 16 * 96;
+    std::vector<__nv_bfloat16> rows(values);
+    std::vector<float> norm(16 * 96), got(values);
+    for (unsigned i = 0; i < values; i++) {
+        rows[i] = __float2bfloat16(float(int(i * 2654435761u % 2001) - 1000) / 512.f);
+    }
+    for (unsigned i = 0; i < norm.size(); i++) {
+        norm[i] = 0.5f + float(i % 7) / 8.f;
+    }
+    auto *records = tensor(values * 2), *out = tensor(values * 4);
+    float *w = nullptr;
+    upload(records, rows);
+    check(cudaMalloc(&w, norm.size() * 4) == cudaSuccess &&
+              cudaMemcpy(w, norm.data(), norm.size() * 4, cudaMemcpyHostToDevice) == cudaSuccess &&
+              ds4_gpu_hy4_unpack(out, records, w, 0, n, 192) && ds4_gpu_tensor_read(out, 0, got.data(), values * 4),
+          "BF16 Engram rows");
+    for (unsigned r = 0; r < n * 16; r++) {
+        double sum = 0;
+        for (unsigned d = 0; d < 96; d++) {
+            sum += std::pow(__bfloat162float(rows[r * 96 + d]), 2);
+        }
+        for (unsigned d = 0; d < 96; d++) {
+            const double ref = __bfloat162float(rows[r * 96 + d]) / std::sqrt(sum / 96 + 0x1p-23) * norm[r % 16 * 96 + d];
+            check(std::fabs(got[r * 96 + d] - ref) <= std::fabs(ref) / 128, "BF16 Engram row = rms(row) * weight");
+        }
+    }
+    cudaFree(w);
+    ds4_gpu_tensor_free(records);
+    ds4_gpu_tensor_free(out);
+}
+// DFly2.1's logit correction over a Q8_0 and a BF16 out_proj.
+static void logit_correction() {
+    constexpr unsigned vocab = 120832, rank = 128, q8 = 8, bf16 = 30;
+    std::vector<float> low(rank), base(vocab), got(vocab), scales = {1.f, 0.5f, 1.25f};
+    for (unsigned i = 0; i < rank; i++) {
+        low[i] = float(int(i * 37 % 101) - 50) / 32.f;
+    }
+    for (unsigned v = 0; v < vocab; v++) {
+        base[v] = float(v % 13);
+    }
+    auto *logits = tensor(vocab * 4), *lt = tensor(rank * 4);
+    float *scale = nullptr;
+    upload(lt, low);
+    check(cudaMalloc(&scale, scales.size() * 4) == cudaSuccess &&
+              cudaMemcpy(scale, scales.data(), scales.size() * 4, cudaMemcpyHostToDevice) == cudaSuccess,
+          "slot scales");
+    for (unsigned type : {q8, bf16}) {
+        std::vector<uint8_t> map((size_t)vocab * (type == q8 ? rank / 32 * 34 : rank * 2));
+        auto weight = [&](unsigned v, unsigned i) {
+            if (type == q8) {
+                const uint8_t *block = map.data() + ((size_t)v * (rank / 32) + i / 32) * 34;
+                __half d;
+                std::memcpy(&d, block, 2);
+                return (double)__half2float(d) * (int8_t)block[2 + i % 32];
+            }
+            __nv_bfloat16 value;
+            std::memcpy(&value, map.data() + ((size_t)v * rank + i) * 2, 2);
+            return (double)__bfloat162float(value);
+        };
+        for (size_t i = 0; i < map.size(); i++) {
+            map[i] = uint8_t(uint32_t(i * 2654435761u) >> 13);
+        }
+        // Q8_0: a valid F16 scale per 34-byte block. BF16: small finite values.
+        for (size_t i = 0; i < map.size() / (type == q8 ? 34 : 2); i++) {
+            if (type == q8) {
+                const __half d = __float2half(0.001f + float(i % 5) / 4096.f);
+                std::memcpy(map.data() + i * 34, &d, 2);
+                continue;
+            }
+            const __nv_bfloat16 value = __float2bfloat16(float(int(i * 40503u % 2001) - 1000) / 8192.f);
+            std::memcpy(map.data() + 2 * i, &value, 2);
+        }
+        upload(logits, base);
+        check(ds4_gpu_set_model_map(map.data(), map.size()) &&
+                  ds4_gpu_hy4_correct(logits, map.data(), map.size(), 0, type, lt, scale, 2) &&
+                  ds4_gpu_tensor_read(logits, 0, got.data(), vocab * 4),
+              "logit correction");
+        for (unsigned v = 0; v < vocab; v += 997) {
+            double ref = 0;
+            for (unsigned i = 0; i < rank; i++) {
+                ref += weight(v, i) * low[i];
+            }
+            ref = base[v] + scales[2] * ref;
+            check(std::fabs(got[v] - ref) <= 1e-4 * std::fabs(ref) + 1e-4, "logits += out_proj (scale low)");
+        }
+    }
+    cudaFree(scale);
+    ds4_gpu_tensor_free(logits);
+    ds4_gpu_tensor_free(lt);
+}
+
 int main() {
     // The rows check maps a host weight buffer; copy it like a resident model.
     setenv("DS4_CUDA_COPY_MODEL", "1", 1);
@@ -358,6 +553,9 @@ int main() {
     bf16_router();
     q8_heads();
     q8_wide();
+    hss_experts();
+    engram_bf16();
+    logit_correction();
     for (unsigned rows : {16u, 4u}) {
         attention(false, 64, 536, false, rows);
         for (bool fp8 : {false, true}) {

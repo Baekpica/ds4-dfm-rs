@@ -42,6 +42,10 @@ fn minimax_model(id: i32) -> bool {
     id == crate::Variant::MinimaxVq as i32
 }
 
+fn hy4_model(id: i32) -> bool {
+    id == crate::Variant::Hy4FlashMxq as i32 || id == crate::Variant::Hy41FlashVq as i32
+}
+
 fn k2_model(id: i32) -> bool {
     id == crate::Variant::K2Horizon375B as i32 || id == crate::Variant::K2HorizonVq as i32
 }
@@ -63,8 +67,10 @@ impl ChatOptions {
             (19, None) => "minimal",
             // MiniMax has no "none" effort; off closes the think span instead.
             (id, None) if minimax_model(id) => "low",
-            (id, None) if id == crate::Variant::Hy4FlashMxq as i32 => "no_think",
-            (id, Low) if id == crate::Variant::Hy4FlashMxq as i32 => "high",
+            (id, None) if hy4_model(id) => "no_think",
+            (id, Low) if hy4_model(id) => "high",
+            // The Hy4.1 template takes no_think or high and raises on the rest.
+            (id, Max) if id == crate::Variant::Hy41FlashVq as i32 => "high",
             (_, None) => "none",
             (_, Low) => "low",
             (_, High) => "high",
@@ -175,13 +181,21 @@ impl Template {
             // The official Python renderer keeps control IDs separate from caller text.
             return Ok(None);
         }
-        let dir = if path.is_dir() {
-            path
+        let hy4 = gguf.get_string("general.architecture") == Some(b"hy_v4_flash");
+        let dir = &if hy4 {
+            crate::hy4::common(path).map_err(asset_error)?
+        } else if path.is_dir() {
+            path.to_owned()
         } else {
-            path.parent().unwrap_or_else(|| Path::new("."))
+            path.parent().unwrap_or_else(|| Path::new(".")).to_owned()
         };
-        if gguf.get_string("general.architecture") == Some(b"hy_v4_flash") {
-            crate::hy4::chat_assets(dir).map_err(asset_error)?;
+        if hy4 {
+            let release = if crate::hy4::hy41(gguf) {
+                crate::hy4::Release::Hy41
+            } else {
+                crate::hy4::Release::Hy4
+            };
+            crate::hy4::chat_assets(dir, release).map_err(asset_error)?;
         } else if path.is_dir() && !crate::gemma4_vq::is_release(path) {
             let beam = crate::beam_vq::is_release(path);
             let minimax = crate::minimax_vq::is_release(path);

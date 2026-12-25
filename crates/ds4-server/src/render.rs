@@ -234,7 +234,9 @@ pub fn syntax_for_model_id(model_id: i32) -> ModelSyntax {
         14 => ModelSyntax::Qwen35,
         13 => ModelSyntax::NaiveN05,
         15 => ModelSyntax::IQuestQ1,
-        25 => ModelSyntax::Hy4,
+        // 33: Hy4.1-flash keeps Hy4-flash's tokenizer, think spans, tool
+        // markers and media; its input renders through its own Jinja template.
+        25 | 33 => ModelSyntax::Hy4,
         27 => ModelSyntax::Ernie,
         28 => ModelSyntax::Xing41,
         30 => ModelSyntax::Nemochonk,

@@ -114,7 +114,8 @@ pub fn probe_mtp_sidecar(
         });
     }
     if shape.family == ModelFamily::Hy4 {
-        return crate::hy4::sidecar::draft(std::path::Path::new(path));
+        let release = crate::hy4::Release::of(shape.variant);
+        return crate::hy4::sidecar::draft(std::path::Path::new(path), release);
     }
     if shape.family == ModelFamily::BeamVq {
         return crate::beam_vq::dflash2::inspect(std::path::Path::new(path))
@@ -260,7 +261,8 @@ pub fn probe_vision_sidecar(
         });
     }
     if shape.family == ModelFamily::Hy4 {
-        return crate::hy4::sidecar::vision(std::path::Path::new(path));
+        let release = crate::hy4::Release::of(shape.variant);
+        return crate::hy4::sidecar::vision(std::path::Path::new(path), release);
     }
     if shape.variant == crate::Variant::Mimo26FlashVq {
         return Err(Error {

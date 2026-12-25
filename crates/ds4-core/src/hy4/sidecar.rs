@@ -1,8 +1,26 @@
 //! A sidecar is opened only after its source, layout and dimensions match the shipped model.
+use super::Release;
 use crate::{Error, GgufFile, Result, TensorInventory};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-pub const VISION_FILE: &str = "mmproj-Hy4-flash-BF16.gguf";
+/// The release's own vision tower, mapped without `--vision`.
+pub(crate) fn vision_file(model: &Path) -> Result<PathBuf> {
+    let release = super::recipe(model).map_err(invalid)?.release();
+    let name = match release {
+        Release::Hy4 => "mmproj-Hy4-flash-BF16.gguf",
+        Release::Hy41 => "mmproj-Hy4.1-flash-BF16.gguf",
+    };
+    Ok(super::common(model).map_err(invalid)?.join(name))
+}
+
+/// Each release's sidecars name its own source revision and key prefix.
+fn source(g: &GgufFile, release: Release, part: &[u8]) -> bool {
+    let (key, revision) = match release {
+        Release::Hy4 => ("hy4_mxq.part", super::SOURCE),
+        Release::Hy41 => ("hy41_vq.part", super::SOURCE_41),
+    };
+    g.get_string("general.source.revision") == Some(revision) && g.get_string(key) == Some(part)
+}
 
 fn invalid(message: impl std::fmt::Display) -> Error {
     Error {
@@ -11,12 +29,11 @@ fn invalid(message: impl std::fmt::Display) -> Error {
     }
 }
 
-pub fn vision(path: &Path) -> Result<()> {
+pub fn vision(path: &Path, release: Release) -> Result<()> {
     let g = GgufFile::open(path).map_err(invalid)?;
     if g.get_string("general.architecture") != Some(b"clip")
-        || g.get_string("general.source.revision") != Some(super::SOURCE)
+        || !source(&g, release, b"vision")
         || g.get_string("clip.projector_type") != Some(b"hy_v4_flash")
-        || g.get_string("hy4_mxq.part") != Some(b"vision")
         || g.split_count() > 1
         || g.get_f32_compat("clip.vision.attention.layer_norm_epsilon") != Some(1e-5)
     {
@@ -82,25 +99,43 @@ pub fn vision(path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn draft(path: &Path) -> Result<()> {
+/// DFly2 (Hy4-flash) fuses the anchor into slot 0 and corrects the hidden
+/// state; DFly2.1 (Hy4.1-flash) fuses into three slots and corrects each
+/// slot's logits through a rank-128 update.
+pub fn draft(path: &Path, release: Release) -> Result<()> {
+    let hy41 = release == Release::Hy41;
+    let (tensors, fusion, drafts): (u64, &[u8], u32) = if hy41 {
+        (96, b"fuse012", 7)
+    } else {
+        (92, b"slot0", 5)
+    };
     let g = GgufFile::open(path).map_err(invalid)?;
     if g.get_string("general.architecture") != Some(super::ARCH)
-        || g.get_string("general.source.revision") != Some(super::SOURCE)
-        || g.get_string("hy4_mxq.part") != Some(b"drafter")
+        || !source(&g, release, b"drafter")
         || g.split_count() > 1
-        || g.n_tensors != 92
-        || g.get_string("hy_v4_flash.dfly.fusion") != Some(b"slot0")
-        || g.get_bool("hy_v4_flash.dfly.hidden_correction") != Some(true)
+        || g.n_tensors != tensors
+        || g.get_string("hy_v4_flash.dfly.fusion") != Some(fusion)
+        || g.get_bool("hy_v4_flash.dfly.hidden_correction") != Some(!hy41)
+        || (hy41 && g.get_bool("hy_v4_flash.dfly.logit_correction") != Some(true))
     {
-        return Err(invalid("expected Hy4 DFly2 Q8_0 or BF16 checkpoint"));
+        return Err(invalid(
+            "expected this release's DFly Q8_0 or BF16 checkpoint",
+        ));
     }
-    for (k, n) in [
+    let v21: &[(&str, u32)] = &[
+        ("logit_correction_rank", 128),
+        ("logit_correction_num_slots", 7),
+    ];
+    for &(k, n) in [
         ("block_count", 5),
         ("target_index_topk", 2048),
         ("mask_token_id", 120009),
-        ("num_speculative_tokens", 5),
+        ("num_speculative_tokens", drafts),
         ("attention.head_count", 32),
-    ] {
+    ]
+    .iter()
+    .chain(if hy41 { v21 } else { &[] })
+    {
         if g.get_u32(&format!("hy_v4_flash.dfly.{k}")) != Some(n) {
             return Err(invalid(k));
         }
@@ -152,20 +187,37 @@ pub fn draft(path: &Path) -> Result<()> {
             check(&format!("dfly.blk.{i}.{n}.weight"), t, d)?;
         }
     }
-    for (n, t, d) in [
-        ("fusion.eh_proj.weight", 30, &[6144, 3072][..]),
+    let shared: [(&str, u32, &[u64]); 6] = [
+        ("fusion.eh_proj.weight", 30, &[6144, 3072]),
         ("fusion.enorm.weight", 0, &[3072]),
         ("fusion.hnorm.weight", 0, &[3072]),
         ("fusion.gate.weight", 0, &[3072]),
+        ("output_norm.weight", 0, &[3072]),
+        ("conf_proj.bias", 0, &[1]),
+    ];
+    let v2: [(&str, u32, &[u64]); 6] = [
         ("correction.gate_proj.weight", 30, &[6144, 3072]),
         ("correction.up_proj.weight", 30, &[6144, 3072]),
         ("correction.down_proj.weight", 30, &[3072, 3072]),
         ("correction.hidden_norm.weight", 0, &[3072]),
         ("correction.embed_norm.weight", 0, &[3072]),
-        ("output_norm.weight", 0, &[3072]),
         ("conf_proj.weight", 30, &[3072, 1]),
-        ("conf_proj.bias", 0, &[1]),
-    ] {
+    ];
+    // The confidence head also reads the 128 correction features.
+    let v21: [(&str, u32, &[u64]); 10] = [
+        ("fusion.gate1.weight", 0, &[3072]),
+        ("fusion.gate2.weight", 0, &[3072]),
+        ("logit_correction.gate_proj.weight", quant, &[6144, 3072]),
+        ("logit_correction.up_proj.weight", quant, &[6144, 3072]),
+        ("logit_correction.down_proj.weight", quant, &[3072, 128]),
+        ("logit_correction.out_proj.weight", quant, &[128, 120832]),
+        ("logit_correction.hidden_norm.weight", 0, &[3072]),
+        ("logit_correction.embed_norm.weight", 0, &[3072]),
+        ("logit_correction.slot_scale", 0, &[7]),
+        ("conf_proj.weight", 30, &[3200, 1]),
+    ];
+    let own: &[(&str, u32, &[u64])] = if hy41 { &v21 } else { &v2 };
+    for &(n, t, d) in shared.iter().chain(own) {
         check(&format!("dfly.{n}"), t, d)?;
     }
     Ok(())
@@ -173,12 +225,24 @@ pub fn draft(path: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use super::Release;
+
     #[test]
-    #[ignore = "set HY4_MODEL_PATH to a release with both DFly2 files"]
+    #[ignore = "set HY4_MODEL_PATH to a release with both of its DFly files"]
     fn released_dfly_variants() {
         let root = std::path::PathBuf::from(std::env::var_os("HY4_MODEL_PATH").unwrap());
-        for f in ["dfly2-bf16.gguf", "dfly2-q8_0.gguf"] {
-            super::draft(&root.join(f)).unwrap();
+        let release = super::super::recipe(&root).unwrap().release();
+        let dir = super::super::common(&root).unwrap();
+        let (files, other) = match release {
+            Release::Hy4 => (["dfly2-bf16.gguf", "dfly2-q8_0.gguf"], Release::Hy41),
+            Release::Hy41 => (["dfly21-bf16.gguf", "dfly21-q8_0.gguf"], Release::Hy4),
+        };
+        for f in files {
+            super::draft(&dir.join(f), release).unwrap();
+            assert!(super::draft(&dir.join(f), other).is_err());
         }
+        let tower = super::vision_file(&root).unwrap();
+        super::vision(&tower, release).unwrap();
+        assert!(super::vision(&tower, other).is_err());
     }
 }

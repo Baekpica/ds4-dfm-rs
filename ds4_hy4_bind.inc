@@ -5,16 +5,32 @@ enum {
     HY4_HC = 4,
     HY4_CONTEXT = 1048576,
     HY4_WINDOW = 512,
-    HY4_ENGRAM_BYTES = 16 * 98,
     HY4_USED = 16,
     HY4_FF = 1536
 };
 
-enum { HY4_DRAFT_BLOCK = 6, HY4_TAPS = 5, HY4_SEED_BYTES = (3072 + HY4_TAPS * 511) * 4 };
+/* Hy4.1-flash-VQ shares Hy4-flash's graph. Its releases differ in the expert
+ * coding (one HSS4 span and six books per layer), the Engram record (96 BF16
+ * values, not a 2-byte scale and 96 FP8) and the drafter (DFly2.1: 8-row blocks). */
+static bool hy41(void) { return g_ds4_shape.variant == DS4_VARIANT_HY41_VQ; }
+// Bytes of one Engram table row.
+static uint32_t hy4_record(void) { return hy41() ? 192 : 98; }
+// The 16 hashed rows of one token in one table.
+static uint32_t hy4_engram_bytes(void) { return 16 * hy4_record(); }
+// Rows of a draft block: the anchor and DFly's proposals.
+static uint32_t hy4_block(void) { return hy41() ? 8 : 6; }
+
+// Logit rows on the device: the decode row, or DFly2.1's base logits of every draft row.
+static uint32_t hy4_logit_rows(void) { return hy41() ? hy4_block() - 1 : 1; }
+
+// HY4_DRAFT_BLOCK: the widest block (DFly2.1).
+enum { HY4_DRAFT_BLOCK = 8, HY4_TAPS = 5, HY4_SEED_BYTES = (3072 + HY4_TAPS * 511) * 4 };
 typedef struct {
     ds4_layer_weights layer[HY4_TAPS];
     const ds4_tensor *enorm, *hnorm, *fusion, *gate, *hidden_norm, *embed_norm, *correct_gate, *correct_up,
         *correct_down, *norm;
+    // DFly2.1: the fusion gates of rows 1 and 2 and the rank-128 logit correction.
+    const ds4_tensor *gate1, *gate2, *out_proj, *slot_scale;
     // Q8_0 copy of the target's BF16 output head for draft tokens; NULL: BF16.
     ds4_gpu_tensor *head;
 } ds4_hy4_draft;
@@ -45,12 +61,24 @@ static void hy4_draft_bind(ds4_hy4_draft *d, const ds4_model *m) {
     HY4_DW(hnorm, "fusion.hnorm");
     HY4_DW(fusion, "fusion.eh_proj");
     HY4_DW(gate, "fusion.gate");
-    HY4_DW(hidden_norm, "correction.hidden_norm");
-    HY4_DW(embed_norm, "correction.embed_norm");
-    HY4_DW(correct_gate, "correction.gate_proj");
-    HY4_DW(correct_up, "correction.up_proj");
-    HY4_DW(correct_down, "correction.down_proj");
     HY4_DW(norm, "output_norm");
+    if (hy41()) {
+        HY4_DW(gate1, "fusion.gate1");
+        HY4_DW(gate2, "fusion.gate2");
+        HY4_DW(hidden_norm, "logit_correction.hidden_norm");
+        HY4_DW(embed_norm, "logit_correction.embed_norm");
+        HY4_DW(correct_gate, "logit_correction.gate_proj");
+        HY4_DW(correct_up, "logit_correction.up_proj");
+        HY4_DW(correct_down, "logit_correction.down_proj");
+        HY4_DW(out_proj, "logit_correction.out_proj");
+        d->slot_scale = required_tensor(m, "dfly.logit_correction.slot_scale");
+    } else {
+        HY4_DW(hidden_norm, "correction.hidden_norm");
+        HY4_DW(embed_norm, "correction.embed_norm");
+        HY4_DW(correct_gate, "correction.gate_proj");
+        HY4_DW(correct_up, "correction.up_proj");
+        HY4_DW(correct_down, "correction.down_proj");
+    }
 #undef HY4_DW
 }
 
@@ -119,6 +147,11 @@ static void hy4_bind(ds4_weights *w, const ds4_model *m) {
             HY4_WEIGHT(ffn_gate_shexp);
             HY4_WEIGHT(ffn_up_shexp);
             HY4_WEIGHT(ffn_down_shexp);
+            if (hy41()) {
+                // One span of 512 gate, up and down records; up and down stay NULL.
+                HY4_NAMED(ffn_gate_exps, "ffn_exps.weight");
+                continue;
+            }
             HY4_WEIGHT(ffn_gate_exps);
             HY4_WEIGHT(ffn_up_exps);
             HY4_WEIGHT(ffn_down_exps);
@@ -132,7 +165,7 @@ static void hy4_bind(ds4_weights *w, const ds4_model *m) {
 #define HY4_BUFFERS(X) \
     X(streams, 12288, float) \
     X(embed, 3072, uint16_t) \
-    X(records, HY4_ENGRAM_BYTES * 4, uint8_t) \
+    X(records, hy4_engram_bytes() * 4, uint8_t) \
     X(ids, 1, int32_t) \
     X(positions, 3, int32_t) \
     X(mix, 8, float) \
@@ -203,8 +236,8 @@ static ds4_context_memory hy4_memory(uint32_t ctx, uint32_t cap) {
 #define HY4_PRICE(field, cols, type) m.scratch_bytes += (uint64_t)cap * (cols) * sizeof(type);
     HY4_BUFFERS(HY4_PRICE)
 #undef HY4_PRICE
-    m.raw_bytes += (1 + HY4_DRAFT_BLOCK) * HY4_SEED_BYTES;
-    m.scratch_bytes += (uint64_t)120832 * sizeof(float);
+    m.raw_bytes += (1 + hy4_block()) * HY4_SEED_BYTES;
+    m.scratch_bytes += (uint64_t)hy4_logit_rows() * 120832 * sizeof(float);
     m.total_bytes = m.raw_bytes + m.compressed_bytes + m.scratch_bytes;
     return m;
 }

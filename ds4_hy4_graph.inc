@@ -57,7 +57,7 @@ static bool hy4_graph_alloc(ds4_hy4_graph *g, uint32_t ctx, uint32_t cap, ds4_hy
     }
     g->context = ctx;
     g->cap = cap;
-    const uint64_t seeds = (1 + HY4_DRAFT_BLOCK) * HY4_SEED_BYTES;
+    const uint64_t seeds = (1 + hy4_block()) * HY4_SEED_BYTES;
     g->seed = ds4_gpu_tensor_alloc(seeds);
     if (!g->seed || !ds4_gpu_tensor_fill_f32(g->seed, 0.f, seeds / 4)) {
         return false;
@@ -80,11 +80,11 @@ static bool hy4_graph_alloc(ds4_hy4_graph *g, uint32_t ctx, uint32_t cap, ds4_hy
         return false;
         HY4_BUFFERS(HY4_ALLOC)
 #undef HY4_ALLOC
-        g->logits = ds4_gpu_tensor_alloc(120832 * sizeof(float));
+        g->logits = ds4_gpu_tensor_alloc((uint64_t)hy4_logit_rows() * 120832 * sizeof(float));
         if (!g->logits) {
             return false;
         }
-        g->host_records = malloc((size_t)cap * 4 * HY4_ENGRAM_BYTES);
+        g->host_records = malloc((size_t)cap * 4 * hy4_engram_bytes());
         g->host_embed = malloc((size_t)cap * 3072 * 2);
         g->host_positions = malloc((size_t)cap * 3 * sizeof(int32_t));
         if (!g->host_records || !g->host_embed || !g->host_positions) {
@@ -111,6 +111,28 @@ static bool hy4_graph_alloc(ds4_hy4_graph *g, uint32_t ctx, uint32_t cap, ds4_hy
         }
     }
     g->ready = true;
+    return true;
+}
+
+// Hy4.1: each MoE layer's E4M3 books as the expert kernel's FP16 tables.
+static bool hy4_books_bind(ds4_engine *e) {
+    static const char *const books[3] = {"blk.%u.ffn_gate_exps.ss_book", "blk.%u.ffn_up_exps.ss_book",
+                                         "blk.%u.ffn_down_exps.ss_book"};
+    static const char *const residuals[3] = {"blk.%u.ffn_gate_exps.ss_residual_book",
+                                             "blk.%u.ffn_up_exps.ss_residual_book",
+                                             "blk.%u.ffn_down_exps.ss_residual_book"};
+    const ds4_model *m = &e->model;
+    for (uint32_t il = 1; il < HY4_LAYERS; il++) {
+        const uint8_t *book[3], *residual[3];
+        for (uint32_t p = 0; p < 3; p++) {
+            book[p] = m->map + required_tensorf(m, books[p], il)->abs_offset;
+            residual[p] = m->map + required_tensorf(m, residuals[p], il)->abs_offset;
+        }
+        e->hy4_books[il] = ds4_gpu_hy4_books(book, residual);
+        if (!e->hy4_books[il]) {
+            return false;
+        }
+    }
     return true;
 }
 
@@ -278,14 +300,16 @@ static bool hy4_routed_down(ds4_hy4_graph *g, const ds4_model *m, const ds4_tens
  * row (and DS4_HY4_FP16_MOE=0) takes MMQ. The down rows land in ff_gate and
  * their weighted sum in latent. */
 static bool hy4_routed(ds4_hy4_graph *g, const ds4_model *m, const ds4_tensor *gate, const ds4_tensor *up,
-                       const ds4_tensor *down, uint32_t n) {
-    const ds4_hy4_experts w = {{gate->abs_offset, up->abs_offset, down->abs_offset},
-                               {gate->bytes, up->bytes, down->bytes},
-                               {gate->type, up->type, down->type}};
+                       const ds4_tensor *down, const ds4_gpu_tensor *books, uint32_t n) {
+    // Hy4.1: `gate` is the layer's HSS4 span; its FP16 kernel serves every width.
+    const ds4_hy4_experts w = up ? (ds4_hy4_experts){{gate->abs_offset, up->abs_offset, down->abs_offset},
+                                                     {gate->bytes, up->bytes, down->bytes},
+                                                     {gate->type, up->type, down->type}, NULL}
+                                 : (ds4_hy4_experts){{gate->abs_offset}, {gate->bytes}, {gate->type}, books};
     const int fp16 = ds4_gpu_hy4_experts(g->ff_gate, g->ff_up, g->ff_mid, g->latent, g->experts, m->map, m->size,
                                          &w, n);
-    if (fp16 >= 0) {
-        return fp16 != 0 && ds4_gpu_hy4_moe_sum(g->latent, g->ff_gate, g->weights, n, (ds4_hy4_rows)fp16);
+    if (fp16 >= 0 || !up) {
+        return fp16 > 0 && ds4_gpu_hy4_moe_sum(g->latent, g->ff_gate, g->weights, n, (ds4_hy4_rows)fp16);
     }
     return ds4_gpu_routed_gate_up_tensor(g->ff_gate, g->ff_up, g->latent, g->experts, m->map, m->size,
                                          gate->abs_offset, gate->bytes, up->abs_offset, up->bytes, gate->type,
@@ -300,7 +324,8 @@ static bool hy4_router(ds4_hy4_graph *g, const ds4_model *m, const ds4_tensor *w
     }
     return ds4_gpu_hy4_router(g->router, m->map, m->size, w->abs_offset, g->norm, n) != 0;
 }
-static bool hy4_ffn(ds4_hy4_graph *g, const ds4_model *m, const ds4_layer_weights *l, uint32_t n) {
+static bool hy4_ffn(ds4_hy4_graph *g, const ds4_model *m, const ds4_layer_weights *l,
+                    const ds4_gpu_tensor *books, uint32_t n) {
     if (!l->ffn_gate_exps) {
         return hy4_dense(g, m, g->branch, l->ffn_gate, l->ffn_up, l->ffn_down, n) &&
                hy4_norm(g->branch, m, l->ffn_output_norm, g->branch, n);
@@ -310,7 +335,7 @@ static bool hy4_ffn(ds4_hy4_graph *g, const ds4_model *m, const ds4_layer_weight
            ds4_gpu_sigmoid_topk_router_tensor(g->experts, g->weights, g->router, m->map, m->size,
                                               l->ffn_exp_probs_b->abs_offset, 1, 512, 16, n, 3.998f) &&
            hy4_mm_norm(g, m, g->latent, l->ffn_routed_down, n) &&
-           hy4_routed(g, m, gate, up, down, n) &&
+           hy4_routed(g, m, gate, up, down, books, n) &&
            hy4_mm_dense(g->branch, m, l->ffn_routed_up, g->latent, n) &&
            hy4_dense(g, m, g->shared, l->ffn_gate_shexp, l->ffn_up_shexp, l->ffn_down_shexp, n) &&
            ds4_gpu_exaone_add_tensor(g->branch, g->shared, (uint64_t)n * 3072) &&
@@ -318,7 +343,8 @@ static bool hy4_ffn(ds4_hy4_graph *g, const ds4_model *m, const ds4_layer_weight
 }
 static bool hy4_memory_branch(ds4_hy4_graph *g, const ds4_model *m, const ds4_layer_weights *l, uint32_t il,
                               uint32_t n) {
-    return ds4_gpu_hy4_unpack(g->latent, g->records, hy4_weight(m, l->engram_lookup_norm), il / 10, n) &&
+    return ds4_gpu_hy4_unpack(g->latent, g->records, hy4_weight(m, l->engram_lookup_norm), il / 10, n,
+                              hy4_record()) &&
            hy4_mm_dense(g->ff_gate, m, l->engram_wkv, g->latent, n) &&
            ds4_gpu_hy4_engram(g->streams, g->ff_gate, g->ids, hy4_weight(m, l->engram_kv_bias),
                               hy4_weight(m, l->engram_k), hy4_weight(m, l->engram_q),
@@ -417,7 +443,7 @@ static bool hy4_capture_groups(ds4_hy4_graph *g, uint32_t il, uint32_t n, uint32
 }
 static bool hy4_read_engram(ds4_hy4_graph *g, const ds4_engine *e, const int *prev, unsigned np,
                             const int *tokens, uint32_t n, uint32_t first, uint32_t layers) {
-    const size_t stride = (size_t)n * HY4_ENGRAM_BYTES, bytes = layers * stride;
+    const size_t stride = (size_t)n * hy4_engram_bytes(), bytes = layers * stride;
     return e->hy4.rows(e->hy4.user, prev, np, tokens, n, first, layers, g->host_records, bytes) &&
            ds4_gpu_tensor_write(g->records, first * stride, g->host_records, bytes);
 }
@@ -474,7 +500,7 @@ static bool hy4_forward(ds4_hy4_graph *g, const ds4_engine *e, const int *prev, 
             !hy4_attention(g, m, l, il, n, pos, NULL) || (head && !hy4_capture_groups(g, il, n, pos)) ||
             !hy4_branch_in(g, m, l->hc_ffn_fn, l->hc_ffn_scale, l->hc_ffn_base, l->ffn_norm, n, HY4_CARRY,
                            mode) ||
-            !hy4_ffn(g, m, l, n)) {
+            !hy4_ffn(g, m, l, e->hy4_books[il], n)) {
             fprintf(stderr, "ds4: Hy4 forward failed at layer %u, position %u, rows %u\n", il, pos, n);
             return false;
         }
