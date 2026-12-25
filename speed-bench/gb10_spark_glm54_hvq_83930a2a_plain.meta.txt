@@ -1,0 +1,19 @@
+GLM-5.4 754B hVQ on one DGX Spark, no drafts
+Engine source 83930a2a6324f9d2b2daeb150e7f9f246a353108
+Benchmark SHA256 201daddb3f12a13a961d9889b91a9dd5d62540089d466853e2b42ab4e2f1ff36
+Artifact Baekpica/GLM-5.4-VQ-GGUF revision 94bedcf2143d21b8e5d5d0191fc53cf17b406e57
+Part hashes in its SHA256SUMS, SHA256 1be972f27d0db78b6ae941f8fc04c5260903e0e2d2fc826f2c8ca390da75b82c
+Z.ai source a546af7b525aac32187222e5fcff6a67ed960a08
+Input tests/long_context_story_prompt.txt SHA256 29363eab21bbbccaeea8e13f669e7ce05e8eafc48e31fcf9b725edabb2058666
+Concatenate four copies with one newline after each, SHA256 4db3453fb18ec777708d140a22609e47398ff9b811524fcf6d107f0122dccb15
+GB10, 48 SMs, driver 620.70.10, CUDA 13.5.79, sm_121a, model on the local NVMe SSD
+Linux boot ba7b8849-23ab-481b-882d-0c8033687022, nvidia-clocks.service 300–2200 MHz
+Fresh Rust process, 65,664 token allocation, 16,384 row chunks, one 2,048 token warm-up prefill. Model load excluded.
+Expert pool 95.5 GiB, reached in every run. Absent experts are read past the page cache.
+Six incremental frontiers doubling from 2K, 64 greedy tokens each. The 64K point prefills 32K new tokens.
+Arithmetic means 401.78 prefill and 5.67 decode tok/s; total tokens by phase time 475.60 and 5.63
+A second process gave 401.04 and 5.65
+tools/host_memory_guard.py reserve and trip 2 GiB, PSI limit 40%, exit 0
+Build with make CUDA_ARCH=sm_121 ds4-bench
+Command under the guard
+taskset -c 5-9,15-19 ./ds4-bench --cuda -m "$MODEL" --prompt-file "$STORY" --ctx-alloc 65664 --warmup-prefill 2048 --ctx-start 2048 --ctx-max 65536 --step-mul 2 --gen-tokens 64 --csv "$CSV"

@@ -101,7 +101,9 @@ The common render context supplies `tools`, `add_generation_prompt`,
 `enable_thinking`, `reasoning_effort` and tokenizer special tokens. Existing
 effort aliases remain output-policy choices. GLM and K2 always open a thinking
 channel in their official templates; disabled thinking closes that channel
-with an output prefill. Their source templates remain unchanged.
+with an output prefill. Their source templates remain unchanged. GLM-5.4 then
+gets `Reasoning Effort: Low`: told to reason at max and denied the span, it
+fell into repetition.
 
 [IQuest-Q1](../models/iquest-q1.md#input-and-output-protocol) keeps its official
 `developer` role distinct from `system`. Its Jinja renders JSON tool schemas

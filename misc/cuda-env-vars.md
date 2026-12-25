@@ -8,6 +8,10 @@ in-process (default) or import it from the `ds4_weight_server` sidecar.
 
 The sections below describe the CUDA defaults and link family-specific controls.
 
+## GLM-5.4 hVQ
+
+Chunk, pool size and the kill switches of its prefill and decode paths: [GLM-5.4 diagnostics](../docs/models/glm54-vq.md#diagnostics)
+
 ## INTELLECT-4 hVQ
 
 - `DS4_FLASH_HVQ_TILES=0` runs a batch's routed experts token by token.

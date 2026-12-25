@@ -1,0 +1,112 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1240 900" width="1240" height="900" role="img" aria-labelledby="title desc">
+<title id="title">GLM-5.4 hVQ throughput by context, 2K to 512K tokens</title>
+<desc id="desc">Incremental text prefill and greedy decode at nine context sizes, with up to two MTP drafts, and without drafts up to 64K.</desc>
+<rect width="1240" height="900" fill="#ffffff"/><g font-family="DejaVu Sans, Verdana, sans-serif">
+<text x="54.0" y="56.0" fill="#191919" font-size="34" text-anchor="start" font-weight="700">GLM-5.4 hVQ</text>
+<text x="55.0" y="88.0" fill="#666666" font-size="15" text-anchor="start">One DGX Spark   /   GB10 · CUDA 13.5   /   ds4-dfm-rs 83930a2a   /   131 GiB of experts, up to 95 GiB in memory, the rest on SSD</text>
+<line x1="55" x2="83" y1="122" y2="122" stroke="#257de0" stroke-width="2"/><circle cx="69" cy="122" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<text x="93.0" y="127.0" fill="#191919" font-size="15" text-anchor="start">Up to 2 MTP drafts</text>
+<line x1="285" x2="313" y1="122" y2="122" stroke="#f47230" stroke-width="2"/><circle cx="299" cy="122" r="5" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<text x="323.0" y="127.0" fill="#191919" font-size="15" text-anchor="start">No drafts (to 64K)</text>
+<text x="54.0" y="170.0" fill="#191919" font-size="22" text-anchor="start" font-weight="700">Prefill</text>
+<text x="54.0" y="192.0" fill="#666666" font-size="15" text-anchor="start">New prompt tokens per second</text>
+<line x1="110" x2="1130" y1="468.0" y2="468.0" stroke="#e8e8e8"/>
+<text x="98.0" y="473.0" fill="#666666" font-size="14" text-anchor="end">0</text>
+<line x1="110" x2="1130" y1="424.3" y2="424.3" stroke="#e8e8e8"/>
+<text x="98.0" y="429.3" fill="#666666" font-size="14" text-anchor="end">100</text>
+<line x1="110" x2="1130" y1="380.7" y2="380.7" stroke="#e8e8e8"/>
+<text x="98.0" y="385.7" fill="#666666" font-size="14" text-anchor="end">200</text>
+<line x1="110" x2="1130" y1="337.0" y2="337.0" stroke="#e8e8e8"/>
+<text x="98.0" y="342.0" fill="#666666" font-size="14" text-anchor="end">300</text>
+<line x1="110" x2="1130" y1="293.3" y2="293.3" stroke="#e8e8e8"/>
+<text x="98.0" y="298.3" fill="#666666" font-size="14" text-anchor="end">400</text>
+<line x1="110" x2="1130" y1="249.7" y2="249.7" stroke="#e8e8e8"/>
+<text x="98.0" y="254.7" fill="#666666" font-size="14" text-anchor="end">500</text>
+<line x1="110" x2="1130" y1="206.0" y2="206.0" stroke="#e8e8e8"/>
+<text x="98.0" y="211.0" fill="#666666" font-size="14" text-anchor="end">600</text>
+<text x="140.0" y="492.0" fill="#666666" font-size="14" text-anchor="middle">2K</text>
+<text x="260.0" y="492.0" fill="#666666" font-size="14" text-anchor="middle">4K</text>
+<text x="380.0" y="492.0" fill="#666666" font-size="14" text-anchor="middle">8K</text>
+<text x="500.0" y="492.0" fill="#666666" font-size="14" text-anchor="middle">16K</text>
+<text x="620.0" y="492.0" fill="#666666" font-size="14" text-anchor="middle">32K</text>
+<text x="740.0" y="492.0" fill="#666666" font-size="14" text-anchor="middle">64K</text>
+<text x="860.0" y="492.0" fill="#666666" font-size="14" text-anchor="middle">128K</text>
+<text x="980.0" y="492.0" fill="#666666" font-size="14" text-anchor="middle">256K</text>
+<text x="1100.0" y="492.0" fill="#666666" font-size="14" text-anchor="middle">512K</text>
+<polyline fill="none" stroke="#f47230" stroke-width="2" stroke-linejoin="round" points="140.0,366.6 260.0,372.6 380.0,295.3 500.0,248.0 620.0,234.1 740.0,238.6"/>
+<circle cx="140.0" cy="366.6" r="5" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<circle cx="260.0" cy="372.6" r="5" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<circle cx="380.0" cy="295.3" r="5" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<circle cx="500.0" cy="248.0" r="5" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<circle cx="620.0" cy="234.1" r="5" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<circle cx="740.0" cy="238.6" r="5" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<polyline fill="none" stroke="#257de0" stroke-width="2" stroke-linejoin="round" points="140.0,376.1 260.0,375.6 380.0,299.3 500.0,251.4 620.0,238.5 740.0,242.7 860.0,250.9 980.0,267.9 1100.0,296.4"/>
+<circle cx="140.0" cy="376.1" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="260.0" cy="375.6" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="380.0" cy="299.3" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="500.0" cy="251.4" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="620.0" cy="238.5" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="740.0" cy="242.7" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="860.0" cy="250.9" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="980.0" cy="267.9" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="1100.0" cy="296.4" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<text x="140.0" y="400.1" fill="#191919" font-size="14" text-anchor="middle">210</text>
+<text x="260.0" y="399.6" fill="#191919" font-size="14" text-anchor="middle">212</text>
+<text x="380.0" y="323.3" fill="#191919" font-size="14" text-anchor="middle">386</text>
+<text x="500.0" y="275.4" fill="#191919" font-size="14" text-anchor="middle">496</text>
+<text x="620.0" y="262.5" fill="#191919" font-size="14" text-anchor="middle">526</text>
+<text x="740.0" y="266.7" fill="#191919" font-size="14" text-anchor="middle">516</text>
+<text x="860.0" y="237.9" fill="#191919" font-size="14" text-anchor="middle">497</text>
+<text x="980.0" y="254.9" fill="#191919" font-size="14" text-anchor="middle">458</text>
+<text x="1100.0" y="283.4" fill="#191919" font-size="14" text-anchor="middle">393</text>
+<text x="54.0" y="545.0" fill="#191919" font-size="22" text-anchor="start" font-weight="700">Decode</text>
+<text x="54.0" y="567.0" fill="#666666" font-size="15" text-anchor="start">Output tokens per second, 64 greedy tokens a point</text>
+<line x1="110" x2="1130" y1="843.0" y2="843.0" stroke="#e8e8e8"/>
+<text x="98.0" y="848.0" fill="#666666" font-size="14" text-anchor="end">0</text>
+<line x1="110" x2="1130" y1="790.6" y2="790.6" stroke="#e8e8e8"/>
+<text x="98.0" y="795.6" fill="#666666" font-size="14" text-anchor="end">2</text>
+<line x1="110" x2="1130" y1="738.2" y2="738.2" stroke="#e8e8e8"/>
+<text x="98.0" y="743.2" fill="#666666" font-size="14" text-anchor="end">4</text>
+<line x1="110" x2="1130" y1="685.8" y2="685.8" stroke="#e8e8e8"/>
+<text x="98.0" y="690.8" fill="#666666" font-size="14" text-anchor="end">6</text>
+<line x1="110" x2="1130" y1="633.4" y2="633.4" stroke="#e8e8e8"/>
+<text x="98.0" y="638.4" fill="#666666" font-size="14" text-anchor="end">8</text>
+<line x1="110" x2="1130" y1="581.0" y2="581.0" stroke="#e8e8e8"/>
+<text x="98.0" y="586.0" fill="#666666" font-size="14" text-anchor="end">10</text>
+<text x="140.0" y="867.0" fill="#666666" font-size="14" text-anchor="middle">2K</text>
+<text x="260.0" y="867.0" fill="#666666" font-size="14" text-anchor="middle">4K</text>
+<text x="380.0" y="867.0" fill="#666666" font-size="14" text-anchor="middle">8K</text>
+<text x="500.0" y="867.0" fill="#666666" font-size="14" text-anchor="middle">16K</text>
+<text x="620.0" y="867.0" fill="#666666" font-size="14" text-anchor="middle">32K</text>
+<text x="740.0" y="867.0" fill="#666666" font-size="14" text-anchor="middle">64K</text>
+<text x="860.0" y="867.0" fill="#666666" font-size="14" text-anchor="middle">128K</text>
+<text x="980.0" y="867.0" fill="#666666" font-size="14" text-anchor="middle">256K</text>
+<text x="1100.0" y="867.0" fill="#666666" font-size="14" text-anchor="middle">512K</text>
+<polyline fill="none" stroke="#f47230" stroke-width="2" stroke-linejoin="round" points="140.0,686.3 260.0,696.5 380.0,680.6 500.0,681.6 620.0,712.8 740.0,708.1"/>
+<circle cx="140.0" cy="686.3" r="5" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<circle cx="260.0" cy="696.5" r="5" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<circle cx="380.0" cy="680.6" r="5" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<circle cx="500.0" cy="681.6" r="5" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<circle cx="620.0" cy="712.8" r="5" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<circle cx="740.0" cy="708.1" r="5" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<polyline fill="none" stroke="#257de0" stroke-width="2" stroke-linejoin="round" points="140.0,648.1 260.0,616.6 380.0,610.6 500.0,696.8 620.0,681.1 740.0,669.3 860.0,660.6 980.0,668.5 1100.0,764.7"/>
+<circle cx="140.0" cy="648.1" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="260.0" cy="616.6" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="380.0" cy="610.6" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="500.0" cy="696.8" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="620.0" cy="681.1" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="740.0" cy="669.3" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="860.0" cy="660.6" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="980.0" cy="668.5" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="1100.0" cy="764.7" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<text x="140.0" y="635.1" fill="#191919" font-size="14" text-anchor="middle">7.4</text>
+<text x="260.0" y="603.6" fill="#191919" font-size="14" text-anchor="middle">8.6</text>
+<text x="380.0" y="597.6" fill="#191919" font-size="14" text-anchor="middle">8.9</text>
+<text x="500.0" y="720.8" fill="#191919" font-size="14" text-anchor="middle">5.6</text>
+<text x="620.0" y="668.1" fill="#191919" font-size="14" text-anchor="middle">6.2</text>
+<text x="740.0" y="656.3" fill="#191919" font-size="14" text-anchor="middle">6.6</text>
+<text x="860.0" y="647.6" fill="#191919" font-size="14" text-anchor="middle">7.0</text>
+<text x="980.0" y="655.5" fill="#191919" font-size="14" text-anchor="middle">6.7</text>
+<text x="1100.0" y="751.7" fill="#191919" font-size="14" text-anchor="middle">3.0</text>
+<text x="620.0" y="888.0" fill="#666666" font-size="14" text-anchor="middle">Context (tokens). Each point adds its new tokens to the context before it.</text>
+</g></svg>
