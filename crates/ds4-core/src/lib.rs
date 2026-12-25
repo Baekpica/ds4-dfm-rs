@@ -20,6 +20,7 @@ mod ernie55_vq;
 pub mod ernie_chat;
 mod gemma4_vq;
 mod gguf;
+mod glm54_vq;
 mod glm_mtp;
 mod glm_vq;
 mod gve8;
@@ -360,6 +361,8 @@ const GEMMA4_MTP_DRAFTS: i32 = 6;
 const MINIMAX_MTP_DRAFTS: i32 = 7;
 // Inkling-2 DSpark: a block of eight rows, the anchor and seven proposals.
 const INKLING2_MTP_DRAFTS: i32 = 7;
+// GLM-5.4's reference drafts two tokens from one predictor block.
+const GLM54_MTP_DRAFTS: i32 = 2;
 /// Inkling-2's hidden width: one image row per placeholder.
 const INKLING2_WIDTH: usize = 4608;
 /// ds4_session_inkling2_sync_media: the live state kept fewer rows than
@@ -378,6 +381,8 @@ pub fn check_mtp_draft(family: ModelFamily, draft: i32) -> Result<()> {
         "MTP draft tokens must be positive"
     } else if family == ModelFamily::NemochonkVq && draft > 3 {
         "NemoChonk provides up to three recursive proposals"
+    } else if family == ModelFamily::Glm54Vq && draft > GLM54_MTP_DRAFTS {
+        "GLM-5.4 accepts at most two recursive draft tokens"
     } else if family == ModelFamily::Xing41Vq && draft > 1 {
         "Xing4.1 provides one embedded proposal"
     } else if family == ModelFamily::Hy4 && draft > 5 {
@@ -980,7 +985,9 @@ fn vit_tower(family: ModelFamily) -> Option<vit_image::Tower> {
     match family {
         ModelFamily::Qwen4Exp => Some(vit_image::Tower::Qwen),
         ModelFamily::Ling3Vl => Some(vit_image::Tower::Ling),
-        ModelFamily::Glm53 | ModelFamily::Glm53Vq => Some(vit_image::Tower::Glm),
+        ModelFamily::Glm53 | ModelFamily::Glm53Vq | ModelFamily::Glm54Vq => {
+            Some(vit_image::Tower::Glm)
+        }
         _ => None,
     }
 }
@@ -1484,6 +1491,12 @@ fn open_input_assets(path: &Path, shape: &Shape) -> Result<(GgufFile, Vocab)> {
             message: e.token(),
         })?;
         (g, Vocab::load_path(path, shape.family))
+    } else if shape.family == ModelFamily::Glm54Vq {
+        let g = glm54_vq::metadata(path).map_err(|e| Error {
+            code: 1,
+            message: e.token(),
+        })?;
+        (g, Vocab::load_path(path, shape.family))
     } else if shape.family == ModelFamily::Ernie55Vq {
         let g = ernie55_vq::metadata(path).map_err(|e| Error {
             code: 1,
@@ -1576,6 +1589,8 @@ pub fn probe_model_artifact(path: &str, parts: ProbeParts) -> Result<()> {
         xing41_vq::inventory(Path::new(path), matches!(parts, ProbeParts::WithMtp))
     } else if identified.shape.family == ModelFamily::NemochonkVq {
         nemochonk_vq::inventory(Path::new(path), matches!(parts, ProbeParts::WithMtp))
+    } else if identified.shape.family == ModelFamily::Glm54Vq {
+        glm54_vq::inventory(Path::new(path), matches!(parts, ProbeParts::WithMtp))
     } else if identified.shape.family == ModelFamily::Ernie55Vq {
         ernie55_vq::inventory(Path::new(path), matches!(parts, ProbeParts::WithMtp))
     } else if identified.shape.family == ModelFamily::Inkling2Vq {
@@ -1878,6 +1893,7 @@ impl Model {
                 | ModelFamily::Inkling2Vq
                 | ModelFamily::Xing41Vq
                 | ModelFamily::NemochonkVq
+                | ModelFamily::Glm54Vq
         ) && (backend != Backend::Cuda
             || distributed.is_some()
             || mtp_path.is_some()
@@ -1993,6 +2009,8 @@ impl Model {
                 Path::new(path),
                 nemochonk_vq::drafting(tuning.mtp_draft_tokens),
             )
+        } else if identified.shape.family == ModelFamily::Glm54Vq {
+            glm54_vq::inventory(Path::new(path), glm54_vq::drafting(tuning.mtp_draft_tokens))
         } else if identified.shape.family == ModelFamily::Ernie55Vq {
             ernie55_vq::inventory(
                 Path::new(path),
@@ -2290,8 +2308,15 @@ impl Model {
                 })?
                 .map(|p| p.to_string_lossy().into_owned());
         }
+        let mut expert_usage = None;
         if identified.shape.family == ModelFamily::NemochonkVq {
             tuning.vision_path = nemochonk_vq::vision_path(Path::new(path))
+                .ok()
+                .map(|p| p.to_string_lossy().into_owned());
+        }
+        if identified.shape.family == ModelFamily::Glm54Vq {
+            expert_usage = glm54_vq::expert_usage(Path::new(path));
+            tuning.vision_path = glm54_vq::vision_path(Path::new(path))
                 .ok()
                 .map(|p| p.to_string_lossy().into_owned());
         }
@@ -2414,6 +2439,7 @@ impl Model {
             mtp_tensors: mtp_dir.as_mut().map_or(ptr::null(), |d| d.as_c()),
             dspark_tensors: dspark_dir.as_mut().map_or(ptr::null(), |d| d.as_c()),
             hy4: hy4_feed.as_ref().map_or(ptr::null(), std::ptr::from_ref),
+            expert_usage: expert_usage.as_ref().map_or(ptr::null(), |u| u.as_ptr()),
         };
         let mut ffi_distributed = distributed.map(pack_distributed).transpose()?;
         // Every native draw (serial, banks, verify rows) is the Rust sampler.
@@ -2601,7 +2627,7 @@ impl Model {
         const GLM_IMAGE_TOKEN: i32 = 154854;
         let marker = match self.family {
             ModelFamily::Inkling | ModelFamily::Inkling2Vq => INKLING_IMAGE_TOKEN,
-            ModelFamily::Glm53 | ModelFamily::Glm53Vq => GLM_IMAGE_TOKEN,
+            ModelFamily::Glm53 | ModelFamily::Glm53Vq | ModelFamily::Glm54Vq => GLM_IMAGE_TOKEN,
             ModelFamily::Ling3Vl => ling3vl::IMAGE_TOKEN as i32,
             _ => {
                 return Err(Error {
@@ -2946,6 +2972,7 @@ impl Session<'_> {
                 | ModelFamily::Ernie55Vq
                 | ModelFamily::Xing41Vq
                 | ModelFamily::NemochonkVq
+                | ModelFamily::Glm54Vq
                 | ModelFamily::K2hVq
         ) {
             return;
@@ -4055,6 +4082,11 @@ impl Session<'_> {
                 first, max_tokens, eos, limit,
             );
         }
+        if self.host.family == ModelFamily::Glm54Vq {
+            return self.eval_block_argmax::<{ GLM54_MTP_DRAFTS as usize + 1 }>(
+                first, max_tokens, eos, limit,
+            );
+        }
         if self.host.family == ModelFamily::Xing41Vq {
             return self.eval_block_argmax::<2>(first, max_tokens, eos, limit);
         }
@@ -5011,6 +5043,20 @@ mod tests {
     }
 
     #[no_mangle]
+    extern "C" fn ds4_bridge_glm54_trial(
+        _s: *mut ds4_bridge_session,
+        first: i32,
+        _max: i32,
+        tokens: *mut i32,
+        target: *mut i32,
+        _cap: i32,
+        _err: *mut c_char,
+        _errlen: usize,
+    ) -> i32 {
+        ds4_bridge_hy4_trial(_s, first, _max, tokens, target, _cap, _err, _errlen)
+    }
+
+    #[no_mangle]
     extern "C" fn ds4_bridge_xing41_commit(
         _s: *mut ds4_bridge_session,
         _keep: i32,
@@ -5032,6 +5078,16 @@ mod tests {
 
     #[no_mangle]
     extern "C" fn ds4_bridge_nemo_commit(
+        _s: *mut ds4_bridge_session,
+        _keep: i32,
+        _err: *mut c_char,
+        _errlen: usize,
+    ) -> i32 {
+        ds4_bridge_hy4_commit(_s, _keep, _err, _errlen)
+    }
+
+    #[no_mangle]
+    extern "C" fn ds4_bridge_glm54_commit(
         _s: *mut ds4_bridge_session,
         _keep: i32,
         _err: *mut c_char,

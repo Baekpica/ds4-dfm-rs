@@ -11,7 +11,7 @@ int main(int argc, char **argv) {
     ds4_model model;
     ds4_glm53_vision_weights weights;
     model_open(&model, argv[1], false, false);
-    glm53_vision_weights_bind(&weights, &model);
+    glm53_vision_weights_bind(&weights, &model, "model.", GLM53_VISION_OUT, GLM53_VISION_CLAMP);
 
     const uint32_t image = required_u32(
             &model, "glm5-next-vision.image_token_id");

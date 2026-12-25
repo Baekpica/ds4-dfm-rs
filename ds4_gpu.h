@@ -4413,7 +4413,7 @@ typedef struct {
     uint64_t down_bias;
 } ds4_glm53_vision_layer_weights;
 
-typedef struct {
+typedef struct ds4_glm53_vision_weights {
     uint64_t patch_weight;
     uint64_t patch_bias;
     uint64_t post_norm;
@@ -4425,6 +4425,8 @@ typedef struct {
     uint64_t merger_gate;
     uint64_t merger_up;
     uint64_t merger_down;
+    uint32_t out_width;   /* the text hidden size */
+    float clamp;          /* bound of the SwiGLU inputs, FLT_MAX for none */
     ds4_glm53_vision_layer_weights layer[DS4_GLM53_VISION_LAYERS];
 } ds4_glm53_vision_weights;
 #endif

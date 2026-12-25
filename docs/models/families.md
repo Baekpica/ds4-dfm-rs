@@ -62,6 +62,7 @@ This keeps the changes reviewable for a possible future upstream contribution.
 | Family | Shape selected from | Native state/runtime |
 |---|---|---|
 | DeepSeek V4 Flash / PRO | `general.architecture=deepseek4` | Entrpi compressed KV and continuous graph |
+| [GLM-5.4 hVQ](glm54-vq.md) | `general.architecture=glm54_vq` | 78 layers, 26–53 run twice, latent KV with DSA selection; 256 VQ experts top-8 in a host pool backed by the SSD; embedded MTP and images |
 | [INTELLECT-4 hVQ](intellect4-vq.md) | `general.architecture=deepseek4` with INTELLECT-4's tag vocabulary | the V4 Flash compressed KV and continuous graph with 256 VQ experts top-6 (`GVE8`, R13+8) and its own tagged chat format; no drafter |
 | [DeepSeek V4.1 Flash](deepseek41-flash.md) | `general.architecture=deepseek4` (V4.1 variant) | VQ routed experts, source-layer compressor/indexer KV, engram tables, three embedded MTP towers and the model's own ViT vision tower behind --vision-gguf; serial lane |
 | Solar Open2 250B | `general.architecture=solar-open2` | recurrent KDA state plus compressed GQA KV |

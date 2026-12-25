@@ -87,3 +87,7 @@ leaves it idle. On Ling-3.2 the 10,240-key prefix and causal tail passed
 `test_ling31_prefill_attn`. Appends gained 0.96%. Greedy sequences
 changed, with KL and fixed-history loss shifts inside the chunk controls.
 [Measurements](../../evidence/campaigns/2026-12/ling32-long-vision.md#wider-key-segments)
+
+A decoded row's sparse attention should not run on the prefill tile, which gives a row one block and so one SM of 48. On GLM-5.4 (64 heads, 2,048 selected FP8 rows) that took 162 µs a layer. A SIMT version over all SMs took 147 µs: its warps spend their time waiting for scattered rows. Gathering the rows into a BF16 matrix once and taking `K Qᵀ` and `P K` as two cuBLAS GEMMs raised decode with every expert resident from 7.85 to 8.63 tok/s, with KL 0.004 against 0.007 for an accepted arithmetic switch. [Kernels](../../../cuda/glm54_kernels.cuh) · [Test](../../../tests/test_glm54_cuda.cu)
+
+A wide call should keep queries and values in BF16 when the tile rounds them anyway. GLM-5.4 wrote both in F32 and read them back to round them. With BF16 in and out, and one kernel that adds the attention output, normalizes it and writes the experts' S8 rows, warm 8K prefill rose from 471 to 508 tok/s. KL to the release stayed inside the range of accepted switches (0.2251 in 0.2146–0.2264). [Rounds](../../evidence/campaigns/2026-12/glm54-gb10.md#rounds)

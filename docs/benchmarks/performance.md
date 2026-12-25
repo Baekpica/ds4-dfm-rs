@@ -59,6 +59,23 @@ Tencent Hy4-flash MXQ's `MQ-Q5-Q8` recipe on one DGX Spark processed **1,170.10 
 
 The published [Qwen3.8 Flash Next Base FP8-PLE measurements](../models/qwen38-ple-fp8.md) used the same novel, frontiers and generation length. Hy4 reached **88.4%** of Qwen's 1,323.1 prefill tok/s and **72.5%** of its 28.93 decode tok/s (MQ-Q5: 89.7% and 67.4%). The Qwen reference takes the median of three run means and used its 2 GiB PLE cache, an 8,192-token chunk cap and embedded MTP. Hy4's single run used SSD Engram and the separate DFly2. An MQ-Q5-Q8 decode token reads 11.17 GB of weights (MQ-Q5: 13.45 GB), which bounds plain decode at 21.5 tok/s on this host. [Hy4 optimization and quality measurements](../evidence/campaigns/2026-11/hy4-optimization-2026-11-19.md).
 
+## GLM-5.4 hVQ
+
+One GB10 at `eb8101b4`, 16,384-row chunks, up to two MTP drafts and 64 greedy
+tokens per point. The release's 131 GiB of experts do not fit: up to 95 GiB
+stay in memory and the rest is read from the SSD. Six incremental frontiers
+from 2K to 64K averaged **386.76 prefill and 7.10 decode tok/s**; without
+drafts, 394.96 and 5.63. The 2K and 4K steps are bound by the SSD at about
+200 tok/s, 64K runs at 518. In a 1M allocation the steps to 128K, 256K and
+512K ran at 501, 464 and 397 prefill and 7.2, 7.1 and 3.3 decode tok/s. At 512K the
+K/V rows have taken over a quarter of the expert pool. The step to 1M was not
+completed.
+
+![GLM-5.4 text throughput from 2K to 512K on GB10](../../speed-bench/gb10_spark_glm54_hvq_eb8101b4_ts.svg)
+
+[CSV](../../speed-bench/gb10_spark_glm54_hvq_eb8101b4_mtp2.csv) · [Run details](../../speed-bench/gb10_spark_glm54_hvq_eb8101b4_mtp2.meta.txt) · [Repeats](../../speed-bench/gb10_spark_glm54_hvq_eb8101b4_mtp2_repeat.csv) · [Plain](../../speed-bench/gb10_spark_glm54_hvq_eb8101b4_plain.csv) · [64K–512K CSV](../../speed-bench/gb10_spark_glm54_hvq_eb8101b4_mtp2_long.csv) · [Run details](../../speed-bench/gb10_spark_glm54_hvq_eb8101b4_mtp2_long.meta.txt) ·
+[Rounds, fidelity and limits](../evidence/campaigns/2026-12/glm54-gb10.md)
+
 ## INTELLECT-4 hVQ
 
 One GB10 at `fdc7fbb2`, 4,096-row chunks and 64 greedy tokens per point, no

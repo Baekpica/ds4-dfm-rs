@@ -342,13 +342,13 @@ __global__ void __launch_bounds__(RANKERS * 32) sample_floor(floor_at *floors, c
     if (!lane) { floors[token] = {score_of(w), key_of<SAMPLE>(~(uint32_t)w)}; }
 }
 
-// picks[TOP]: the keys of the best of n >= TOP words, ascending.
-template <typename WORDS>
-__device__ __forceinline__ void best_of(int32_t *picks, const WORDS &at, uint32_t n, uint32_t *bins, uint32_t (*work)[TOP],
+// picks[K]: the keys of the best of n >= K words, ascending; keys have BITS bits.
+template <uint32_t BITS = KEY_BITS, uint32_t K, typename WORDS>
+__device__ __forceinline__ void best_of(int32_t *picks, const WORDS &at, uint32_t n, uint32_t *bins, uint32_t (*work)[K],
         uint32_t lane) {
     enum : uint32_t { DIGIT = 6, DIGITS = 1 << DIGIT };
     const uint32_t below = (1u << lane) - 1;
-    const uint64_t least = least_of<32>(at, n, TOP, bins, lane);
+    const uint64_t least = least_of<32>(at, n, K, bins, lane);
 
     uint32_t *from = work[0], *to = work[1], filled = 0;
     #pragma unroll 4
@@ -360,16 +360,16 @@ __device__ __forceinline__ void best_of(int32_t *picks, const WORDS &at, uint32_
     }
 
     // Pairs came in any order: sort the keys, six bits a pass.
-    for (uint32_t shift = 0; shift < KEY_BITS; shift += DIGIT) {
+    for (uint32_t shift = 0; shift < BITS; shift += DIGIT) {
         for (uint32_t i = lane; i < DIGITS; i += 32) { bins[i] = 0; }
         __syncwarp();
-        for (uint32_t i = lane; i < TOP; i += 32) { atomicAdd(&bins[from[i] >> shift & (DIGITS - 1)], 1u); }
+        for (uint32_t i = lane; i < K; i += 32) { atomicAdd(&bins[from[i] >> shift & (DIGITS - 1)], 1u); }
         __syncwarp();
         const uint32_t a = bins[lane * 2], b = bins[lane * 2 + 1], first = axk2_warp_scan(a + b, lane) - a - b;
         bins[lane * 2] = first;
         bins[lane * 2 + 1] = first + a;
         __syncwarp();
-        for (uint32_t i = lane; i < TOP; i += 32) {
+        for (uint32_t i = lane; i < K; i += 32) {
             const uint32_t key = from[i], digit = key >> shift & (DIGITS - 1);
             const uint32_t peers = __match_any_sync(~0u, digit), start = bins[digit];
             __syncwarp();
@@ -381,7 +381,7 @@ __device__ __forceinline__ void best_of(int32_t *picks, const WORDS &at, uint32_
         from = to;
         to = swap;
     }
-    for (uint32_t i = lane; i < TOP; i += 32) { picks[i] = from[i]; }
+    for (uint32_t i = lane; i < K; i += 32) { picks[i] = from[i]; }
 }
 
 /* picks[token][TOP], from rows[token][key] or, where null, from its pairs. A

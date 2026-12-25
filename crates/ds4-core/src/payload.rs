@@ -46,7 +46,9 @@ const LAYOUT_AXK2: u32 = u32::from_le_bytes(*b"AXK1");
 const LAYOUT_K2H: u32 = u32::from_le_bytes(*b"K2H1");
 const LAYOUT_XING41: u32 = u32::from_le_bytes(*b"XG41");
 const LAYOUT_NEMOCHONK: u32 = u32::from_le_bytes(*b"NMC1");
+const LAYOUT_GLM54: u32 = u32::from_le_bytes(*b"G541");
 const NEMOCHONK_CTX_MAX: u32 = 1_048_576;
+const GLM54_CTX_MAX: u32 = 1_048_576;
 const LAYOUT_ERNIE55: u32 = u32::from_le_bytes(*b"ER51");
 const LAYOUT_HY4: u32 = u32::from_le_bytes(*b"HYF1");
 // Inkling-2: IK22 carries the drafter's context rows (words 8 and 9 count
@@ -85,6 +87,7 @@ pub enum PayloadLayout {
     Ernie55Vq,
     Xing41Vq,
     NemochonkVq,
+    Glm54Vq,
     K2hVq,
 }
 
@@ -114,6 +117,7 @@ impl PayloadLayout {
             LAYOUT_K2H => Self::K2hVq,
             LAYOUT_XING41 => Self::Xing41Vq,
             LAYOUT_NEMOCHONK => Self::NemochonkVq,
+            LAYOUT_GLM54 => Self::Glm54Vq,
             LAYOUT_ERNIE55 => Self::Ernie55Vq,
             LAYOUT_HY4 => Self::Hy4,
             LAYOUT_GEMMA4 => Self::Gemma4Vq,
@@ -145,6 +149,7 @@ impl PayloadLayout {
             Self::Hy4 => ModelFamily::Hy4,
             Self::Xing41Vq => ModelFamily::Xing41Vq,
             Self::NemochonkVq => ModelFamily::NemochonkVq,
+            Self::Glm54Vq => ModelFamily::Glm54Vq,
             Self::Ernie55Vq => ModelFamily::Ernie55Vq,
             Self::Gemma4Vq => ModelFamily::Gemma4Vq,
             Self::Inkling2Vq => ModelFamily::Inkling2Vq,
@@ -171,6 +176,7 @@ impl PayloadLayout {
                         | Self::Hy4
                         | Self::Xing41Vq
                         | Self::NemochonkVq
+                        | Self::Glm54Vq
                         | Self::Ernie55Vq
                         | Self::Gemma4Vq
                         | Self::Inkling2Vq
@@ -402,6 +408,24 @@ fn validate_layout(p: &HostPrefix) -> Result<(), PayloadError> {
                 || p.tokens.iter().any(|&token| token >= shape.n_vocab)
             {
                 return Err(err("invalid NemoChonk session payload prefix"));
+            }
+        }
+        PayloadLayout::Glm54Vq => {
+            let shape = &crate::shape::SHAPE_GLM54_VQ;
+            let h = &p.fields;
+            // h[3] counts the states the predictor has yet to read.
+            if p.version() != VERSION
+                || p.tokens.is_empty()
+                || p.token_count() > p.ctx()
+                || p.ctx() > GLM54_CTX_MAX
+                || h[3] > 4
+                || h[4] != shape.n_layer + u32::from(h[3] != 0)
+                || h[6] != 128
+                || h[7] != h[12]
+                || h[8..12] != [132, 656, 4096, shape.n_vocab]
+                || p.tokens.iter().any(|&token| token >= shape.n_vocab)
+            {
+                return Err(err("invalid GLM-5.4 session payload prefix"));
             }
         }
         PayloadLayout::Xing41Vq => {
@@ -644,6 +668,7 @@ impl SessionLedger {
                 | PayloadLayout::Ernie55Vq
                 | PayloadLayout::Xing41Vq
                 | PayloadLayout::NemochonkVq
+                | PayloadLayout::Glm54Vq
         ) {
             validate_layout(prefix)?;
         }
@@ -1100,6 +1125,44 @@ mod tests {
             let mut bad = p.clone();
             bad.fields[word] = value;
             assert!(read(&bad, ModelFamily::Xing41Vq, 4096).is_err());
+        }
+    }
+
+    #[test]
+    fn glm54_disk_prefix() {
+        let p = HostPrefix {
+            fields: [
+                MAGIC,
+                VERSION,
+                4096,
+                3,
+                79,
+                LAYOUT_GLM54,
+                128,
+                3,
+                132,
+                656,
+                4096,
+                154_880,
+                3,
+            ],
+            tokens: vec![1, 3, 154_879],
+        };
+        let read = |p: &HostPrefix, ctx| {
+            let bytes = p.encode();
+            let end = bytes.len() as u64;
+            read_prefix_range(&mut Cursor::new(&bytes), 0, end, ModelFamily::Glm54Vq, ctx)
+        };
+        assert_eq!(read(&p, 3).unwrap().tokens, p.tokens);
+        assert!(read(&p, 2).is_err());
+        let mut plain = p.clone();
+        plain.fields[3] = 0;
+        plain.fields[4] = 78;
+        assert!(read(&plain, 4096).is_ok());
+        for field in [3, 4, 6, 7, 8, 9, 10, 11, 12] {
+            let mut corrupt = p.clone();
+            corrupt.fields[field] = 0;
+            assert!(read(&corrupt, 4096).is_err(), "field {field}");
         }
     }
 

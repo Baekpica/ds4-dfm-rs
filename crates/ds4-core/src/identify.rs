@@ -214,6 +214,9 @@ pub fn identify_gguf(path: &Path) -> Result<Identified, IdentifyError> {
         if crate::nemochonk_vq::is_release(path) {
             return crate::nemochonk_vq::identify(path);
         }
+        if crate::glm54_vq::is_release(path) {
+            return crate::glm54_vq::identify(path);
+        }
         if crate::xing41_vq::is_release(path) {
             return crate::xing41_vq::identify(path);
         }

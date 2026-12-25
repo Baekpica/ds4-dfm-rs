@@ -43,3 +43,7 @@ media use. The first small TTFT fell 48.58%. One whole-file hint missed
 most pages. Recheck the window for other storage and keep pages
 reclaimable. Endpoint logits matched on all 21 pairs including repeats
 and changed pixels. [SSD control and gates](../../evidence/campaigns/2026-12/ling32-long-vision.md#read-ahead-on-first-media-use)
+
+Check how a text model deals M-RoPE axes to rotary pairs. GLM-5.4 gives pairs to time, height and width in turn. With the three sections laid end to end instead, width kept almost no resolution at a theta of 8e6: text and shapes still read well, but a chart's values came back shuffled. `test_glm54_cuda` compares the phases with a plain evaluation. The same tower took 8 s for 5,888 patches until it ran on the flash ViT tile (0.26 s, GLM-5.3 as well). [GLM-5.4](../../evidence/campaigns/2026-12/glm54-gb10.md#images)
+
+Reuse a chat's images by naming them. Placeholder tokens do not say which pixels they stand for, so keep each live image's start, length and pixel hash (with the grid) and cut the common prefix at the first one that differs. GLM-5.4's follow-up on a 1,493-token image chat fell from 12.4 to 2.2 s and gave the cold answer; Inkling-2 uses the same rule. [Session](../../../ds4_glm54_session.inc)

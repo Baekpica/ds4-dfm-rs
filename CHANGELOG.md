@@ -8,6 +8,15 @@ for exact provenance. Historical entries retain their original scope.
 
 ## Unreleased
 
+- Baekpica added [GLM-5.4 hVQ](docs/models/glm54-vq.md) to the CUDA hosts.
+  Its 131 GiB of routed experts exceed a GB10's memory. The runtime keeps up
+  to 95 GiB in a pool, streams the rest from the SSD in prefill and reads
+  them a layer ahead in decode. Text, images, tool calls, two banks, disk
+  KV and gated MTP are supported. On one GB10 six frontiers from 2K to 64K
+  averaged 387 prefill and 7.1 decode tok/s. Decode slows past 256K tokens,
+  where K/V rows displace experts.
+  [PR #184](https://github.com/Baekpica/ds4-dfm-rs/pull/184) · [Rounds, fidelity and serving](docs/evidence/campaigns/2026-12/glm54-gb10.md)
+
 - Baekpica added [INTELLECT-4 hVQ](docs/models/intellect4-vq.md) to the CUDA
   hosts. The DeepSeek V4 Flash graph now reads R13+8 routed experts, and the
   hosts render and parse INTELLECT-4's own prompt format, reasoning and tool

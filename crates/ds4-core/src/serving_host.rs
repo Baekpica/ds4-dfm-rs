@@ -148,6 +148,22 @@ const INKLING2_NATIVE_MAX: u32 = 4096;
 const INKLING2_NATIVE_MIN: u32 = 2048;
 // C ERNIE_PREFILL / ERNIE_MAX_ROWS (ds4_ernie55.h).
 const ERNIE55_PREFILL_CHUNK_ENV: &str = "DS4_ERNIE55_PREFILL_CHUNK";
+const GLM54_CHUNK_ENV: &str = "DS4_GLM54_PREFILL_CHUNK";
+const GLM54_DEFAULT_CHUNK: u32 = 16_384;
+const GLM54_NATIVE_MAX: u32 = 32_768;
+// Row and scratch sizes in ds4_glm54.h and ds4_glm54_gpu.cuh.
+const GLM54_LATENT_ROW: u64 = 656;
+const GLM54_KEY_ROW: u64 = 132;
+const GLM54_INDEXERS: u64 = 21;
+const GLM54_MARK_ROWS: u64 = 4096;
+const GLM54_MARK: u64 = 28 * 128 * GLM54_LATENT_ROW;
+const GLM54_RING: u64 = 28 * 8192 * GLM54_LATENT_ROW;
+const GLM54_WORK_FIXED: u64 = 998_997_248;
+const GLM54_WORK_ROW: u64 = 100_420;
+const GLM54_WORK_ATT_ROW: u64 = 477_824;
+const GLM54_ATT_ROWS: u64 = 2048;
+// The expert pool's floor. It fills whatever else the plan leaves.
+const GLM54_POOL_MIN: u64 = 16 << 30;
 const XING41_CHUNK_ENV: &str = "DS4_XING41_PREFILL_CHUNK";
 const XING41_DEFAULT_CHUNK: u32 = 4096;
 const XING41_NATIVE_MAX: u32 = 8192;
@@ -672,6 +688,26 @@ fn quote_native_rows(
             let scratch = 8 * MIB + ctx * SIZEOF_F32 + rows;
             let predictor = verify_mtp * (4 * vocab + 4 * 4096 * SIZEOF_F32 + 16);
             (bank, scratch, predictor, 0)
+        }
+        // A full context's rows. The expert pool holds their memory until they
+        // are written.
+        (ModelFamily::Glm54Vq, Some(s)) => {
+            let draft = u64::from(quote_serial_draft(req, caps, facts));
+            let logits = u64::from(s.n_vocab) * SIZEOF_F32;
+            let row = u64::from(s.n_layer) * GLM54_LATENT_ROW + GLM54_INDEXERS * GLM54_KEY_ROW;
+            let bank =
+                ctx * (row + SIZEOF_I32) + ctx / GLM54_MARK_ROWS * GLM54_MARK + GLM54_RING + logits;
+            let cap = u64::from(native).min(ctx);
+            let scratch = GLM54_WORK_FIXED
+                + cap * GLM54_WORK_ROW
+                + cap.min(GLM54_ATT_ROWS) * GLM54_WORK_ATT_ROW
+                + GLM54_POOL_MIN;
+            (
+                bank,
+                scratch,
+                draft * ctx * (GLM54_LATENT_ROW + GLM54_KEY_ROW),
+                0,
+            )
         }
         (ModelFamily::NemochonkVq, Some(s)) => {
             let resident = u64::from(env_u32(
@@ -1332,6 +1368,12 @@ pub fn attach_host_quote(
         let part = |draft| crate::nemochonk_vq::resident_bytes(path, draft).unwrap_or(0);
         mtp_bytes = part(true).saturating_sub(part(false));
     }
+    if let Some(path) = model_path
+        .filter(|_| caps.family == ModelFamily::Glm54Vq && quote_serial_draft(req, caps, facts))
+    {
+        let part = |draft| crate::glm54_vq::resident_bytes(path, draft).unwrap_or(0);
+        mtp_bytes = part(true).saturating_sub(part(false));
+    }
     // Inkling-2 maps its drafter part beside the trunk only when drafting.
     if let (ModelFamily::Inkling2Vq, MtpMode::On, Some(path)) =
         (caps.family, req.mtp_mode, model_path)
@@ -1599,6 +1641,9 @@ pub fn gguf_span_bytes(path: &Path, split_count: u32) -> u64 {
         if crate::nemochonk_vq::is_release(path) {
             return crate::nemochonk_vq::resident_bytes(path, false).unwrap_or(0);
         }
+        if crate::glm54_vq::is_release(path) {
+            return crate::glm54_vq::resident_bytes(path, false).unwrap_or(0);
+        }
         if crate::xing41_vq::is_release(path) {
             return crate::xing41_vq::resident_bytes(path, false).unwrap_or(0);
         }
@@ -1796,6 +1841,7 @@ fn family_native_limit(caps: ServingCaps) -> u32 {
         ModelFamily::Inkling2Vq => INKLING2_NATIVE_MAX,
         ModelFamily::Xing41Vq => XING41_NATIVE_MAX,
         ModelFamily::NemochonkVq => NEMOCHONK_NATIVE_MAX,
+        ModelFamily::Glm54Vq => GLM54_NATIVE_MAX,
         ModelFamily::Ernie55Vq => ERNIE55_NATIVE_MAX,
         ModelFamily::Axk2Vq => AXK2_NATIVE_MAX,
         ModelFamily::K2hVq => K2H_NATIVE_MAX,
@@ -1908,6 +1954,7 @@ fn family_native_chunk(caps: ServingCaps, ctx: u32) -> u32 {
             1,
             INKLING2_NATIVE_MAX,
         ),
+        ModelFamily::Glm54Vq => env_u32(GLM54_CHUNK_ENV, GLM54_DEFAULT_CHUNK, 1, GLM54_NATIVE_MAX),
         ModelFamily::Xing41Vq => {
             env_u32(XING41_CHUNK_ENV, XING41_DEFAULT_CHUNK, 1, XING41_NATIVE_MAX)
         }

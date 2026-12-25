@@ -3,7 +3,8 @@
 
 #include "minimax_mma8w.cuh"
 
-/* R13+8 experts for a long run of V4 Flash, input channels outermost.
+/* VQ experts for a long run, input channels outermost: V4 Flash's R13+8, or
+ * 12 and 13 bits without a residual (GLM-5.4).
  *
  * mw_kernel finishes a stage (128 channels) pair tile by pair tile, so the
  * stage's codewords stay in registers through all of them and an item ends at
@@ -39,13 +40,19 @@ enum : uint32_t {
     COLUMNS = ROWS / (8 * SUMS),        // n8 tiles of a warp
     AHEAD = 2,                          // stages from an input line's prefetch to its copy
     LAG = 2,                            // items from a hidden row's last unit to its common scale
-    FFN = 2048, DIM = 4096,
+};
+
+// A family's experts.
+struct v4_flash {
+    enum : uint32_t { FFN = 2048, DIM = 4096 };
+    static constexpr bool RESIDUAL = true;
+    static constexpr glmvq_clamp CLAMP = GLMVQ_CLAMP_BOTH;
 };
 
 enum role { HIDDEN, DOWN };             // gate and up together; down
 
-template <role R> struct shape {
-    static constexpr uint32_t WIDTH = R == DOWN ? FFN : DIM, HEIGHT = R == DOWN ? DIM : FFN;
+template <role R, class F> struct shape {
+    static constexpr uint32_t WIDTH = R == DOWN ? F::FFN : F::DIM, HEIGHT = R == DOWN ? F::DIM : F::FFN;
     static constexpr uint32_t PARTS = R == DOWN ? 1 : 2, OWN = ROWS / PARTS;       // matrices of a unit, its rows of each
     static constexpr uint32_t UNITS = HEIGHT / OWN;                                // of an item
     static constexpr uint32_t LOW = WIDTH * 3 / 16, HIGH = WIDTH / 64, RES = WIDTH / 8;     // bytes of a weight row
@@ -112,8 +119,9 @@ __device__ __forceinline__ void mma(uint32_t (&d)[4], const uint32_t (&a)[4], ui
 /* Both books into shared memory as codes of one unit, wide enough that no two
  * codewords add up past 127. Each byte carries a bias, 128 for the two
  * together, so codewords add as 32-bit words without a carry between bytes.
- * Returns the unit; the peaks have to be zeros and are again. */
-__device__ __forceinline__ float load_books(const job &j, const ring &r, uint32_t tid) {
+ * Returns the unit; the peaks have to be zeros and are again. One book needs
+ * no bias. */
+template <class F> __device__ __forceinline__ float load_books(const job &j, const ring &r, uint32_t tid) {
     constexpr uint32_t FIRST = MW_BOOK / 4, WORDS = FIRST + MW_RBOOK / 4;
     uint32_t *words = (uint32_t *)r.memory, *peaks = r.peaks();
     const auto load = [&](uint32_t from, uint32_t to) {
@@ -127,7 +135,7 @@ __device__ __forceinline__ float load_books(const job &j, const ring &r, uint32_
     };
     const auto value = [](uint32_t e4m3) { return __half2float(__nv_cvt_fp8_to_halfraw((uint8_t)e4m3, __NV_E4M3)); };
     atomicMax(peaks, load(0, FIRST));
-    atomicMax(peaks + 1, load(FIRST, WORDS));
+    if constexpr (F::RESIDUAL) { atomicMax(peaks + 1, load(FIRST, WORDS)); }
     __syncthreads();
     const float residual = value(peaks[1]), unit = fmaxf((value(peaks[0]) + residual) / (S8_MAX - 1.0f), TINY);
     __syncthreads();
@@ -141,9 +149,13 @@ __device__ __forceinline__ float load_books(const job &j, const ring &r, uint32_
             words[i] = code4(v, 1.0f / unit, bias);
         }
     };
-    const float bias = ceilf(residual / unit) + 1.0f;
-    recode(0, FIRST, 128.0f - bias);
-    recode(FIRST, WORDS, bias);
+    if constexpr (F::RESIDUAL) {
+        const float bias = ceilf(residual / unit) + 1.0f;
+        recode(0, FIRST, 128.0f - bias);
+        recode(FIRST, WORDS, bias);
+    } else {
+        recode(0, FIRST, 0.0f);
+    }
     if (tid < 2) { peaks[tid] = 0; }
     __syncthreads();
     return unit;
@@ -173,43 +185,45 @@ __device__ __forceinline__ void filled(uint64_t *bar) {
 __device__ __forceinline__ uint32_t place(uint32_t r, uint32_t h) { return r * STEP + (h ^ (r >> 2 & 1u)) * 16; }
 
 // Units go round the blocks: the next one of this block is gridDim.x on.
-template <role R> struct unit {
+template <role R, class F> struct unit {
     uint32_t item, part;
     __device__ unit(uint32_t work, uint32_t units) {
         const uint32_t at = min(work, units - 1);
-        item = at / shape<R>::UNITS;
-        part = at % shape<R>::UNITS;
+        item = at / shape<R, F>::UNITS;
+        part = at % shape<R, F>::UNITS;
     }
-    __device__ uint32_t row() const { return part * shape<R>::OWN; }
+    __device__ uint32_t row() const { return part * shape<R, F>::OWN; }
 };
 
 /* Two warps take the index slots in turn. L1 fills by 32-byte sectors, and a
  * row's 48 bytes are one and a half: lanes 2i and 2i + 1 copy the whole one of
  * row i, a lane alone the half. The next unit's weights stream into L2 behind. */
-template <role R>
+template <role R, class F>
 __device__ __forceinline__ void index_warp(const job &j, ring r, uint32_t mine, uint32_t lane, uint32_t units) {
-    using S = shape<R>;
+    using S = shape<R, F>;
     constexpr uint32_t SLOTS = S::WIDTH / STAGE / 2, P = S::PARTS;
     const auto matrix = [&](uint32_t part, uint32_t item) -> const mw_item & { return part ? j.with[item] : j.items[item]; };
-    const auto prefetch = [&](const unit<R> &u, uint32_t piece, uint32_t pieces) {
+    const auto prefetch = [&](const unit<R, F> &u, uint32_t piece, uint32_t pieces) {
         if (lane) { return; }
         const mw_item &it = matrix(piece % P, u.item);
         const uint32_t at = piece / P;
         glmvq_mma_prefetch(it.main + (uint64_t)u.row() * S::LOW + at * (ROWS * S::LOW / pieces), ROWS * S::LOW / pieces);
-        glmvq_mma_prefetch(it.res + (uint64_t)u.row() * S::RES + at * (ROWS * S::RES / pieces), ROWS * S::RES / pieces);
+        if constexpr (F::RESIDUAL) {
+            glmvq_mma_prefetch(it.res + (uint64_t)u.row() * S::RES + at * (ROWS * S::RES / pieces), ROWS * S::RES / pieces);
+        }
     };
     const uint32_t base = beam_w_smem(r.memory), half = lane % 2;
     // A warp of products has eight rows of each matrix or sixteen of the one: slot rows 16w + i and 32w + i.
     const uint32_t part16 = P == 2 ? lane >> 4 : 0, row16 = P == 2 ? lane >> 1 & 7u : lane >> 1;
     const uint32_t part32 = P == 2 ? lane >> 3 & 1u : 0, row32 = P == 2 ? (lane >> 4) * 8 + (lane & 7u) : lane;
-    unit<R> now(blockIdx.x, units);
+    unit<R, F> now(blockIdx.x, units);
     if (blockIdx.x < units) {
         for (uint32_t piece = mine; piece < MW_PF_FIRST; piece += INDEX) { prefetch(now, piece, MW_PF_FIRST); }
     }
 
     uint32_t seen = mine;
     for (uint32_t work = blockIdx.x; work < units; work += gridDim.x) {
-        const unit<R> next(work + gridDim.x, units);
+        const unit<R, F> next(work + gridDim.x, units);
         const mw_item &a = matrix(part16, now.item), &b = matrix(part32, now.item);
         const uint8_t *whole = a.main + (uint64_t)(now.row() + row16) * S::LOW + mine * (ring::LOW + 16) + half * 16;
         const uint8_t *rest = b.main + (uint64_t)(now.row() + row32) * S::LOW + mine * ring::LOW + (mine ? 0 : 32);
@@ -221,7 +235,7 @@ __device__ __forceinline__ void index_warp(const job &j, ring r, uint32_t mine, 
             const uint32_t slot = base + ring::AT_INDEX + s * ring::INDEX_BYTES;
             copy16<16 * ring::LOW, 16 / P * S::LOW, 8>(slot + lane / 2 * ring::LOW + mine * 16 + half * 16, whole);
             copy16<32 * ring::LOW, 32 / P * S::LOW, 4>(slot + lane * ring::LOW + (mine ? 0 : 32), rest);
-            copy16<16 * 32, 16 / P * S::RES, 8>(slot + ring::RES + lane * 16, res);
+            if constexpr (F::RESIDUAL) { copy16<16 * 32, 16 / P * S::RES, 8>(slot + ring::RES + lane * 16, res); }
             each<ROWS / 32>([&](auto k) {
                 constexpr uint32_t K = decltype(k)::value;
                 asm volatile("cp.async.ca.shared.global [%0+%2], [%1+%3], 4;" :: "r"(slot + ring::HIGH + lane * 4), "l"(high),
@@ -243,9 +257,9 @@ __device__ __forceinline__ void index_warp(const job &j, ring r, uint32_t mine, 
 /* Two warps take the input slots in turn, lanes 2i and 2i + 1 row i of a tile.
  * An item of more than four tiles has two slots a step, one per warp; smaller
  * ones share a slot between steps. */
-template <role R>
+template <role R, class F>
 __device__ __forceinline__ void input_warp(const job &j, ring r, uint32_t mine, uint32_t lane, uint32_t units) {
-    constexpr uint32_t WIDTH = shape<R>::WIDTH, STAGES = WIDTH / STAGE;
+    constexpr uint32_t WIDTH = shape<R, F>::WIDTH, STAGES = WIDTH / STAGE;
     struct plan {
         const uint8_t *row[4];
         uint32_t source[4], bytes, live, tiles, slots;
@@ -269,10 +283,10 @@ __device__ __forceinline__ void input_warp(const job &j, ring r, uint32_t mine, 
     };
 
     uint32_t seen = mine, count = 0;
-    plan now = resolve(j.items[unit<R>(blockIdx.x, units).item]), then;
+    plan now = resolve(j.items[unit<R, F>(blockIdx.x, units).item]), then;
     for (uint32_t work = blockIdx.x; work < units; work += gridDim.x, count++) {
         const bool more = work + gridDim.x < units;
-        const mw_item &next = j.items[unit<R>(work + gridDim.x, units).item];
+        const mw_item &next = j.items[unit<R, F>(work + gridDim.x, units).item];
         const bool two = now.tiles > 4;
         const uint32_t steps = now.tiles == 1 ? 4 : now.tiles == 2 ? 2 : 1;       // of a slot
         const uint32_t apart = two ? STEP : 2 * steps * STEP;                     // this warp's slots in a row
@@ -323,7 +337,8 @@ __device__ __forceinline__ void input_warp(const job &j, ring r, uint32_t mine, 
 
 /* F32 rows as gate and up read them, a block per row. */
 enum : uint32_t { ENCODERS = 256 };
-static __global__ void __launch_bounds__(ENCODERS) encode(uint8_t *codes, float *scales, const float *x) {
+template <class F> __global__ void __launch_bounds__(ENCODERS) encode(uint8_t *codes, float *scales, const float *x) {
+    constexpr uint32_t DIM = F::DIM;
     __shared__ float peaks[ENCODERS / 32];
     const uint32_t tid = threadIdx.x, lane = tid & 31u;
     const float *row = x + (uint64_t)blockIdx.x * DIM;
@@ -348,8 +363,9 @@ static __global__ void __launch_bounds__(ENCODERS) encode(uint8_t *codes, float 
 /* Hidden rows leave their units with a scale per unit. Each unit puts four
  * pairs of an item LAG items back on one scale a pair: the work is spread
  * evenly, where an item's last unit would be the slowest block's every time. */
-__device__ __forceinline__ void rescale(const job &j, uint32_t work, uint32_t tid) {
-    constexpr uint32_t PARTS = shape<HIDDEN>::UNITS;
+template <class F> __device__ __forceinline__ void rescale(const job &j, uint32_t work, uint32_t tid) {
+    constexpr uint32_t PARTS = shape<HIDDEN, F>::UNITS, FFN = F::FFN;
+    static_assert(FFN == 2048 && PAIRS % PARTS == 0, "a warp pair takes a row");
     if (work < LAG * PARTS) { return; }
     const uint32_t back = work - LAG * PARTS;
     const mw_item &it = j.items[back / PARTS];
@@ -382,16 +398,16 @@ __device__ __forceinline__ void rescale(const job &j, uint32_t work, uint32_t ti
 }
 
 /* Eight warps of products, sixteen weight rows each. */
-template <role R>
+template <role R, class F>
 __device__ __forceinline__ void sum_warp(const job &j, ring r, float book_unit, uint32_t warp, uint32_t lane, uint32_t units) {
     using std::integral_constant;
-    using S = shape<R>;
+    using S = shape<R, F>;
     constexpr uint32_t STAGES = S::WIDTH / STAGE;
     // Pairs g and g + 8 of a tile, weight rows 2q and 2q + 1 of an n8 tile; row g's codeword is the B fragment.
     const uint32_t g = lane >> 2, q = lane & 3u, tid = warp * 32 + lane;
     const uint32_t mine = place((lane & 7u) + (lane >> 3 & 1u) * 8, lane >> 4);               // of a tile, by ldmatrix
 
-    uint32_t low[COLUMNS][6], res[COLUMNS][4], high[COLUMNS] = {};
+    uint32_t low[COLUMNS][6], res[COLUMNS][F::RESIDUAL ? 4 : 1], high[COLUMNS] = {};
     uint2 code[2][COLUMNS];                               // of this step and the next
     uint4 head[2];
     uint32_t stage = 0, slot = 0, count = 0;               // so far
@@ -412,8 +428,10 @@ __device__ __forceinline__ void sum_warp(const job &j, ring r, float book_unit, 
                 low[n][2 * i] = v.x;
                 low[n][2 * i + 1] = v.y;
             }
-            const uint4 v = *(const uint4 *)(from + ring::RES + row * 32 + odd * 16);
-            res[n][0] = v.x; res[n][1] = v.y; res[n][2] = v.z; res[n][3] = v.w;
+            if constexpr (F::RESIDUAL) {
+                const uint4 v = *(const uint4 *)(from + ring::RES + row * 32 + odd * 16);
+                res[n][0] = v.x; res[n][1] = v.y; res[n][2] = v.z; res[n][3] = v.w;
+            }
             high[n] = odd ? high[n] >> 16 : *(const uint32_t *)(from + ring::HIGH + row * 4);
         }
         if (odd) {
@@ -428,8 +446,12 @@ __device__ __forceinline__ void sum_warp(const job &j, ring r, float book_unit, 
         for (uint32_t n = 0; n < COLUMNS; n++) {
             const uint32_t i = glmvq_mma8_code<K>(low[n], q) | (high[n] >> (4 * K + q) & 1u) << 12;
             const uint2 c1 = *(const uint2 *)(r.memory + i * GLMVQ_VECTOR);
-            const uint2 c2 = *(const uint2 *)(r.memory + MW_BOOK + (res[n][K] >> (8 * q) & 255u) * GLMVQ_VECTOR);
-            code[K & 1][n] = make_uint2((c1.x + c2.x) ^ SIGNS, (c1.y + c2.y) ^ SIGNS);
+            if constexpr (F::RESIDUAL) {
+                const uint2 c2 = *(const uint2 *)(r.memory + MW_BOOK + (res[n][K] >> (8 * q) & 255u) * GLMVQ_VECTOR);
+                code[K & 1][n] = make_uint2((c1.x + c2.x) ^ SIGNS, (c1.y + c2.y) ^ SIGNS);
+            } else {
+                code[K & 1][n] = c1;
+            }
         }
     };
 
@@ -497,7 +519,7 @@ __device__ __forceinline__ void sum_warp(const job &j, ring r, float book_unit, 
                     const uint32_t t = m * TILE + h * 8 + g;
                     if (t >= pairs) { continue; }
                     const float scale = scales[t] * book_unit;
-                    __nv_bfloat16 *to = j.y + (uint64_t)(first + t) * DIM + column;
+                    __nv_bfloat16 *to = j.y + (uint64_t)(first + t) * F::DIM + column;
                     #pragma unroll
                     for (uint32_t n = 0; n < COLUMNS; n++) {
                         const float2 f = __half22float2(gain[n]);
@@ -516,8 +538,8 @@ __device__ __forceinline__ void sum_warp(const job &j, ring r, float book_unit, 
                 for (uint32_t h = 0; h < 2; h++) {
                     const uint32_t t = m * TILE + h * 8 + g;
                     const float scale = scales[t] * book_unit;
-                    const float v = glmvq_swiglu_value<GLMVQ_CLAMP_BOTH>((float)(int)sum[m][0][2 * h] * (scale * a.x), (float)(int)sum[m][1][2 * h] * (scale * b.x), j.clamp);
-                    const float w = glmvq_swiglu_value<GLMVQ_CLAMP_BOTH>((float)(int)sum[m][0][2 * h + 1] * (scale * a.y), (float)(int)sum[m][1][2 * h + 1] * (scale * b.y), j.clamp);
+                    const float v = glmvq_swiglu_value<F::CLAMP>((float)(int)sum[m][0][2 * h] * (scale * a.x), (float)(int)sum[m][1][2 * h] * (scale * b.x), j.clamp);
+                    const float w = glmvq_swiglu_value<F::CLAMP>((float)(int)sum[m][0][2 * h + 1] * (scale * a.y), (float)(int)sum[m][1][2 * h + 1] * (scale * b.y), j.clamp);
                     sum[m][0][2 * h] = __float_as_uint(v);
                     sum[m][0][2 * h + 1] = __float_as_uint(w);
                     float peak = fmaxf(fmaxf(fabsf(v), fabsf(w)), TINY);
@@ -542,20 +564,20 @@ __device__ __forceinline__ void sum_warp(const job &j, ring r, float book_unit, 
                 // Four channels a store: an even lane has pair g's, an odd one pair g + 8's.
                 const uint32_t odd = q & 1u, other = __shfl_xor_sync(~0u, half[odd ^ 1u], 1);
                 const uint32_t t = m * TILE + odd * 8 + g;
-                if (t < pairs) { *(uint32_t *)(j.hidden + (uint64_t)(first + t) * FFN + at4) = odd ? other | half[1] << 16 : half[0] | other << 16; }
+                if (t < pairs) { *(uint32_t *)(j.hidden + (uint64_t)(first + t) * F::FFN + at4) = odd ? other | half[1] << 16 : half[0] | other << 16; }
             }
             if (tid < pairs) { j.part_scale[(uint64_t)(first + tid) * S::UNITS + part] = __uint_as_float(peaks[tid]) / S8_MAX; }
             __threadfence();
             beam_w_consumers_sync();
             if (tid < PAIRS) { peaks[tid] = 0; }
             if (tid == 0) { atomicAdd((uint32_t *)&j.items[work / S::UNITS].pad, 1u); }
-            rescale(j, work, tid);
+            rescale<F>(j, work, tid);
         }
     }
-    for (; R == HIDDEN && work < units + LAG * S::UNITS; work += gridDim.x) { rescale(j, work, tid); }
+    for (; R == HIDDEN && work < units + LAG * S::UNITS; work += gridDim.x) { rescale<F>(j, work, tid); }
 }
 
-template <role R>
+template <role R, class F>
 __global__ void __launch_bounds__(THREADS, 1) project(job j) {
     extern __shared__ __align__(16) uint8_t memory[];
     const ring r{memory};
@@ -573,12 +595,12 @@ __global__ void __launch_bounds__(THREADS, 1) project(job j) {
     }
     if (tid < PAIRS) { r.peaks()[tid] = 0; }
     __syncthreads();
-    const float unit = load_books(j, r, tid);
+    const float unit = load_books<F>(j, r, tid);
 
-    const uint32_t units = *j.count * shape<R>::UNITS;
-    if (warp < SUMS) { sum_warp<R>(j, r, unit, warp, lane, units); }
-    else if (warp < SUMS + INDEX) { index_warp<R>(j, r, warp - SUMS, lane, units); }
-    else { input_warp<R>(j, r, warp - SUMS - INDEX, lane, units); }
+    const uint32_t units = *j.count * shape<R, F>::UNITS;
+    if (warp < SUMS) { sum_warp<R, F>(j, r, unit, warp, lane, units); }
+    else if (warp < SUMS + INDEX) { index_warp<R, F>(j, r, warp - SUMS, lane, units); }
+    else { input_warp<R, F>(j, r, warp - SUMS - INDEX, lane, units); }
 }
 
 }  // namespace flash_tiles

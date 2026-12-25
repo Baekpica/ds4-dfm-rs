@@ -259,6 +259,7 @@ tests/naive_banks
 /tests/test_ernie55_attention
 /tests/xing41_quality
 /tests/test_nemochonk_cuda
+/tests/test_glm54_cuda
 /tests/nemochonk_quality
 /tests/nemochonk_goldens
 /tests/nemochonk_prefill

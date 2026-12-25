@@ -1,0 +1,19 @@
+GLM-5.4 754B hVQ on one DGX Spark, up to 2 MTP drafts, 64K to 512K
+Engine source eb8101b4e11ff488dab22ab757fecf6ca00dbdd3
+Benchmark SHA256 bcae23879ba4f836bf4735e5ecfea989e4709be891d6822c34dda8677c79850b
+Artifact Baekpica/GLM-5.4-VQ-GGUF revision 94bedcf2143d21b8e5d5d0191fc53cf17b406e57
+Part hashes in its SHA256SUMS, SHA256 1be972f27d0db78b6ae941f8fc04c5260903e0e2d2fc826f2c8ca390da75b82c
+Z.ai source a546af7b525aac32187222e5fcff6a67ed960a08
+Input tests/long_context_story_prompt.txt SHA256 29363eab21bbbccaeea8e13f669e7ce05e8eafc48e31fcf9b725edabb2058666
+Concatenate 40 copies, SHA256 4dadcaceaa87bd917f158634fda47a3aa623620799bd71d578368333fbb37d31
+GB10, 48 SMs, driver 620.70.10, CUDA 13.5.79, sm_121a, model on the local NVMe SSD
+Linux boot 7f161cc0-e754-44b1-a87a-b5b33d17f1b4, nvidia-clocks.service 300–2200 MHz
+Fresh Rust process, 1,048,576 token allocation, 16,384 row chunks, one 2,048 token warm-up prefill.
+A cold 64K prefill, then three doublings to 524,288, 64 greedy tokens per frontier.
+Expert pool 94.0 GiB at the start; K/V rows take their memory from it as the context grows.
+57 samples at 90% GPU utilization or more, 1956–2184 MHz, at most 83 C.
+1M is not measured: an earlier run at 83930a2a lost the host's power during that step.
+tools/host_memory_guard.py reserve and trip 2 GiB, PSI limit 40%, min available 5.77 GiB, max full avg10 0.00%, exit 0
+Build with make CUDA_ARCH=sm_121 ds4-bench
+Command under the guard
+taskset -c 5-9,15-19 ./ds4-bench --cuda -m "$MODEL" --prompt-file "$STORY" --ctx-alloc 1048576 --warmup-prefill 2048 --ctx-start 65536 --ctx-max 524288 --step-mul 2 --gen-tokens 64 --csv "$CSV" --mtp-draft 2

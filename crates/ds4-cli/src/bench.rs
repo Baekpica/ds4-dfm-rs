@@ -229,6 +229,8 @@ fn uses_distributed_replay(args: &BenchArgs) -> bool {
 fn uses_prefix_replay(args: &BenchArgs, family: ModelFamily) -> bool {
     // These families have live GPU state without serialized checkpoints.
     // Restore the prefix outside both measured phase ranges.
+    // GLM-5.4 steps back instead: its expert pool leaves no host memory for a
+    // copy of the rows.
     uses_distributed_replay(args)
         || matches!(
             family,
@@ -236,6 +238,7 @@ fn uses_prefix_replay(args: &BenchArgs, family: ModelFamily) -> bool {
                 | ModelFamily::Step37
                 | ModelFamily::Ling3Vl
                 | ModelFamily::Inkling2Vq
+                | ModelFamily::Glm54Vq
         )
 }
 
@@ -252,6 +255,7 @@ fn use_mtp_spec(family: ModelFamily, mtp: Option<&str>, draft: i32) -> bool {
             | ModelFamily::MinimaxVq
             | ModelFamily::Inkling2Vq
             | ModelFamily::NemochonkVq
+            | ModelFamily::Glm54Vq
             | ModelFamily::Ernie55Vq
     ) {
         return mtp.is_none()

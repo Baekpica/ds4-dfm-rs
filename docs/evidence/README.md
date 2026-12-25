@@ -9,6 +9,7 @@ and [model contracts](../models/README.md) for the artifact and serving defaults
 
 ### 2026-12
 
+- 2026-12-25 · [GLM-5.4 hVQ on GB10](campaigns/2026-12/glm54-gb10.md)
 - 2026-12-24 · [INTELLECT-4 hVQ on GB10](campaigns/2026-12/intellect4-gb10.md) · [Prefill and decode rounds](campaigns/2026-12/intellect4-optimization.md)
 - 2026-12-18 · [NemoChonk-Flash Preview hVQ on GB10](campaigns/2026-12/nemochonk-optimization.md)
 - 2026-12-13 · [ERNIE 5.5 Flash Preview hVQ at long context on GB10](campaigns/2026-12/ernie55-long-context.md)

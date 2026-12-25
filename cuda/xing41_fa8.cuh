@@ -103,11 +103,18 @@ __global__ void pack(uint8_t *out, const uint8_t *src, unsigned rows, float unit
     if (lane < 8) { ((uint4 *)(out + 512))[lane] = ((const uint4 *)(src + 528))[lane]; }
 }
 
-template<bool COMMON, bool RING = false>
+// A row's heads, Q width and its unrotated part. LOOP adds a causal window of
+// a second cache after the selected keys, under the same softmax.
+struct xing_shape { enum { HEADS = 128, KEY = L31_FA_KEY, NOPE = L31_FA_NOPE, LOOP = 0 }; };
+static constexpr uint32_t OWN = 1u << 31;   // key of the second cache
+
+template<bool COMMON, bool RING = false, typename SHAPE = xing_shape, typename Q = float>
 __global__ void __launch_bounds__(THREADS, 1) kernel(
-        __nv_bfloat16 *out, const float *q, const __nv_bfloat16 *q_abs, const uint8_t *latent,
+        __nv_bfloat16 *out, const Q *q, const __nv_bfloat16 *q_abs, const uint8_t *latent,
         const uint32_t *selected, uint32_t pos0, float scale, const float2 *phases, float unit,
-        const uint8_t *cold = nullptr, unsigned oldest = 0, unsigned hot = 0, unsigned wrap = 0) {
+        const uint8_t *cold = nullptr, unsigned oldest = 0, unsigned hot = 0, unsigned wrap = 0,
+        const uint8_t *own = nullptr, unsigned own_rows = 1) {
+    static_assert(!SHAPE::LOOP || !(COMMON || RING), "the loop window reads canonical rows");
     constexpr unsigned groups = COMMON ? 1 : 2, steps = 8 / groups;
     extern __shared__ __align__(16) uint8_t smem[];
     uint8_t *stages = smem;
@@ -123,9 +130,10 @@ __global__ void __launch_bounds__(THREADS, 1) kernel(
     const uint32_t tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5;
     const uint32_t r = lane >> 2, q4 = lane & 3u, group = warp & 3u, half = warp >> 2;
     const uint32_t row = blockIdx.x, head_base = blockIdx.z * GLMVQ_FA_HEADS;
-    const uint64_t head_row = (uint64_t)row * 128 + head_base;
+    const uint64_t head_row = (uint64_t)row * SHAPE::HEADS + head_base;
     const uint32_t position = pos0 + row;
-    const uint32_t slots = min(position + 1, (uint32_t)DS4_AXK2_TOPK);
+    const uint32_t shared = min(position + 1, (uint32_t)DS4_AXK2_TOPK);
+    const uint32_t slots = shared + (SHAPE::LOOP ? min(position + 1, (uint32_t)SHAPE::LOOP) : 0u);
     const uint32_t tiles = (slots + KEYS - 1) / KEYS;
     const uint32_t head0 = group * 16;
     const uint32_t *sel = selected + (uint64_t)row * DS4_AXK2_TOPK;
@@ -136,13 +144,13 @@ __global__ void __launch_bounds__(THREADS, 1) kernel(
     // Pairs (2j, 2j + 1) turn by phase j, as xing41::rope(half_split = false).
     for (uint32_t i = tid; i < GLMVQ_FA_HEADS * (L31_FA_ROPE / 8); i += THREADS) {
         const uint32_t head = i / (L31_FA_ROPE / 8), chunk = i % (L31_FA_ROPE / 8);
-        const float *src = q + (head_row + head) * L31_FA_KEY + L31_FA_NOPE + chunk * 8;
+        const Q *src = q + (head_row + head) * SHAPE::KEY + SHAPE::NOPE + chunk * 8;
         float v[8];
         #pragma unroll
         for (uint32_t p = 0; p < 4; p++) {
             const uint32_t j = chunk * 4 + p;
             const float2 cs = phases ? phases[row * 32 + j] : xing41::yarn_phase(j, position);
-            const float a = src[2 * p], b = src[2 * p + 1];
+            const float a = float(src[2 * p]), b = float(src[2 * p + 1]);
             v[2 * p] = a * cs.x - b * cs.y;
             v[2 * p + 1] = a * cs.y + b * cs.x;
         }
@@ -207,7 +215,8 @@ __global__ void __launch_bounds__(THREADS, 1) kernel(
         uint32_t my_key = GLMVQ_FA_NONE;
         if (lane < per_warp) {
             const uint32_t slot = tile * KEYS + warp * per_warp + lane;
-            if (slot < slots) { my_key = listed ? ids_all[slot] : slot; }
+            if (slot < shared) { my_key = listed ? ids_all[slot] : slot; }
+            else if (SHAPE::LOOP && slot < slots) { my_key = OWN | (position - (slot - shared)) % own_rows; }
             kidx[buf * KEYS + warp * per_warp + lane] = my_key;
         }
         #pragma unroll
@@ -217,6 +226,9 @@ __global__ void __launch_bounds__(THREADS, 1) kernel(
             const uint32_t bytes = key == GLMVQ_FA_NONE ? 0 : 16;
             unsigned at = key == GLMVQ_FA_NONE ? 0 : key;
             const uint8_t *base = latent;
+            if constexpr (SHAPE::LOOP != 0) {
+                if (at & OWN) { base = own; at &= ~OWN; }
+            }
             if constexpr (RING) {
                 if (at < oldest) { base = cold; }
                 else { at = at >= wrap ? at - wrap : at + hot - wrap; }

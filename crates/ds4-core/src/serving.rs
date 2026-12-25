@@ -684,6 +684,7 @@ pub fn native_ctx_default(caps: ServingCaps) -> Option<u32> {
         | ModelFamily::Ernie55Vq
         | ModelFamily::Xing41Vq
         | ModelFamily::NemochonkVq
+        | ModelFamily::Glm54Vq
         | ModelFamily::K2hVq => caps.ctx_max,
         ModelFamily::Mimo2 if caps.variant == Variant::Mimo26FlashVq => caps.ctx_max,
         ModelFamily::DeepSeek4 if caps.variant == Variant::Intellect4 => caps.ctx_max,
@@ -1102,6 +1103,26 @@ pub fn serving_caps(family: ModelFamily, variant: Variant) -> ServingCaps {
             qualified_prompt: Some(686),
             media_serial: true,
         },
+        ModelFamily::Glm54Vq => ServingCaps {
+            family,
+            variant,
+            banks: BankLane::OptIn,
+            bank_support: Support::Qualified,
+            reuse: ReuseKind::Partial,
+            reuse_support: Support::Qualified,
+            disk: Support::Qualified,
+            snapshot: Support::Qualified,
+            mtp: MtpKind::Embedded,
+            mtp_support: Support::Qualified,
+            spec_lane: SpecLane::Serial,
+            spec_draft_min: 2,
+            host: HostNeed::Cuda,
+            ctx_max: Some(1_048_576),
+            qualified_ctx: Some(12_288),
+            qualified_banks: Some(2),
+            qualified_prompt: Some(8292),
+            media_serial: true,
+        },
         // K2-Horizon keeps position-indexed full GQA pages in every layer.
         ModelFamily::K2hVq => ServingCaps {
             family,
@@ -1387,6 +1408,7 @@ pub(crate) fn bank_opt_in_env(family: ModelFamily) -> Option<&'static str> {
         ModelFamily::Inkling2Vq => Some("DS4_INKLING2_BATCH"),
         ModelFamily::Xing41Vq => Some("DS4_XING41_BATCH"),
         ModelFamily::NemochonkVq => Some("DS4_NEMOCHONK_BATCH"),
+        ModelFamily::Glm54Vq => Some("DS4_GLM54_BATCH"),
         ModelFamily::Ernie55Vq => Some("DS4_ERNIE55_BATCH"),
         _ => None,
     }
@@ -1543,6 +1565,7 @@ pub fn resolve_plan(
             | ModelFamily::Hy4
             | ModelFamily::Xing41Vq
             | ModelFamily::NemochonkVq
+            | ModelFamily::Glm54Vq
             | ModelFamily::Ernie55Vq
     ) {
         if let Err(failure) = crate::check_mtp_draft(caps.family, draft as i32) {
@@ -1895,6 +1918,7 @@ impl ServingCaps {
             Variant::MinimaxVq => "minimax_m3_vq",
             Variant::Xing41PreviewVq => "xing41_vq",
             Variant::NemochonkFlashVq => "nemochonk_vq",
+            Variant::Glm54Vq => "glm54_vq",
             Variant::Ernie55FlashPreviewVq => "ernie55_vq",
             Variant::Axk2Vq => "axk2_vq",
             Variant::Gemma4A4bVq => "gemma4_vq",
@@ -1993,6 +2017,7 @@ impl ResolvedPlan {
                         | ModelFamily::Inkling2Vq
                         | ModelFamily::Xing41Vq
                         | ModelFamily::NemochonkVq
+                        | ModelFamily::Glm54Vq
                         | ModelFamily::Ernie55Vq
                 )
             })
@@ -2115,6 +2140,7 @@ impl ResolvedPlan {
             Some(ModelFamily::Inkling2Vq) => Some("DS4_INKLING2_PREFILL_CHUNK"),
             Some(ModelFamily::Xing41Vq) => Some("DS4_XING41_PREFILL_CHUNK"),
             Some(ModelFamily::NemochonkVq) => Some("DS4_NEMOCHONK_PREFILL_CHUNK"),
+            Some(ModelFamily::Glm54Vq) => Some("DS4_GLM54_PREFILL_CHUNK"),
             Some(ModelFamily::Ernie55Vq) => Some("DS4_ERNIE55_PREFILL_CHUNK"),
             Some(ModelFamily::K2hVq) => Some("DS4_K2H_PREFILL_CHUNK"),
             _ => None,
@@ -2521,6 +2547,7 @@ fn partial_block(
             ModelFamily::Ernie55Vq
                 | ModelFamily::Xing41Vq
                 | ModelFamily::NemochonkVq
+                | ModelFamily::Glm54Vq
                 | ModelFamily::Gemma4Vq
         ))
         .then_some(PartialBlock::Lane);

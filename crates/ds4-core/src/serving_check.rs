@@ -35,7 +35,7 @@
 //! noise floor, the most they move a row's top-1 lead over its runner-up;
 //! a pick a reference ranks within it is a near tie, any other flip reuse.
 //! Session items compare the top-1 at the frontier and after each forced
-//! token. Banks expose only their greedy streams. An off-grid Gemma bank
+//! token. Banks expose only their greedy streams. A bank kept off the grid
 //! must match a serial session prefilled at the same split. Its one-shot
 //! token agreement is also reported.
 
@@ -927,7 +927,7 @@ fn bank_items(
     vec![
         (Item::BankWarm, resumed_stream(&want, split, warm)),
         (Item::BankFork, resumed_stream(&want, split, fork)),
-        (Item::BankPartial, streams(&want, partial)),
+        (Item::BankPartial, resumed_stream(&want, split, partial)),
         (Item::BankDisk, resumed_stream(&want, split, disk)),
         (Item::BankWidth, width),
     ]
@@ -983,10 +983,7 @@ pub fn serving_check(model: &Model, prompt: &[i32], ctx: i32) -> Result<Checklis
     let p = match model.session(ctx) {
         Ok(mut s) => {
             let p = session_items(&mut s, prompt, vocab, &mut list)?;
-            if model.family() == ModelFamily::Gemma4Vq
-                && list.grid > 0
-                && p.m % list.grid as usize != 0
-            {
+            if list.grid > 0 && p.m % list.grid as usize != 0 {
                 split = Some(extended(&mut s, &p.t, p.m, &[], vocab)?.tokens);
             }
             p
@@ -1010,6 +1007,8 @@ pub fn serving_check(model: &Model, prompt: &[i32], ctx: i32) -> Result<Checklis
             && model.drafter_path().is_some())
         || (model.family() == ModelFamily::NemochonkVq
             && crate::nemochonk_vq::drafting(model.mtp_draft_tokens()))
+        || (model.family() == ModelFamily::Glm54Vq
+            && crate::glm54_vq::drafting(model.mtp_draft_tokens()))
         || (model.family() == ModelFamily::Ernie55Vq
             && crate::ernie55_vq::drafting(model.mtp_draft_tokens()))
     {
@@ -1281,6 +1280,7 @@ mod tests {
                 | Variant::Hy4FlashMxq
                 | Variant::Xing41PreviewVq
                 | Variant::NemochonkFlashVq
+                | Variant::Glm54Vq
                 | Variant::Ernie55FlashPreviewVq
                 | Variant::K2HorizonVq => {}
             }

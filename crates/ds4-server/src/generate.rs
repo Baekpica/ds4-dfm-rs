@@ -4579,6 +4579,7 @@ fn serial_mtp_ready(family: ds4_core::ModelFamily, sidecar: bool, dots3: bool, d
         | ds4_core::ModelFamily::MinimaxVq
         | ds4_core::ModelFamily::Inkling2Vq
         | ds4_core::ModelFamily::NemochonkVq
+        | ds4_core::ModelFamily::Glm54Vq
         | ds4_core::ModelFamily::Ernie55Vq => draft > 1,
         _ => false,
     }

@@ -14,7 +14,7 @@ pub(super) struct Tables {
     pub(super) added: Vec<usize>,
 }
 
-fn invalid() -> TokError {
+pub(super) fn invalid() -> TokError {
     TokError::InvalidTokenizer("GLM VQ source tokenizer")
 }
 
@@ -57,7 +57,12 @@ fn pipeline(v: &Value) -> Result<(), TokError> {
 
 pub(super) fn tables(root: &Path) -> Result<Tables, TokError> {
     let bytes = crate::glm_vq::asset(root, "tokenizer.json").map_err(|_| invalid())?;
-    let v: Value = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+    parse(&bytes)
+}
+
+/// GLM-5.3 and GLM-5.4 publish the same tokenizer.json.
+pub(super) fn parse(bytes: &[u8]) -> Result<Tables, TokError> {
+    let v: Value = serde_json::from_slice(bytes).map_err(|_| invalid())?;
     pipeline(&v)?;
     let vocab = v["model"]["vocab"].as_object().ok_or_else(invalid)?;
     if vocab.len() != BASE {

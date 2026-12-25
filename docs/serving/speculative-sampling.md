@@ -68,6 +68,7 @@ New families implement step 1 in their trial and call the shared step 2.
 |---|---|---|
 | MiMo-V2.6 (MOPD, VQ) | serial | embedded MTP blocks |
 | GLM-5.3, GLM-5.3 VQ | serial, banks | embedded MTP |
+| GLM-5.4 hVQ | serial | embedded MTP, up to 2 drafts, as many as the predictor is sure of |
 | Ling-3.1 VQ | serial, banks | embedded MTP |
 | IQuest-Q1 | serial, banks | embedded MTP |
 | dots3 | serial | embedded MTP |

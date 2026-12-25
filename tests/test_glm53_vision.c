@@ -20,7 +20,7 @@ int main(int argc, char **argv) {
     ds4_model model;
     ds4_glm53_vision_weights weights;
     model_open(&model, argv[1], true, false);
-    glm53_vision_weights_bind(&weights, &model);
+    glm53_vision_weights_bind(&weights, &model, "model.", GLM53_VISION_OUT, GLM53_VISION_CLAMP);
     if (!ds4_gpu_init() || !ds4_gpu_set_aux_model_map_range(
             model.map, model.size, model.tensor_data_pos,
             model.size - model.tensor_data_pos)) {
