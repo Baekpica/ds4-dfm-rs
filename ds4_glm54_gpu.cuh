@@ -64,6 +64,9 @@ enum { GLM54_FLOOR_ROWS = 64 };   // rows that pick their keys without score row
 enum { GLM54_DIRECT = 3 };   // rows that each read kv_b as stored: past them one BF16 copy costs less
 enum { GLM54_PAIRS = 32768, GLM54_ALIGN = 256, GLM54_MIN_WIDE = 128 };
 enum { GLM54_COPIES = 64, GLM54_ITEM = flash_tiles::PAIRS };   // records a batch keeps in device memory, pairs an item
+// Fewest rows the scratch holds: kernels work in whole tiles, and one score row of a full context must fit.
+enum { GLM54_SCRATCH_ROWS = 256 };
+static_assert((uint64_t)GLM54_SCRATCH_ROWS * GLM54_HEADS * GLM54_LATENT_D / 2 >= GLM54_CTX);
 enum { GLM54_MAP_ROWS = 4096, GLM54_ATT_ROWS = 2048 };   // rows mapped, and rows attending, at a time
 static_assert(GLM54_WINDOW_ROWS % GLM54_MARK_ROWS == 0 && GLM54_ATT_ROWS + GLM54_WINDOW <= GLM54_MARK_ROWS);
 
@@ -127,6 +130,7 @@ static uint64_t glm54_lay(glm54_views *v, uint8_t *base, unsigned cap, unsigned 
 
 extern "C" uint64_t ds4_gpu_glm54_scratch_bytes(uint32_t cap) {
     glm54_views v;
+    cap = std::max<uint32_t>(cap, GLM54_SCRATCH_ROWS);
     return glm54_lay(&v, nullptr, cap, std::min<uint32_t>(cap, GLM54_ATT_ROWS));
 }
 
@@ -323,6 +327,7 @@ extern "C" void ds4_gpu_glm54_free(glm54_gpu_graph *g) {
 extern "C" glm54_gpu_graph *ds4_gpu_glm54_create(glm54_gpu_weights *w, uint32_t ctx, uint32_t cap, bool mtp,
                                                  glm54_gpu_graph *owner) {
     if (!w || !ctx || ctx > GLM54_CTX || !cap || cap > ctx || (mtp && !w->mtp)) { return nullptr; }
+    cap = std::max<uint32_t>(cap, GLM54_SCRATCH_ROWS);
     auto *g = new (std::nothrow) glm54_gpu_graph{};
     if (!g) { return nullptr; }
     g->w = w;
@@ -513,7 +518,7 @@ static bool glm54_select(const glm54_run &r, const glm54_gpu_layer &l, const uin
         first += rows;
     }
 #endif
-    const unsigned tile = (unsigned)std::max<uint64_t>(1, std::min<uint64_t>(n, room / stride));
+    const unsigned tile = (unsigned)std::min<uint64_t>(n, room / stride);
     for (unsigned t = first; t < n; t += tile) {
         const unsigned rows = std::min(tile, n - t), extent = pos + t + rows;
         const auto *codes = (const uint8_t *)v.codes + (size_t)t * GLM54_IDX_Q;
