@@ -96,6 +96,8 @@ evaluations and needs no model. [Rounds, speed and serving checks](../evidence/c
 - Measured to 512K tokens. A 1M context is admitted and allocated, but no run
   has filled it.
 - A new prompt of 2K–4K tokens waits about 10 seconds for the SSD.
+- On the serial lane only chats without thinking and tools resume from disk, as
+  in every family.
 - Image chats resume in memory only. Video was not tested.
 
 ## Diagnostics

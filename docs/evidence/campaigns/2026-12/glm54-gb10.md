@@ -48,6 +48,10 @@ Prompts of 512 rows and more visit nearly every absent expert, so a cold 2K or 4
 
 **Staging slots.** The last batches of every prompt used to keep their staging slots, 2 to 74 of about 7 MiB a call: 1.8 GiB over a sweep to 64K. They now go back to the pool.
 
+**Pages after a long request.** A graph kept every K/V page it had mapped, so short requests after a long one ran with its smaller pool. A reset or rewind now returns them: 77,824 rows in 0.1 s, and the pool grew from 89.5 to 93.5 GiB over the next replies.
+
+**Small calls.** Kernels work in whole tiles, so scratch sized for a few rows was written past: a prefill chunk of 8 answered with noise. The scratch now holds at least 256 rows.
+
 ## MTP
 
 The predictor's block runs its own routed experts, and a verified row reads eight more records a layer. Two fixed drafts decoded slower than none. Now a draft continues while the product of the predictor's top probabilities stays over 0.65, and a verify takes the one-row kernels row by row: 286 ms for three rows instead of 407.
@@ -96,7 +100,7 @@ At `Reasoning Effort: Max` with the think span closed, the model repeated itself
 | 256K | 128K | 463.9 | 7.12 | | |
 | 512K | 256K | 396.9 | 3.27 | | |
 
-The first six average 386.76 and 7.10 tok/s with drafts, 394.96 and 5.63 without. Two more runs with drafts gave 387.36 / 7.03 and 385.63 / 7.10, one without 394.95 / 5.67. The last three rows come from one process with a 1M allocation, which read 524,288 tokens in 20.0 minutes, 437 tok/s. An earlier run at `83930a2a` went on to 1M: the host lost power 35 minutes in, with 5.6 GiB free, no memory pressure and the GPU at up to 83 C. The step was not repeated, so 1M is allocated but unmeasured.
+The first six average 386.76 and 7.10 tok/s with drafts, 394.96 and 5.63 without. Two more runs with drafts gave 387.36 / 7.03 and 385.63 / 7.10, one without 394.95 / 5.67. At `003a4f59`, whose changes this sweep does not reach, three runs with drafts gave 382.5–386.7 and 6.90–7.01; the difference sits in the 2K–8K points, which wait for the SSD. The last three rows come from one process with a 1M allocation, which read 524,288 tokens in 20.0 minutes, 437 tok/s. An earlier run at `83930a2a` went on to 1M: the host lost power 35 minutes in, with 5.6 GiB free, no memory pressure and the GPU at up to 83 C. The step was not repeated, so 1M is allocated but unmeasured.
 
 Past 256K the K/V rows leave the pool too little room for the experts decode needs.
 
@@ -104,13 +108,13 @@ Past 256K the K/V rows leave the pool too little room for the experts decode nee
 
 ## Serving checks
 
-`ds4 --serving-check --mtp-draft 2` at `eb8101b4`, a prompt of 8,292 tokens: works 11, FAIL 0, WRONG 0, undeclared 0. It covers prefix, rewind and continued reuse, disk, snapshot, two banks (warm, fork, partial, disk, width) and MTP replay, greedy and sampled.
+`ds4 --serving-check --mtp-draft 2` at `003a4f59`, a prompt of 8,292 tokens: works 11, FAIL 0, WRONG 0, undeclared 0. It covers prefix, rewind and continued reuse, disk, snapshot, two banks (warm, fork, partial, disk, width) and MTP replay, greedy and sampled.
 
 `ds4-server` with `--mtp-mode on --mtp-draft 2` and a disk KV directory, at `b6eca6f8`:
 
 - A second text turn reused 2,972 of 2,974 tokens, and a turn with an edited past resumed at the edit.
 - A tool call came back as an OpenAI call, and the turn with its result was answered.
-- After a restart the conversation resumed from disk with 3,032 of 3,043 tokens.
+- After a restart the conversation, without thinking, resumed from disk with 3,032 of 3,043 tokens.
 - Chart, text and shape images were read correctly, on a first turn and in follow-ups.
 
 At `2e6af7eb` a key placed 40% into a prompt of 119,981 tokens was returned exactly.
