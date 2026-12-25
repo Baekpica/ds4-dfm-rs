@@ -19,14 +19,23 @@ typedef struct {
 typedef enum { DS4_HY4_ROWS_F32 = 1, DS4_HY4_ROWS_BF16 } ds4_hy4_rows;
 ds4_gpu_tensor *ds4_gpu_hy4_draft_head(const void *map, uint64_t size, uint64_t offset);
 int ds4_gpu_hy4_draft_logits(ds4_gpu_tensor *logits, const ds4_gpu_tensor *head, const ds4_gpu_tensor *x);
+/* DFly2.1: logits += out_proj (slot_scale[slot] low), out_proj [120832][128] Q8_0 or BF16. */
+int ds4_gpu_hy4_correct(ds4_gpu_tensor *logits, const void *map, uint64_t size, uint64_t offset, uint32_t type,
+                        const ds4_gpu_tensor *low, const float *slot_scale, uint32_t slot);
 int ds4_gpu_hy4_rows_bf16(ds4_gpu_tensor *out, const void *map, uint64_t size, uint64_t offset, uint32_t in,
                           uint32_t outs, const ds4_gpu_tensor *x, ds4_hy4_rows input, uint32_t n);
 
-/* Routed gate, up and down expert tensors: [512][1536][1536] Q4_K or Q5_K. */
+/* Routed gate, up and down expert tensors: [512][1536][1536] Q4_K or Q5_K.
+ * Hy4.1: entry 0 is the layer's HSS4 span of [512][gate, up, down] matrices
+ * and `books` its tables (ds4_gpu_hy4_books). */
 typedef struct {
     uint64_t offset[3], bytes[3];
     uint32_t type[3];
+    const ds4_gpu_tensor *books;
 } ds4_hy4_experts;
+/* A layer's gate, up and down magnitude [4096][4] and residual [16][4] E4M3
+ * books as the expert kernel's FP16 tables. */
+ds4_gpu_tensor *ds4_gpu_hy4_books(const uint8_t *const book[3], const uint8_t *const residual[3]);
 
 const float *ds4_gpu_hy4_weight(const void *map, uint64_t size, uint64_t offset, uint64_t bytes);
 int ds4_gpu_hy4_experts(ds4_gpu_tensor *gate, ds4_gpu_tensor *up, ds4_gpu_tensor *mid, const ds4_gpu_tensor *x,
@@ -44,8 +53,9 @@ int ds4_gpu_hy4_hc_step(ds4_gpu_tensor *streams, ds4_gpu_tensor *post, const ds4
 int ds4_gpu_hy4_gate(ds4_gpu_tensor *q, const ds4_gpu_tensor *gate, uint32_t rows, uint32_t width);
 int ds4_gpu_hy4_residual(ds4_gpu_tensor *streams, const ds4_gpu_tensor *branch, const ds4_gpu_tensor *post,
                          uint32_t rows);
+/* record: bytes of a table row, 98 (BF16 scale and 96 E4M3) or 192 (96 BF16). */
 int ds4_gpu_hy4_unpack(ds4_gpu_tensor *out, const ds4_gpu_tensor *records, const float *norm,
-                       uint32_t layer, uint32_t rows);
+                       uint32_t layer, uint32_t rows, uint32_t record);
 int ds4_gpu_hy4_engram(ds4_gpu_tensor *streams, const ds4_gpu_tensor *kv, const ds4_gpu_tensor *ids,
                        const float *bias, const float *wk, const float *wq, const float *gamma,
                        const float *scales, uint32_t rows);

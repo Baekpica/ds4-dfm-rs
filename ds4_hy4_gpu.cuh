@@ -202,6 +202,15 @@ __global__ void unpack(float *out, const uint8_t *records, const float *norm) {
         out[(row * 16 + h) * 96 + d] = bf(bf(x * inv) * norm[h * 96 + d]);
     }
 }
+// Hy4.1 rows are the checkpoint's BF16 values; its reference rounds once, after the weight.
+__global__ void unpack_bf16(float *out, const bf16 *records, const float *norm) {
+    const unsigned h = blockIdx.x, row = blockIdx.y, d = threadIdx.x;
+    const float x = d < 96 ? __bfloat162float(records[(row * 16 + h) * 96 + d]) : 0;
+    const float inv = rsqrtf(sum(x * x) / 96.f + 0x1p-23f);
+    if (d < 96) {
+        out[(row * 16 + h) * 96 + d] = bf(x * inv * norm[h * 96 + d]);
+    }
+}
 __global__ void engram(float *streams, const float *kv, const int *ids, const float *bias, const float *wk,
                        const float *wq, const float *gamma, const float *scales) {
     const uint32_t row = blockIdx.y, c = blockIdx.x;
@@ -357,12 +366,16 @@ extern "C" int ds4_gpu_hy4_residual(ds4_gpu_tensor *s, const ds4_gpu_tensor *b, 
     return cuda_ok(cudaGetLastError(), "Hy4 residual");
 }
 extern "C" int ds4_gpu_hy4_unpack(ds4_gpu_tensor *out, const ds4_gpu_tensor *records, const float *w,
-                                  uint32_t layer, uint32_t n) {
+                                  uint32_t layer, uint32_t n, uint32_t record) {
     if (!w) {
         return 0;
     }
-    hy4::unpack<<<dim3(16, n), 128, 0, ds4_current_stream()>>>(
-        (float *)out->ptr, (const uint8_t *)records->ptr + (uint64_t)layer * n * 16 * 98, w);
+    const uint8_t *rows = (const uint8_t *)records->ptr + (uint64_t)layer * n * 16 * record;
+    if (record == 96 * sizeof(hy4::bf16)) {
+        hy4::unpack_bf16<<<dim3(16, n), 128, 0, ds4_current_stream()>>>((float *)out->ptr, (const hy4::bf16 *)rows, w);
+    } else {
+        hy4::unpack<<<dim3(16, n), 128, 0, ds4_current_stream()>>>((float *)out->ptr, rows, w);
+    }
     return cuda_ok(cudaGetLastError(), "Hy4 Engram unpack");
 }
 extern "C" int ds4_gpu_hy4_engram(ds4_gpu_tensor *s, const ds4_gpu_tensor *kv, const ds4_gpu_tensor *ids,
@@ -391,14 +404,31 @@ extern "C" int ds4_gpu_hy4_experts(ds4_gpu_tensor *gate, ds4_gpu_tensor *up, ds4
                                    uint64_t size, const ds4_hy4_experts *w, uint32_t tokens) {
     // From two rows: three verify rows streamed their expert union 22 % faster
     // than MMQ; one decode row runs even, so it keeps the vec kernels.
-    enum { DIM = 1536, EXPERTS = 512, USED = 16, MIN_TOKENS = 2, Q4_K = 12, Q5_K = 13 };
+    enum { DIM = 1536, EXPERTS = 512, USED = 16, MIN_TOKENS = 2, Q4_K = 12, Q5_K = 13, HSS4 = 0x48535334 };
     const char *env = getenv("DS4_HY4_FP16_MOE");
-    if (tokens < MIN_TOKENS || (env && strcmp(env, "0") == 0) || w->type[0] != w->type[1]) {
+    // HSS4 has no MMQ form: every width decodes on this path.
+    const bool hss = w->type[0] == HSS4;
+    if (!hss && (tokens < MIN_TOKENS || (env && strcmp(env, "0") == 0) || w->type[0] != w->type[1])) {
         return -1;
     }
     const uint8_t *weight[3];
+    const uint32_t *tables = nullptr;
+    if (hss) {
+        const hy4m_hss_layout l = hy4m_hss(DIM, DIM);
+        const uint8_t *span = (const uint8_t *)cuda_model_range_ptr(map, w->offset[0], w->bytes[0], "Hy4.1 experts");
+        // Rust checked the span's 512 records; the kernel loads aligned words.
+        if (!span || (uintptr_t)span % sizeof(uint2) || !w->books ||
+            w->books->bytes < 3 * HY4M_HSS_TABLE) {
+            fprintf(stderr, "ds4: Hy4.1 expert span or books are not bound\n");
+            return 0;
+        }
+        for (uint32_t i = 0; i < 3; i++) {
+            weight[i] = span + i * l.matrix;
+        }
+        tables = (const uint32_t *)w->books->ptr;
+    }
     static std::unordered_map<uint64_t, bool> fits;
-    for (uint32_t i = 0; i < 3; i++) {
+    for (uint32_t i = 0; i < 3 && !hss; i++) {
         const uint32_t bpb = w->type[i] == Q5_K ? HY4M_Q5 : w->type[i] == Q4_K ? HY4M_Q4 : 0;
         const uint64_t blocks = (uint64_t)EXPERTS * DIM * (DIM / 256);
         if (!bpb || w->bytes[i] < blocks * bpb) {
@@ -433,14 +463,18 @@ extern "C" int ds4_gpu_hy4_experts(ds4_gpu_tensor *gate, ds4_gpu_tensor *up, ds4
         }
     }
     using kernel = void (*)(const uint8_t *, const uint8_t *, const __half *, const uint32_t *, const float *, void *,
-                            const uint32_t *, const uint4 *, const uint32_t *, uint32_t, uint32_t);
-    static const kernel kernels[2][3] = {
+                            const uint32_t *, const uint4 *, const uint32_t *, uint32_t, uint32_t, const uint32_t *);
+    enum { HSS_KERNELS = 2 };
+    static const kernel kernels[3][3] = {
         {hy4m_gemm<HY4M_Q4, HY4M_F32>, hy4m_gemm<HY4M_Q4, HY4M_BF16>, hy4m_gemm<HY4M_Q4, HY4M_GLU>},
-        {hy4m_gemm<HY4M_Q5, HY4M_F32>, hy4m_gemm<HY4M_Q5, HY4M_BF16>, hy4m_gemm<HY4M_Q5, HY4M_GLU>}};
+        {hy4m_gemm<HY4M_Q5, HY4M_F32>, hy4m_gemm<HY4M_Q5, HY4M_BF16>, hy4m_gemm<HY4M_Q5, HY4M_GLU>},
+        {hy4m_gemm<HY4M_HSS, HY4M_F32>, hy4m_gemm<HY4M_HSS, HY4M_BF16>, hy4m_gemm<HY4M_HSS, HY4M_GLU>}};
     static const bool ready = [] {
-        for (const auto &type : kernels) {
-            for (const kernel k : type) {
-                if (cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, HY4M_SMEM) != cudaSuccess) {
+        for (uint32_t t = 0; t < 3; t++) {
+            for (uint32_t o = 0; o < 3; o++) {
+                const uint32_t smem = hy4m_smem(t == HSS_KERNELS ? HY4M_HSS : HY4M_Q4, (hy4m_out)o);
+                if (cudaFuncSetAttribute(kernels[t][o], cudaFuncAttributeMaxDynamicSharedMemorySize, smem) !=
+                    cudaSuccess) {
                     return false;
                 }
             }
@@ -487,8 +521,10 @@ extern "C" int ds4_gpu_hy4_experts(ds4_gpu_tensor *gate, ds4_gpu_tensor *up, ds4
     hy4m_rows<<<(rows + 255) / 256, 256, 0, st>>>(src, scale, sorted, xscale, rows, USED);
     auto gemm = [&](uint32_t i, hy4m_out out_mode, const __half *in, const uint32_t *in_src, const float *in_scale,
                     void *out, const uint4 *list, const uint32_t *n) {
-        kernels[w->type[i] == Q5_K][out_mode]<<<sms, HY4M_THREADS, HY4M_SMEM, st>>>(
-            weight[i], weight[1], in, in_src, in_scale, out, sorted, list, n, DIM, DIM);
+        kernels[hss ? HSS_KERNELS : w->type[i] == Q5_K][out_mode]<<<
+            sms, HY4M_THREADS, hy4m_smem(hss ? HY4M_HSS : HY4M_Q4, out_mode), st>>>(
+            weight[i], weight[1], in, in_src, in_scale, out, sorted, list, n, DIM, DIM,
+            hss ? tables + i * (HY4M_HSS_TABLE / sizeof(uint32_t)) : nullptr);
     };
     if (mode == HY4M_GLU) {
         hy4m_items<<<EXPERTS, 128, 0, st>>>(glu_items, n_glu, bounds, DIM / (HY4M_BM / 2));
@@ -505,6 +541,29 @@ extern "C" int ds4_gpu_hy4_experts(ds4_gpu_tensor *gate, ds4_gpu_tensor *up, ds4
         return 0;
     }
     return down == HY4M_BF16 ? DS4_HY4_ROWS_BF16 : DS4_HY4_ROWS_F32;
+}
+extern "C" ds4_gpu_tensor *ds4_gpu_hy4_books(const uint8_t *const book[3], const uint8_t *const residual[3]) {
+    std::vector<uint32_t> table(3 * HY4M_HSS_TABLE / sizeof(uint32_t));
+    auto half = [](uint8_t v) { return (uint32_t)__nv_cvt_fp8_to_halfraw(v, __NV_E4M3).x; };
+    for (uint32_t p = 0; p < 3; p++) {
+        uint32_t *t = table.data() + p * (HY4M_HSS_TABLE / sizeof(uint32_t));
+        for (uint32_t i = 0; i < HY4M_HSS_BOOK; i++) {
+            const uint8_t *c = book[p] + 4 * i;
+            t[i] = c[0] | c[2] << 8 | c[1] << 16 | (uint32_t)c[3] << 24;
+        }
+        for (uint32_t i = 0; i < HY4M_HSS_RES; i++) {
+            const uint8_t *r = residual[p] + 4 * i;
+            t[HY4M_HSS_BOOK + 2 * i] = half(r[0]) | half(r[2]) << 16;
+            t[HY4M_HSS_BOOK + 2 * i + 1] = half(r[1]) | half(r[3]) << 16;
+        }
+    }
+    const uint64_t bytes = table.size() * sizeof(uint32_t);
+    ds4_gpu_tensor *t = ds4_gpu_tensor_alloc(bytes);
+    if (t && !ds4_gpu_tensor_write(t, 0, table.data(), bytes)) {
+        ds4_gpu_tensor_free(t);
+        return NULL;
+    }
+    return t;
 }
 extern "C" int ds4_gpu_hy4_moe_sum(ds4_gpu_tensor *out, const ds4_gpu_tensor *down,
                                    const ds4_gpu_tensor *weights, uint32_t n, ds4_hy4_rows type) {
@@ -765,6 +824,63 @@ extern "C" int ds4_gpu_hy4_draft_logits(ds4_gpu_tensor *logits, const ds4_gpu_te
     head_q8<<<HEAD_ROWS / 8, 256, 0, ds4_current_stream()>>>(
         (float *)logits->ptr, q, (const __half *)(q + (uint64_t)HEAD_ROWS * HEAD_COLS), (const float *)x->ptr);
     return cuda_ok(cudaGetLastError(), "Hy4 draft logits");
+}
+namespace hy4 {
+/* DFly2.1's logit correction: logits[v] += scale[slot] * (out_proj[v] . low),
+ * out_proj rows of 128 values as four Q8_0 blocks (Q8) or BF16. */
+enum { CORRECT_RANK = 128, Q8_0_BLOCK = 34 };
+template <bool Q8>
+__global__ void correct(float *logits, const uint8_t *w, const float *low, const float *scale, uint32_t slot) {
+    __shared__ float x[CORRECT_RANK];
+    if (threadIdx.x < CORRECT_RANK) {
+        x[threadIdx.x] = low[threadIdx.x];
+    }
+    __syncthreads();
+    const uint32_t v = blockIdx.x * blockDim.x + threadIdx.x;
+    if (v >= HEAD_ROWS) {
+        return;
+    }
+    float acc = 0.f;
+    if constexpr (Q8) {
+        const uint8_t *row = w + (uint64_t)v * (CORRECT_RANK / 32) * Q8_0_BLOCK;
+        for (uint32_t b = 0; b < CORRECT_RANK / 32; b++) {
+            const uint8_t *p = row + b * Q8_0_BLOCK;
+            float part = 0.f;
+            for (uint32_t i = 0; i < 32; i++) {
+                part += (float)(int8_t)p[2 + i] * x[b * 32 + i];
+            }
+            acc += __half2float(__ushort_as_half((unsigned short)(p[0] | p[1] << 8))) * part;
+        }
+    } else {
+        const bf16 *row = (const bf16 *)w + (uint64_t)v * CORRECT_RANK;
+        for (uint32_t i = 0; i < CORRECT_RANK; i++) {
+            acc += __bfloat162float(row[i]) * x[i];
+        }
+    }
+    logits[v] += scale[slot] * acc;
+}
+} // namespace hy4
+extern "C" int ds4_gpu_hy4_correct(ds4_gpu_tensor *logits, const void *map, uint64_t size, uint64_t offset,
+                                   uint32_t type, const ds4_gpu_tensor *low, const float *slot_scale,
+                                   uint32_t slot) {
+    using namespace hy4;
+    enum { Q8_0 = 8, BF16 = 30 };
+    const uint64_t bytes = (uint64_t)HEAD_ROWS * (type == Q8_0 ? CORRECT_RANK / 32 * Q8_0_BLOCK : CORRECT_RANK * 2);
+    if (!logits || !low || !slot_scale || (type != Q8_0 && type != BF16) || offset > size || bytes > size - offset ||
+        logits->bytes < HEAD_ROWS * sizeof(float) || low->bytes < CORRECT_RANK * sizeof(float)) {
+        return 0;
+    }
+    const auto *w = (const uint8_t *)cuda_resolve_weight_ptr(map, offset, bytes, 0, "Hy4.1 logit correction");
+    if (!w) {
+        return 0;
+    }
+    const cudaStream_t st = ds4_current_stream();
+    if (type == Q8_0) {
+        correct<true><<<HEAD_ROWS / 256, 256, 0, st>>>((float *)logits->ptr, w, (const float *)low->ptr, slot_scale, slot);
+    } else {
+        correct<false><<<HEAD_ROWS / 256, 256, 0, st>>>((float *)logits->ptr, w, (const float *)low->ptr, slot_scale, slot);
+    }
+    return cuda_ok(cudaGetLastError(), "Hy4.1 logit correction");
 }
 namespace hy4 {
 /* Decode and verify rows of a Q8_0 per-head projection (MQ-Q5-Q8's k_b and

@@ -452,6 +452,8 @@ typedef enum {
     DS4_VARIANT_GLM54_VQ        = DS4_MODEL_ID_GLM54_VQ,
     /* The Rust Variant::Intellect4: DeepSeek V4 Flash's graph and shape. */
     DS4_VARIANT_INTELLECT4      = 31,
+    /* Mirrors the Rust Variant::Hy41FlashVq: Hy4's family, graph and shape. */
+    DS4_VARIANT_HY41_VQ         = 33,
 } ds4_variant;
 
 typedef struct {
@@ -3152,6 +3154,11 @@ static void model_apply_host_shape(void) {
         break;
     case DS4_VARIANT_HY4_MXQ:
         g_ds4_shape = DS4_SHAPE_HY4;
+        break;
+    case DS4_VARIANT_HY41_VQ:
+        g_ds4_shape = DS4_SHAPE_HY4;
+        g_ds4_shape.variant = DS4_VARIANT_HY41_VQ;
+        g_ds4_shape.name = "Hy4.1-flash-VQ";
         break;
     case DS4_VARIANT_LING30_FLASH_VL:
         g_ds4_shape = DS4_SHAPE_LING30_FLASH_VL;
@@ -38498,6 +38505,8 @@ struct ds4_engine {
     ds4_naive_draft naive_draft;
     ds4_beam_draft beam_draft;
     ds4_hy4_draft hy4_draft;
+    // Hy4.1: each MoE layer's FP16 expert book tables.
+    ds4_gpu_tensor *hy4_books[42];
     ds4_ple_store *qwen_ple_store;
     ds4_qwen38_ple_cuda *qwen_ple_cuda;
     ds4_backend backend;
@@ -67485,7 +67494,7 @@ static int family_cont_spec(ds4_batch_ctx *ctx, ds4_family_cont_bank *banks,
     const int first_override = cb->sample_override
         ? cb->sample_override(ud, cb->user) : DS4_SAMPLE_OVERRIDE_NONE;
     uint32_t budget = cb->max_new - cb->generated_len + 1;
-    const unsigned capacity = hr ? HY4_DRAFT_BLOCK : gr ? GLM53_MTP_ROWS : ir ? IQ_DRAFT_SLOTS + 1 : lr ? L31_MTP_ROWS
+    const unsigned capacity = hr ? hy4_block() : gr ? GLM53_MTP_ROWS : ir ? IQ_DRAFT_SLOTS + 1 : lr ? L31_MTP_ROWS
         : nr ? N05_DF_BLOCK : S37_VERIFY;
     if (budget > capacity) { budget = capacity; }
     if (cont_spec_forced(first_override, cb->temperature)) { budget = 1; }
@@ -75239,7 +75248,7 @@ int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt) {
             }
         } else if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_HY4) {
             hy4_draft_bind(&e->hy4_draft, &e->mtp_model);
-            if (e->mtp_draft_tokens >= HY4_DRAFT_BLOCK) { e->mtp_draft_tokens = HY4_DRAFT_BLOCK - 1; }
+            if (e->mtp_draft_tokens >= (int)hy4_block()) { e->mtp_draft_tokens = (int)hy4_block() - 1; }
         } else if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_STEP37) {
             step37_bind_draft(&e->step37_mtp, &e->mtp_model);
             if (e->mtp_draft_tokens > STEP37_DRAFT_LAYERS) {
@@ -76152,6 +76161,12 @@ int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt) {
             *out = NULL;
             return 1;
         }
+        if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_HY4 && hy41() && !hy4_books_bind(e)) {
+            fprintf(stderr, "ds4: Hy4.1 expert book binding failed\n");
+            ds4_engine_close(e);
+            *out = NULL;
+            return 1;
+        }
         if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_K2H_VQ &&
             !k2h_gpu_bind(&e->weights, &e->model)) {
             fprintf(stderr, "ds4: K2-Horizon hVQ source pointer binding failed\n");
@@ -76545,6 +76560,10 @@ void ds4_engine_close(ds4_engine *e) {
 #if !defined(DS4_NO_GPU) && !defined(__APPLE__)
     ds4_gpu_tensor_free(e->hy4_draft.head);
     e->hy4_draft.head = NULL;
+    for (unsigned i = 0; i < 42; i++) {
+        ds4_gpu_tensor_free(e->hy4_books[i]);
+        e->hy4_books[i] = NULL;
+    }
 #endif
 #ifndef DS4_NO_GPU
     mimo2_media_free(&e->mimo2_media);

@@ -1,10 +1,52 @@
 // DFly2 uses the five target KV caches and the last committed target selection.
 // New draft slots are overwritten by the target verification before publication.
 #if !defined(DS4_NO_GPU) && !defined(__APPLE__)
-static bool hy4_propose(ds4_hy4_graph *g, const ds4_engine *e, int first, uint32_t n) {
+/* DFly2.1's drafts from its `rows` normed rows in g->shared: one head pass
+ * gives every row's base logits, then row s adds
+ *
+ *   out_proj (slot_scale[s] down(silu(gate z) * up z)),  z = [hidden_norm(H[s]); embed_norm(E(previous))]
+ *
+ * and its argmax is draft s + 1, the next row's previous token. */
+static bool hy4_logit_drafts(ds4_hy4_graph *g, const ds4_engine *e, int first, uint32_t rows) {
     const ds4_model *m = &e->mtp_model;
     const ds4_hy4_draft *d = &e->hy4_draft;
-    const uint32_t pos = g->position;
+    const uint8_t *emb = e->model.map + e->weights.token_embd->abs_offset;
+    const uint64_t rb = 3072 * sizeof(float), lb = 120832 * sizeof(float);
+    ds4_gpu_tensor *left = ds4_gpu_tensor_view(g->streams, 0, rb),
+                   *right = ds4_gpu_tensor_view(g->streams, rb, rb);
+    // A Q8_0 target head serves every row in one read; the Q8_0 copy of a BF16 head one row.
+    bool ok = left && right && (d->head || hy4_mm(g->logits, &e->model, e->weights.output, g->shared, rows));
+    int previous = first;
+    for (uint32_t s = 0; ok && s < rows; s++) {
+        ds4_gpu_tensor *row = ds4_gpu_tensor_view(g->shared, s * rb, rb),
+                       *logits = ds4_gpu_tensor_view(g->logits, s * lb, lb);
+        ok = row && logits && (!d->head || ds4_gpu_hy4_draft_logits(logits, d->head, row)) &&
+             ds4_gpu_tensor_write(g->embed, 0, emb + (uint64_t)previous * 6144, 6144) &&
+             ds4_gpu_qwen4exp_bf16_to_f32_tensor(g->input, g->embed, 3072) &&
+             hy4_norm(left, m, d->hidden_norm, row, 1) && hy4_norm(right, m, d->embed_norm, g->input, 1) &&
+             hy4_mm(g->ff_gate, m, d->correct_gate, g->streams, 1) &&
+             hy4_mm(g->ff_up, m, d->correct_up, g->streams, 1) &&
+             ds4_gpu_hy4_swiglu(g->ff_mid, g->ff_gate, g->ff_up, 3072, INFINITY) &&
+             hy4_mm(g->branch, m, d->correct_down, g->ff_mid, 1) &&
+             ds4_gpu_hy4_correct(logits, m->map, m->size, d->out_proj->abs_offset, d->out_proj->type, g->branch,
+                                 hy4_weight(m, d->slot_scale), s) &&
+             ds4_gpu_argmax_tensor(g->ids, logits, 120832) &&
+             ds4_gpu_tensor_read(g->ids, 0, &previous, sizeof(int)) && previous >= 0 && previous < 120832;
+        ds4_gpu_tensor_free(row);
+        ds4_gpu_tensor_free(logits);
+        if (ok) {
+            g->trial[s + 1] = previous;
+        }
+    }
+    ds4_gpu_tensor_free(left);
+    ds4_gpu_tensor_free(right);
+    return ok;
+}
+// `block` verify rows: DFly2 runs a row per token, DFly2.1 a row per draft.
+static bool hy4_propose(ds4_hy4_graph *g, const ds4_engine *e, int first, uint32_t block) {
+    const ds4_model *m = &e->mtp_model;
+    const ds4_hy4_draft *d = &e->hy4_draft;
+    const uint32_t pos = g->position, n = hy41() ? block - 1 : block;
     const uint8_t *emb = e->model.map + e->weights.token_embd->abs_offset;
     for (uint32_t i = 0; i < n; i++) {
         if (!hy4_input_row(g, i ? 120009 : first, pos + i, emb, g->host_embed + (size_t)i * 3072,
@@ -23,6 +65,13 @@ static bool hy4_propose(ds4_hy4_graph *g, const ds4_engine *e, int first, uint32
               hy4_norm(left, m, d->enorm, g->input, 1) && hy4_norm(right, m, d->hnorm, seed, 1) &&
               hy4_mm(g->branch, m, d->fusion, g->streams, 1) &&
               ds4_gpu_hy4_add(g->input, g->input, g->branch, hy4_weight(m, d->gate), 3072);
+    // DFly2.1 adds the same fusion to rows 1 and 2 through their own gates.
+    const ds4_tensor *gates[2] = {d->gate1, d->gate2};
+    for (uint32_t i = 1; ok && hy41() && i < n && i <= 2; i++) {
+        ds4_gpu_tensor *row = ds4_gpu_tensor_view(g->input, i * rb, rb);
+        ok = row && ds4_gpu_hy4_add(row, row, g->branch, hy4_weight(m, gates[i - 1]), 3072);
+        ds4_gpu_tensor_free(row);
+    }
     for (uint32_t i = 0; ok && i < HY4_TAPS; i++) {
         const ds4_layer_weights *l = &d->layer[i];
         ds4_gpu_tensor *index = ds4_gpu_tensor_view(g->seed, rb + i * 511 * 4, 511 * 4);
@@ -35,6 +84,12 @@ static bool hy4_propose(ds4_hy4_graph *g, const ds4_engine *e, int first, uint32
         ds4_gpu_tensor_free(index);
     }
     ok = ok && hy4_norm(g->shared, m, d->norm, g->input, n);
+    if (hy41()) {
+        ds4_gpu_tensor_free(seed);
+        ds4_gpu_tensor_free(left);
+        ds4_gpu_tensor_free(right);
+        return ok && hy4_logit_drafts(g, e, first, n);
+    }
     int previous = first;
     for (uint32_t i = 1; ok && i < n; i++) {
         ds4_gpu_tensor *row = ds4_gpu_tensor_view(g->shared, i * rb, rb);
@@ -79,8 +134,8 @@ int ds4_session_hy4_trial(ds4_session *s, int first, int max_tokens, int *tokens
         return -1;
     }
     uint32_t n = max_tokens < cap ? (uint32_t)max_tokens : (uint32_t)cap;
-    if (n > HY4_DRAFT_BLOCK) {
-        n = HY4_DRAFT_BLOCK;
+    if (n > hy4_block()) {
+        n = hy4_block();
     }
     if (n > (uint32_t)s->engine->mtp_draft_tokens + 1) {
         n = (uint32_t)s->engine->mtp_draft_tokens + 1;
@@ -92,7 +147,7 @@ int ds4_session_hy4_trial(ds4_session *s, int first, int max_tokens, int *tokens
         n = g->context - pos;
     }
     if (!g->verify_logits) {
-        g->verify_logits = malloc((size_t)HY4_DRAFT_BLOCK * 120832 * 4);
+        g->verify_logits = malloc((size_t)hy4_block() * 120832 * 4);
     }
     if (!g->verify_logits) {
         payload_set_err(err, len, "Hy4 verifier logits allocation failed");

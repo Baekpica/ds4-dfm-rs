@@ -29,7 +29,6 @@ enum { HY4M_BM = 128, HY4M_BN = 64, HY4M_BK = 64, HY4M_STAGES = 4, HY4M_NT = 4,
 enum hy4m_out { HY4M_F32, HY4M_BF16, HY4M_GLU };
 static constexpr uint32_t HY4M_A = HY4M_BM * HY4M_BK * sizeof(__half);
 static constexpr uint32_t HY4M_B = HY4M_BN * HY4M_BK * sizeof(__half);
-static constexpr uint32_t HY4M_SMEM = HY4M_STAGES * (HY4M_A + HY4M_B) + 2 * HY4M_STAGES * sizeof(uint64_t);
 
 // Routed rows grouped by expert: bounds[e]..bounds[e + 1] index `rows`.
 __global__ void hy4m_count(uint32_t *count, const int32_t *ids, uint32_t n) {
@@ -104,6 +103,58 @@ __device__ __forceinline__ uint32_t hy4m_weight(uint32_t v, uint32_t high, const
     return *(const uint32_t *)&w;
 }
 
+/* Hy4.1 HSS4 experts (hVQ): every four weights of a row share one magnitude
+ * codeword, their four signs and one residual codeword, scaled by a gain per
+ * 128 columns:
+ *
+ *   W[r][4j + d] = gain[r][j / 32] * ((s_d ? -C[i][d] : C[i][d]) + R[k][d])
+ *
+ *   payload: 128-byte header | F16 gain[M][K / 128]
+ *            | u16 word[M][K / 4] = i | s << 12 | u8 nibble[M][K / 8] = k_even | k_odd << 4
+ *
+ * A layer stores its matrices as [512 experts][gate, up, down], each padded
+ * to 4 KiB. `tables` holds a projection's books in the MMA element order
+ * (ds4_gpu_hy4_books): C as E4M3 bytes (c0, c2, c1, c3), so one XOR flips
+ * the four signs and each 16-bit half converts to an FP16 register pair, then
+ * R as FP16 pairs {(r0, r2), (r1, r3)}. The fragment is
+ * fp16(fp16(+-C + R) * fp16(64 gain)); a gain past the FP16 range saturates
+ * to an infinity the logits check reports.
+ *
+ * GB10 gives a block 99 KiB of shared memory: the tables take the place of
+ * tile stages (HSS4 GLU: 2 stages and two tables, otherwise 3 and one). */
+enum { HY4M_HSS = 0, HY4M_HSS_BOOK = 4096, HY4M_HSS_RES = 16,
+       HY4M_HSS_TABLE = HY4M_HSS_BOOK * sizeof(uint32_t) + HY4M_HSS_RES * sizeof(uint2),
+       HY4M_HSS_HEAD = 128, HY4M_HSS_GROUP = 128, HY4M_HSS_ALIGN = 4096 };
+// Tile stages and shared memory of hy4m_gemm<BYTES, OUT>.
+__host__ __device__ constexpr uint32_t hy4m_stages(uint32_t bytes, hy4m_out out) {
+    return bytes != HY4M_HSS ? HY4M_STAGES : out == HY4M_GLU ? 2 : 3;
+}
+__host__ __device__ constexpr uint32_t hy4m_smem(uint32_t bytes, hy4m_out out) {
+    return hy4m_stages(bytes, out) * (HY4M_A + HY4M_B + 2 * (uint32_t)sizeof(uint64_t)) +
+           (bytes != HY4M_HSS ? 0 : (out == HY4M_GLU ? 2 : 1) * HY4M_HSS_TABLE);
+}
+// Offsets of one HSS4 matrix's planes and the stride to the next matrix.
+struct hy4m_hss_layout { uint64_t gains, words, nibbles, matrix; };
+__host__ __device__ __forceinline__ hy4m_hss_layout hy4m_hss(uint32_t M, uint32_t K) {
+    hy4m_hss_layout l;
+    l.gains = HY4M_HSS_HEAD;
+    l.words = l.gains + (uint64_t)M * (K / HY4M_HSS_GROUP) * sizeof(uint16_t);
+    l.nibbles = l.words + (uint64_t)M * (K / 4) * sizeof(uint16_t);
+    l.matrix = (l.nibbles + (uint64_t)M * (K / 8) + HY4M_HSS_ALIGN - 1) / HY4M_HSS_ALIGN * HY4M_HSS_ALIGN;
+    return l;
+}
+// The block's weights 0, 2 (x) and 1, 3 (y) as FP16 pairs times `gain`; `word` is 16 bits.
+__device__ __forceinline__ uint2 hy4m_hss_block(const uint32_t *table, uint32_t word, uint32_t k, __half2 gain) {
+    const uint2 r = ((const uint2 *)(table + HY4M_HSS_BOOK))[k];
+    // Sign bit 12 + d of the word onto the E4M3 sign of weight d: bytes 0, 2, 1, 3.
+    const uint32_t c = table[word & (HY4M_HSS_BOOK - 1)] ^ ((word >> 12) * 0x10402080u & 0x80808080u);
+    const __half2_raw lo = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t)c, __NV_E4M3);
+    const __half2_raw hi = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t)(c >> 16), __NV_E4M3);
+    const __half2 x = __hmul2(__hadd2(*(const __half2 *)&lo, *(const __half2 *)&r.x), gain);
+    const __half2 y = __hmul2(__hadd2(*(const __half2 *)&hi, *(const __half2 *)&r.y), gain);
+    return make_uint2(*(const uint32_t *)&x, *(const uint32_t *)&y);
+}
+
 // try_wait with CUTLASS's suspend hint parks the warp instead of spinning;
 // the four-operand form is sm_90+. Below that the loop tests the barrier each
 // iteration (test_wait, sm_80), the same protocol without the park hint, as
@@ -124,11 +175,160 @@ __device__ __forceinline__ void hy4m_wait(const uint64_t *bar, uint32_t parity) 
  * super-blocks (GLU: gate in weight, up in weight2), xh the prepped source
  * rows (src[s] for sorted row s) and scale[s] its 2^(e-6). The stage loop is
  * unrolled per super-block so every sub-block index is a constant. */
+/* The HSS4 producer of hy4m_gemm: lane (mt, g, c) decodes rows 16 mt + g and
+ * + 8 of the tile, blocks 16 kt + 8 n + 2 c + kh of stage kt. A GLU tile
+ * takes its odd 16-row blocks from the up matrix and its table. */
+template <hy4m_out OUT>
+__device__ __forceinline__ void hy4m_hss_produce(const uint8_t *weight, const __half *xh, const uint32_t *src,
+        const uint4 *items, uint32_t n_items, uint32_t M, uint32_t K, uint8_t *sa, uint8_t *sb, uint64_t *full,
+        uint64_t *empty, const uint32_t *tables) {
+    constexpr uint32_t STAGES = hy4m_stages(HY4M_HSS, OUT), PRODUCERS = HY4M_PRODUCERS, ROWS = HY4M_BN * 8 / PRODUCERS;
+    constexpr uint32_t REGIONS = OUT == HY4M_GLU ? 2 : 1, TILE_ROWS = HY4M_BM / REGIONS;
+    const uint32_t pl = threadIdx.x - HY4M_CONSUMERS, c = pl & 3, mt = pl >> 5, g = (pl >> 2) & 7;
+    const uint32_t steps = K / HY4M_BK, groups = K / HY4M_HSS_GROUP, word_row = K / 2, nibble_row = K / 8;
+    const hy4m_hss_layout l = hy4m_hss(M, K);
+    const uint32_t slot = pl / 32 * 4 * 512 + (pl & 31) * 16;
+    const uint32_t chunk = pl & 7, t0 = pl >> 3;
+    const uint32_t b_dst = glmvq_q4p_smem(sb + t0 * 128 + ((chunk ^ glmvq_q4p_swz(t0)) << 4));
+    const uint32_t region = REGIONS == 2 ? mt & 1 : 0;
+    const uint32_t *table = tables + region * (HY4M_HSS_TABLE / sizeof(uint32_t));
+    // Matrix `r` (GLU: gate, up) of an item's expert, three matrices per record.
+    auto matrix = [&](const uint4 &item, uint32_t r) { return weight + ((uint64_t)item.x * 3 + r) * l.matrix; };
+    auto rows_of = [&](const uint4 &item, uint32_t r[ROWS]) {
+        #pragma unroll
+        for (uint32_t i = 0; i < ROWS; i++) {
+            const uint32_t t = t0 + PRODUCERS / 8 * i;
+            r[i] = t < item.w ? __ldg(src + item.z + t) : UINT32_MAX;
+        }
+    };
+    /* A tile's rows are contiguous in each plane: the next item's words
+     * (lanes 0-1), nibbles (2-3) and gains (4) stream into L2 one piece per
+     * stage, as the Q4_K producer's tile does. */
+    auto prefetch = [&](const uint4 &item, uint32_t kt) {
+        if (pl > 4 || !item.w) { return; }
+        const uint32_t per = steps / REGIONS, r = kt / per, i = kt % per;
+        const uint8_t *base = matrix(item, r);
+        const uint64_t row = (uint64_t)item.y * TILE_ROWS;
+        uint32_t piece = TILE_ROWS * groups * (uint32_t)sizeof(uint16_t);
+        if (pl < 2) {
+            piece = TILE_ROWS * word_row / per / 2;
+            base += l.words + row * word_row + ((uint64_t)i * 2 + pl) * piece;
+        } else if (pl < 4) {
+            piece = TILE_ROWS * nibble_row / per / 2;
+            base += l.nibbles + row * nibble_row + ((uint64_t)i * 2 + pl - 2) * piece;
+        } else if (!i) {
+            base += l.gains + row * groups * sizeof(uint16_t);
+        } else {
+            return;
+        }
+        // A hint with no architectural effect; the instruction is sm_90+.
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+        asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" :: "l"(base), "r"(piece) : "memory");
+#else
+        (void)base;
+        (void)piece;
+#endif
+    };
+    uint4 cur = blockIdx.x < n_items ? items[blockIdx.x] : make_uint4(0, 0, 0, 0);
+    uint32_t rows_cur[ROWS];
+    rows_of(cur, rows_cur);
+    uint32_t ring = 0;
+    for (uint32_t it = blockIdx.x; it < n_items; it += gridDim.x) {
+        const uint32_t next = it + gridDim.x;
+        const uint4 nxt = next < n_items ? items[next] : make_uint4(0, 0, 0, 0);
+        const uint8_t *base = matrix(cur, region);
+        const uint64_t row = REGIONS == 2 ? (uint64_t)cur.y * TILE_ROWS + 16 * (mt >> 1) + g
+                                          : (uint64_t)cur.y * TILE_ROWS + 16 * mt + g;
+        // Per row (and + 8): gains of two groups, this lane's words, a stage's nibbles.
+        const uint32_t *gp[2], *wp[2];
+        const uint2 *np[2];
+        #pragma unroll
+        for (uint32_t r = 0; r < 2; r++) {
+            const uint64_t at = row + 8 * r;
+            gp[r] = (const uint32_t *)(base + l.gains + at * groups * sizeof(uint16_t));
+            wp[r] = (const uint32_t *)(base + l.words + at * word_row) + c;
+            np[r] = (const uint2 *)(base + l.nibbles + at * nibble_row);
+        }
+        const __half *b_src[ROWS];
+        #pragma unroll
+        for (uint32_t i = 0; i < ROWS; i++) {
+            b_src[i] = rows_cur[i] != UINT32_MAX ? xh + (uint64_t)rows_cur[i] * K + chunk * 8 : nullptr;
+        }
+        // Stage kt: words 16 kt + 8 n + 2 c + {0, 1} as one u32 per n, nibble bytes 8 kt..+7.
+        auto raw = [&](uint32_t kt, uint32_t w[2][2], uint2 nb[2]) {
+            #pragma unroll
+            for (uint32_t r = 0; r < 2; r++) {
+                w[r][0] = __ldg(wp[r] + 8 * kt);
+                w[r][1] = __ldg(wp[r] + 8 * kt + 4);
+                nb[r] = __ldg(np[r] + kt);
+            }
+        };
+        if (it == blockIdx.x) {
+            for (uint32_t kt = 0; kt < steps; kt++) { prefetch(cur, kt); }
+        }
+        // Raw bytes two stages ahead, gains one pair of groups ahead.
+        uint32_t w[4][2][2], gq[2], gqn[2] = {};
+        uint2 nb[4][2];
+        __half2 gain[2];
+        raw(0, w[0], nb[0]);
+        raw(1, w[1], nb[1]);
+        gq[0] = __ldg(gp[0]);
+        gq[1] = __ldg(gp[1]);
+        for (uint32_t kq = 0; kq < steps / 4; kq++) {
+            if (4 * kq + 4 < steps) {
+                gqn[0] = __ldg(gp[0] + kq + 1);
+                gqn[1] = __ldg(gp[1] + kq + 1);
+            }
+            #pragma unroll
+            for (uint32_t p = 0; p < 4; p++, ring++) {
+                const uint32_t kt = 4 * kq + p, s = ring % STAGES, use = ring / STAGES;
+                if (kt + 2 < steps) { raw(kt + 2, w[(p + 2) & 3], nb[(p + 2) & 3]); }
+                prefetch(nxt, kt);
+                if (kt == 3) { rows_of(nxt, rows_cur); }
+                if (use) { hy4m_wait(empty + s, (use - 1) & 1); }
+                #pragma unroll
+                for (uint32_t i = 0; i < ROWS; i++) {
+                    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::
+                        "r"(b_dst + s * HY4M_B + i * PRODUCERS / 8 * 128),
+                        "l"(b_src[i] ? b_src[i] + kt * HY4M_BK : xh), "r"(b_src[i] ? 16 : 0) : "memory");
+                }
+                asm volatile("cp.async.mbarrier.arrive.noinc.shared.b64 [%0];" :: "r"(glmvq_q4p_smem(full + s)) : "memory");
+                if (!(p & 1)) {
+                    #pragma unroll
+                    for (uint32_t r = 0; r < 2; r++) {
+                        const __half raw_gain = __ushort_as_half((unsigned short)(gq[r] >> (8 * p)));
+                        gain[r] = __float2half2_rn(__half2float(raw_gain) * (1u << GLMVQ_Q4P_SHIFT));
+                    }
+                }
+                #pragma unroll
+                for (uint32_t n = 0; n < 2; n++) {
+                    #pragma unroll
+                    for (uint32_t kh = 0; kh < 2; kh++) {
+                        uint2 v[2];
+                        #pragma unroll
+                        for (uint32_t r = 0; r < 2; r++) {
+                            const uint32_t pair = n ? nb[p][r].y : nb[p][r].x;
+                            v[r] = hy4m_hss_block(table, (w[p][r][n] >> (16 * kh)) & 0xffffu,
+                                                  (pair >> (8 * c + 4 * kh)) & 15u, gain[r]);
+                        }
+                        *(uint4 *)(sa + s * HY4M_A + slot + (n * 2 + kh) * 512) = make_uint4(v[0].x, v[1].x, v[0].y, v[1].y);
+                    }
+                }
+                glmvq_q4p_arrive(full + s);
+            }
+            gq[0] = gqn[0];
+            gq[1] = gqn[1];
+        }
+        cur = nxt;
+    }
+    asm volatile("cp.async.wait_all;" ::: "memory");
+}
+
 template <uint32_t BYTES, hy4m_out OUT>
 __global__ void __launch_bounds__(HY4M_THREADS, 1) hy4m_gemm(const uint8_t *weight, const uint8_t *weight2,
         const __half *xh, const uint32_t *src, const float *scale, void *out, const uint32_t *sorted,
-        const uint4 *items, const uint32_t *item_count, uint32_t M, uint32_t K) {
-    constexpr uint32_t STAGES = HY4M_STAGES, NT = HY4M_NT, CONSUMERS = HY4M_CONSUMERS, PRODUCERS = HY4M_PRODUCERS;
+        const uint4 *items, const uint32_t *item_count, uint32_t M, uint32_t K, const uint32_t *tables) {
+    constexpr uint32_t STAGES = hy4m_stages(BYTES, OUT), NT = HY4M_NT, CONSUMERS = HY4M_CONSUMERS, PRODUCERS = HY4M_PRODUCERS;
     constexpr bool Q5 = BYTES == HY4M_Q5;
     extern __shared__ __align__(16) uint8_t hy4m_shared[];
     uint8_t *sa = hy4m_shared, *sb = sa + STAGES * HY4M_A;
@@ -150,8 +350,20 @@ __global__ void __launch_bounds__(HY4M_THREADS, 1) hy4m_gemm(const uint8_t *weig
             asm volatile("mbarrier.init.shared.b64 [%0], %1;" :: "r"(glmvq_q4p_smem(empty + s)), "r"(CONSUMERS / 32) : "memory");
         }
     }
+    // HSS4: the item's tables (GLU: gate and up) sit after the barriers.
+    uint32_t *book = (uint32_t *)(empty + STAGES);
+    if constexpr (BYTES == HY4M_HSS) {
+        constexpr uint32_t WORDS = (OUT == HY4M_GLU ? 2 : 1) * HY4M_HSS_TABLE / sizeof(uint32_t);
+        for (uint32_t i = tid; i < WORDS; i += HY4M_THREADS) { book[i] = tables[i]; }
+    }
     __syncthreads();
 
+    if constexpr (BYTES == HY4M_HSS) {
+        if (tid >= CONSUMERS) {
+            hy4m_hss_produce<OUT>(weight, xh, src, items, n_items, M, K, sa, sb, full, empty, book);
+            return;
+        }
+    }
     if (tid >= CONSUMERS) {
         // Producer lane pl: fragment item pl (rows 16mt + g and + 8, qs bytes
         // 8c..8c+7 of each stage) and token chunk pl & 7 of routed rows
