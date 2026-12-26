@@ -823,18 +823,20 @@ mod tests {
 
     #[test]
     fn expand_newline_and_times() {
-        let frame = |patches: usize| vec![0.0; patches * PATCH_VALUES];
+        let frame = |patches: usize| vec![0u8; patches * PATCH_VALUES];
         let still = Visual {
             pairs: vec![(frame(8), None)],
             grid_h: 4,
             grid_w: 2,
             timestamps: Vec::new(),
+            id: 5,
         };
         let clip = Visual {
             pairs: vec![(frame(4), Some(frame(4))); 2],
             grid_h: 2,
             grid_w: 2,
             timestamps: vec![0.25, 1.25],
+            id: 9,
         };
         let tokens = [
             1,
@@ -875,6 +877,8 @@ mod tests {
             runs.iter().map(|r| r.start).collect::<Vec<_>>(),
             [2, 10, 14]
         );
+        // Each pair of a clip has its own name.
+        assert_eq!(runs.iter().map(|r| r.id).collect::<Vec<_>>(), [5, 9, 10]);
         assert!(runs[0].second.is_none() && runs[2].second.is_some());
         assert!(super::runs(&out[..12], &[&still, &clip]).is_err());
     }
