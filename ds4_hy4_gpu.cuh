@@ -981,22 +981,22 @@ extern "C" int ds4_gpu_hy4_correct(ds4_gpu_tensor *logits, const void *map, uint
 }
 namespace hy4 {
 /* Decode and verify rows of a Q8_0 per-head projection (MQ-Q5-Q8's k_b and
- * v_b). A CTA stages 64 consecutive weight rows of one head, with 16-byte
+ * v_b). A CTA stages 32 or 64 consecutive weight rows of one head, with 16-byte
  * copies where the span allows (Q8_0 blocks are 34 bytes), and each warp dots
- * eight of them with every row's BF16 input, loading each input block once for
- * all eight. Weights round to BF16 like the prefill GEMM's widened copy. */
-enum { HEAD_Q8_ROWS = 64, HEAD_Q8_WARPS = 8, HEAD_Q8_MAX_N = 4, Q8_0_TYPE = 8 };
-template <unsigned N>
+ * four or eight with every row's BF16 input, loading each input block once for
+ * all of them. Weights round to BF16 like the prefill GEMM's widened copy. */
+enum { HEAD_Q8_ROWS = 64, HEAD_Q8_SMALL = 32, HEAD_Q8_WARPS = 8, HEAD_Q8_MAX_N = 4, Q8_0_TYPE = 8 };
+template <unsigned N, unsigned TILE>
 __global__ void __launch_bounds__(HEAD_Q8_WARPS * 32) head_q8(void *out, const uint8_t *w, const bf16 *x, unsigned h,
                                                               unsigned in, unsigned stride, unsigned width,
                                                               bool bf16_out) {
-    constexpr unsigned R = HEAD_Q8_ROWS / HEAD_Q8_WARPS;
+    constexpr unsigned R = TILE / HEAD_Q8_WARPS;
     extern __shared__ uint4 stage[];
-    const unsigned head = blockIdx.x, row0 = blockIdx.y * HEAD_Q8_ROWS, blocks = in / 32, rowbytes = blocks * 34;
-    const unsigned rows = min((unsigned)HEAD_Q8_ROWS, width - row0), bytes = rows * rowbytes;
+    const unsigned head = blockIdx.x, row0 = blockIdx.y * TILE, blocks = in / 32, rowbytes = blocks * 34;
+    const unsigned rows = min((unsigned)TILE, width - row0), bytes = rows * rowbytes;
     const uint8_t *src = w + ((uint64_t)head * width + row0) * rowbytes;
 
-    // Hy4's 64-row spans are in x 17/16 bytes: 16-byte copies. 4 bytes otherwise.
+    // Hy4's tile spans are in x 17/16 bytes: 16-byte copies. 4 bytes otherwise.
     if (((uintptr_t)src & 15u) == 0 && bytes % 16u == 0) {
         for (unsigned i = threadIdx.x; i < bytes / 16; i += blockDim.x) {
             stage[i] = __ldg((const uint4 *)src + i);
@@ -1012,6 +1012,7 @@ __global__ void __launch_bounds__(HEAD_Q8_WARPS * 32) head_q8(void *out, const u
     const uint8_t *s = (const uint8_t *)stage;
     const unsigned warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;
     float sum[R][N] = {};
+    #pragma unroll (TILE == HEAD_Q8_SMALL ? 2 : 1)
     for (unsigned b = 0; b < blocks; b++) {
         float xv[N];
         #pragma unroll
@@ -1062,7 +1063,7 @@ __global__ void head_q8_widen(bf16 *out, const uint8_t *w, uint64_t values) {
 extern "C" int ds4_gpu_hy4_head_mm(ds4_gpu_tensor *out, ds4_gpu_tensor *pack, const ds4_gpu_tensor *x,
                                    const void *map, uint64_t size, uint64_t offset, uint32_t n, uint32_t h,
                                    uint32_t in, uint32_t stride, uint32_t width, ds4_hy4_head_input input,
-                                   ds4_hy4_head_output output, uint32_t type) {
+                                   ds4_hy4_head_output output, uint32_t type, ds4_hy4_family family) {
     const bool q8 = type == hy4::Q8_0_TYPE;
     const uint64_t values = (uint64_t)h * in * width, bytes = q8 ? values / 32 * 34 : values * 2;
     const void *weight = ds4_gpu_hy4_weight(map, size, offset, bytes);
@@ -1071,19 +1072,22 @@ extern "C" int ds4_gpu_hy4_head_mm(ds4_gpu_tensor *out, ds4_gpu_tensor *pack, co
         return 0;
     }
     const cudaStream_t st = ds4_current_stream();
-    if (q8 && n <= hy4::HEAD_Q8_MAX_N) {
-        const dim3 grid(h, (width + hy4::HEAD_Q8_ROWS - 1) / hy4::HEAD_Q8_ROWS);
-        const size_t smem = (size_t)hy4::HEAD_Q8_ROWS * (in / 32) * 34;
+    if (q8 && n && n <= hy4::HEAD_Q8_MAX_N) {
+        // Halving the staged rows gives GB10 more resident blocks, especially at K=512.
+        const char *env = getenv("DS4_HY41_HEAD_TILE");
+        const bool small = g_cuda_sm121 && family == DS4_HY41_VQ && (!env || strcmp(env, "0"));
+        const unsigned tile = small ? hy4::HEAD_Q8_SMALL : hy4::HEAD_Q8_ROWS;
+        const dim3 grid(h, (width + tile - 1) / tile);
+        const size_t smem = (size_t)tile * (in / 32) * 34;
         const auto *codes = (const uint8_t *)weight;
         const auto *xb = (const hy4::bf16 *)pack->ptr;
         const bool bf16_out = output == DS4_HY4_HEAD_OUT_BF16;
         const unsigned threads = hy4::HEAD_Q8_WARPS * 32;
-        switch (n) {
-        case 1: hy4::head_q8<1><<<grid, threads, smem, st>>>(out->ptr, codes, xb, h, in, stride, width, bf16_out); break;
-        case 2: hy4::head_q8<2><<<grid, threads, smem, st>>>(out->ptr, codes, xb, h, in, stride, width, bf16_out); break;
-        case 3: hy4::head_q8<3><<<grid, threads, smem, st>>>(out->ptr, codes, xb, h, in, stride, width, bf16_out); break;
-        default: hy4::head_q8<4><<<grid, threads, smem, st>>>(out->ptr, codes, xb, h, in, stride, width, bf16_out); break;
-        }
+        constexpr unsigned wide = hy4::HEAD_Q8_ROWS, half = hy4::HEAD_Q8_SMALL;
+        static const decltype(&hy4::head_q8<1, wide>) kernels[][hy4::HEAD_Q8_MAX_N] = {
+            {hy4::head_q8<1, wide>, hy4::head_q8<2, wide>, hy4::head_q8<3, wide>, hy4::head_q8<4, wide>},
+            {hy4::head_q8<1, half>, hy4::head_q8<2, half>, hy4::head_q8<3, half>, hy4::head_q8<4, half>}};
+        kernels[small][n - 1]<<<grid, threads, smem, st>>>(out->ptr, codes, xb, h, in, stride, width, bf16_out);
         return cuda_ok(cudaGetLastError(), "Hy4 Q8_0 head projection");
     }
     if (q8) {

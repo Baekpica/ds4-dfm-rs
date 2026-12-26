@@ -270,7 +270,7 @@ static void q8_heads() {
         }
     }
     check(ds4_gpu_set_model_map(codes.data(), codes.size()), "Q8_0 head map");
-    for (unsigned n : {3u, 16u}) {
+    for (unsigned n : {1u, 3u, 4u, 16u}) {
         std::vector<__nv_bfloat16> x((size_t)n * h * stride);
         for (size_t i = 0; i < x.size(); i++) {
             x[i] = __float2bfloat16(float(int(i * 2246822519u % 1001) - 500) / 256.f);
@@ -278,7 +278,7 @@ static void q8_heads() {
         auto *pack = tensor(x.size() * 2), *out = tensor((size_t)n * h * width * 4);
         upload(pack, x);
         check(ds4_gpu_hy4_head_mm(out, pack, pack, codes.data(), codes.size(), 0, n, h, in, stride, width,
-                                  DS4_HY4_HEAD_PACKED, DS4_HY4_HEAD_OUT_F32, 8),
+                                  DS4_HY4_HEAD_PACKED, DS4_HY4_HEAD_OUT_F32, 8, DS4_HY41_VQ),
               "Q8_0 head projection");
         std::vector<float> got((size_t)n * h * width);
         check(ds4_gpu_tensor_read(out, 0, got.data(), got.size() * 4), "read Q8_0 heads");

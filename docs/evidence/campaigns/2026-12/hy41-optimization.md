@@ -155,3 +155,22 @@ One binary `d386902eb87d`, 2K–8K, 64 tokens per frontier. Run A, B, C, C, B, A
 | DFly BA | 1208.95 | 1207.06 | 17.943 | 17.980 |
 
 Median decode +0.81% plain and +0.28% drafted. Prefill −0.03% and −0.05%. Frontier logits, IDs and cycles all matched. The drafted runs needed 173 trials for 256 tokens (109 singles, 45 doubles, 19 triples). Low acceptance here makes drafting slower than plain. Across all 12 runs, busy clocks 2,184–2,190 MHz, peak 67.10 °C, at least 10.34 GiB available, full PSI 0.00%.
+
+## Per-head K/V projections
+
+With the narrow norms active, the 84 Q8 projections took 37.06 ms over 12 plain tokens (3.09 ms/token). The 561.51 MB of weights alone require 2.34 ms per pass at 240 GB/s. In a 64-head replay of the two matrices NCU reported 81.53/73.15% L1/TEX throughput at one row (40 registers), 87.20/72.86% at three (60).
+
+`head_q8` stages 32 output rows on GB10 for Hy4.1 Q8 at one to four input rows. This halves the stage from 34,816 to 17,408 bytes at K=512 and gives eight warps four dots each. Unroll the block loop by two. No extra copy or change to FMA order. Cycling separate synthetic weights over 30 layers with 64 heads and 12 with 32 heads took 2.962 → 2.692 ms at one row and 3.291 → 3.054 at three (five-sample medians). Compiling both input widths separately took 2.639 and 3.082 ms and doubled the variants. Keep the dynamic input width.
+
+`q8_heads` compares the result against FP64 for one, three, four and 16 rows. Compare C against B with RMSNorm fixed. B sets `DS4_HY41_HEAD_TILE=0`.
+
+| Run | Prefill B | Prefill C | Decode B | Decode C |
+|---|---:|---:|---:|---:|
+| Plain BC | 1210.04 | 1203.99 | 18.683 | 18.830 |
+| Plain CB | 1203.63 | 1202.07 | 18.685 | 18.835 |
+| DFly BC | 1210.29 | 1204.26 | 18.030 | 18.030 |
+| DFly CB | 1207.06 | 1205.08 | 17.980 | 18.063 |
+
+Plain decode +0.80% (+0.79%, +0.80%). DFly2.1 +0.23% (tie, +0.46%), too close to claim a separate drafted gain. All outputs and cycle records matched. Prefill −0.32% and −0.33%. The comparison runs the same wide kernels in the same binary. Neither variant reaches the tile switch on 2,048 rows. Clocks averaged 2,188 MHz busy throughout, no pressure. The small prefill spread is unresolved.
+
+With both changes the 2K/36 drafted trace took 78.61 ms for 2,100 head projections, previously 83.95. The 5,921 narrow norms took 36.47 ms. Use Nsight Systems with CUDA graph node tracing for attribution. Timing with tracing off is in the tables.
