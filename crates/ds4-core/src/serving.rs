@@ -255,6 +255,9 @@ pub struct EngineFacts {
     pub partial_reuse: Option<bool>,
     /// Native workspace/graph max. Distinct from scheduler yield.
     pub native_chunk: Option<u32>,
+    /// Rows an attention layer keeps on the device where the fit had to
+    /// shorten Ling-3.3's ring.
+    pub ring_rows: Option<u32>,
     pub shared_weights_bytes: Option<u64>,
     pub ssd_mandatory_bytes: Option<u64>,
     pub ssd_cache_experts: Option<u32>,
@@ -317,6 +320,7 @@ pub struct EffectiveView {
     pub bank_persist_min: i32,
     pub disk_min_tokens: Option<i32>,
     pub native_chunk: Option<u32>,
+    pub ring_rows: Option<u32>,
     pub prefill_window: Option<u32>,
 }
 
@@ -1920,6 +1924,7 @@ pub fn resolve_plan(
             bank_persist_min: req.bank_persist_min.unwrap_or(DEFAULT_BANK_PERSIST),
             disk_min_tokens: req.kv_min_tokens,
             native_chunk: native,
+            ring_rows: facts.ring_rows,
             prefill_window,
         },
         qualified,
@@ -2151,6 +2156,9 @@ impl ResolvedPlan {
                 out.push((key.into(), value.to_string()));
             }
         }
+        if let Some(rows) = self.effective.ring_rows {
+            out.push((crate::serving_host::LING33_RING_ENV.into(), rows.to_string()));
+        }
         out
     }
 
@@ -2307,6 +2315,7 @@ impl ResolvedPlan {
                 "sched_chunk": self.effective.sched_chunk,
                 "sched_chunk_live": self.effective.sched_chunk_live,
                 "native_chunk": self.effective.native_chunk,
+                "ring_rows": self.effective.ring_rows,
                 "prefill_window": self.effective.prefill_window,
                 "bank_persist_min_tokens": self.effective.bank_persist_min,
                 "disk_min_tokens": self.effective.disk_min_tokens,
@@ -2481,6 +2490,7 @@ fn default_effective(req: &ServingRequest) -> EffectiveView {
         bank_persist_min: req.bank_persist_min.unwrap_or(DEFAULT_BANK_PERSIST),
         disk_min_tokens: req.kv_min_tokens,
         native_chunk: req.native_chunk,
+        ring_rows: None,
         prefill_window: None,
     }
 }

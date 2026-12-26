@@ -133,8 +133,10 @@ const LING33_KEY_BYTES: u64 = 128 * SIZEOF_U16;
 const LING33_RECENT_BYTES: u64 = 16 * 256 * SIZEOF_F32;
 // C ling33_ring_rows and ling31_kv_bytes: resident rows per layer of a longer
 // context, rows a file write takes, and the mapping granularity.
-const LING33_RING_ENV: &str = "DS4_LING33_RING_ROWS";
+pub(crate) const LING33_RING_ENV: &str = "DS4_LING33_RING_ROWS";
 const LING33_RING_ROWS_DEFAULT: u64 = 262_144;
+/// The shortest ring a fit picks by itself.
+const LING33_RING_ROWS_FITTED: u64 = 65_536;
 const LING33_FILE_ROWS: u64 = 4096;
 const LING33_VMM_PAGE: u64 = 2 * MIB;
 // DSpark: tapped layers and drafter blocks (three each), tapped rows, context
@@ -609,7 +611,7 @@ fn quote_native_rows(
             let state = ling31_state_bytes(s);
             let mla = u64::from(s.n_full_attn_count) + u64::from(drafts > 0);
             let logits = u64::from(s.n_vocab) * SIZEOF_F32;
-            let rows = match ling33_ring_rows(s, ctx) {
+            let rows = match ling33_ring_rows(s, ctx, facts.ring_rows) {
                 Some(ring) => ling33_tier_bytes(s, ctx, ring),
                 None => mla * ling31_latent_bytes(s, ctx),
             };
@@ -1267,6 +1269,17 @@ fn quote_native_rows(
                     && matches!(req.max_seqs, MaxSeqs::Fixed(n) if quote.banks < n))
         });
     if !too_wide {
+        return;
+    }
+    // Past its ring Ling-3.3 decodes about 6% slower, whatever the ring's
+    // length; a shorter chunk slows every prefill. Banks keep every row.
+    let one = matches!(fitted.max_seqs, MaxSeqs::Fixed(1) | MaxSeqs::Off);
+    if let Some(ring) = shape
+        .filter(|_| one)
+        .and_then(|s| ling33_shorter_ring(s, ctx, facts.ring_rows))
+    {
+        facts.ring_rows = Some(ring);
+        quote_native_rows(facts, req, caps, shape, host);
         return;
     }
     fitted.native_chunk = Some((native / 2).max(1));
@@ -3447,10 +3460,30 @@ fn ling31_latent_bytes(s: Shape, ctx: u64) -> u64 {
 }
 
 /// C ling33_ring_rows: resident rows per layer when a context outgrows them;
-/// `None` keeps every row resident.
-fn ling33_ring_rows(s: Shape, ctx: u64) -> Option<u64> {
+/// `None` keeps every row resident. `fitted` is what a plan already picked.
+fn ling33_ring_rows(s: Shape, ctx: u64, fitted: Option<u32>) -> Option<u64> {
+    let ring = ling33_ring(s, fitted)?;
+    (ctx > ring).then_some(ring)
+}
+
+/// The next shorter ring that takes memory off a context of `ctx` tokens.
+fn ling33_shorter_ring(s: Shape, ctx: u64, fitted: Option<u32>) -> Option<u32> {
+    let mut ring = ling33_ring(s, fitted)? / 2;
+    while ring >= LING33_RING_ROWS_FITTED {
+        if ctx > ring {
+            return u32::try_from(ring).ok();
+        }
+        ring /= 2;
+    }
+    None
+}
+
+fn ling33_ring(s: Shape, fitted: Option<u32>) -> Option<u64> {
     if s.variant != Variant::Ling33FlashVq || !ling31_latent_fp8() {
         return None;
+    }
+    if let Some(rows) = fitted {
+        return Some(u64::from(rows));
     }
     let set = std::env::var(LING33_RING_ENV)
         .ok()
@@ -3459,8 +3492,7 @@ fn ling33_ring_rows(s: Shape, ctx: u64) -> Option<u64> {
             v.is_power_of_two()
                 && (2 * u64::from(LING31_NATIVE_MAX)..=u64::from(s.rope_orig_ctx)).contains(&v)
         });
-    let ring = set.unwrap_or(LING33_RING_ROWS_DEFAULT);
-    (ctx > ring).then_some(ring)
+    Some(set.unwrap_or(LING33_RING_ROWS_DEFAULT))
 }
 
 /// C ling31_kv_bytes of a tiered context: index keys, stage slots and file
@@ -5115,11 +5147,23 @@ mod tests {
         );
         // Past 262,144 rows a layer keeps that many: 1M takes 2.6 GiB, not 6.2.
         let _ring = EnvGuard::unset(LING33_RING_ENV);
-        assert_eq!(ling33_ring_rows(new, 262_144), None);
-        assert_eq!(ling33_ring_rows(old, 1 << 20), None);
-        assert_eq!(ling33_ring_rows(new, 1 << 20), Some(262_144));
+        assert_eq!(ling33_ring_rows(new, 262_144, None), None);
+        assert_eq!(ling33_ring_rows(old, 1 << 20, None), None);
+        assert_eq!(ling33_ring_rows(new, 1 << 20, None), Some(262_144));
+        // A fit shortens it to 65,536 rows, and only where that helps.
+        assert_eq!(ling33_shorter_ring(new, 1 << 20, None), Some(131_072));
+        assert_eq!(ling33_shorter_ring(new, 1 << 20, Some(131_072)), Some(65_536));
+        assert_eq!(ling33_shorter_ring(new, 1 << 20, Some(65_536)), None);
+        assert_eq!(ling33_shorter_ring(new, 100_000, None), Some(65_536));
+        assert_eq!(ling33_shorter_ring(new, 65_536, None), None);
+        assert_eq!(ling33_shorter_ring(old, 1 << 20, None), None);
         let tiered = ling33_tier_bytes(new, 1 << 20, 262_144) as f64 / GIB as f64;
         assert!((tiered - 2.48).abs() < 0.02, "{tiered} GiB");
+        // The largest frame pair takes 0.71 GiB, most of it in the row buffers
+        // of a 2,048-row chunk; feature and frame bytes take 0.49.
+        let media = |rows| ling32_media_bytes(new, 1 << 20, rows) as f64 / GIB as f64;
+        assert!((media(4096) - 0.49).abs() < 0.01, "{}", media(4096));
+        assert!((media(1024) - 0.89).abs() < 0.01, "{}", media(1024));
         // Taps 48 MiB, rings 6.8, maps 48, the second state 275.6, its rows
         // 47.3, logits 3.6, union scratch 1.
         let draft = ling33_draft_bytes(new, 4096);
