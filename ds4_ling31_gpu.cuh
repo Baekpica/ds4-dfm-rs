@@ -102,20 +102,28 @@ extern "C" int ds4_gpu_l32_vit_norm(ds4_gpu_tensor *out, ds4_gpu_tensor *hidden,
     return cuda_ok(cudaGetLastError(), "Ling tower norm");
 }
 
-extern "C" int ds4_gpu_l32_vit_fused_attn(ds4_gpu_tensor *out, const ds4_gpu_tensor *qkv, ds4_gpu_tensor *q,
-        ds4_gpu_tensor *kv, const void *map, uint64_t size, uint64_t bias, const ds4_gpu_tensor *height,
-        const ds4_gpu_tensor *width, uint32_t rows, float base) {
+extern "C" int ds4_gpu_l32_vit_qkv(ds4_gpu_tensor *q, ds4_gpu_tensor *kv, const ds4_gpu_tensor *qkv, const void *map,
+        uint64_t size, uint64_t bias, const ds4_gpu_tensor *height, const ds4_gpu_tensor *width, uint32_t first,
+        uint32_t n, uint32_t rows, float base) {
     const float *b = l32_vit_vector(map, size, bias, 3 * L32_VIT_WIDTH);
-    if (!rows || !b || !l32_vit_rows(out, rows, L32_VIT_WIDTH, sizeof(__nv_bfloat16)) ||
-        !l32_vit_rows(qkv, rows, 3 * L32_VIT_WIDTH, sizeof(float)) ||
+    if (!n || first > rows || n > rows - first || !b || !l32_vit_rows(qkv, n, 3 * L32_VIT_WIDTH, sizeof(float)) ||
         !l32_vit_rows(q, rows, L32_VIT_WIDTH, sizeof(__nv_bfloat16)) ||
         !l32_vit_rows(kv, rows, 2 * L32_VIT_WIDTH, sizeof(__nv_bfloat16)) ||
         !l32_vit_rows(height, rows, 1, sizeof(int32_t)) || !l32_vit_rows(width, rows, 1, sizeof(int32_t))) { return 0; }
-    auto *q16 = (__nv_bfloat16 *)q->ptr, *kv16 = (__nv_bfloat16 *)kv->ptr;
-    l32_vit_qkv<<<rows, L32_VIT_LANES * L32_VIT_HALF, 0, ds4_current_stream()>>>(q16, kv16, (const float *)qkv->ptr, b,
-        (const int32_t *)height->ptr, (const int32_t *)width->ptr, rows, base);
-    return cuda_ok(cudaGetLastError(), "Ling tower qkv") &&
-        cuda_ok(l32_vit_planes((__nv_bfloat16 *)out->ptr, q16, kv16, rows, 0, rows, ds4_current_stream()), "Ling tower attention");
+    const uint64_t at = (uint64_t)first * L32_VIT_WIDTH;
+    l32_vit_qkv<<<n, L32_VIT_LANES * L32_VIT_HALF, 0, ds4_current_stream()>>>((__nv_bfloat16 *)q->ptr + at,
+        (__nv_bfloat16 *)kv->ptr + at, (const float *)qkv->ptr, b, (const int32_t *)height->ptr + first,
+        (const int32_t *)width->ptr + first, rows, base);
+    return cuda_ok(cudaGetLastError(), "Ling tower qkv");
+}
+
+extern "C" int ds4_gpu_l32_vit_planes(ds4_gpu_tensor *out, const ds4_gpu_tensor *q, const ds4_gpu_tensor *kv,
+        uint32_t rows) {
+    if (!rows || !l32_vit_rows(out, rows, L32_VIT_WIDTH, sizeof(__nv_bfloat16)) ||
+        !l32_vit_rows(q, rows, L32_VIT_WIDTH, sizeof(__nv_bfloat16)) ||
+        !l32_vit_rows(kv, rows, 2 * L32_VIT_WIDTH, sizeof(__nv_bfloat16))) { return 0; }
+    return cuda_ok(l32_vit_planes((__nv_bfloat16 *)out->ptr, (const __nv_bfloat16 *)q->ptr,
+        (const __nv_bfloat16 *)kv->ptr, rows, 0, rows, ds4_current_stream()), "Ling tower attention");
 }
 
 extern "C" int ds4_gpu_l32_vit_gelu(ds4_gpu_tensor *out, const ds4_gpu_tensor *x, const void *map, uint64_t size,

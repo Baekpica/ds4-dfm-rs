@@ -45,9 +45,11 @@ int ds4_gpu_l32_vit_fuses(void);
 /* `x` NULL: `hidden` is normed as it is. */
 int ds4_gpu_l32_vit_norm(ds4_gpu_tensor *out, ds4_gpu_tensor *hidden, const ds4_gpu_tensor *x, const void *map,
     uint64_t size, uint64_t bias, uint64_t gain, uint64_t shift, uint32_t rows, float eps);
-int ds4_gpu_l32_vit_fused_attn(ds4_gpu_tensor *out, const ds4_gpu_tensor *qkv, ds4_gpu_tensor *q, ds4_gpu_tensor *kv,
-    const void *map, uint64_t size, uint64_t bias, const ds4_gpu_tensor *height, const ds4_gpu_tensor *width,
-    uint32_t rows, float base);
+/* Rows `first`..`first + n` of `rows` into BF16 planes: q, then k and v. */
+int ds4_gpu_l32_vit_qkv(ds4_gpu_tensor *q, ds4_gpu_tensor *kv, const ds4_gpu_tensor *qkv, const void *map,
+    uint64_t size, uint64_t bias, const ds4_gpu_tensor *height, const ds4_gpu_tensor *width, uint32_t first,
+    uint32_t n, uint32_t rows, float base);
+int ds4_gpu_l32_vit_planes(ds4_gpu_tensor *out, const ds4_gpu_tensor *q, const ds4_gpu_tensor *kv, uint32_t rows);
 int ds4_gpu_l32_vit_gelu(ds4_gpu_tensor *out, const ds4_gpu_tensor *x, const void *map, uint64_t size, uint64_t bias,
     uint32_t rows, uint32_t width, ds4_l32_gelu form);
 

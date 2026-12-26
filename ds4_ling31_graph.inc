@@ -31,11 +31,14 @@ typedef struct {
     uint32_t count;
 } ds4_l32_media;
 
+static ds4_l3v_tower ling32_tower(void) { return ds4_gpu_l32_vit_fuses() ? L3V_TOWER_FUSED : L3V_TOWER_STEPS; }
+
 /* Media work at its limits: the BF16 feature rows, the host's frame bytes,
  * and what the largest frame pair needs past the graph's row buffers. */
 static uint64_t ling32_media_bytes(uint32_t ctx) {
     const uint64_t rows = ctx < ling_media_rows() ? ctx : ling_media_rows();
-    const uint64_t tower = ling3vl_pair_bytes(L3V_VIT_PATCH_LIMIT, L31_EMBD), slab = ling31_row_bytes(ling31_prefill_cap(ctx));
+    const uint64_t tower = ling3vl_pair_bytes(L3V_VIT_PATCH_LIMIT, L31_EMBD, ling32_tower());
+    const uint64_t slab = ling31_row_bytes(ling31_prefill_cap(ctx));
     return rows * (L31_EMBD * sizeof(uint16_t) + 4u * 2u * L3V_VIT_PATCH_DIM) + (tower > slab ? tower - slab : 0u);
 }
 

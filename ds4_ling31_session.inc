@@ -66,9 +66,8 @@ static bool ling32_media_encode(ds4_session *s, const ds4_ling32_span *spans, ui
     if (!rows) { return true; }
     media->features = ds4_gpu_tensor_alloc((uint64_t)rows * L31_EMBD * sizeof(uint16_t));
     ds4_ling3vl_vision *v = &s->ling3vl_vision;
-    bool ok = media->features && ling3vl_vision_pair(v, most, L31_EMBD, g->row_slab);
+    bool ok = media->features && ling3vl_vision_pair(v, most, L31_EMBD, g->row_slab, ling32_tower());
     v->read_ahead = g->vision_prefetch;
-    v->fused = ds4_gpu_l32_vit_fuses() != 0;
     for (uint32_t i = 0; ok && i < media->count; i++) {
         const ds4_ling3vl_image_span *span = &media->spans[i];
         ok = span->position + span->rows <= start ||

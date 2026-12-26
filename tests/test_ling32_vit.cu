@@ -77,7 +77,12 @@ static bool planes() {
     std::vector<int32_t> height(ROWS), width(ROWS);
     for (int r = 0; r < ROWS; r++) { height[r] = r * 3; width[r] = 200 - r; }
     __nv_bfloat16 *q = rows16(ROWS * D), *kv = rows16(2 * ROWS * D);
-    l32_vit_qkv<<<ROWS, L32_VIT_LANES * L32_VIT_HALF>>>(q, kv, put(qkv), put(bias), put(height), put(width), ROWS, 1e4f);
+    // In two chunks of rows, as the tower runs it.
+    const float *src = put(qkv), *b = put(bias);
+    const int32_t *h = put(height), *w = put(width);
+    for (uint32_t at = 0, n = ROWS / 3; at < ROWS; at += n, n = ROWS - at) {
+        l32_vit_qkv<<<n, L32_VIT_LANES * L32_VIT_HALF>>>(q + at * D, kv + at * D, src + at * 3 * D, b, h + at, w + at, ROWS, 1e4f);
+    }
     const auto gq = get(q, ROWS * D), gkv = get(kv, 2 * ROWS * D);
     const size_t half = L32_VIT_HALF, axis = half / 2;
     for (size_t r = 0; r < ROWS; r++) {
@@ -86,12 +91,12 @@ static bool planes() {
             for (size_t d = 0; d < D; d++) {
                 const size_t lane = d % L32_VIT_HEAD, f = lane % half, lo = d - lane + f, hi = lo + half;
                 const double a = (double)qkv[(3 * r + p) * D + lo] + bias[p * D + lo];
-                const double b = (double)qkv[(3 * r + p) * D + hi] + bias[p * D + hi];
+                const double c = (double)qkv[(3 * r + p) * D + hi] + bias[p * D + hi];
                 const double angle = (f < axis ? height[r] : width[r]) * std::pow(1e4, -2.0 * (f % axis) / half);
-                const double turned = lane < half ? a * std::cos(angle) - b * std::sin(angle)
-                                                  : b * std::cos(angle) + a * std::sin(angle);
+                const double turned = lane < half ? a * std::cos(angle) - c * std::sin(angle)
+                                                  : c * std::cos(angle) + a * std::sin(angle);
                 // A turn cancels: its error is of the pair's size.
-                const double want = p == 2 ? (lane < half ? a : b) : turned, slack = (std::fabs(a) + std::fabs(b)) * 2e-4;
+                const double want = p == 2 ? (lane < half ? a : c) : turned, slack = (std::fabs(a) + std::fabs(c)) * 2e-4;
                 if (std::fabs(__bfloat162float(got[d]) - want) > std::fabs(want) / 256.0 + slack) {
                     printf("planes: row %zu plane %zu lane %zu  FAIL\n", r, p, d);
                     return false;

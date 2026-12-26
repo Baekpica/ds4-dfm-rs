@@ -2455,9 +2455,10 @@ fn ling32_media_bytes(s: Shape, ctx: u64, native: u32) -> u64 {
     const FF_ROWS: u64 = 4_096;
     let width = u64::from(s.n_embd);
     let frame = u64::from(3 * ling3vl::VISION_PATCH * ling3vl::VISION_PATCH);
-    let tower = PATCHES * 2 * frame
-        + (PATCHES * (6 * ling3vl::VISION_EMBED + 12)
-            + FF_ROWS * ling3vl::VISION_FF
+    // GB10's fused tower: BF16 norm rows, and a chunk of QKV rows.
+    let tower = PATCHES * (2 * frame + ling3vl::VISION_EMBED * SIZEOF_U16)
+        + (PATCHES * (2 * ling3vl::VISION_EMBED + 12)
+            + FF_ROWS * (ling3vl::VISION_FF + 3 * ling3vl::VISION_EMBED)
             + PATCHES / 4 * width)
             * SIZEOF_F32;
     let rows = ctx.min(u64::from(crate::ling32_media::Limits::of(s.variant).rows));
