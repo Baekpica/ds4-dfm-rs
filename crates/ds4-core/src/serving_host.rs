@@ -1196,7 +1196,14 @@ fn quote_native_rows(
         ModelFamily::Hy4 => native > crate::hy4::PREFILL_MIN,
         _ => false,
     };
-    if !halves || host.available_bytes == 0 || facts.cont_lane == Some(true) {
+    // Let fill_quote_facts try the same width on one serial graph before
+    // shrinking a Hy4.1 default to retain a second history for media.
+    let try_serial = caps.variant == Variant::Hy41FlashVq
+        && req.backend == Backend::Cuda
+        && req.max_seqs == MaxSeqs::Auto
+        && req.prefix_reuse != PrefixReuse::Partial
+        && facts.cont_lane.is_none();
+    if !halves || host.available_bytes == 0 || facts.cont_lane == Some(true) || try_serial {
         return;
     }
     let mut fitted = req.clone();
@@ -6272,6 +6279,19 @@ mod tests {
         assert_eq!(auto.effective.native_chunk, Some(4096));
         req.max_seqs = MaxSeqs::Fixed(1);
         assert_eq!(quote(&req, limit).effective.native_chunk, Some(4096));
+
+        // One serial graph fits 512K. Keeping a spare media history would
+        // force narrower rows. An explicit partial lane still keeps both.
+        req.ctx = 524_288;
+        req.max_seqs = MaxSeqs::Auto;
+        let single = quote(&req, 118 * GIB);
+        assert_eq!(single.effective.native_chunk, Some(4096));
+        assert_eq!(single.quote.unwrap().media_reserve, 0);
+        req.prefix_reuse = PrefixReuse::Partial;
+        let partial = quote(&req, 118 * GIB);
+        assert!(partial.quote.unwrap().media_reserve > 0);
+        assert!(partial.effective.native_chunk.unwrap() < 4096);
+        req.prefix_reuse = PrefixReuse::Auto;
 
         // A native history, aligned Q8 weights and DFly fit the 4K workspace.
         req.ctx = 1_048_576;

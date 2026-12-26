@@ -447,3 +447,9 @@ Changing the inventory can change the reduction used for narrow rows. Compare wi
 | 1,024 | Prefill | 2.47097 | 0.17261 | 55 | 614 |
 
 Paired distance and top-1 changes stayed within the control on both. The signed increase did not repeat. This tests the two layouts on short excerpts. It does not establish long-context accuracy.
+
+## Keeping one history before shrinking the cap
+
+At 524,288 context the text bank plus a separate idle media history cut the automatic cap to 1,024 even before engine open. Forcing the 170-copy layout admitted a 4K bank at preflight but the opened plan rejected the extra history (`quote_overflow`). Try the same cap with one serial graph first when automatic width allows it. An explicit bank count or partial lane still takes precedence. `hy41_fits_chunk_before_banks` covers both choices.
+
+With a single serial graph and all 377 copies, `57ffd36986fb` fit 4K at 524,288 context and matched the answers from the 20-request media check. It reused 7,989 tokens on continuation and 17 on the Korean prompt. The lane reported exact reuse. Minimum host availability was 6.04 GiB and minimum sampled CUDA free was 4.90 GiB. Full PSI peaked at 1.08% and busy clocks held 2,184–2,190 MHz. This check allocates the history and exercises the modalities with short prompts.
