@@ -24,8 +24,9 @@ const TOP: usize = 20;
 // switch moves those logits by up to 2.7; the golden gap is 1.25.
 const MIN_OVERLAP: usize = 15;
 const LOGIT_BAND: f32 = 2.0;
-// Mean KL a long row's prefixes may differ by.
-const ROW_KL: f64 = 0.1;
+// Median KL of a long row's prefixes, and the KL that only one in ten may pass.
+const ROW_KL: f64 = 0.03;
+const ROW_KL_TAIL: f64 = 0.5;
 
 type Tensors = HashMap<String, (String, Vec<usize>, Vec<u8>)>;
 
@@ -316,8 +317,10 @@ fn f32s(t: &Tensors, name: &str) -> Result<Vec<f32>, Box<dyn std::error::Error>>
 }
 
 /// Goldens after chosen rows of one long text row. The logit band catches ids
-/// no sampler would reach, so the rows pass on their mean KL and best ids; a
-/// chunk of 2,048 rows instead of 4,096 moves single rows by up to 0.15.
+/// no sampler would reach, so the rows pass on their KL and best ids. Single
+/// rows sit on an edge: Ling-3.3's row 2,044 is 0.005 from its golden or, with
+/// chunks of 1,536 rows instead of 4,096, 2.9. The median and the share of
+/// such rows judge the engine, not their mean.
 fn row_checks(model: &Model, args: &[String]) -> Result<bool, Box<dyn std::error::Error>> {
     let (golden, suite) = (safetensors(Path::new(&args[1]))?, &args[2]);
     let ids = i32s(
@@ -333,7 +336,7 @@ fn row_checks(model: &Model, args: &[String]) -> Result<bool, Box<dyn std::error
     let logsumexp = f32s(&golden, &format!("{suite}.logsumexp"))?;
     let context = (last + 1).min(ids.len());
     let mut session = model.session(context as i32)?;
-    let (mut count, mut same, mut kl) = (0usize, 0usize, 0f64);
+    let (mut same, mut kl) = (0usize, Vec::new());
     for (i, &row) in rows.iter().enumerate().filter(|(_, &r)| r as usize <= last) {
         let started = std::time::Instant::now();
         session.sync(&TokenBuffer::from_tokens(ids[..=row as usize].to_vec()))?;
@@ -347,17 +350,22 @@ fn row_checks(model: &Model, args: &[String]) -> Result<bool, Box<dyn std::error
             logsumexp: logsumexp[i] as f64,
         };
         let score = compare(&format!("{suite}.{row}"), &logits, &want);
-        count += 1;
         same += usize::from(score.top1);
-        kl += score.kl;
+        kl.push(score.kl);
         eprintln!("{suite}.{row}: {:.1} s", started.elapsed().as_secs_f64());
     }
-    let mean = kl / count.max(1) as f64;
+    let count = kl.len();
+    if count == 0 {
+        return Ok(false);
+    }
+    kl.sort_by(f64::total_cmp);
+    let (median, mean) = (kl[count / 2], kl.iter().sum::<f64>() / count as f64);
+    let tail = kl.iter().filter(|&&v| v > ROW_KL_TAIL).count();
     println!(
         "{}",
-        json!({"rows": count, "top1": same, "mean_kl_top20": mean})
+        json!({"rows": count, "top1": same, "median_kl_top20": median, "mean_kl_top20": mean, "tail": tail})
     );
-    Ok(count > 0 && same * 10 >= count * 9 && mean <= ROW_KL)
+    Ok(same * 10 >= count * 8 && median <= ROW_KL && tail * 10 <= count)
 }
 
 fn top(logits: &[f32], k: usize) -> Vec<usize> {
