@@ -502,6 +502,12 @@ static bool l31_logits(ds4_ling31_graph *g, const ds4_model *m, const ds4_weight
     return true;
 }
 
+// The read that ends a step. Waiting for the device first returns 0.5 ms
+// sooner than the wait inside the copy (51.28 -> 50.78 ms a token).
+static bool l31_step_read(const ds4_gpu_tensor *t, uint64_t offset, void *out, uint64_t bytes) {
+    return ds4_gpu_synchronize() && ds4_gpu_tensor_read(t, offset, out, bytes);
+}
+
 // Projections of one input: prefill prepares it once (Q8_1 / FP16 / BF16);
 // one decode token streams KDA's five 8192 x 4096 Q4_K matrices in a single
 // launch (410 -> 380 us per layer), each output equal to its own launch:

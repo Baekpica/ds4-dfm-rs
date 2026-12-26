@@ -13,7 +13,7 @@ static int ling31_session_fail(ds4_session *s, char *err, size_t errlen) {
 }
 
 static bool ling31_read_logits(ds4_session *s) {
-    if (!ds4_gpu_tensor_read(s->ling31_graph.logits, 0, s->logits, (uint64_t)DS4_N_VOCAB * sizeof(float))) {
+    if (!l31_step_read(s->ling31_graph.logits, 0, s->logits, (uint64_t)DS4_N_VOCAB * sizeof(float))) {
         return false;
     }
     for (uint32_t i = 0; i < DS4_N_VOCAB; i++) {

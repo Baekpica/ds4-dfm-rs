@@ -275,7 +275,7 @@ static bool l33_verify(ds4_ling31_graph *g, const ds4_model *m, const ds4_weight
     bool ok = ran && l33_context(g, m, w, n, pos) && l31_norm(g, m, g->norm, g->cur, w->output_norm, n, L31_EMBD) &&
         l31_logits(g, m, w, g->dspark.logits, g->norm, n) &&
         ds4_gpu_argmax_rows_tensor(g->token, g->dspark.logits, DS4_N_VOCAB, n) &&
-        ds4_gpu_tensor_read(g->token, 0u, target, (uint64_t)n * sizeof(*target));
+        l31_step_read(g->token, 0u, target, (uint64_t)n * sizeof(*target));
     for (uint32_t i = 0; ok && i < n; i++) { ok = target[i] >= 0 && (uint32_t)target[i] < DS4_N_VOCAB; }
     return ok;
 }
@@ -294,7 +294,7 @@ static bool l33_land(ds4_ling31_graph *g, uint32_t keep, float *logits) {
     }
     l33_state_swap(g);
     if (!ds4_gpu_gvq_copy(g->logits, 0u, g->dspark.logits, (keep - 1u) * vocab, vocab, 1u) ||
-        !ds4_gpu_tensor_read(g->dspark.logits, (keep - 1u) * vocab, logits, vocab)) { return false; }
+        !l31_step_read(g->dspark.logits, (keep - 1u) * vocab, logits, vocab)) { return false; }
     g->position = g->mtp_start + keep;
     g->mtp_n = 0u;
     return true;

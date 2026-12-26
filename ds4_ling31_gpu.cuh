@@ -155,6 +155,13 @@ extern "C" void ds4_gpu_l32_linear(ds4_gvq_ctx *gvq) {
     if (gvq->q4m_stage == GLMVQ_Q4M_WHOLE_ROW && !l31_env_off("DS4_LING32_Q4_VERIFY")) {
         gvq->q4m_stage = GLMVQ_Q4M_FIT_ROW;
     }
+    // Decode and verify rows: streaming Q4_K blocks, one SIMT BF16 kernel and
+    // chained launches up to a DSpark verify's six rows.
+    gvq->q4s = gvq->q4_mma && gvq->q4m_stage == GLMVQ_Q4M_FIT_ROW && !l31_env_off("DS4_LING33_Q4_ROWS");
+    if (gvq->q4s) {
+        gvq->dot_rows = GLMVQ_DOT_WIDE_TOKENS;
+        g_gvq_pdl_rows = max(g_gvq_pdl_rows, (uint32_t)DS4_L33_VERIFY);
+    }
 #ifdef DS4_CUDA_HAVE_MXF4
     // Without setmaxnreg (arch-specific targets only) its accumulators spill.
     gvq->q4f8 = !l31_env_off("DS4_LING31_Q4F8") && cuda_ok(glmvq_q4f8_init(), "Q4 E4M3 prefill");
@@ -689,6 +696,14 @@ extern "C" int ds4_gpu_l31_gate_up(ds4_gvq_ctx *ctx, ds4_gpu_tensor *mid, uint32
     if (ctx->model->records[gate].type != GVQ_TYPE_Q4 || ctx->model->records[up].type != GVQ_TYPE_Q4 ||
         g.rows != u.rows || g.cols != u.cols || (rows == 1 && g.rows > GVQ_GATE_UP_ONE_ROW_MAX) ||
         !gvq_floats(input, (uint64_t)rows * g.cols) || !gvq_floats(mid, (uint64_t)rows * g.rows)) { return 0; }
+    if (ctx->q4s && g.cols >= GVQ_Q4S_COLS) {
+        glmvq_q4s_group group = {};
+        group.weight[0] = (const uint8_t *)g.data;
+        group.up = (const uint8_t *)u.data;
+        group.out[0] = (float *)mid->ptr;
+        return cuda_ok(glmvq_q4s_decode<GLMVQ_Q4M_SWIGLU_SILU>(group, 1, (const float *)input->ptr, g.rows, g.cols, rows,
+            limit, ctx->stream, gvq_mode(rows)), "Ling-3.1 Q4 gate/up rows");
+    }
     return cuda_ok(glmvq_q4m_swiglu<GLMVQ_Q4M_SWIGLU_SILU>(g.data, u.data, (const float *)input->ptr,
         (float *)mid->ptr, g.rows, g.cols, rows, limit, ctx->stream, gvq_mode(rows)), "Ling-3.1 Q4 gate/up");
 }

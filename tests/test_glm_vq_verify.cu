@@ -181,6 +181,47 @@ static int q4m_swiglu_case(uint32_t rows, uint32_t cols, uint32_t tokens) {
     return differ != 0;
 }
 
+// Outputs of the same products added in another order: a rare BF16 step apart.
+static bool q4s_near(const std::vector<float> &ref, const std::vector<float> &got) {
+    size_t moved = 0;
+    for (size_t i = 0; i < ref.size(); i++) {
+        moved += ref[i] != got[i];
+        if (!(fabsf(ref[i] - got[i]) <= fabsf(ref[i]) * 0x1p-6f + 0.02f)) { return false; }
+    }
+    return moved * 200 <= ref.size();
+}
+
+// The streaming blocks against the tile: a group of matrices, and SwiGLU over two.
+static int q4s_case(uint32_t count, uint32_t rows, uint32_t cols, uint32_t tokens) {
+    const size_t n = (size_t)tokens * rows;
+    std::normal_distribution<float> nd(0, 1);
+    std::vector<float> x((size_t)tokens * cols);
+    for (auto &v : x) { v = __bfloat162float(__float2bfloat16_rn(nd(rng))); }
+    float *dx = up(x), *ref, *got;
+    CK(cudaMalloc(&ref, count * n * 4)); CK(cudaMalloc(&got, count * n * 4));
+    glmvq_q4s_group group = {};
+    for (uint32_t i = 0; i < count; i++) {
+        group.weight[i] = q4_weights(rows, cols);
+        group.out[i] = got + i * n;
+        CK(glmvq_q4m_decode(group.weight[i], dx, ref + i * n, rows, cols, tokens, 0, GLMVQ_LAUNCH_PLAIN));
+    }
+    CK(glmvq_q4s_decode(group, count, dx, rows, cols, tokens, 0.0f, 0, GLMVQ_LAUNCH_PLAIN));
+    CK(cudaDeviceSynchronize());
+    bool same = q4s_near(down(ref, count * n), down(got, count * n));
+    if (count == 2) {
+        CK(glmvq_q4m_swiglu<GLMVQ_Q4M_SWIGLU_SILU>(group.weight[0], group.weight[1], dx, ref, rows, cols, tokens, 1.0f, 0,
+            GLMVQ_LAUNCH_PLAIN));
+        group.up = group.weight[1];
+        CK(glmvq_q4s_decode<GLMVQ_Q4M_SWIGLU_SILU>(group, 1, dx, rows, cols, tokens, 1.0f, 0, GLMVQ_LAUNCH_PLAIN));
+        CK(cudaDeviceSynchronize());
+        same = same && q4s_near(down(ref, n), down(got, n));
+    }
+    printf("q4 stream %u x %ux%u tokens=%u: %s\n", count, rows, cols, tokens, same ? "ok" : "FAIL");
+    for (uint32_t i = 0; i < count; i++) { cudaFree((void *)group.weight[i]); }
+    cudaFree(dx); cudaFree(ref); cudaFree(got);
+    return !same;
+}
+
 static int bf16_case(uint32_t rows, uint32_t cols, uint32_t tokens, glmvq_dot_math math) {
     std::normal_distribution<float> nd(0, 1);
     std::vector<__nv_bfloat16> w((size_t)rows * cols);
@@ -545,12 +586,17 @@ int main(int argc, char **argv) {
         failures += q4m_swiglu_case(2048, 4096, tokens);   // shared expert
         failures += q4m_swiglu_case(1000, 1536, tokens);   // row and stage tails
     }
+    for (uint32_t tokens : {1u, 2u, 5u, 6u, 8u}) {
+        failures += q4s_case(5, 1024, 4096, tokens);   // KDA projections
+        failures += q4s_case(1, 997, 8192, tokens);    // KDA output, a row tail
+        failures += q4s_case(2, 1000, 4096, tokens);   // shared expert gate and up
+    }
     for (uint32_t tokens : {2u, 3u, 4u, 8u}) {
         failures += q4_case(4096, 4096, tokens, &config);   // KDA q/k/v
         failures += q4_case(4096, 8192, tokens, &config);   // KDA output
         failures += q4_case(512, 4096, tokens, &config);    // small: scalar one-token baseline
     }
-    for (uint32_t tokens : {2u, 4u}) {
+    for (uint32_t tokens : {2u, 4u, 5u, 6u, 8u}) {
         failures += bf16_case(4096, 4096, tokens, GLMVQ_DOT_BF16);   // KDA gate projections
         failures += bf16_case(64, 4096, tokens, GLMVQ_DOT_BF16);     // split rows
         failures += bf16_case(288, 4096, tokens, GLMVQ_DOT_F32);     // router

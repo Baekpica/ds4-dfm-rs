@@ -156,6 +156,8 @@ static cudaError_t l33_union_launch(uint8_t *base, const glmvq_source *sources, 
  * whose two best biased scores sum highest, their four best experts, and the
  * unbiased probabilities normalized over those. Ties go to the lower id. */
 __global__ void l33_draft_router(int32_t *ids, float *weights, const float *logits, const float *bias, float scale) {
+    glmvq_pdl_open();
+    glmvq_pdl_wait();
     constexpr uint32_t E = DS4_L33_DRAFT_EXPERTS, G = 8, PER = E / G, KEEP = 4, USED = DS4_L33_DRAFT_USED;
     __shared__ float prob[E], score[E], group[G];
     const uint32_t e = threadIdx.x;

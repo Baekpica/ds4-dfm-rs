@@ -41,7 +41,8 @@ struct ds4_gvq_model {
 // Decode and verify widths chain their launches with programmatic dependent
 // launch (DS4_GLMVQ_PDL=0 turns it off); prefill grids launch normally.
 static glmvq_launch g_gvq_pdl = GLMVQ_LAUNCH_PLAIN;
-static glmvq_launch gvq_mode(uint32_t rows) { return rows <= GVQ_VERIFY_ROWS ? g_gvq_pdl : GLMVQ_LAUNCH_PLAIN; }
+static uint32_t g_gvq_pdl_rows = GVQ_VERIFY_ROWS;   // a family with wider verify passes raises it
+static glmvq_launch gvq_mode(uint32_t rows) { return rows <= g_gvq_pdl_rows ? g_gvq_pdl : GLMVQ_LAUNCH_PLAIN; }
 
 struct ds4_gvq_ctx {
     const ds4_gvq_model *model;
@@ -83,6 +84,8 @@ struct ds4_gvq_ctx {
     uint64_t kv_calls = 0;
     uint64_t fp8_calls = 0;
     glmvq_q4_config q4;
+    bool q4s = false;       // glmvq_q4s for up to eight rows of 4,096 columns and more
+    uint32_t dot_rows = GLMVQ_DOT_TOKENS;   // widest BF16 product on the SIMT kernel
     std::vector<uint8_t> q4p_fit, fp8p_fit;
     std::vector<int32_t> routes;
     std::vector<uint32_t> grouped;
@@ -819,6 +822,26 @@ static int gvq_q4p_run(ds4_gvq_ctx *ctx, ds4_gpu_tensor *const *outs, const uint
     return 1;
 }
 
+/* Up to eight rows of Q4_K matrices on the kernels Ling measured fastest: the
+ * paired streaming blocks from 4,096 columns on, the fitted tile below. One
+ * row keeps the SIMT stream for matrices past GVQ_Q4S_ONE_ROW_MAX rows (the
+ * head: 1,365 against 1,405 us). */
+enum { GVQ_Q4S_COLS = 4096, GVQ_Q4S_ONE_ROW_MAX = 65536 };
+
+static bool gvq_q4s_takes(const ds4_gvq_ctx *ctx, const glmvq_source &s, const float *input, uint32_t rows) {
+    return ctx->q4s && glmvq_q4m_fits(s.data, input, s.cols, rows) && (rows > 1 || s.rows <= GVQ_Q4S_ONE_ROW_MAX);
+}
+
+static cudaError_t gvq_q4s_run(ds4_gvq_ctx *ctx, const glmvq_source &s, const float *input, float *out, uint32_t rows) {
+    if (s.cols < GVQ_Q4S_COLS) {
+        return glmvq_q4m_decode(s.data, input, out, s.rows, s.cols, rows, ctx->stream, gvq_mode(rows), ctx->q4m_stage);
+    }
+    glmvq_q4s_group group = {};
+    group.weight[0] = (const uint8_t *)s.data;
+    group.out[0] = out;
+    return glmvq_q4s_decode(group, 1, input, s.rows, s.cols, rows, 0.0f, ctx->stream, gvq_mode(rows));
+}
+
 extern "C" int ds4_gpu_gvq_linear(ds4_gvq_ctx *ctx, ds4_gpu_tensor *out, uint32_t index,
         const ds4_gpu_tensor *input, uint32_t rows, ds4_gvq_math math) {
     if (!ctx || !rows || index >= ctx->model->source.size()) { return 0; }
@@ -837,7 +860,7 @@ extern "C" int ds4_gpu_gvq_linear(ds4_gvq_ctx *ctx, ds4_gpu_tensor *out, uint32_
                 "GLM VQ FP8 decode");
         }
     }
-    if (type == GVQ_TYPE_BF16 && ctx->direct_bf16 && rows <= GLMVQ_DOT_TOKENS &&
+    if (type == GVQ_TYPE_BF16 && ctx->direct_bf16 && rows <= ctx->dot_rows &&
         glmvq_bf16_fits(s.data, input->ptr, out->ptr, s.cols)) {
         ctx->bf16_calls++;
         return cuda_ok(glmvq_bf16_decode(s.data, (const float *)input->ptr, (float *)out->ptr,
@@ -848,6 +871,9 @@ extern "C" int ds4_gpu_gvq_linear(ds4_gvq_ctx *ctx, ds4_gpu_tensor *out, uint32_
         if (math != DS4_GVQ_BF16) { return 0; }
         // Verify widths read each weight once on tensor cores; one row keeps
         // the SIMT stream. DS4_GLMVQ_Q4_MMA=0 keeps SIMT for every width.
+        if (gvq_q4s_takes(ctx, s, (const float *)input->ptr, rows)) {
+            return cuda_ok(gvq_q4s_run(ctx, s, (const float *)input->ptr, (float *)out->ptr, rows), "GLM VQ Q4 rows");
+        }
         if (rows > 1 && ctx->q4_mma && glmvq_q4m_fits(s.data, (const float *)input->ptr, s.cols, rows)) {
             return cuda_ok(glmvq_q4m_decode(s.data, (const float *)input->ptr, (float *)out->ptr,
                 s.rows, s.cols, rows, ctx->stream, gvq_mode(rows), ctx->q4m_stage), "GLM VQ Q4 MMA");
@@ -902,6 +928,27 @@ extern "C" int ds4_gpu_gvq_linear_bf16(ds4_gvq_ctx *ctx, ds4_gpu_tensor *out, ui
 
 enum { GVQ_LINEAR_MANY = 5 };
 
+// Matrices of one shape in a single launch of the streaming blocks.
+static bool gvq_q4s_many(ds4_gvq_ctx *ctx, ds4_gpu_tensor *const *outs, const uint32_t *weights, uint32_t count,
+        const ds4_gpu_tensor *input, uint32_t rows, ds4_gvq_math math) {
+    if (!ctx->q4s || !ctx->direct_q4 || math != DS4_GVQ_BF16 || count < 2 || count > GLMVQ_Q4_MANY || rows > GLMVQ_Q4M_TOKENS) {
+        return false;
+    }
+    glmvq_q4s_group group = {};
+    for (uint32_t c = 0; c < count; c++) {
+        if (weights[c] >= ctx->model->source.size() || ctx->model->records[weights[c]].type != GVQ_TYPE_Q4) { return false; }
+        const glmvq_source &s = ctx->model->source[weights[c]], &first = ctx->model->source[weights[0]];
+        if (s.rows != first.rows || s.cols != first.cols || s.cols < GVQ_Q4S_COLS ||
+            !gvq_floats(outs[c], (uint64_t)rows * s.rows)) { return false; }
+        group.weight[c] = (const uint8_t *)s.data;
+        group.out[c] = (float *)outs[c]->ptr;
+    }
+    const glmvq_source &s = ctx->model->source[weights[0]];
+    return gvq_floats(input, (uint64_t)rows * s.cols) &&
+        glmvq_q4s_decode(group, count, (const float *)input->ptr, s.rows, s.cols, rows, 0.0f, ctx->stream, gvq_mode(rows)) ==
+            cudaSuccess;
+}
+
 /* Matrices sharing one input. Prefill Q4_K quantizes it to Q8_1 once and
  * BF16 converts it once (each output otherwise as ds4_gpu_gvq_linear, so
  * results are unchanged); other shapes and widths run one call each. */
@@ -909,7 +956,8 @@ extern "C" int ds4_gpu_gvq_linear_many(ds4_gvq_ctx *ctx, ds4_gpu_tensor *const *
         const uint32_t *weights, uint32_t count, const ds4_gpu_tensor *input, uint32_t rows, ds4_gvq_math math) {
     if (!ctx || !outs || !weights || !count || count > GVQ_LINEAR_MANY || !rows || !gvq_stream(ctx)) { return 0; }
     bool q4 = ctx->direct_q4 && !ctx->q4_round && rows > GLMVQ_Q4_WARPS && math == DS4_GVQ_BF16;
-    bool bf16 = rows > GLMVQ_DOT_TOKENS && math == DS4_GVQ_BF16;
+    bool bf16 = rows > ctx->dot_rows && math == DS4_GVQ_BF16;
+    if (gvq_q4s_many(ctx, outs, weights, count, input, rows, math)) { return cuda_ok(cudaGetLastError(), "GLM VQ Q4 group"); }
     uint32_t cols = 0, widest = 0;
     for (uint32_t c = 0; c < count; c++) {
         if (weights[c] >= ctx->model->source.size()) { return 0; }

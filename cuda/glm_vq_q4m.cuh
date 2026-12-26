@@ -237,6 +237,112 @@ using glmvq_q4m_row = glmvq_q4m_shape<GLMVQ_Q4M_TILES, GLMVQ_Q4M_ROW, GLMVQ_Q4M_
 static constexpr auto glmvq_q4m_row_kernel =
     glmvq_q4m<GLMVQ_Q4M_TILES, GLMVQ_Q4M_ROW, GLMVQ_Q4M_ROW, GLMVQ_Q4M_STAGES, GLMVQ_Q4M_PLAIN>;
 
+static bool glmvq_q4m_fits(const void *weight, const float *input, uint32_t cols, uint32_t tokens) {
+    return tokens && tokens <= GLMVQ_Q4M_TOKENS && cols && cols % GLMVQ_Q4_BLOCK == 0 &&
+        (uintptr_t)weight % 16 == 0 && (uintptr_t)input % 16 == 0;
+}
+
+/* The same products behind plain streaming loads. A lone 16-warp block per SM
+ * leaves the memory idle while it multiplies, and cp.async fills the stage
+ * more slowly than __ldcs does. Here two 8-warp blocks share an SM, one
+ * loading while the other multiplies, a segment of CHUNK blocks at a time, and
+ * matrices of one shape and input share a launch. Five 8,192 x 4,096
+ * matrices out of the cache, us each at 1 / 3 / 6 tokens: glmvq_q4m 88 / 86 /
+ * 91, these 74 / 74 / 76; one token's stream, the memory's limit, takes 73. */
+struct glmvq_q4s_group {
+    const uint8_t *weight[GLMVQ_Q4_MANY], *up;  // `up`: SwiGLU's second matrix
+    float *out[GLMVQ_Q4_MANY];
+};
+
+template <uint32_t WARPS, uint32_t CHUNK, glmvq_q4m_epilogue EPI = GLMVQ_Q4M_PLAIN>
+__global__ void __launch_bounds__(WARPS * 32, 2) glmvq_q4s(glmvq_q4s_group group, const float *input,
+        uint32_t cols, uint32_t rows, uint32_t tokens, float limit) {
+    using shape = glmvq_q4m_shape<1, WARPS, CHUNK, 1>;
+    constexpr bool pair = EPI != GLMVQ_Q4M_PLAIN;
+    constexpr uint32_t outs = pair ? 8 : 16;
+    extern __shared__ uint4 glmvq_q4s_smem[];
+    __shared__ float red[WARPS][16][GLMVQ_Q4M_TOKENS];
+    uint8_t *staged = (uint8_t *)glmvq_q4s_smem;
+    glmvq_pdl_open();
+    const uint32_t lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, c = lane & 3;
+    const uint32_t blocks = cols / GLMVQ_Q4_BLOCK, chunks = (blocks + CHUNK - 1) / CHUNK;
+    const uint32_t each = (rows + outs - 1) / outs, matrix = blockIdx.x / each, row0 = blockIdx.x % each * outs;
+    const uint64_t row_bytes = (uint64_t)blocks * GLMVQ_Q4_BYTES;
+    // Selected by compares: a dynamic index would copy the parameters to every thread's stack.
+    const uint8_t *weight = group.weight[0];
+    float *out = group.out[0];
+    #pragma unroll
+    for (uint32_t i = 1; i < GLMVQ_Q4_MANY; i++) { if (matrix == i) { weight = group.weight[i]; out = group.out[i]; } }
+
+    const auto load = [&](uint32_t j) {
+        const uint32_t first = j * CHUNK, pieces = min(CHUNK, blocks - first) * (GLMVQ_Q4_BYTES / 16);
+        const uint64_t offset = (uint64_t)row0 * row_bytes + first * GLMVQ_Q4_BYTES;
+        for (uint32_t i = threadIdx.x; i < 16 * pieces; i += WARPS * 32) {
+            const uint32_t r = i / pieces, piece = i % pieces, local = pair ? r % outs : r;
+            if (row0 + local >= rows) { continue; }
+            const uint8_t *src = (pair && r >= outs ? group.up : weight) + offset + local * row_bytes;
+            *(uint4 *)(staged + r * shape::stride + piece * 16) = __ldcs((const uint4 *)(src + piece * 16));
+        }
+        __syncthreads();
+    };
+    load(0);
+    glmvq_pdl_wait();
+
+    float sum[1][4] = {};
+    for (uint32_t j = 0; j < chunks; j++) {
+        if (j) {
+            __syncthreads();
+            load(j);
+        }
+        for (uint32_t k = warp; k < CHUNK && j * CHUNK + k < blocks; k += WARPS) {
+            glmvq_q4m_block<1, shape::stride>(staged + k * GLMVQ_Q4_BYTES, input, cols, j * CHUNK + k, tokens, sum);
+        }
+    }
+
+    red[warp][g][2 * c] = sum[0][0];
+    red[warp][g][2 * c + 1] = sum[0][1];
+    red[warp][g + 8][2 * c] = sum[0][2];
+    red[warp][g + 8][2 * c + 1] = sum[0][3];
+    __syncthreads();
+    const auto total = [&](uint32_t r, uint32_t n) {
+        float value = red[0][r][n];
+        #pragma unroll
+        for (uint32_t w = 1; w < WARPS; w++) { value += red[w][r][n]; }
+        return __bfloat162float(__float2bfloat16_rn(value));
+    };
+    for (uint32_t i = threadIdx.x; i < outs * tokens; i += WARPS * 32) {
+        const uint32_t r = i % outs, n = i / outs;
+        if (row0 + r >= rows) { continue; }
+        float *to = out + (uint64_t)n * rows + row0 + r;
+        if constexpr (EPI == GLMVQ_Q4M_SWIGLU_SILU) {
+            *to = glmvq_swiglu_value<GLMVQ_CLAMP_SILU>(total(r, n), total(r + outs, n), limit);
+        } else if constexpr (EPI == GLMVQ_Q4M_SWIGLU) {
+            *to = glmvq_swiglu_value(total(r, n), total(r + outs, n), limit);
+        } else {
+            *to = total(r, n);
+        }
+    }
+}
+
+// Segments of whole rows up to 4,096 columns; longer rows take several.
+enum { GLMVQ_Q4S_WARPS = 8, GLMVQ_Q4S_CHUNK = 16 };
+using glmvq_q4s_shape = glmvq_q4m_shape<1, GLMVQ_Q4S_WARPS, GLMVQ_Q4S_CHUNK, 1>;
+
+// `count` matrices of rows x cols on one input; SwiGLU: gate in weight[0], `up` beside it.
+template <glmvq_q4m_epilogue EPI = GLMVQ_Q4M_PLAIN>
+static cudaError_t glmvq_q4s_decode(const glmvq_q4s_group &group, uint32_t count, const float *input,
+        uint32_t rows, uint32_t cols, uint32_t tokens, float limit, cudaStream_t stream, glmvq_launch launch) {
+    if (!count || count > GLMVQ_Q4_MANY || !rows || !input || (EPI != GLMVQ_Q4M_PLAIN && (count != 1 || !group.up))) {
+        return cudaErrorInvalidValue;
+    }
+    for (uint32_t i = 0; i < count; i++) {
+        if (!group.out[i] || !glmvq_q4m_fits(group.weight[i], input, cols, tokens)) { return cudaErrorInvalidValue; }
+    }
+    constexpr uint32_t outs = EPI == GLMVQ_Q4M_PLAIN ? 16 : 8;
+    return glmvq_launch_kernel(launch, glmvq_q4s<GLMVQ_Q4S_WARPS, GLMVQ_Q4S_CHUNK, EPI>, count * ((rows + outs - 1) / outs),
+        GLMVQ_Q4S_WARPS * 32, glmvq_q4s_shape::smem, stream, group, input, cols, rows, tokens, limit);
+}
+
 static cudaError_t glmvq_q4m_prepare() {
     cudaError_t err = cudaFuncSetAttribute(glmvq_q4m_kernel<GLMVQ_Q4M_PLAIN>,
         cudaFuncAttributeMaxDynamicSharedMemorySize, glmvq_q4m_prod::smem);
@@ -252,12 +358,15 @@ static cudaError_t glmvq_q4m_prepare() {
         err = cudaFuncSetAttribute(glmvq_q4m_kernel<GLMVQ_Q4M_SWIGLU_SILU>,
             cudaFuncAttributeMaxDynamicSharedMemorySize, glmvq_q4m_prod::smem);
     }
+    if (err == cudaSuccess) {
+        err = cudaFuncSetAttribute(glmvq_q4s<GLMVQ_Q4S_WARPS, GLMVQ_Q4S_CHUNK, GLMVQ_Q4M_PLAIN>,
+            cudaFuncAttributeMaxDynamicSharedMemorySize, glmvq_q4s_shape::smem);
+    }
+    if (err == cudaSuccess) {
+        err = cudaFuncSetAttribute(glmvq_q4s<GLMVQ_Q4S_WARPS, GLMVQ_Q4S_CHUNK, GLMVQ_Q4M_SWIGLU_SILU>,
+            cudaFuncAttributeMaxDynamicSharedMemorySize, glmvq_q4s_shape::smem);
+    }
     return err;
-}
-
-static bool glmvq_q4m_fits(const void *weight, const float *input, uint32_t cols, uint32_t tokens) {
-    return tokens && tokens <= GLMVQ_Q4M_TOKENS && cols && cols % GLMVQ_Q4_BLOCK == 0 &&
-        (uintptr_t)weight % 16 == 0 && (uintptr_t)input % 16 == 0;
 }
 
 static cudaError_t glmvq_q4m_decode(const void *weight, const float *input, float *out,
