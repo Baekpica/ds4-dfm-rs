@@ -82,6 +82,7 @@ The [Hy4 switches](hy4-flash-mxq.md) apply. `DS4_HY4_FP16_MOE=0` and the MMQ exp
 - `DS4_HY41_CONFIDENCE=0` restores fixed-width verification with Q8_0 DFly2.1 at depth two.
 - `DS4_HY41_VISION_READAHEAD=0` restores per-frame page drops and skips the first projector read ahead.
 - `DS4_HY41_VISION_FLASH=0` uses dense attention even for large frames.
+- `DS4_HY41_REPEAT_FRAME=0` encodes every video frame.
 
 ## Limits
 

@@ -276,3 +276,17 @@ Most prompts strongly favor one token. This is a focused regression gate. The se
 | Invoice | 2721.2, 2738.4 | 1775.6, 1767.6 | -35.1% |
 | Earth | 704.0, 711.1 | 682.2, 693.7 | -2.8% |
 | Final text | 213.7, 213.8 | 215.7, 215.5 | +0.9% |
+
+## Repeated frames
+
+SigLIP encodes one frame independently. In the dense profile four green frames took 657 ms before text embedding but had only 40 ms of kernels. A frame still stages the whole tower even when the immediately preceding RGB bytes match. Compare the decoded RGB slices, then copy already projected rows on a match. This compares within one video, retains every frame, newline and position and allocates no additional buffer. Distinct frames still pay for the byte comparison, which can scan the full frame if only the last pixel differs.
+
+`repeat_keeps_frame_rows` in `hy4/media.rs` changes the last byte of a 32² frame in the sequence A A B B A. Three calls yield the five original feature planes. Instrumentation showed four → one encoder calls for green and four → two for the changing clip. All projected rows and prompt logits matched the corresponding path without reuse. This gain requires adjacent byte-identical decoded frames.
+
+| Request | C ms | D ms | Median change |
+|---|---:|---:|---:|
+| Text, 2,238 tokens | 2111.7, 2099.2 | 2099.8, 2099.3 | -0.3% |
+| Green MP4 | 1019.7, 1021.5 | 826.6, 823.6 | -19.2% |
+| Red → blue MP4 | 893.9, 904.3 | 759.0, 756.6 | -15.7% |
+| Two stills | 741.5, 735.1 | 725.1, 731.9 | -1.3% |
+| Final text | 215.7, 215.5 | 215.5, 217.6 | +0.4% |
