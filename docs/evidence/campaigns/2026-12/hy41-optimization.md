@@ -411,3 +411,39 @@ On top of `138ebc32`, Hy4.1 reuses three dead attention buffers per graph. The a
 This saves 90,112 floats per row, or 1.375 GiB at 4K. The 4K scratch quote fell from 3.55 to 2.18 GiB. In the same 20-request test, `cb878fac6a37` matched both shared runs on every response and cache count. First text took 5.944 s, first image 0.781 s and all media 11.415 s. Minimum available rose to 9.50 GiB. Busy clocks were 2,184–2,190 MHz and full PSI was zero. This changes storage only.
 
 The synthetic 118 GiB case in `hy41_fits_chunk_before_banks` went from a 2K quote to 4K. A real 1M boot with Q8 copies still refused its first 7,987-token request after opening at 2K. Without the copies, a 4K server passed the first request, repeat, continuation and two fresh prompts with 8.40 GiB available at minimum. Both used Q8_0 DFly2.1 depth two and a 2 GiB disk cache. A quote alone cannot qualify the configuration.
+
+## Fitting native history
+
+A 1,048,576-context server priced 102.29 GiB of weights including 377 aligned Q8 copies. After open it cut the cap to 2,048. The first 7,987-token request still returned HTTP 503. The ready sample showed 13.23 GiB available on the host and 12.53 GiB from CUDA. The host quote for history, workspace and the 4 GiB floor was 13.47 GiB. On this integrated GPU `ds4_gpu_mem_observe` used the larger reading. Neither the watchdog nor the OOM killer stopped that run.
+
+Omitting every copy restored service but lost the aligned wide projections. In an Nsight Systems capture of one 65,536-token prefill at `138ebc32` (performance binary `f656525ddcb3`, 4K cap), `dense_q8_d2r_kernel` took 6.110 s of 49.526 s. The five grid sizes accounted for 2,720 launches, 170 per chunk. Keep copies for these projections only when the full set is too expensive. On this artifact they use 2.918 GiB, down from 5.758. The raw MMQ blocks stay resident in all modes. Narrow rows without a copy use the existing raw kernel.
+
+A local serial boot can select this layout once before the weight upload. For the full-copy quote, compare bytes left above the requested floor with the GB10 startup cost. With weights subtracted from the drop in host availability between launch and readiness, this ranged from 1.97 to 3.92 GiB across the six single-history runs. The 4 GiB comparison selects the layout. It does not increase the admission floor. Reprice the selected weights and leave the server's normal fit and request checks active. Explicit layout choices win. `hy41_serial_q8_budget` tests the threshold and `hy41_prices_q8_copies` prices both inventories against the native counts.
+
+### Repeated requests with 1M allocated
+
+Fresh one-history HTTP servers. Each processed 20 growing prefixes of the same novel through 65,536 tokens, with no disk cache. Append 1K, 2K, 5K, 4K, 4K four times. Request one greedy token per turn, then 128 on turn 20. The next prompt can also reuse that last token if it matches the novel. Divide total newly computed tokens by summed prefill seconds derived from reported rates. The 4K column includes just the eight 4K appends. Single runs per cell, Q8_0 DFly2.1 at depth two, no guard trips.
+
+| Q8 copies | Cap | New tokens | Overall tok/s | 4K appends tok/s | Last decode tok/s | Min host GiB | Peak full PSI avg10 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| None | 2K | 65,521 | 1,112.8 | 1,138.0 | 19.6 | 9.53 | 0% |
+| None | 4K | 65,522 | 1,173.9 | 1,225.2 | 20.7 | 8.30 | 0% |
+| Prefill | 4K | 65,521 | 1,214.7 | 1,272.3 | 19.6 | 5.09 | 0.18% |
+| Prefill | 2K | 65,521 | 1,160.5 | 1,189.3 | 19.7 | 6.44 | 0% |
+
+The 4K cap gained 5.49% without copies and 4.68% with the prefill set. Retaining this set gained 4.28% at 2K and 3.48% at 4K over no copies. The 170-copy runs used server `a344411d9c0e`, the no-copy runs `cb878fac6a37`. Busy clocks held 2,177–2,190 MHz. The short and overlapping 1K and 2K steps show no consistent gain. The last decode samples vary with accepted drafts.
+
+### Q8 layout and teacher forcing
+
+Changing the inventory can change the reduction used for narrow rows. Compare with all copies and use the original 1M no-copy layout as the arithmetic control. Run `hy4_quality` with Q8_0 DFly2.1 depth two. The 387-position check above showed a larger signed loss shift for the prefill set. Repeat with separate text at `6ad42ae0`. Take zero-based token IDs 2048–3328 inclusive from each of the novel, the optimization playbook, `serving_host.rs` and `ds4_hy4_gpu.cuh`. Start after 1,024 prompt tokens and compare predictions at positions 1024–1279 in each excerpt.
+
+| Positions | Copies | NLL | Mean absolute paired difference | Top-1 changes | Correct |
+|---|---|---:|---:|---:|---:|
+| 387 | All | 1.79660 | — | — | 253 |
+| 387 | None | 1.81128 | 0.10368 | 15 | 248 |
+| 387 | Prefill | 1.82578 | 0.10144 | 9 | 251 |
+| 1,024 | All | 2.47113 | — | — | 614 |
+| 1,024 | None | 2.47028 | 0.21364 | 56 | 612 |
+| 1,024 | Prefill | 2.47097 | 0.17261 | 55 | 614 |
+
+Paired distance and top-1 changes stayed within the control on both. The signed increase did not repeat. This tests the two layouts on short excerpts. It does not establish long-context accuracy.

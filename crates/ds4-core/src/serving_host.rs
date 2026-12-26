@@ -1253,6 +1253,26 @@ pub struct WeightSlice {
     pub output: bool,
 }
 
+// Count only the additive copies. The Hy4.1 prefill set keeps Q-B, gate,
+// the two 3,072-output FFN matrices, Engram and the first dense gate/up.
+fn hy4_aligned_bytes(variant: Variant, recipe: Option<crate::hy4::Recipe>) -> u64 {
+    let heads = (11 * 32 + 30 * 64) * 256u64;
+    let dense = recipe.is_some_and(crate::hy4::Recipe::q8_dense);
+    let mut weights = heads * (1024 + 3072);
+    if dense {
+        weights += 41 * 2 * 3072 * 1536 + 4 * 1536 * 15360 + 2 * 3072 * 13824;
+    }
+    if variant != Variant::Hy41FlashVq || std::env::var("DS4_HY41_Q8_PREFILL").as_deref() != Ok("1")
+    {
+        // Output projection, Q-A, the three smaller FFN matrices and head.
+        weights += heads * 3072;
+        if dense {
+            weights += 42 * 3072 * 1024 + 41 * 3 * 3072 * 1536 + 3072 * 120832;
+        }
+    }
+    weights / Q8_0_WEIGHTS * Q8_0_BYTES
+}
+
 /// Live host observation + GGUF span. Used by the CLI pre-open and post-fit.
 ///
 /// After `Model::open` / fit, mapped weights and the fitted runtime have
@@ -1303,25 +1323,9 @@ pub fn attach_host_quote(
             weights_bytes -= INTELLECT4_HALVED;
         }
     }
-    // All three Hy4 Q8 projections.
     if q8_copies && caps.family == ModelFamily::Hy4 {
-        // Eleven 32-head and thirty 64-head layers; 34 bytes per Q8_0 block.
-        weights_bytes += (11 * 32 + 30 * 64) * 256u64 * (1024 + 2 * 3072) / 32 * 34;
-        // MQ-Q5-Q8 adds the Q8_0 matrices the repack admits: 42 q_a, five
-        // 3072 x 1536 FFN projections in 41 layers, four engram_kv, the
-        // leading FFN's gate/up and the head (kv_a and k_b/v_b are not).
-        if model_path
-            .and_then(|p| crate::hy4::recipe(p).ok())
-            .is_some_and(|r| r.q8_dense())
-        {
-            weights_bytes += (42 * 3072 * 1024
-                + 41 * 5 * 3072 * 1536
-                + 4 * 1536 * 15360
-                + 2 * 3072 * 13824
-                + 3072 * 120832u64)
-                / 32
-                * 34;
-        }
+        let recipe = model_path.and_then(|p| crate::hy4::recipe(p).ok());
+        weights_bytes += hy4_aligned_bytes(caps.variant, recipe);
     }
     // A Gemma-4 host-cold lane does not put the mapping on the device: the
     // map install promotes every non-cold tensor and leaves each cold record
@@ -6197,6 +6201,24 @@ mod tests {
         assert_eq!(quote(119 * GIB), Some(crate::hy4::PREFILL / 2));
         // Halving stops at the floor even when nothing fits.
         assert_eq!(quote(100 * GIB), Some(crate::hy4::PREFILL_MIN));
+    }
+
+    #[test]
+    fn hy41_prices_q8_copies() {
+        let _env = lock_test_env();
+        let _mode = EnvGuard::unset("DS4_HY41_Q8_PREFILL");
+        let variant = Variant::Hy41FlashVq;
+        let full = hy4_aligned_bytes(variant, Some(crate::hy4::Recipe::VqQ8));
+        assert_eq!(full, 6_182_764_544);
+        let _pin = EnvGuard::set("DS4_HY41_Q8_PREFILL", "1");
+        assert_eq!(
+            hy4_aligned_bytes(variant, Some(crate::hy4::Recipe::VqQ8)),
+            3_132_882_944
+        );
+        assert_eq!(
+            hy4_aligned_bytes(Variant::Hy4FlashMxq, Some(crate::hy4::Recipe::Mq5Q8)),
+            full
+        );
     }
 
     #[test]

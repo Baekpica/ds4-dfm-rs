@@ -1055,6 +1055,24 @@ fn print_plan(cfg: &ServerConfig) {
     }
 }
 
+// The GB10 boot spent up to 3.92 GiB outside the priced weights before
+// its first serial allocation. Trim optional copies only under that pressure.
+const HY41_OPEN_BYTES: u64 = 4 << 30;
+const HY41_PREFILL_Q8: &str = "DS4_HY41_Q8_PREFILL";
+
+fn trim_hy41_q8(req: &ServingRequest, caps: ServingCaps, facts: &EngineFacts) -> bool {
+    if caps.variant != ds4_core::Variant::Hy41FlashVq
+        || req.backend != Backend::Cuda
+        || req.distribution != Distribution::Single
+        || (facts.cont_lane != Some(false) && req.max_seqs != MaxSeqs::Off)
+    {
+        return false;
+    }
+    resolve_plan(req, Some(caps), facts)
+        .quote
+        .is_some_and(|q| q.available.saturating_sub(q.total) < HY41_OPEN_BYTES)
+}
+
 fn apply_host_quote(
     facts: &mut EngineFacts,
     req: &ServingRequest,
@@ -1071,20 +1089,37 @@ fn apply_host_quote(
     let Some(caps) = caps else {
         return;
     };
-    attach_host_quote(
-        facts,
-        req,
-        caps,
-        ident.map(|id| id.shape),
-        model_path.map(Path::new),
-        mtp_path.map(Path::new),
-        vision_path.map(Path::new),
-        dspark_path.map(Path::new),
-        ident.map(|id| id.split_count).unwrap_or(1),
-        slice,
-        vision,
-        resident,
-    );
+    let quote = |facts: &mut EngineFacts| {
+        attach_host_quote(
+            facts,
+            req,
+            caps,
+            ident.map(|id| id.shape),
+            model_path.map(Path::new),
+            mtp_path.map(Path::new),
+            vision_path.map(Path::new),
+            dspark_path.map(Path::new),
+            ident.map(|id| id.split_count).unwrap_or(1),
+            slice,
+            vision,
+            resident,
+        )
+    };
+    quote(facts);
+    // Choose the layout once, before CUDA builds the local artifacts.
+    // A post-open refit can still resize scratch, never the loaded weights.
+    if !resident
+        && trim_hy41_q8(req, caps, facts)
+        && std::env::var_os(HY41_PREFILL_Q8).is_none()
+        && std::env::var_os("DS4_CUDA_NO_Q8_ALIGNED").is_none()
+        && std::env::var_os("DS4_CUDA_NO_DERIVED_WEIGHTS").is_none()
+        && std::env::var_os("DS4_CUDA_WEIGHT_IPC_MANIFEST").is_none()
+        && std::env::var("DS4_CUDA_BUILD_ARTIFACTS").as_deref() != Ok("0")
+    {
+        eprintln!("Hy4.1: retaining prefill Q8 copies for serial memory fit");
+        std::env::set_var(HY41_PREFILL_Q8, "1");
+        quote(facts);
+    }
 }
 
 fn cli_error(message: &str) -> ! {
@@ -1219,6 +1254,35 @@ fn engram_sources<'a>(paths: &'a [String], flags: &V41Flags) -> Vec<&'a Path> {
         return Vec::new();
     }
     paths.iter().map(Path::new).collect()
+}
+
+#[test]
+fn hy41_serial_q8_budget() {
+    use ds4_core::{serving_caps, ModelFamily, Variant};
+
+    let req = ServingRequest {
+        ctx: 1_048_576,
+        ..Default::default()
+    };
+    let caps = serving_caps(ModelFamily::Hy4, Variant::Hy41FlashVq);
+    let mut facts = EngineFacts {
+        cont_lane: Some(false),
+        shared_weights_bytes: Some(102 << 30),
+        per_bank_bytes: Some(8 << 30),
+        scratch_bytes: Some(2 << 30),
+        host_available_bytes: Some(120 << 30),
+        ..Default::default()
+    };
+    let q = resolve_plan(&req, Some(caps), &facts).quote.unwrap();
+    facts.host_available_bytes = Some(q.total + HY41_OPEN_BYTES);
+    assert!(!trim_hy41_q8(&req, caps, &facts));
+    facts.host_available_bytes = Some(q.total + HY41_OPEN_BYTES - 1);
+    assert!(trim_hy41_q8(&req, caps, &facts));
+    facts.cont_lane = Some(true);
+    assert!(!trim_hy41_q8(&req, caps, &facts));
+    facts.cont_lane = Some(false);
+    let mxq = serving_caps(ModelFamily::Hy4, Variant::Hy4FlashMxq);
+    assert!(!trim_hy41_q8(&req, mxq, &facts));
 }
 
 #[cfg(test)]

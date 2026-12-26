@@ -75522,7 +75522,7 @@ int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt) {
                 DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_K2H_VQ && DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_ERNIE55_VQ && DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_XING41_VQ &&
                 DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_NEMOCHONK_VQ && DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_GLM54_VQ) {
                 int built = 0;
-                if ((e->model.split_count > 1u || DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_MINIMAX_VQ ||
+                if ((e->model.split_count > 1u || hy41() || DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_MINIMAX_VQ ||
                      weights_gve8(&e->weights)) &&
                     e->model.n_tensors <= UINT32_MAX) {
                     ds4_gpu_tensor_record *records =
@@ -75531,7 +75531,7 @@ int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt) {
                     for (uint64_t i = 0; i < e->model.n_tensors; i++) {
                         const ds4_tensor *t = &e->model.tensors[i];
                         // Omit only the unused derived copy; raw map/binding stay intact.
-                        if (minimax_raw_index_q(t) || axk2_raw_q8(t)) { continue; }
+                        if (minimax_raw_index_q(t) || axk2_raw_q8(t) || hy41_raw_q8(t)) { continue; }
                         ds4_gpu_tensor_record *r = &records[count++];
                         r->name = t->name.ptr;
                         r->name_len = (uint32_t)t->name.len;

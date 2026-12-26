@@ -87,7 +87,23 @@ static void hy4_draft_bind(ds4_hy4_draft *d, const ds4_model *m) {
 static bool hy4_sparse(uint32_t layer) { return layer == 0 || layer % 4 == 1; }
 static bool hy4_engram(uint32_t layer) { return layer % 10 == 1 && layer <= 31; }
 
+// At tight budgets keep the D2R prefill weights. All projections retain
+// their original Q8 blocks, including the decode-only head.
+static bool hy41_raw_q8(const ds4_tensor *t) {
+    if (!hy41() || t->type != DS4_TENSOR_Q8_0 || t->ndim != 2) { return false; }
+    const char *mode = getenv("DS4_HY41_Q8_PREFILL");
+    return mode && !strcmp(mode, "1") &&
+           (t->dim[0] > 4096 || t->dim[1] < 2048 || t->dim[1] > 16384);
+}
+
 static void hy4_bind(ds4_weights *w, const ds4_model *m) {
+    if (hy41() && m->tensor_traits) {
+        for (uint64_t i = 0; i < m->n_tensors; i++) {
+            if (hy41_raw_q8(&m->tensors[i])) {
+                m->tensor_traits[i] &= (uint8_t)~DS4_TCAT_ARTIFACT_ADDITIVE;
+            }
+        }
+    }
     w->token_embd = required_tensor(m, "token_embd.weight");
     w->output = required_tensor(m, "output.weight");
     w->output_norm = required_tensor(m, "output_norm.weight");
