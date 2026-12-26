@@ -59,8 +59,11 @@ typedef struct {
     ds4_gpu_tensor *work;        /* BF16 queries and values of a tile */
 } ds4_l33_scratch;
 
-/* heads [rows][64][128] of rows [pos, pos + rows) over their blocks. */
-int ds4_gpu_l33_attend(ds4_gvq_ctx *ctx, ds4_gpu_tensor *heads, const ds4_gpu_tensor *q,
+/* heads [rows][64][128] of rows [pos, pos + rows) over their blocks. Queries
+ * and heads are F32 rows, or both BF16 where ds4_gpu_l33_compact allows. */
+int ds4_gpu_l33_compact(ds4_l31_latent mode, uint32_t rows);
+int ds4_gpu_l33_gate(ds4_gpu_tensor *heads, const ds4_gpu_tensor *gate, uint32_t rows);
+int ds4_gpu_l33_attend(ds4_gvq_ctx *ctx, ds4_gpu_tensor *heads, const ds4_gpu_tensor *q, ds4_gvq_rows q_rows,
     const ds4_gpu_tensor *blocks, const ds4_l33_cache *cache, const ds4_gpu_tensor *k_b,
     const ds4_gpu_tensor *v_b, uint32_t pos, uint32_t rows, float scale, const ds4_l33_scratch *scratch);
 

@@ -88,6 +88,21 @@ __global__ void l33_kv_b(__nv_bfloat16 *k_b, __nv_bfloat16 *v_b, const __nv_bflo
     v_b[(h * D + d) * R + r] = w_vc[(h * R + r) * D + d];
 }
 
+// BF16 heads [row][64][128] times their head's sigmoid gate, in place.
+__global__ void l33_gate(__nv_bfloat16 *heads, const float *gate, uint64_t count) {
+    const uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) { return; }
+    const float g = glmvq_sigmoid(gate[i / (DS4_L31_VALUE / 8)]);
+    uint4 *at = (uint4 *)heads + i, v = *at;
+    uint32_t *words = &v.x;
+    #pragma unroll
+    for (uint32_t w = 0; w < 4; w++) {
+        const float2 x = __bfloat1622float2(*(const __nv_bfloat162 *)&words[w]);
+        *(__nv_bfloat162 *)&words[w] = __floats2bfloat162_rn(x.x * g, x.y * g);
+    }
+    *at = v;
+}
+
 /* The rows a query attends: its 512 blocks, then its unfinished block. */
 struct l33_keys {
     static constexpr uint32_t heads = GLMVQ_FA_HEADS, query_dim = L31_FA_KEY;

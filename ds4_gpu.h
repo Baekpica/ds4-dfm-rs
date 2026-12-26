@@ -4683,6 +4683,20 @@ int ds4_gpu_ling3vl_mrope(
         uint32_t                section_h,
         uint32_t                hw_pairs,
         float                   attn_factor);
+/* The same turn on BF16 rows, a block a row. */
+int ds4_gpu_ling3vl_mrope_bf16(
+        ds4_gpu_tensor       *x,
+        const ds4_gpu_tensor *positions,
+        const ds4_gpu_tensor *inv_freq,
+        uint32_t                rows,
+        uint32_t                heads,
+        uint32_t                head_stride,
+        uint32_t                offset,
+        uint32_t                rotary,
+        uint32_t                section_t,
+        uint32_t                section_h,
+        uint32_t                hw_pairs,
+        float                   attn_factor);
 
 int ds4_gpu_ling3vl_qk_absorb(
         ds4_gpu_tensor       *out,

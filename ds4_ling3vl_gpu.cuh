@@ -32,7 +32,8 @@ extern "C" int ds4_gpu_ling3vl_router(
 /* `positions` is the interleaved [t, h, w] triple per row. `head_stride` and
  * `offset` locate the rotary slice inside each head row, so the same kernel
  * rotates Q's 64 tail dims of 192 and the single shared K row's tail of 576. */
-extern "C" int ds4_gpu_ling3vl_mrope(
+template <typename T>
+static int ling3vl_mrope_run(
         ds4_gpu_tensor *x, const ds4_gpu_tensor *positions,
         const ds4_gpu_tensor *inv_freq, uint32_t rows, uint32_t heads,
         uint32_t head_stride, uint32_t offset, uint32_t rotary,
@@ -46,14 +47,45 @@ extern "C" int ds4_gpu_ling3vl_mrope(
     const uint64_t values = (uint64_t)rows * heads * head_stride;
     const uint64_t pairs = (uint64_t)rows * heads * half;
     if (!pairs || pairs > INT_MAX ||
-        x->bytes < values * sizeof(float) ||
+        x->bytes < values * sizeof(T) ||
         inv_freq->bytes < (uint64_t)half * sizeof(float) ||
         positions->bytes < (uint64_t)rows * 3u * sizeof(int32_t)) { return 0; }
-    ling3vl_mrope<<<(pairs + 255u) / 256u, 256, 0, ds4_current_stream()>>>(
-        (float *)x->ptr, (const int32_t *)positions->ptr,
-        (const float *)inv_freq->ptr, heads, head_stride, offset, half,
-        section_t, section_t + section_h, hw_pairs, pairs, attn_factor);
-    return cuda_ok(cudaGetLastError(), "Ling-3.0 M-RoPE");
+    // A block per row from 64 rows on; a decoded row spreads its heads.
+    constexpr uint32_t wide_rows = 64u;
+    if (half <= LING_ROPE_PAIRS && (rows >= wide_rows || !std::is_same_v<T, float>)) {
+        const uint32_t threads = min((uint64_t)256u, max((uint64_t)32u, (uint64_t)heads * half / 32u * 32u));
+        ling3vl_mrope_rows<T><<<rows, threads, 0, ds4_current_stream()>>>(
+            (T *)x->ptr, (const int32_t *)positions->ptr,
+            (const float *)inv_freq->ptr, heads, head_stride, offset, half,
+            section_t, section_t + section_h, hw_pairs, attn_factor);
+        return cuda_ok(cudaGetLastError(), "Ling-3.0 M-RoPE rows");
+    }
+    if constexpr (std::is_same_v<T, float>) {
+        ling3vl_mrope<<<(pairs + 255u) / 256u, 256, 0, ds4_current_stream()>>>(
+            (float *)x->ptr, (const int32_t *)positions->ptr,
+            (const float *)inv_freq->ptr, heads, head_stride, offset, half,
+            section_t, section_t + section_h, hw_pairs, pairs, attn_factor);
+        return cuda_ok(cudaGetLastError(), "Ling-3.0 M-RoPE");
+    }
+    return 0;
+}
+
+extern "C" int ds4_gpu_ling3vl_mrope(
+        ds4_gpu_tensor *x, const ds4_gpu_tensor *positions,
+        const ds4_gpu_tensor *inv_freq, uint32_t rows, uint32_t heads,
+        uint32_t head_stride, uint32_t offset, uint32_t rotary,
+        uint32_t section_t, uint32_t section_h, uint32_t hw_pairs, float attn_factor) {
+    return ling3vl_mrope_run<float>(x, positions, inv_freq, rows, heads, head_stride, offset, rotary,
+        section_t, section_h, hw_pairs, attn_factor);
+}
+
+extern "C" int ds4_gpu_ling3vl_mrope_bf16(
+        ds4_gpu_tensor *x, const ds4_gpu_tensor *positions,
+        const ds4_gpu_tensor *inv_freq, uint32_t rows, uint32_t heads,
+        uint32_t head_stride, uint32_t offset, uint32_t rotary,
+        uint32_t section_t, uint32_t section_h, uint32_t hw_pairs, float attn_factor) {
+    return ling3vl_mrope_run<__nv_bfloat16>(x, positions, inv_freq, rows, heads, head_stride, offset, rotary,
+        section_t, section_h, hw_pairs, attn_factor);
 }
 
 extern "C" int ds4_gpu_ling3vl_qk_absorb(

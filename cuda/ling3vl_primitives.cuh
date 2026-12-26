@@ -283,6 +283,37 @@ __global__ static void ling3vl_mrope(
     x[base + 1u] = x0 * s + x1 * c;
 }
 
+/* ling3vl_mrope for wide chunks: a block owns a row, and the row's heads share
+ * its phases, so the double-precision sincos runs once a pair and row instead
+ * of once a head. T is F32, the same values bit for bit, or BF16. */
+enum { LING_ROPE_PAIRS = 64 };
+template <typename T>
+__global__ static void ling3vl_mrope_rows(
+        T *x, const int32_t *positions, const float *inv_freq,
+        unsigned heads, unsigned head_stride, unsigned offset,
+        unsigned half, unsigned section_t, unsigned section_th,
+        unsigned hw_pairs, float attn_factor) {
+    __shared__ float cosines[LING_ROPE_PAIRS], sines[LING_ROPE_PAIRS];
+    const unsigned row = blockIdx.x;
+    for (unsigned pair = threadIdx.x; pair < half; pair += blockDim.x) {
+        const unsigned axis = pair < hw_pairs ? 1u + (pair & 1u)
+            : pair < section_t ? 0u : (pair < section_th ? 1u : 2u);
+        double sine, cosine;
+        sincos((double)positions[(uint64_t)row * 3u + axis] * (double)inv_freq[pair], &sine, &cosine);
+        cosines[pair] = (float)cosine * attn_factor;
+        sines[pair] = (float)sine * attn_factor;
+    }
+    __syncthreads();
+    for (unsigned i = threadIdx.x; i < heads * half; i += blockDim.x) {
+        const unsigned pair = i % half;
+        const float c = cosines[pair], s = sines[pair];
+        T *at = x + ((uint64_t)row * heads + i / half) * head_stride + offset + 2u * pair;
+        const float x0 = (float)at[0], x1 = (float)at[1];
+        at[0] = (T)(x0 * c - x1 * s);
+        at[1] = (T)(x0 * s + x1 * c);
+    }
+}
+
 /* q_nope[head] (qk_nope wide) absorbed through k_b[head] into the latent
  * basis, so attention scores against the stored latent row directly.
  * k_b arrives as [qk_nope, latent, head]: each (head, j) is one contiguous

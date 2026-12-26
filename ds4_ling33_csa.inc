@@ -53,16 +53,17 @@ static uint32_t l33_dense_rows(uint32_t pos, uint32_t rows) {
 
 // Rows [row0, row0 + rows) of the chunk at `pos` over their picked blocks.
 static bool l33_sparse(ds4_ling31_graph *g, const ds4_model *m, const ds4_layer_weights *l, uint32_t il,
-        uint32_t row0, uint32_t rows, uint32_t pos, ds4_gvq_rows in_rows, float scale) {
+        uint32_t row0, uint32_t rows, uint32_t pos, ds4_gvq_rows in_rows, ds4_gvq_rows q_rows, float scale) {
     enum { NORM, RANK, POSITIONS, Q, HEADS, QUERY, WEIGHTS, BLOCKS, VIEWS };
     const uint64_t cell = in_rows == DS4_GVQ_ROWS_BF16 ? sizeof(uint16_t) : sizeof(float);
+    const uint64_t qcell = q_rows == DS4_GVQ_ROWS_BF16 ? sizeof(uint16_t) : sizeof(float);
     const uint64_t query = (uint64_t)DS4_L33_HEADS * DS4_L33_KEY * sizeof(float), weights = DS4_L33_HEADS * sizeof(float);
     const struct { ds4_gpu_tensor *of; uint64_t skip, row; } spans[VIEWS] = {
         [NORM] = {g->norm, row0 * L31_EMBD * cell, L31_EMBD * cell},
         [RANK] = {g->q_rank_norm, (uint64_t)row0 * L31_Q_RANK * sizeof(float), L31_Q_RANK * sizeof(float)},
         [POSITIONS] = {g->positions, (uint64_t)row0 * 3u * sizeof(int32_t), 3u * sizeof(int32_t)},
-        [Q] = {g->q, (uint64_t)row0 * L31_QDIM * sizeof(float), L31_QDIM * sizeof(float)},
-        [HEADS] = {g->heads, (uint64_t)row0 * L31_VDIM * sizeof(float), L31_VDIM * sizeof(float)},
+        [Q] = {g->q, row0 * L31_QDIM * qcell, L31_QDIM * qcell},
+        [HEADS] = {g->heads, row0 * L31_VDIM * qcell, L31_VDIM * qcell},
         [QUERY] = {g->g, 0u, query},
         [WEIGHTS] = {g->g, rows * query, weights},
         [BLOCKS] = {g->g, rows * (query + weights), DS4_L33_TOP * sizeof(int32_t)},
@@ -84,7 +85,7 @@ static bool l33_sparse(ds4_ling31_graph *g, const ds4_model *m, const ds4_layer_
         ds4_gpu_l33_select(g->gvq, v[BLOCKS], v[QUERY], v[WEIGHTS], &cache, pos + row0, rows, g->f) &&
         l33_stage(g, il, v[BLOCKS], rows);
     cache = l33_cache(g, il);
-    ok = ok && ds4_gpu_l33_attend(g->gvq, v[HEADS], v[Q], v[BLOCKS], &cache, g->k_b[il], g->v_b[il], pos + row0, rows,
+    ok = ok && ds4_gpu_l33_attend(g->gvq, v[HEADS], v[Q], q_rows, v[BLOCKS], &cache, g->k_b[il], g->v_b[il], pos + row0, rows,
             scale, &scratch) &&
         (!cache.cold || ds4_gpu_minimax_mark());
     for (uint32_t i = 0; i < VIEWS; i++) { ds4_gpu_tensor_free(v[i]); }

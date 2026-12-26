@@ -28,7 +28,8 @@ static constexpr uint32_t SMEM = STAGES * (STAGE + L31_FA_PE_TILE + KEYS * sizeo
 static_assert(SMEM <= 101376, "one CTA per SM");
 static constexpr float P_RANGE = 256.0f;   // P's bound after the key factor, below E4M3's 448
 
-__global__ void __launch_bounds__(THREADS, 1) kernel(__nv_bfloat16 *out, const float *q, const __nv_bfloat16 *q_abs,
+template <typename Q>
+__global__ void __launch_bounds__(THREADS, 1) kernel(__nv_bfloat16 *out, const Q *q, const __nv_bfloat16 *q_abs,
         const uint8_t *latent, const int8_t *exps, const __nv_bfloat16 *k_pe, l33_keys keys, float scale) {
     extern __shared__ __align__(16) uint8_t smem[];
     uint8_t *stages = smem, *pe_tiles = stages + STAGES * STAGE;
@@ -52,7 +53,7 @@ __global__ void __launch_bounds__(THREADS, 1) kernel(__nv_bfloat16 *out, const f
     }
     for (uint32_t i = tid; i < GLMVQ_FA_HEADS * (L31_FA_ROPE / 8); i += THREADS) {
         const uint32_t head = i / (L31_FA_ROPE / 8), chunk = i % (L31_FA_ROPE / 8);
-        const float *src = q + ((uint64_t)row * GLMVQ_FA_HEADS + head) * L31_FA_KEY + L31_FA_NOPE + chunk * 8;
+        const Q *src = q + ((uint64_t)row * GLMVQ_FA_HEADS + head) * L31_FA_KEY + L31_FA_NOPE + chunk * 8;
         *(uint4 *)(qpe + l31_fa_pe_swz(head, chunk)) =
             make_uint4(l31_fa_pack2(src), l31_fa_pack2(src + 2), l31_fa_pack2(src + 4), l31_fa_pack2(src + 6));
     }
@@ -253,11 +254,13 @@ __global__ void __launch_bounds__(THREADS, 1) kernel(__nv_bfloat16 *out, const f
     }
 }
 
-static cudaError_t launch(__nv_bfloat16 *out, const float *q, const __nv_bfloat16 *q_abs, const void *latent,
+// `q` holds F32 or BF16 rows, their rotary channels turned.
+template <typename Q>
+static cudaError_t launch(__nv_bfloat16 *out, const Q *q, const __nv_bfloat16 *q_abs, const void *latent,
         const int8_t *exps, const __nv_bfloat16 *k_pe, l33_keys keys, uint32_t rows, float scale, cudaStream_t stream) {
-    static const cudaError_t sized = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM);
+    static const cudaError_t sized = cudaFuncSetAttribute(kernel<Q>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM);
     if (sized != cudaSuccess) { return sized; }
-    kernel<<<rows, THREADS, SMEM, stream>>>(out, q, q_abs, (const uint8_t *)latent, exps, k_pe, keys, scale);
+    kernel<Q><<<rows, THREADS, SMEM, stream>>>(out, q, q_abs, (const uint8_t *)latent, exps, k_pe, keys, scale);
     return cudaGetLastError();
 }
 

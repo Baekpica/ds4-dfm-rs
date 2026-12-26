@@ -131,7 +131,28 @@ extern "C" int ds4_gpu_l33_select(ds4_gvq_ctx *ctx, ds4_gpu_tensor *blocks, cons
 // Decode and verify rows split their keys over the SMs; wider calls give each row a block.
 enum { L33_FEW_ROWS = 8 };
 
-extern "C" int ds4_gpu_l33_attend(ds4_gvq_ctx *ctx, ds4_gpu_tensor *heads, const ds4_gpu_tensor *q,
+// FP8 rows feed E4M3 tensor cores as stored: 27.5 -> 11.4 ms for 4,096 rows of
+// a layer. DS4_LING33_FA8=0 widens them to BF16 tiles.
+static bool l33_fa8_on(ds4_l31_latent mode) {
+#ifdef DS4_CUDA_HAVE_MXF4
+    static const bool on = !l31_env_off("DS4_LING33_FA8");
+#else
+    static const bool on = false;   // the transposing byte load needs an sm_1xxa build
+#endif
+    return on && mode == DS4_L31_LATENT_FP8;
+}
+
+extern "C" int ds4_gpu_l33_compact(ds4_l31_latent mode, uint32_t rows) { return l33_fa8_on(mode) && rows > L33_FEW_ROWS; }
+
+extern "C" int ds4_gpu_l33_gate(ds4_gpu_tensor *heads, const ds4_gpu_tensor *gate, uint32_t rows) {
+    const uint64_t count = (uint64_t)rows * DS4_L31_HEADS * DS4_L31_VALUE / 8;
+    if (!count || !heads || heads->bytes < count * sizeof(uint4) || !gvq_floats(gate, (uint64_t)rows * DS4_L31_HEADS)) { return 0; }
+    l33_gate<<<(uint32_t)((count + GLMVQ_THREADS - 1) / GLMVQ_THREADS), GLMVQ_THREADS, 0, ds4_current_stream()>>>(
+        (__nv_bfloat16 *)heads->ptr, (const float *)gate->ptr, count);
+    return cuda_ok(cudaGetLastError(), "Ling-3.3 head gate");
+}
+
+extern "C" int ds4_gpu_l33_attend(ds4_gvq_ctx *ctx, ds4_gpu_tensor *heads, const ds4_gpu_tensor *q, ds4_gvq_rows q_rows,
         const ds4_gpu_tensor *blocks, const ds4_l33_cache *cache, const ds4_gpu_tensor *k_b,
         const ds4_gpu_tensor *v_b, uint32_t pos, uint32_t rows, float scale, const ds4_l33_scratch *scratch) {
     using bf16 = __nv_bfloat16;
@@ -140,8 +161,11 @@ extern "C" int ds4_gpu_l33_attend(ds4_gvq_ctx *ctx, ds4_gpu_tensor *heads, const
         cuda_ok(cudaFuncSetAttribute(l33_fa_kernel<true, bf16>, cudaFuncAttributeMaxDynamicSharedMemorySize, L31_FA8_SMEM), "Ling-3.3 attention") &&
         cuda_ok(cudaFuncSetAttribute(l33_fa_kernel<false, float>, cudaFuncAttributeMaxDynamicSharedMemorySize, L31_FA_SMEM), "Ling-3.3 attention") &&
         cuda_ok(cudaFuncSetAttribute(l33_fa_kernel<false, bf16>, cudaFuncAttributeMaxDynamicSharedMemorySize, L31_FA_SMEM), "Ling-3.3 attention");
+    const bool compact = q_rows == DS4_GVQ_ROWS_BF16;
+    const uint64_t half = compact ? 2 : 1;
     if (!sized || !rows || pos < DS4_L33_DENSE || !l33_cache_ok(cache) || rows > cache->cap || pos > cache->cap - rows ||
-        !gvq_floats(heads, rows * H * D) || !gvq_floats(q, rows * H * K) || !blocks ||
+        (compact && !ds4_gpu_l33_compact(cache->mode, rows)) ||
+        !gvq_floats(heads, rows * H * D / half) || !gvq_floats(q, rows * H * K / half) || !blocks ||
         blocks->bytes < (uint64_t)rows * DS4_L33_TOP * sizeof(int32_t) || !k_b || k_b->bytes < H * R * D * sizeof(bf16) ||
         !v_b || v_b->bytes < H * R * D * sizeof(bf16) || !scratch || !scratch->q_abs || !scratch->low || !gvq_stream(ctx)) { return 0; }
     const auto *exps = cache->mode == DS4_L31_LATENT_FP8
@@ -174,24 +198,24 @@ extern "C" int ds4_gpu_l33_attend(ds4_gvq_ctx *ctx, ds4_gpu_tensor *heads, const
             y, CUDA_R_16BF, (int)(H * out), (long long)out, (int)H, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
             "Ling-3.3 head maps");
     };
-    // FP8 rows feed E4M3 tensor cores as stored: 27.2 -> 9 ms for 4,096 rows
-    // of a layer. DS4_LING33_FA8=0 widens them to BF16 tiles.
-#ifdef DS4_CUDA_HAVE_MXF4
-    static const bool fa8 = !l31_env_off("DS4_LING33_FA8");
-#else
-    static const bool fa8 = false;   // the transposing byte load needs an sm_1xxa build
-#endif
-    const auto attend = [&](const float *rows_q, uint32_t first, uint32_t n) {
+    const bool fa8 = l33_fa8_on(cache->mode);
+    const auto attend = [&](const auto *rows_q, uint32_t first, uint32_t n) {
         const l33_keys picked = keys(pos + first, picks + (uint64_t)first * DS4_L33_TOP);
-        return exps && fa8
-            ? l33_fa8::launch(low, rows_q, q_abs, cache->latent->ptr, exps, rope, picked, n, scale, ctx->stream)
-            : l33_fa_launch<bf16>(low, nullptr, rows_q, q_abs, cache->latent->ptr, exps, rope, picked, n, scale,
-                GLMVQ_LAUNCH_PLAIN, ctx->stream);
+        if (fa8) { return l33_fa8::launch(low, rows_q, q_abs, cache->latent->ptr, exps, rope, picked, n, scale, ctx->stream); }
+        return l33_fa_launch<bf16>(low, nullptr, (const float *)rows_q, q_abs, cache->latent->ptr, exps, rope, picked, n,
+            scale, GLMVQ_LAUNCH_PLAIN, ctx->stream);
     };
     for (uint32_t done = 0; done < rows; done += each) {
         const uint32_t n = min(each, rows - done);
-        const float *rows_q = (const float *)q->ptr + done * H * K;
         const uint64_t nq = n * H * K, nv = n * H * D;
+        if (compact) {
+            // BF16 queries and heads need no copy on either side of the maps.
+            const bf16 *rows_q = (const bf16 *)q->ptr + done * H * K;
+            if (!project(R, D, n, k_b, rows_q, K, q_abs) || !cuda_ok(attend(rows_q, done, n), "Ling-3.3 attention") ||
+                !project(D, R, n, v_b, low, R, (bf16 *)heads->ptr + done * H * D)) { return 0; }
+            continue;
+        }
+        const float *rows_q = (const float *)q->ptr + done * H * K;
         glmvq_convert<<<(uint32_t)((nq + GLMVQ_THREADS - 1) / GLMVQ_THREADS), GLMVQ_THREADS, 0, ctx->stream>>>(rows_q, work, nq);
         if (!project(R, D, n, k_b, work, K, q_abs) ||
             !cuda_ok(attend(rows_q, done, n), "Ling-3.3 attention") ||

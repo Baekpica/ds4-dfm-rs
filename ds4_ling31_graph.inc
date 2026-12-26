@@ -744,9 +744,18 @@ static bool l31_store(ds4_ling31_graph *g, uint32_t il, uint32_t rows, uint32_t 
     return ok;
 }
 
+// `out_rows` as l31_kda's.
 static bool l31_mla(ds4_ling31_graph *g, const ds4_model *m, const ds4_layer_weights *l,
-        uint32_t il, uint32_t rows, uint32_t pos, ds4_gvq_rows in_rows) {
+        uint32_t il, uint32_t rows, uint32_t pos, ds4_gvq_rows in_rows, ds4_gvq_rows *out_rows) {
     const float scale = 1.0f / sqrtf((float)L31_KEY);
+    const uint32_t q_b = ling31_index(m, l->attn_q_b), output = ling31_index(m, l->attn_output);
+    const uint32_t dense = ling31_is_33() ? l33_dense_rows(pos, rows) : rows;
+    // A chunk of sparse rows keeps its queries and heads in BF16 throughout.
+    const bool compact = *out_rows == DS4_GVQ_ROWS_BF16 && !dense && rows >= L31_MLA_EXPAND_MIN &&
+        ds4_gpu_l33_compact(g->latent_mode, rows) && ds4_gpu_gvq_bf16_input(g->gvq, q_b, rows) &&
+        ds4_gpu_gvq_bf16_input(g->gvq, output, rows);
+    const ds4_gvq_rows q_rows = compact ? DS4_GVQ_ROWS_BF16 : DS4_GVQ_ROWS_F32;
+    *out_rows = q_rows;
     ds4_gpu_tensor *const lows[] = {g->q_rank, g->kv_raw};
     const ds4_tensor *const lows_w[] = {l->attn_q_a, l->attn_kv_a_mqa};
     const uint32_t lows_index[] = {ling31_index(m, l->attn_q_a), ling31_index(m, l->attn_kv_a_mqa)};
@@ -759,21 +768,25 @@ static bool l31_mla(ds4_ling31_graph *g, const ds4_model *m, const ds4_layer_wei
         : l31_mm(g, m, g->head_gate, l->attn_gate, g->norm, rows, DS4_GVQ_BF16));
     if (!gated ||
         !l31_norm(g, m, g->q_rank_norm, g->q_rank, l->attn_q_a_norm, rows, L31_Q_RANK) ||
-        !l31_mm(g, m, g->q, l->attn_q_b, g->q_rank_norm, rows, DS4_GVQ_BF16) ||
+        !(compact ? ds4_gpu_gvq_linear_rows_bf16(g->gvq, g->q, q_b, g->q_rank_norm, DS4_GVQ_ROWS_F32, rows) != 0
+                  : l31_mm(g, m, g->q, l->attn_q_b, g->q_rank_norm, rows, DS4_GVQ_BF16)) ||
         /* Interleaved rope on every head's 64-dim tail and on the shared key
          * tail of the 576-wide latent row, before either is cached. */
-        !ds4_gpu_ling3vl_mrope(g->q, g->positions, g->inv_freq, rows, L31_HEADS, L31_KEY,
-            L31_NOPE, L31_ROPE, L31_ROPE / 2u, 0u, L31_HW_PAIRS, g->rope_attn) ||
+        !(compact ? ds4_gpu_ling3vl_mrope_bf16 : ds4_gpu_ling3vl_mrope)(g->q, g->positions, g->inv_freq, rows, L31_HEADS,
+            L31_KEY, L31_NOPE, L31_ROPE, L31_ROPE / 2u, 0u, L31_HW_PAIRS, g->rope_attn) ||
         !ds4_gpu_ling3vl_mrope(g->kv_raw, g->positions, g->inv_freq, rows, 1u, L31_KV_ROW,
             L31_KV_LORA, L31_ROPE, L31_ROPE / 2u, 0u, L31_HW_PAIRS, g->rope_attn) ||
         !ds4_gpu_l31_latent_norm(g->kv_norm, g->kv_raw, g->kv_norm_w[il], rows, DS4_RMS_EPS) ||
         !l31_store(g, il, rows, pos)) { return false; }
     if (ling31_is_33() && !l33_index(g, m, l, il, rows, pos, in_rows)) { return false; }
-    const uint32_t dense = ling31_is_33() ? l33_dense_rows(pos, rows) : rows;
     const bool attended = (!dense || (dense >= L31_MLA_EXPAND_MIN
             ? l31_mla_expanded(g, il, dense, pos, scale) : l31_mla_absorbed(g, il, dense, pos, scale))) &&
-        (dense == rows || l33_sparse(g, m, l, il, dense, rows - dense, pos, in_rows, scale));
+        (dense == rows || l33_sparse(g, m, l, il, dense, rows - dense, pos, in_rows, q_rows, scale));
     // head_wise gate: one sigmoid per head on its 128 values, then dense.
+    if (compact) {
+        return attended && ds4_gpu_l33_gate(g->heads, g->head_gate, rows) &&
+            ds4_gpu_gvq_linear_rows_bf16(g->gvq, g->attn_out, output, g->heads, DS4_GVQ_ROWS_BF16, rows) != 0;
+    }
     return attended && ds4_gpu_step37_gate(g->heads, g->head_gate, L31_HEADS, rows) &&
         l31_mm(g, m, g->attn_out, l->attn_output, g->heads, rows, DS4_GVQ_BF16);
 }
@@ -888,8 +901,7 @@ static bool l31_block(ds4_ling31_graph *g, const ds4_model *m, const ds4_weights
     const ds4_l31_moe_sink sink = {g->cur, g->norm, next_rows, next ? ling31_index(m, next) : 0u, DS4_RMS_EPS};
     ds4_gvq_rows attn_out = fold ? DS4_GVQ_ROWS_BF16 : DS4_GVQ_ROWS_F32, ffn_out = attn_out;
     bool sunk = false;
-    if (ds4_ling31_layer_is_mla(il)) { attn_out = DS4_GVQ_ROWS_F32; }
-    const bool ok = (ds4_ling31_layer_is_mla(il) ? l31_mla(g, m, l, il, rows, pos, attn_rows)
+    const bool ok = (ds4_ling31_layer_is_mla(il) ? l31_mla(g, m, l, il, rows, pos, attn_rows, &attn_out)
                                                  : l31_kda(g, m, l, il, rows, attn_rows, &attn_out)) &&
         l31_residual_norm(g, m, g->attn_out, attn_out, l->ffn_norm, rows, ffn_rows, residual) &&
         l31_ffn(g, m, w, il, rows, ffn_rows, fold ? &sink : NULL, &ffn_out, &sunk) &&
