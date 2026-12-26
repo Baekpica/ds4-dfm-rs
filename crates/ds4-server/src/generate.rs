@@ -287,17 +287,19 @@ pub trait DecodeIo {
         }
         Err(GenerateError::Unsupported("audio encoder is not loaded"))
     }
+    /// Every media kind; the prompt rows a live state kept, where the family
+    /// reports them.
     fn sync_mimo_prompt(
         &mut self,
         tokens: &[i32],
         images: &[VisionPromptInput],
         audios: &[AudioPromptInput],
         videos: &[VisionPromptInput],
-    ) -> Result<(), GenerateError> {
+    ) -> Result<i32, GenerateError> {
         if !videos.is_empty() {
             return Err(GenerateError::Unsupported("video input requires MiMo"));
         }
-        self.sync_media_prompt(tokens, images, audios)
+        self.sync_media_prompt(tokens, images, audios).map(|()| 0)
     }
     fn sync(&mut self, tokens: &[i32]) -> Result<(), GenerateError>;
     /// Start this request's reuse trace. A corrective retry re-syncs inside
@@ -3009,7 +3011,6 @@ pub(crate) fn generate_terminal_prepared(
     } else if !vision.is_empty() || !audios.is_empty() || !videos.is_empty() {
         engine
             .sync_mimo_prompt(&tokens, &vision, &audios, &videos)
-            .map(|()| 0)
     } else if tool_replay {
         engine.sync_tool_replay_prompt(&prompt, &tokens)
     } else {
@@ -5124,6 +5125,7 @@ impl DecodeIo for NativeDecode<'_> {
         audios: &[AudioPromptInput],
     ) -> Result<(), GenerateError> {
         self.sync_mimo_prompt(tokens, images, audios, &[])
+            .map(|_| ())
     }
 
     fn sync_mimo_prompt(
@@ -5132,7 +5134,7 @@ impl DecodeIo for NativeDecode<'_> {
         images: &[VisionPromptInput],
         audios: &[AudioPromptInput],
         videos: &[VisionPromptInput],
-    ) -> Result<(), GenerateError> {
+    ) -> Result<i32, GenerateError> {
         if !videos.is_empty() && syntax_for_model_id(self.model_id()) != ModelSyntax::Mimo2 {
             return Err(GenerateError::Unsupported("video input requires MiMo"));
         }
@@ -5181,22 +5183,27 @@ impl DecodeIo for NativeDecode<'_> {
             .collect::<Vec<_>>();
         let started = Instant::now();
         let session = self.session()?;
+        let mut kept = 0;
         let result = if !hy4.is_empty() {
             session.sync_hy4_media(&tokens, &hy4)
         } else if !minimax.is_empty() {
             session.sync_minimax_media(&tokens, &minimax)
         } else if !ling32.is_empty() {
-            session.sync_ling32_media(&tokens, &ling32)
+            session
+                .sync_ling32_media(&tokens, &ling32)
+                .map(|rows| kept = rows as i32)
         } else if videos_in.is_empty() {
             session.sync_media(&tokens, &images, &audios)
         } else {
             session.sync_mimo(&tokens, &images, &audios, &videos_in, &packed)
         }
         .map_err(|error| GenerateError::Engine(error.to_string()));
-        if result.is_ok() {
-            self.prompt_sync_elapsed = Some(started.elapsed());
+        result?;
+        self.prompt_sync_elapsed = Some(started.elapsed());
+        if kept > 0 {
+            self.reuse = ReuseTaken::Partial;
         }
-        result
+        Ok(kept)
     }
 
     fn native_graph_fit(&self, ctx: i32) -> Option<NativeGraphFit> {

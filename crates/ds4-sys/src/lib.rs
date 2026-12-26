@@ -755,6 +755,7 @@ extern "C" {
         n_tokens: c_int,
         spans: *const ds4_bridge_ling32_span,
         count: u32,
+        kept: *mut u32,
         err: *mut c_char,
         errlen: usize,
     ) -> c_int;

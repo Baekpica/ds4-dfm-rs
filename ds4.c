@@ -80632,7 +80632,7 @@ int ds4_session_sync(ds4_session *s, const ds4_tokens *prompt, char *err, size_t
     }
 #ifndef DS4_NO_GPU
     if (ds4_session_is_iquest(s)) { return iquest_session_sync(s, prompt, err, errlen); }
-    if (ds4_session_is_ling31(s)) { return ling31_session_sync(s, prompt, NULL, NULL, err, errlen); }
+    if (ds4_session_is_ling31(s)) { return ling31_session_sync(s, prompt, NULL, NULL, NULL, err, errlen); }
     if (ds4_session_is_gemma4(s)) { return gemma4_session_sync(s, prompt, err, errlen); }
     if (ds4_session_is_beam(s)) { return beam_session_sync(s, prompt, err, errlen); }
     if (ds4_session_is_minimax(s)) { return minimax_session_sync(s, prompt, err, errlen); }
@@ -81303,13 +81303,13 @@ int ds4_session_sync_ling3vl(ds4_session *s, const ds4_tokens *prompt,
 
 int ds4_session_sync_ling32(ds4_session *s, const ds4_tokens *prompt,
                             const ds4_ling32_span *spans, uint32_t count,
-                            char *err, size_t errlen) {
+                            uint32_t *kept, char *err, size_t errlen) {
 #ifdef DS4_NO_GPU
-    (void)s; (void)prompt; (void)spans; (void)count;
+    (void)s; (void)prompt; (void)spans; (void)count; (void)kept;
     payload_set_err(err, errlen, "Ling-3.2 media requires CUDA");
     return 1;
 #else
-    return ling32_session_sync(s, prompt, spans, count, err, errlen);
+    return ling32_session_sync(s, prompt, spans, count, kept, err, errlen);
 #endif
 }
 

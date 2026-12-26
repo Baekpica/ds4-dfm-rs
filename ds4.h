@@ -1416,10 +1416,11 @@ int ds4_session_sync_glm54(ds4_session *s, const ds4_tokens *prompt,
 int ds4_session_sync_ling3vl(ds4_session *s, const ds4_tokens *prompt,
                              const ds4_ling3vl_image_input *images,
                              uint32_t image_count, char *err, size_t errlen);
-/* Encodes every span inside the session, then prefills from row 0. */
+/* Encodes the spans past the rows the live state keeps (`kept`, optional),
+ * then prefills from there. */
 int ds4_session_sync_ling32(ds4_session *s, const ds4_tokens *prompt,
                             const ds4_ling32_span *spans, uint32_t count,
-                            char *err, size_t errlen);
+                            uint32_t *kept, char *err, size_t errlen);
 /* Crop spans cover every image row. Always refills; retains GPU features for MTP. */
 int ds4_session_sync_step37(ds4_session *s, const ds4_tokens *prompt,
                              const ds4_step37_pixels *crops, uint32_t crop_count,

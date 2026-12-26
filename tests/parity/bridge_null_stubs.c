@@ -192,8 +192,8 @@ int ds4_session_sync_ling3vl(ds4_session *s, const ds4_tokens *prompt,
 }
 int ds4_session_sync_ling32(ds4_session *s, const ds4_tokens *prompt,
                             const ds4_ling32_span *spans, uint32_t count,
-                            char *err, size_t errlen) {
-    (void)s; (void)prompt; (void)spans; (void)count; (void)err; (void)errlen;
+                            uint32_t *kept, char *err, size_t errlen) {
+    (void)s; (void)prompt; (void)spans; (void)count; (void)kept; (void)err; (void)errlen;
     STUB("ds4_session_sync_ling32");
 }
 int ds4_session_sync_step37(ds4_session *s, const ds4_tokens *prompt,

@@ -215,10 +215,11 @@ int ds4_bridge_sync_step37(ds4_bridge_session *s,
                             const int32_t *tokens, int n_tokens,
                             const ds4_bridge_step37_pixels *crops, uint32_t crop_count,
                             char *err, size_t errlen);
+/* `kept` takes the prompt rows the live state still held. */
 int ds4_bridge_sync_ling32(ds4_bridge_session *s,
                            const int32_t *tokens, int n_tokens,
                            const ds4_bridge_ling32_span *spans, uint32_t count,
-                           char *err, size_t errlen);
+                           uint32_t *kept, char *err, size_t errlen);
 int ds4_bridge_sync_inkling(ds4_bridge_session *s,
                              const int32_t *tokens, int n_tokens,
                              const ds4_bridge_inkling_pixels *images, uint32_t image_count,

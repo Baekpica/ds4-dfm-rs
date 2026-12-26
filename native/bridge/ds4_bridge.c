@@ -463,7 +463,7 @@ int ds4_bridge_sync_step37(ds4_bridge_session *s,
 int ds4_bridge_sync_ling32(ds4_bridge_session *s,
                            const int32_t *tokens, int n_tokens,
                            const ds4_bridge_ling32_span *spans, uint32_t count,
-                           char *err, size_t errlen) {
+                           uint32_t *kept, char *err, size_t errlen) {
     enum { MAX_SPANS = 256 };
     if (!s || !s->session || !tokens || n_tokens <= 0 || !spans || !count || count > MAX_SPANS) {
         set_err(err, errlen, "invalid Ling-3.2 media sync input");
@@ -476,7 +476,7 @@ int ds4_bridge_sync_ling32(ds4_bridge_session *s,
             .grid_w = spans[i].grid_w};
     }
     const ds4_tokens prompt = {.v = (int *)(void *)tokens, .len = n_tokens, .cap = n_tokens};
-    return ds4_session_sync_ling32(s->session, &prompt, native_spans, count, err, errlen);
+    return ds4_session_sync_ling32(s->session, &prompt, native_spans, count, kept, err, errlen);
 }
 
 int ds4_bridge_sync_inkling(ds4_bridge_session *s,

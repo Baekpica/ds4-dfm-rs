@@ -3408,13 +3408,14 @@ impl Session<'_> {
         Ok(())
     }
 
-    /// Ling-3.2 media: every placeholder run of `tokens` (a still, or one
-    /// frame pair of a video) through the tower, then a prefill from row 0.
+    /// Ling-3.2 media: the placeholder runs of `tokens` (a still, or one
+    /// frame pair of a video) past what the live state keeps through the
+    /// tower, then a prefill from there. Returns the rows it kept.
     pub fn sync_ling32_media(
         &mut self,
         tokens: &TokenBuffer,
         visuals: &[&ling32_media::Visual],
-    ) -> Result<()> {
+    ) -> Result<u32> {
         self.check_sync(tokens)?;
         let ids = tokens.as_slice();
         let runs =
@@ -3432,6 +3433,7 @@ impl Session<'_> {
             })
             .collect();
         let mut err = [0u8; 512];
+        let mut kept = 0;
         // The frames stay borrowed until this synchronous encode and refill
         // returns; native keeps only the span geometry.
         let rc = unsafe {
@@ -3441,6 +3443,7 @@ impl Session<'_> {
                 ids.len() as i32,
                 spans.as_ptr(),
                 spans.len() as u32,
+                &mut kept,
                 err.as_mut_ptr().cast(),
                 err.len(),
             )
@@ -3450,7 +3453,7 @@ impl Session<'_> {
             return Err(fail(rc, &err));
         }
         self.host.replace_checkpoint(ids);
-        Ok(())
+        Ok(kept)
     }
 
     fn encode_mimo_vision(

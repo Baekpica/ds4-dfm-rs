@@ -81,9 +81,9 @@ static bool ling32_media_encode(ds4_session *s, const ds4_ling32_span *spans, ui
 }
 
 /* `media` holds the prompt's checked spans and `spans` their frames; NULL for
- * text. */
+ * text. `kept`, where given, takes the rows that were not prefilled again. */
 static int ling31_session_sync(ds4_session *s, const ds4_tokens *prompt, const ds4_l32_media *media,
-        const ds4_ling32_span *spans, char *err, size_t errlen) {
+        const ds4_ling32_span *spans, uint32_t *kept, char *err, size_t errlen) {
     for (int i = 0; i < prompt->len; i++) {
         if (prompt->v[i] < 0 || (uint32_t)prompt->v[i] >= DS4_N_VOCAB) {
             payload_set_err(err, errlen, "Ling-3.1 prompt has an invalid token");
@@ -99,7 +99,10 @@ static int ling31_session_sync(ds4_session *s, const ds4_tokens *prompt, const d
     uint32_t start = ling31_sync_keep(s, prompt, media);
     const int slot = start && start < (uint32_t)s->checkpoint.len ? serial_ckpt_find(s, start) : -1;
     if (start && start >= (uint32_t)s->checkpoint.len) {
-        if (start == (uint32_t)prompt->len) { return 0; }
+        if (start == (uint32_t)prompt->len) {
+            if (kept) { *kept = start; }
+            return 0;
+        }
     } else if (slot >= 0 && serial_ckpt_restore(s, slot, &(serial_part){g->state_pool, g->state_bytes}, 1) &&
             l33_kv_rewind(&g->kv, start)) {
         ling31_frontier(g, start);
@@ -117,6 +120,7 @@ static int ling31_session_sync(ds4_session *s, const ds4_tokens *prompt, const d
         return 1;
     }
     const uint32_t resume = start, end = (uint32_t)prompt->len;
+    if (kept) { *kept = resume; }
     while (start < end) {
         const uint32_t n = end - start < g->row_cap ? end - start : g->row_cap;
         // Only the final chunk's last row needs the vocabulary head.
@@ -190,7 +194,7 @@ static bool ling32_media_check(const ds4_tokens *prompt, const ds4_ling32_span *
 }
 
 static int ling32_session_sync(ds4_session *s, const ds4_tokens *prompt,
-        const ds4_ling32_span *spans, uint32_t count, char *err, size_t errlen) {
+        const ds4_ling32_span *spans, uint32_t count, uint32_t *kept, char *err, size_t errlen) {
     ds4_l32_media media;
     if (!s || !ds4_session_is_ling31(s) || !ling31_since_32() ||
         !s->engine->vision_ready || !s->engine->vision_map_ready || !prompt ||
@@ -203,7 +207,7 @@ static int ling32_session_sync(ds4_session *s, const ds4_tokens *prompt,
         payload_set_err(err, errlen, "Ling-3.2 graph is not ready for media");
         return 1;
     }
-    return ling31_session_sync(s, prompt, &media, spans, err, errlen);
+    return ling31_session_sync(s, prompt, &media, spans, kept, err, errlen);
 }
 
 static int ling31_session_eval(ds4_session *s, int token, char *err, size_t errlen) {
