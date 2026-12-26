@@ -2185,6 +2185,22 @@ tests/test_ling31_flash: tests/test_ling31_flash.cu cuda/l31_flash.cuh cuda/l31_
 test-ling31-flash: tests/test_ling31_flash
 	./tests/test_ling31_flash
 
+tests/test_ling33_csa: tests/test_ling33_csa.cu ds4_ling33.h cuda/l33_csa.cuh cuda/l31_flash.cuh cuda/l31_latent.cuh \
+    cuda/glm_vq_index.cuh cuda/glm_vq_flash.cuh cuda/flash_index.cuh cuda/axk2_topk.cuh
+	$(NVCC) $(NVCCFLAGS) -std=c++17 -I. -o $@ $<
+
+tests/test_ling33_draft: tests/test_ling33_draft.cu ds4_ling33.h cuda/l33_draft.cuh cuda/l31_flash.cuh cuda/glm_vq_decode.cuh \
+    cuda/glm_vq_kda.cuh cuda/glm_vq_linear.cuh cuda/glm_vq_ops.cuh
+	$(NVCC) $(NVCCFLAGS) -std=c++17 -I. -o $@ $<
+
+.PHONY: test-ling33-draft
+test-ling33-draft: tests/test_ling33_draft
+	./tests/test_ling33_draft
+
+.PHONY: test-ling33-csa
+test-ling33-csa: tests/test_ling33_csa
+	./tests/test_ling33_csa
+
 tests/test_axk2_topk: tests/test_axk2_topk.cu cuda/axk2_topk.cuh
 	$(NVCC) $(NVCCFLAGS) -std=c++17 -I. -o $@ $<
 
@@ -2466,9 +2482,12 @@ ds4_cuda.o ds4_cuda_range_test.o: ds4_glm53_compact.h ds4_glm53_compact_gpu.cuh 
 	cuda/glm53_vision_norm.cuh ds4_glm53_attn.h cuda/glm53_low_attn.cuh cuda/glm53_pool_score.cuh \
 	cuda/glm53_flash.cuh
 LING31_NATIVE_DEPS = ds4_ling31.h ds4_ling31_bind.inc ds4_ling31_graph.inc ds4_ling31_payload.inc \
-	ds4_ling31_session.inc ds4_ling31_mtp.inc ds4_ling31_batch.inc ds4_ling31_bank_payload.inc
+	ds4_ling31_session.inc ds4_ling31_mtp.inc ds4_ling31_batch.inc ds4_ling31_bank_payload.inc \
+	ds4_ling33.h ds4_ling33_csa.inc ds4_ling33_draft.inc
 ds4.o ds4_cpu.o: $(LING31_NATIVE_DEPS)
 ds4_cuda.o ds4_cuda_range_test.o: ds4_ling31.h ds4_ling31_gpu.cuh cuda/l31_residual.cuh cuda/l31_flash.cuh cuda/l31_swiglu.cuh
+ds4_cuda.o ds4_cuda_range_test.o: ds4_ling33.h ds4_ling33_gpu.cuh cuda/l33_csa.cuh cuda/flash_index.cuh \
+	ds4_ling33_draft_gpu.cuh cuda/l33_draft.cuh
 BEAM_NATIVE_DEPS = ds4_beam.h ds4_beam_bind.inc ds4_beam_graph.inc ds4_beam_payload.inc ds4_beam_session.inc ds4_beam_draft.inc \
 	ds4_beam_batch.inc ds4_beam_bank_payload.inc
 ds4.o ds4_cpu.o: $(BEAM_NATIVE_DEPS)
@@ -3036,7 +3055,7 @@ BUILD_PROGRAMS := \
     tests/test_inkling_norm tests/test_inkling_payload tests/test_inkling_q8_batch \
     tests/test_inkling_session tests/test_iquest_dispatch tests/test_iquest_prefix \
     tests/test_gemma4_primitives tests/test_iquest_primitives tests/test_k2_lifecycle tests/test_k2_rewind tests/test_v4_rewind \
-    tests/test_ling31_flash tests/test_ling31_prefill_attn tests/test_ling31_residual tests/test_ling31_mlp tests/test_glm_vq_index_walk tests/test_axk2_topk tests/test_axk2_flash tests/test_axk2_q8 tests/test_axk2_decode tests/test_axk2_norm tests/test_k2h_attn tests/test_flash_hvq tests/test_flash_attn tests/test_flash_index tests/test_flash_out tests/test_flash_dense tests/test_flash_hc \
+    tests/test_ling31_flash tests/test_ling33_csa tests/test_ling33_draft tests/test_ling31_prefill_attn tests/test_ling31_residual tests/test_ling31_mlp tests/test_glm_vq_index_walk tests/test_axk2_topk tests/test_axk2_flash tests/test_axk2_q8 tests/test_axk2_decode tests/test_axk2_norm tests/test_k2h_attn tests/test_flash_hvq tests/test_flash_attn tests/test_flash_index tests/test_flash_out tests/test_flash_dense tests/test_flash_hc \
     tests/test_ling31_stop tests/test_ling3vl_matmul tests/test_ling3vl_media tests/test_ling3vl_mla \
     tests/test_ling3vl_mla_expand tests/test_ling3vl_moefuse tests/test_ling3vl_primitives \
     tests/test_ling3vl_q5pair tests/test_ling3vl_vision tests/test_minimax_artifacts \

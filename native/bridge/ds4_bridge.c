@@ -464,7 +464,7 @@ int ds4_bridge_sync_ling32(ds4_bridge_session *s,
                            const int32_t *tokens, int n_tokens,
                            const ds4_bridge_ling32_span *spans, uint32_t count,
                            char *err, size_t errlen) {
-    enum { MAX_SPANS = 64 };
+    enum { MAX_SPANS = 256 };
     if (!s || !s->session || !tokens || n_tokens <= 0 || !spans || !count || count > MAX_SPANS) {
         set_err(err, errlen, "invalid Ling-3.2 media sync input");
         return 1;

@@ -23,7 +23,7 @@ typedef struct {
 static uint64_t ling31_bank_bytes(uint32_t ctx, uint32_t drafts) {
     uint32_t kda, mla;
     ling31_layers(&kda, &mla);
-    return ling31_state_bytes() + (uint64_t)(mla + (drafts ? 1u : 0u)) * ling31_latent_bytes(ctx);
+    return ling31_state_bytes() + (uint64_t)(mla + (drafts && !ling31_is_33() ? 1u : 0u)) * ling31_latent_bytes(ctx);
 }
 
 static void ling31_ckpt_drop(ds4_ling31_batch_runtime *rt, uint32_t bank) {
@@ -55,8 +55,8 @@ static int ling31_ckpt_find(ds4_ling31_batch_runtime *rt, uint32_t bank, uint32_
     return best;
 }
 
-// Rows [0, n) of one layer's latent cache (FP8: bytes and row exponents)
-// and rope keys; every graph shares ctx_cap and the latent layout.
+// Rows [0, n) of one layer's latent cache (FP8: bytes and row exponents),
+// rope keys and Ling-3.3's index keys; every graph shares ctx_cap and layout.
 static bool ling31_latent_rows(ds4_ling31_graph *dst, uint32_t dl, const ds4_ling31_graph *src,
         uint32_t sl, uint32_t n) {
     const bool fp8 = dst->latent_mode == DS4_L31_LATENT_FP8;
@@ -64,12 +64,14 @@ static bool ling31_latent_rows(ds4_ling31_graph *dst, uint32_t dl, const ds4_lin
     const uint64_t exps = (uint64_t)dst->ctx_cap * L31_KV_LORA;
     return ds4_gpu_tensor_copy(dst->latent[dl], 0, src->latent[sl], 0, (uint64_t)n * row) &&
         (!fp8 || ds4_gpu_tensor_copy(dst->latent[dl], exps, src->latent[sl], exps, n)) &&
-        ds4_gpu_tensor_copy(dst->k_pe[dl], 0, src->k_pe[sl], 0, (uint64_t)n * L31_ROPE * sizeof(uint16_t));
+        ds4_gpu_tensor_copy(dst->k_pe[dl], 0, src->k_pe[sl], 0, (uint64_t)n * L31_ROPE * sizeof(uint16_t)) &&
+        (!dst->keys[dl] || n < DS4_L33_POOL || ds4_gpu_tensor_copy(dst->keys[dl], 0, src->keys[sl], 0,
+            (uint64_t)(n / DS4_L33_POOL) * DS4_L33_KEY * sizeof(uint16_t)));
 }
 
 // Latent rows [0, rows) of every MLA layer (the draft layer's [0, rows-1)).
 static bool ling31_latent_copy(ds4_ling31_graph *dst, const ds4_ling31_graph *src, uint32_t rows) {
-    const uint32_t layers = dst->mtp_drafts ? LING31_LAYERS + 1u : LING31_LAYERS;
+    const uint32_t layers = dst->mtp_drafts && !ling31_is_33() ? LING31_LAYERS + 1u : LING31_LAYERS;
     for (uint32_t il = 0; il < layers; il++) {
         if (!ds4_ling31_layer_is_mla(il)) { continue; }
         const uint32_t n = il == LING31_MTP ? (rows ? rows - 1u : 0u) : rows;
@@ -235,7 +237,7 @@ static ds4_ling31_batch_runtime *ling31_batch_create(ds4_engine *e, uint32_t ctx
     rt->bank_logits = xcalloc((size_t)max_seq * DS4_N_VOCAB, sizeof(float));
     rt->bank_logits_valid = xcalloc(max_seq, sizeof(uint8_t));
     ling31_ckpt_init(rt, slots);
-    if (ling31_is_32()) { g_ling31_live = rt; }
+    if (ling31_since_32()) { g_ling31_live = rt; }
     return rt;
 }
 

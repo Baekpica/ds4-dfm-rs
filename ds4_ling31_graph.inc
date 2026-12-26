@@ -19,8 +19,11 @@
  * prompt order. `features` holds the projected rows only while the prompt is
  * prefilled; the span geometry stays, since every later position (decode,
  * MTP, verify) is shifted by it. */
-/* One request places at most L32_MEDIA_ROWS rows (the host's limit too). */
-enum { L32_MEDIA_SPANS = 64, L32_MEDIA_ROWS = 16384 };
+/* One request places at most ling_media_rows() rows (the host's limit too);
+ * Ling-3.3 samples a video at up to 512 frames, a span per pair. */
+enum { L32_MEDIA_SPANS = 256, L32_MEDIA_ROWS = 16384, L33_MEDIA_ROWS = 36864 };
+static uint32_t ling_media_rows(void) { return ling31_is_33() ? L33_MEDIA_ROWS : L32_MEDIA_ROWS; }
+
 typedef struct {
     ds4_gpu_tensor *features;
     ds4_ling3vl_image_span spans[L32_MEDIA_SPANS];
@@ -30,11 +33,25 @@ typedef struct {
 /* Ling-3.2 media work at its limits: the tower for the largest frame pair,
  * the F32 feature rows and the host's packed frame pairs. */
 static uint64_t ling32_media_bytes(uint32_t ctx) {
-    const uint64_t rows = ctx < L32_MEDIA_ROWS ? ctx : L32_MEDIA_ROWS;
+    const uint64_t rows = ctx < ling_media_rows() ? ctx : ling_media_rows();
     const uint64_t frames = rows * 4u * 2u * L3V_VIT_PATCH_DIM;
     return ling3vl_vision_pair_bytes(L3V_VIT_PATCH_LIMIT, L31_EMBD) +
         (rows * L31_EMBD + frames) * sizeof(float);
 }
+
+/* Ling-3.3 DSpark on a graph that drafts (ds4_ling33_draft.inc). */
+typedef struct {
+#ifndef __APPLE__
+    ds4_l33_draft *gpu;
+#endif
+    ds4_gpu_tensor *taps, *twin, *kept, *logits, *maps;
+    ds4_gpu_tensor *latent[DS4_L33_DRAFT_LAYERS], *k_pe[DS4_L33_DRAFT_LAYERS]; // context rings
+    ds4_gpu_tensor *norm_w[DS4_L33_DRAFT_LAYERS], *k_b[DS4_L33_DRAFT_LAYERS], *v_b[DS4_L33_DRAFT_LAYERS];
+    ds4_gpu_tensor *span[2][LING31_LAYERS];  // a KDA layer's state in the pool and in the twin
+    ds4_gpu_tensor *other[4][LING31_LAYERS]; // tile and tails of the state that is not live
+    uint32_t low, high;                      // context rows held: [low, high)
+    bool verify, swapped;                    // inside a verify pass; the twin is live
+} ds4_l33_dspark;
 
 typedef struct {
     uint32_t ctx_cap, row_cap, position;
@@ -65,6 +82,9 @@ typedef struct {
         *a_log[DS4_MAX_LAYER], *dt_bias[DS4_MAX_LAYER];
     ds4_gpu_tensor *kv_norm_w[DS4_MAX_LAYER], *k_b[DS4_MAX_LAYER], *v_b[DS4_MAX_LAYER];
     ds4_gpu_tensor *latent[DS4_MAX_LAYER], *k_pe[DS4_MAX_LAYER];
+    // Ling-3.3 (ds4_ling33_csa.inc): index keys, and views of the operands the state carries.
+    ds4_gpu_tensor *keys[DS4_MAX_LAYER], *recent[DS4_MAX_LAYER];
+    int32_t carried[3]; // position of the unfinished block's first row
     uint32_t matrices[LING31_LAYERS + 1u][3u * L31_EXPERTS];
     int32_t *host_positions;
     float *host_embed; // 1019: requested BF16 SSD rows widened exactly for cur.
@@ -76,7 +96,8 @@ typedef struct {
     ds4_gpu_tensor *mtp_hidden, *mtp_rows, *mtp_logits, *mtp_journal;
     uint32_t mtp_drafts, mtp_len, mtp_start, mtp_n;
     bool mtp_capture;
-    int mtp_trial[L31_MTP_ROWS];
+    int mtp_trial[DS4_L33_VERIFY];
+    ds4_l33_dspark dspark;
 #ifndef __APPLE__
     ds4_gvq_ctx *gvq;
     ds4_l31_moe *moe;
@@ -86,11 +107,17 @@ typedef struct {
 /* Every graph owns its state pool (and the views into it) and its latent
  * rows. A bank graph borrows everything else from graph 0: forwards are
  * serialized, so scratch, controls and MTP verify buffers are shared. */
+static void l33_draft_free(ds4_ling31_graph *g);
+static void l33_draft_reset(ds4_ling31_graph *g);
+
 static void ling31_graph_free(ds4_ling31_graph *g) {
     if (!g) { return; }
+#ifndef __APPLE__
+    if (!g->borrowed) { l33_draft_free(g); }
+#endif
     for (uint32_t il = 0; il < DS4_MAX_LAYER; il++) {
         ds4_gpu_tensor *t[] = {g->recurrent[il], g->q_tail[il], g->k_tail[il], g->v_tail[il],
-            g->latent[il], g->k_pe[il]};
+            g->latent[il], g->k_pe[il], g->keys[il], g->recent[il]};
         for (size_t i = 0; i < sizeof(t) / sizeof(t[0]); i++) { ds4_gpu_tensor_free(t[i]); }
     }
     ds4_gpu_tensor_free(g->last_hidden);
@@ -132,6 +159,9 @@ static bool ling31_graph_reset(ds4_ling31_graph *g) {
     g->position = 0u;
     g->failed = false;
     g->mtp_len = g->mtp_n = 0u;
+#ifndef __APPLE__
+    l33_draft_reset(g);
+#endif
     ds4_gpu_tensor_free(g->media.features);
     memset(&g->media, 0, sizeof(g->media));
     /* A recurrent block's state is its history: a reset zeroes it. */
@@ -167,7 +197,9 @@ static bool ling31_graph_controls(ds4_ling31_graph *g, const ds4_model *m, const
                 !ling31_take(&g->k_b[il], g->control_pool, &cursor, half) ||
                 !ling31_take(&g->v_b[il], g->control_pool, &cursor, half) ||
                 !ling31_control(g, g->kv_norm_w[il], m, l->attn_kv_a_norm, L31_KV_LORA) ||
-                !ds4_gpu_l31_kv_b(g->gvq, g->k_b[il], g->v_b[il], ling31_index(m, l->attn_kv_b))) {
+                !(l->attn_kv_b ? ds4_gpu_l31_kv_b(g->gvq, g->k_b[il], g->v_b[il], ling31_index(m, l->attn_kv_b))
+                               : ds4_gpu_l33_kv_b(g->gvq, g->k_b[il], g->v_b[il], ling31_index(m, l->attn_k_b),
+                                     ling31_index(m, l->attn_v_b)))) {
                 return false;
             }
             continue;
@@ -213,30 +245,41 @@ static bool ling31_graph_state(ds4_ling31_graph *g, uint32_t layers) {
             !ling31_take(&g->k_tail[il], g->state_pool, &cursor, tail) ||
             !ling31_take(&g->v_tail[il], g->state_pool, &cursor, tail)) { return false; }
     }
-    if (!ling31_take(&g->last_hidden, g->state_pool, &cursor, (uint64_t)L31_EMBD * sizeof(float)) ||
-        cursor != g->state_bytes) { return false; }
+    if (!ling31_take(&g->last_hidden, g->state_pool, &cursor, (uint64_t)L31_EMBD * sizeof(float))) { return false; }
+    for (uint32_t il = 0; ling31_is_33() && il < LING31_LAYERS; il++) {
+        if (ds4_ling31_layer_is_mla(il) &&
+            !ling31_take(&g->recent[il], g->state_pool, &cursor, ling33_recent_bytes())) { return false; }
+    }
+    if (cursor != g->state_bytes) { return false; }
     for (uint32_t il = 0; il < layers; il++) {
         if (!ds4_ling31_layer_is_mla(il)) { continue; }
         g->latent[il] = ds4_gpu_tensor_alloc(ds4_l31_latent_bytes(g->ctx_cap, g->latent_mode));
         g->k_pe[il] = ds4_gpu_tensor_alloc((uint64_t)g->ctx_cap * L31_ROPE * sizeof(uint16_t));
         if (!g->latent[il] || !g->k_pe[il] || !ling31_latent_zero_exps(g, g->latent[il])) { return false; }
+        if (ling31_is_33()) {
+            g->keys[il] = ds4_gpu_tensor_alloc(ling33_key_bytes(g->ctx_cap));
+            if (!g->keys[il]) { return false; }
+        }
         g->kv_bytes += ling31_latent_bytes(g->ctx_cap);
     }
     return true;
 }
 
-// Theta 6e6 over the 64 rotary dims; factor 1 is the plain table bit for bit.
+// The checkpoint's theta over the 64 rotary dims; factor 1 is the plain table bit for bit.
 static bool ling31_rope_table(ds4_ling31_graph *g) {
     const uint32_t factor = ling31_rope_factor(g->ctx_cap);
     float inv[L31_ROPE / 2u];
     if (!factor) { return false; }
-    ling_yarn_table(inv, &g->rope_attn, L31_ROPE_THETA, L31_ROPE, L31_CONTEXT_ORIG, factor);
+    ling_yarn_table(inv, &g->rope_attn, DS4_ROPE_FREQ_BASE, L31_ROPE, L31_CONTEXT_ORIG, factor);
     return ds4_gpu_tensor_write(g->inv_freq, 0, inv, sizeof(inv)) != 0;
 }
 
-static bool ling31_mtp_alloc(ds4_ling31_graph *g, uint32_t drafts) {
+static bool l33_draft_alloc(ds4_ling31_graph *g, const ds4_model *m, const ds4_weights *w);
+
+static bool ling31_mtp_alloc(ds4_ling31_graph *g, const ds4_model *m, const ds4_weights *w, uint32_t drafts) {
     if (!drafts) { return true; }
     g->mtp_drafts = drafts;
+    if (ling31_is_33()) { return l33_draft_alloc(g, m, w); }
     g->mtp_hidden = ds4_gpu_tensor_alloc((uint64_t)L31_EMBD * sizeof(float));
     g->mtp_rows = ds4_gpu_tensor_alloc((L31_MTP_ROWS + 1u) * (uint64_t)L31_EMBD * sizeof(float));
     g->mtp_logits = ds4_gpu_tensor_alloc((uint64_t)L31_MTP_ROWS * DS4_N_VOCAB * sizeof(float));
@@ -249,16 +292,16 @@ static bool ling31_graph_alloc(ds4_ling31_graph *g, const ds4_model *m, const ds
         uint32_t ctx, uint32_t cap, uint32_t drafts) {
     memset(g, 0, sizeof(*g));
     if (DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_LING31_VQ || !w->glmvq_gpu || !ctx || !cap ||
-        cap > ctx || ctx > L31_CONTEXT || drafts > L31_MTP_DRAFTS ||
+        cap > ctx || ctx > L31_CONTEXT || drafts > ling31_max_drafts() ||
         (drafts && !ling31_has_mtp(m))) { return false; }
     g->ctx_cap = ctx;
     g->row_cap = cap;
     g->latent_mode = ling31_latent_mode();
-    const uint32_t layers = drafts ? LING31_LAYERS + 1u : LING31_LAYERS;
+    const uint32_t layers = drafts && !ling31_is_33() ? LING31_LAYERS + 1u : LING31_LAYERS;
     g->gvq = ds4_gpu_gvq_create_linear(w->glmvq_gpu, ling31_gvq_scratch(cap), cap);
     g->moe = g->gvq ? ds4_gpu_l31_moe_create(g->gvq, cap) : NULL;
     if (!g->gvq || !g->moe) { ling31_graph_free(g); return false; }
-    if (ling31_is_32()) { ds4_gpu_l32_linear(g->gvq); }
+    if (ling31_since_32()) { ds4_gpu_l32_linear(g->gvq); }
 #define L31_ALLOC(field, cols, type) do { \
         const uint64_t bytes_ = (uint64_t)cap * (cols) * sizeof(type); \
         g->field = ds4_gpu_tensor_alloc(bytes_); \
@@ -279,13 +322,13 @@ static bool ling31_graph_alloc(ds4_ling31_graph *g, const ds4_model *m, const ds
     const char *pipe = getenv("DS4_LING31_FA_PIPE");
     g->pipe = !(pipe && !strcmp(pipe, "0"));
     const char *split = getenv("DS4_LING32_SHARED_ROPE");
-    g->split_rope = ling31_is_32() && g->pipe && !(split && !strcmp(split, "0"));
+    g->split_rope = ling31_since_32() && g->pipe && !(split && !strcmp(split, "0"));
     const char *wide = getenv("DS4_LING32_WIDE_K");
     const uint32_t key_dim = g->split_rope ? L31_HEADS * L31_NOPE : L31_QDIM;
     const uint32_t budget = wide && !strcmp(wide, "0") ? L31_QDIM : key_dim;
     uint32_t keys = cap;
     const char *segment = getenv("DS4_LING32_MLA_SEGMENT");
-    if (ling31_is_32() && cap >= L31_MLA_EXPAND_MIN && !(segment && !strcmp(segment, "0"))) {
+    if (ling31_since_32() && cap >= L31_MLA_EXPAND_MIN && !(segment && !strcmp(segment, "0"))) {
         const uint64_t space = ds4_gpu_tensor_bytes(g->k);
         const uint32_t fit = (uint32_t)(space / (budget * sizeof(uint16_t)));
         const uint32_t tiled = fit / L31_MLA_KEY_TILE * L31_MLA_KEY_TILE;
@@ -307,7 +350,7 @@ static bool ling31_graph_alloc(ds4_ling31_graph *g, const ds4_model *m, const ds
         !g->attn_tmp || !g->lse || !g->lse_tmp || k_bytes > ds4_gpu_tensor_bytes(g->k) ||
         v_bytes > ds4_gpu_tensor_bytes(g->v) || !ling31_rope_table(g) ||
         !ling31_graph_controls(g, m, w, layers) || !ling31_graph_state(g, layers) ||
-        !ling31_mtp_alloc(g, drafts)) {
+        !ling31_mtp_alloc(g, m, w, drafts)) {
         fprintf(stderr, "ds4: Ling-3.1 graph allocation failed\n");
         ling31_graph_free(g);
         return false;
@@ -327,7 +370,7 @@ static bool ling31_graph_alloc(ds4_ling31_graph *g, const ds4_model *m, const ds
     const char *norm16 = getenv("DS4_LING31_NORM_BF16"), *residual16 = getenv("DS4_LING31_RESIDUAL_BF16");
     const char *prefetch = getenv("DS4_LING31_EMBED_PREFETCH");
     const char *group = getenv("DS4_LING32_GROUP_ROUTER");
-    g->route_mode = ling31_is_32() && !(group && !strcmp(group, "0")) ? DS4_LING_ROUTE_GROUPED : DS4_LING_ROUTE_SERIAL;
+    g->route_mode = ling31_since_32() && !(group && !strcmp(group, "0")) ? DS4_LING_ROUTE_GROUPED : DS4_LING_ROUTE_SERIAL;
     g->fused = !(fused && !strcmp(fused, "0"));
     g->flash = !(flash && !strcmp(flash, "0"));
     const char *flat = getenv("DS4_LING32_FLAT_K");
@@ -338,7 +381,7 @@ static bool ling31_graph_alloc(ds4_ling31_graph *g, const ds4_model *m, const ds
     g->norm_bf16 = !(norm16 && !strcmp(norm16, "0"));
     g->residual_bf16 = !(residual16 && !strcmp(residual16, "0"));
     const char *vision = getenv("DS4_LING32_VIT_PREFETCH");
-    g->vision_prefetch = ling31_is_32() && !(vision && !strcmp(vision, "0"));
+    g->vision_prefetch = ling31_since_32() && !(vision && !strcmp(vision, "0"));
     g->embed_prefetch = !(prefetch && !strcmp(prefetch, "0"));
     g->ready = true;
     if (!ling31_graph_reset(g)) { ling31_graph_free(g); return false; }
@@ -355,14 +398,15 @@ static bool ling31_graph_bank(ds4_ling31_graph *g, const ds4_ling31_graph *owner
     *g = *owner;
     g->borrowed = true;
     memset(&g->media, 0, sizeof(g->media)); // media stays on the serial graph
+    memset(&g->dspark, 0, sizeof(g->dspark)); // so does DSpark
     g->state_pool = g->last_hidden = NULL;
     for (uint32_t il = 0; il < DS4_MAX_LAYER; il++) {
         g->recurrent[il] = g->q_tail[il] = g->k_tail[il] = g->v_tail[il] = NULL;
-        g->latent[il] = g->k_pe[il] = NULL;
+        g->latent[il] = g->k_pe[il] = g->keys[il] = g->recent[il] = NULL;
     }
     g->kv_bytes = 0;
     g->ready = false;
-    if (!ling31_graph_state(g, owner->mtp_drafts ? LING31_LAYERS + 1u : LING31_LAYERS)) {
+    if (!ling31_graph_state(g, owner->mtp_drafts && !ling31_is_33() ? LING31_LAYERS + 1u : LING31_LAYERS)) {
         ling31_graph_free(g);
         return false;
     }
@@ -439,8 +483,12 @@ static bool l31_residual_norm(ds4_ling31_graph *g, const ds4_model *m, const ds4
  * v2 recipe), beta (BF16). GVQ's recurrence takes raw projections (it applies
  * conv + SiLU, the l2 norms, beta's sigmoid and -5*sigmoid(exp(A_log)*(f+
  * dt_bias)) itself). A Q4_K gate joins q/k/v's batch (one q4p input). */
+static bool l33_kda_verify(ds4_ling31_graph *g, const ds4_model *m, const ds4_layer_weights *l, uint32_t il, uint32_t rows);
+static bool l33_tap(ds4_ling31_graph *g, uint32_t il, uint32_t rows, ds4_gvq_rows cur_rows);
+
 static bool l31_kda(ds4_ling31_graph *g, const ds4_model *m, const ds4_layer_weights *l,
         uint32_t il, uint32_t rows, ds4_gvq_rows in_rows) {
+    if (g->dspark.verify) { return in_rows == DS4_GVQ_ROWS_F32 && l33_kda_verify(g, m, l, il, rows); }
     const bool gate_q4 = l->kda_g_a->type == DS4_TENSOR_Q4_K, decay_q4 = l->kda_f_a->type == DS4_TENSOR_Q4_K;
     // With both Q4_K, the decay joins the group too: one prepared input per layer.
     const bool join = gate_q4 && decay_q4 && g->fused && g->qkv_bf16;
@@ -593,6 +641,8 @@ static bool l31_mla_absorbed(ds4_ling31_graph *g, uint32_t il, uint32_t rows, ui
     return ok && ds4_gpu_l31_value(g->heads, g->latent_out, g->v_b[il], rows);
 }
 
+#include "ds4_ling33_csa.inc"
+
 static bool l31_mla(ds4_ling31_graph *g, const ds4_model *m, const ds4_layer_weights *l,
         uint32_t il, uint32_t rows, uint32_t pos, ds4_gvq_rows in_rows) {
     const float scale = 1.0f / sqrtf((float)L31_KEY);
@@ -618,8 +668,11 @@ static bool l31_mla(ds4_ling31_graph *g, const ds4_model *m, const ds4_layer_wei
         !ds4_gpu_l31_latent_norm(g->kv_norm, g->kv_raw, g->kv_norm_w[il], rows, DS4_RMS_EPS) ||
         !ds4_gpu_l31_store_latent(g->latent[il], g->k_pe[il], g->kv_norm, g->kv_raw, rows, pos,
             g->ctx_cap, g->latent_mode)) { return false; }
-    const bool attended = rows >= L31_MLA_EXPAND_MIN
-        ? l31_mla_expanded(g, il, rows, pos, scale) : l31_mla_absorbed(g, il, rows, pos, scale);
+    if (ling31_is_33() && !l33_index(g, m, l, il, rows, pos, in_rows)) { return false; }
+    const uint32_t dense = ling31_is_33() ? l33_dense_rows(pos, rows) : rows;
+    const bool attended = (!dense || (dense >= L31_MLA_EXPAND_MIN
+            ? l31_mla_expanded(g, il, dense, pos, scale) : l31_mla_absorbed(g, il, dense, pos, scale))) &&
+        (dense == rows || l33_sparse(g, m, l, il, dense, rows - dense, pos, in_rows, scale));
     // head_wise gate: one sigmoid per head on its 128 values, then dense.
     return attended && ds4_gpu_step37_gate(g->heads, g->head_gate, L31_HEADS, rows) &&
         l31_mm(g, m, g->attn_out, l->attn_output, g->heads, rows, DS4_GVQ_BF16);
@@ -743,37 +796,41 @@ static bool l31_trunk(ds4_ling31_graph *g, const ds4_model *m, const ds4_weights
         const ds4_tensor *next = il + 1u < LING31_LAYERS ? w->layer[il + 1u].attn_norm : NULL;
         const ds4_l31_residual residual = !compact ? DS4_L31_RES_F32
             : il == 0u ? DS4_L31_RES_PACK : DS4_L31_RES_BF16;
-        if (!l31_block(g, m, w, il, rows, pos, next, attn, residual)) { return false; }
+        if (!l31_block(g, m, w, il, rows, pos, next, attn, residual) ||
+            !l33_tap(g, il, rows, compact && next ? DS4_GVQ_ROWS_BF16 : DS4_GVQ_ROWS_F32)) { return false; }
         // The rows the block's last residual wrote for layer il + 1.
         attn = next ? l31_attn_rows(g, m, &w->layer[il + 1u], il + 1u, rows) : DS4_GVQ_ROWS_F32;
     }
     return true;
 }
 
-/* M-RoPE (t, h, w) of rows pos..pos+rows-1 (HF get_rope_index):
+/* M-RoPE (t, h, w) of rows pos..pos+rows-1 into `out` (HF get_rope_index):
  *
  *   text        t = h = w = p, then p += 1
- *   media span  t = b, h = b + y, w = b + x over its merged grid, then
- *               p = b + max(grid_h, grid_w) / 2
+ *   media span  over its merged grid of gh x gw rows
+ *     Ling-3.2  t = b, h = b + y, w = b + x, then p = b + max(gh, gw)
+ *     Ling-3.3  t = b, h = b + y - (gh - 1) / 2, w = b + x - (gw - 1) / 2,
+ *               then p = b + 1: ids of a tall span near the start go negative
  *
  * so a row's position is its index less the rows every earlier span saved. */
-static void l31_positions(ds4_ling31_graph *g, uint32_t rows, uint32_t pos) {
+static void l31_positions(const ds4_ling31_graph *g, int32_t *out, uint32_t rows, uint32_t pos) {
+    const bool centered = ling31_is_33();
     const ds4_l32_media *media = &g->media;
     uint32_t shift = 0u, s = 0u;
     for (uint32_t r = pos; r < pos + rows; r++) {
         while (s < media->count && r >= media->spans[s].position + media->spans[s].rows) {
             const ds4_ling3vl_image_span *done = &media->spans[s++];
-            const uint32_t advance = (done->grid_h > done->grid_w ? done->grid_h : done->grid_w) / 2u;
+            const uint32_t advance = centered ? 1u : (done->grid_h > done->grid_w ? done->grid_h : done->grid_w) / 2u;
             shift += done->rows - advance;
         }
-        int32_t *p = g->host_positions + 3u * (r - pos);
+        int32_t *p = out + 3u * (r - pos);
         if (s < media->count && r >= media->spans[s].position) {
             const ds4_ling3vl_image_span *span = &media->spans[s];
             const uint32_t k = r - span->position, gw = span->grid_w / 2u;
             const int32_t base = (int32_t)(span->position - shift);
             p[0] = base;
-            p[1] = base + (int32_t)(k / gw);
-            p[2] = base + (int32_t)(k % gw);
+            p[1] = base + (int32_t)(k / gw) - (centered ? (int32_t)(span->grid_h / 2u - 1u) / 2 : 0);
+            p[2] = base + (int32_t)(k % gw) - (centered ? (int32_t)(gw - 1u) / 2 : 0);
             continue;
         }
         p[0] = p[1] = p[2] = (int32_t)(r - shift);
@@ -800,7 +857,8 @@ static bool l31_media_apply(ds4_ling31_graph *g, uint32_t rows, uint32_t pos) {
 
 static bool l31_embed(ds4_ling31_graph *g, const ds4_model *m, const ds4_weights *w,
         const int *tokens, uint32_t rows, uint32_t pos) {
-    l31_positions(g, rows, pos);
+    l31_positions(g, g->host_positions, rows, pos);
+    if (pos % DS4_L33_POOL) { l31_positions(g, g->carried, 1u, pos - pos % DS4_L33_POOL); }
     if (!ds4_gpu_tensor_write(g->token, 0u, tokens, (uint64_t)rows * sizeof(int32_t)) ||
         !ds4_gpu_tensor_write(g->positions, 0u, g->host_positions, (uint64_t)rows * 3u * sizeof(int32_t))) {
         return false;
@@ -839,6 +897,7 @@ static bool l31_head(ds4_ling31_graph *g, const ds4_model *m, const ds4_weights 
 }
 
 #include "ds4_ling31_mtp.inc"
+#include "ds4_ling33_draft.inc"
 
 static bool ling31_forward(ds4_ling31_graph *g, const ds4_model *m, const ds4_weights *w,
         const int *tokens, uint32_t rows, uint32_t pos, ling31_head_mode head) {
@@ -853,8 +912,8 @@ static bool ling31_forward(ds4_ling31_graph *g, const ds4_model *m, const ds4_we
     if (!l31_embed(g, m, w, tokens, rows, pos) || !l31_media_apply(g, rows, pos) ||
         !l31_trunk(g, m, w, rows, pos)) { return false; }
     const bool logits = head == LING31_HEAD_LAST;
-    if (!(g->mtp_drafts ? l31_mtp_head(g, m, w, tokens, rows, pos, logits)
-                        : l31_head(g, m, w, rows - 1u, logits))) { return false; }
+    if (!(g->mtp_drafts && !g->dspark.gpu ? l31_mtp_head(g, m, w, tokens, rows, pos, logits)
+            : l33_context(g, m, w, rows, pos) && l31_head(g, m, w, rows - 1u, logits))) { return false; }
     g->position = pos + rows;
     g->failed = false;
     return true;

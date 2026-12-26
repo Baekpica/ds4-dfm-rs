@@ -12,6 +12,7 @@
  *                 128-token items (DS4_LING31_MMA_WS=0: glmvq_mma8_kernel)
  *   DS4_LING31_MOE_RESTORE=1: BF16 restore + cuBLAS per expert (reference) */
 #include "ds4_ling31.h"
+#include "ds4_ling33.h"
 #include "cuda/beam_mma8w.cuh"
 #include "cuda/l31_residual.cuh"
 #include "cuda/l31_swiglu.cuh"
@@ -115,7 +116,11 @@ struct ds4_l31_moe {
     std::vector<uint32_t> order;
     std::vector<uint8_t> token_used;
     uint64_t decode_calls = 0, verify_calls = 0, mma_calls = 0, restore_calls = 0;
+    struct ds4_l33_draft *wide = nullptr; // Ling-3.3 DSpark: verify passes past four rows
 };
+static cudaError_t l33_union_trunk(ds4_l33_draft *draft, uint32_t bits, float *out, const float *input,
+    const int32_t *selected, const float *weights, const uint32_t *table, const void *book, uint32_t rows,
+    float clamp, const float *shared);
 
 static bool l31_env_off(const char *name) {
     const char *value = getenv(name);
@@ -576,7 +581,8 @@ extern "C" int ds4_gpu_l31_moe(ds4_l31_moe *moe, ds4_gpu_tensor *out, const ds4_
     const uint32_t *table = l31_table(moe, matrices, bits);
     if (!table) { return 0; }
     const void *book = moe->gvq->model->source[matrices[0]].vq.book;
-    if (!moe->restore && moe->route && rows <= L31_VERIFY_ROWS) {
+    const bool wide = moe->wide && rows > L31_VERIFY_ROWS && rows <= DS4_L33_VERIFY;
+    if (!moe->restore && moe->route && (rows <= L31_VERIFY_ROWS || wide)) {
         if (bf16) { return 0; }   // decode and verify kernels read F32 rows
         const auto *sel = (const int32_t *)selected->ptr;
         const auto *w = (const float *)weights->ptr;
@@ -587,6 +593,9 @@ extern "C" int ds4_gpu_l31_moe(ds4_l31_moe *moe, ds4_gpu_tensor *out, const ds4_
             err = bits == 13 ? l31_decode_run<13>(moe, y, x, sel, w, table, book, clamp, add)
                              : l31_decode_run<12>(moe, y, x, sel, w, table, book, clamp, add);
             moe->decode_calls++;
+        } else if (wide) {
+            err = l33_union_trunk(moe->wide, bits, y, x, sel, w, table, book, rows, clamp, add);
+            moe->verify_calls++;
         } else {
             err = bits == 13 ? l31_verify_run<13>(moe, y, x, sel, w, table, book, rows, clamp, add)
                              : l31_verify_run<12>(moe, y, x, sel, w, table, book, rows, clamp, add);

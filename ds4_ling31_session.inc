@@ -49,6 +49,8 @@ static int ling31_session_sync(ds4_session *s, const ds4_tokens *prompt, ds4_l32
     if (!s->ling31_graph_ready) { payload_set_err(err, errlen, "Ling-3.1 graph is not initialized"); return 1; }
     ds4_ling31_graph *g = &s->ling31_graph;
     if (g->mtp_n) { payload_set_err(err, errlen, "Ling-3.1 MTP trial needs commit or invalidation"); return 1; }
+    // Checkpoints copy the state pool, which a DSpark trial may have left for its twin.
+    if (!ling31_state_home(g)) { return ling31_session_fail(s, err, errlen); }
     uint32_t start = media ? 0u : ling31_sync_keep(s, prompt);
     const int slot = start && start < (uint32_t)s->checkpoint.len ? serial_ckpt_find(s, start) : -1;
     if (start && start >= (uint32_t)s->checkpoint.len) {
@@ -134,7 +136,7 @@ static bool ling32_media_check(const ds4_tokens *prompt, const ds4_ling32_span *
     for (uint32_t pos = previous; pos < len; pos++) {
         if (ling32_is_pad(prompt->v[pos])) { return false; }
     }
-    if (media.rows > L32_MEDIA_ROWS) { return false; }
+    if (media.rows > ling_media_rows()) { return false; }
     media.count = count;
     *out = media;
     return true;
@@ -167,7 +169,7 @@ static bool ling32_media_encode(ds4_session *s, const ds4_ling32_span *spans, ds
 static int ling32_session_sync(ds4_session *s, const ds4_tokens *prompt,
         const ds4_ling32_span *spans, uint32_t count, char *err, size_t errlen) {
     ds4_l32_media media;
-    if (!s || !ds4_session_is_ling31(s) || DS4_MODEL_VARIANT != DS4_VARIANT_LING32_FLASH_VQ ||
+    if (!s || !ds4_session_is_ling31(s) || !ling31_since_32() ||
         !s->engine->vision_ready || !s->engine->vision_map_ready || !prompt ||
         prompt->len > s->ctx_size || !ling32_media_check(prompt, spans, count, &media)) {
         payload_set_err(err, errlen, "Ling-3.2 media spans do not match the prompt or no vision part");
@@ -215,7 +217,7 @@ int ds4_session_ling31_trial(ds4_session *s, int first, int max_tokens,
     ds4_ling31_graph *g = &s->ling31_graph;
     if (max_tokens < 2 || !s->ling31_graph_ready || !g->mtp_drafts) { return 0; }
     if (!s->checkpoint_valid || g->failed || g->mtp_n || !g->position ||
-        g->position != (uint32_t)s->checkpoint.len || g->mtp_len != g->position - 1u) {
+        g->position != (uint32_t)s->checkpoint.len || (!g->dspark.gpu && g->mtp_len != g->position - 1u)) {
         payload_set_err(err, errlen, "Ling-3.1 MTP needs a committed checkpoint");
         return -1;
     }
@@ -228,19 +230,31 @@ int ds4_session_ling31_trial(ds4_session *s, int first, int max_tokens,
     const ds4_weights *w = &s->engine->weights;
     const uint32_t start = g->position;
     g->mtp_trial[0] = first;
-    for (uint32_t i = 0; i + 1u < n; i++) {
+    if (g->dspark.gpu) {
+        int32_t proposed[DS4_L33_BLOCK];
+        if (!l33_propose(g, m, w, first, start, proposed)) {
+            ling31_session_fail(s, err, errlen);
+            return -1;
+        }
+        for (uint32_t i = 1; i < n; i++) { g->mtp_trial[i] = proposed[i - 1u]; }
+        if (getenv("DS4_MTP_SPEC_LOG")) {
+            fprintf(stderr, "ds4: Ling-3.3 DSpark at %u after %d: %d %d %d %d %d\n", start, first, proposed[0], proposed[1],
+                proposed[2], proposed[3], proposed[4]);
+        }
+    }
+    for (uint32_t i = 0; !g->dspark.gpu && i + 1u < n; i++) {
         const ds4_gpu_tensor *hidden = i ? g->mtp_hidden : g->last_hidden;
         if (!l31_mtp_step(g, m, w, hidden, g->mtp_trial[i], start - 1u + i, &g->mtp_trial[i + 1u])) {
             ling31_session_fail(s, err, errlen);
             return -1;
         }
     }
-    if (!l31_mtp_verify(g, m, w, n, start, target)) {
+    if (!(g->dspark.gpu ? l33_verify(g, m, w, n, start, target) : l31_mtp_verify(g, m, w, n, start, target))) {
         ling31_session_fail(s, err, errlen);
         return -1;
     }
     if (spec_sampling(&s->spec)) {
-        const float *rows = spec_host_rows(g->mtp_logits, DS4_N_VOCAB, n);
+        const float *rows = spec_host_rows(g->dspark.gpu ? g->dspark.logits : g->mtp_logits, DS4_N_VOCAB, n);
         if (!rows) {
             ling31_session_fail(s, err, errlen);
             return -1;
@@ -263,7 +277,9 @@ int ds4_session_ling31_commit(ds4_session *s, int keep, char *err, size_t errlen
         payload_set_err(err, errlen, "invalid Ling-3.1 MTP accepted prefix");
         return 1;
     }
-    if (!l31_mtp_land(g, (uint32_t)keep, s->logits)) { return ling31_session_fail(s, err, errlen); }
+    if (!(g->dspark.gpu ? l33_land(g, (uint32_t)keep, s->logits) : l31_mtp_land(g, (uint32_t)keep, s->logits))) {
+        return ling31_session_fail(s, err, errlen);
+    }
     for (int i = 0; i < keep; i++) { token_vec_push(&s->checkpoint, g->mtp_trial[i]); }
     if (keep > 1) { ds4_metric_add(&ds4_metrics_get()->spec_hits, (uint64_t)keep - 1u); }
     s->mtp_draft_valid = false;

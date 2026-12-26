@@ -71,6 +71,7 @@
 #endif
 /* Declarations only: every build sizes Ling-3.1 banks by its latent layout. */
 #include "ds4_ling31.h"
+#include "ds4_ling33.h"
 #include "ds4_gemma4.h"
 #include "ds4_beam.h"
 #include "ds4_minimax.h"
@@ -454,6 +455,8 @@ typedef enum {
     DS4_VARIANT_INTELLECT4      = 31,
     /* Mirrors the Rust Variant::Hy41FlashVq: Hy4's family, graph and shape. */
     DS4_VARIANT_HY41_VQ         = 33,
+    /* Ling-3.3-flash: Ling-3.2 with sparse attention (CSA) and a DSpark drafter. */
+    DS4_VARIANT_LING33_FLASH_VQ = 34,
 } ds4_variant;
 
 typedef struct {
@@ -3171,6 +3174,16 @@ static void model_apply_host_shape(void) {
         g_ds4_shape.variant = DS4_VARIANT_LING32_FLASH_VQ;
         g_ds4_shape.name = "Ling-3.2-flash-VQ";
         break;
+    case DS4_VARIANT_LING33_FLASH_VQ:
+        // Trained to 1M positions (no YaRN) and without the MTP block.
+        g_ds4_shape = DS4_SHAPE_LING31_VQ;
+        g_ds4_shape.variant = DS4_VARIANT_LING33_FLASH_VQ;
+        g_ds4_shape.name = "Ling-3.3-flash-VQ";
+        g_ds4_shape.n_layer = LING31_LAYERS;
+        g_ds4_shape.n_nextn_predict = 0;
+        g_ds4_shape.rope_freq_base = 20000000.0f;
+        g_ds4_shape.rope_orig_ctx = UINT64_C(1048576);
+        break;
     case DS4_VARIANT_BEAM_VQ:
         g_ds4_shape = DS4_SHAPE_BEAM_VQ;
         break;
@@ -5853,6 +5866,11 @@ typedef struct {
     ds4_tensor *down[LING31_EXPERTS];
 } ds4_ling31_experts;
 
+/* Ling-3.3 DSpark outside its three blocks (weights.layer[72..74]). */
+typedef struct {
+    ds4_tensor *target_proj, *target_norm, *final_norm, *markov_w1, *markov_w2;
+} ds4_ling33_drafter;
+
 typedef struct {
     ds4_tensor *gate_bias, *book;
     ds4_tensor *gate[BEAM_EXPERTS];
@@ -5987,7 +6005,8 @@ typedef struct {
     ds4_tensor *output;
     ds4_layer_weights layer[DS4_MAX_LAYER];
     ds4_glmvq_experts *glmvq; /* Allocated only for the named GVQ1 family. */
-    ds4_ling31_experts *ling31; /* Ling-3.1 VQ layers 4-72; glmvq_gpu is its plan. */
+    ds4_ling31_experts *ling31; /* Ling-3.1 VQ layers 4-72 (3.3: its drafter's from 72); glmvq_gpu is its plan. */
+    ds4_ling33_drafter *ling33; /* Ling-3.3 DSpark, when its parts are mapped. */
     ds4_beam_layer *beam;       /* Beam VQ: gate biases and layers 3-51's experts. */
     ds4_minimax_layer *minimax; /* MiniMax VQ: index norms and layers 3-59's experts. */
     ds4_minimax_draft *minimax_draft; /* MiniMax DSpark, when its part is mapped. */
@@ -11541,6 +11560,7 @@ static void weights_free(ds4_weights *w) {
     free(w->ernie);
     free(w->glmvq);
     free(w->ling31);
+    free(w->ling33);
     free(w->beam);
     free(w->minimax);
     free(w->minimax_draft);
@@ -61912,7 +61932,7 @@ uint64_t ds4_engine_session_graph_bytes_estimate(ds4_engine *e, int ctx) {
     }
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_LING31_VQ) {
         const uint32_t drafts = !ds4_engine_has_mtp(e) ? 0u
-            : e->mtp_draft_tokens < L31_MTP_DRAFTS ? (uint32_t)e->mtp_draft_tokens : L31_MTP_DRAFTS;
+            : e->mtp_draft_tokens < (int)ling31_max_drafts() ? (uint32_t)e->mtp_draft_tokens : ling31_max_drafts();
         return e->backend == DS4_BACKEND_CUDA
             ? ling31_memory((uint32_t)ctx, ling31_prefill_cap((uint32_t)ctx)).total_bytes +
                 ling31_mtp_bytes((uint32_t)ctx, drafts) : 0;
@@ -63418,7 +63438,8 @@ static int ling31_batch_ctx_create_impl(ds4_engine *e, int ctx_size, int max_seq
         ling31_fit_mode mode, ds4_batch_ctx **out, char *err, size_t errlen) {
 #define LBC_ERR(...) do { if (err && errlen) snprintf(err, errlen, __VA_ARGS__); } while (0)
     const uint32_t ctx = (uint32_t)ctx_size, cap = ling31_prefill_cap(ctx);
-    const uint32_t drafts = ling31_session_drafts(e);
+    // Ling-3.3's DSpark drafts on the serial graph only.
+    const uint32_t drafts = ling31_is_33() ? 0u : ling31_session_drafts(e);
     const uint64_t base = ling31_memory(ctx, cap).total_bytes + ling31_mtp_bytes(ctx, drafts);
     if (ctx_size <= 0 || !base) {
         LBC_ERR("batch_ctx_create: Ling-3.1 needs a valid context");
@@ -63438,7 +63459,7 @@ static int ling31_batch_ctx_create_impl(ds4_engine *e, int ctx_size, int max_seq
         const uint64_t headroom = ds4_batch_fit_headroom_bytes(ctx_size);
         /* Ling-3.2 media runs on a serial graph that borrows graph 0; the
          * mapped tower pages in at the first encode. */
-        const uint64_t serial = e->vision_ready && ling31_is_32()
+        const uint64_t serial = e->vision_ready && ling31_since_32()
             ? ling31_bank_bytes(ctx, drafts) + ling32_media_bytes(ctx) + e->vision_model.size : 0;
         while (chosen && base + (uint64_t)(chosen - 1u) * ling31_bank_bytes(ctx, drafts) + serial + headroom > free_b) {
             chosen--;
@@ -74824,9 +74845,9 @@ int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt) {
             ds4_engine_close(e); *out = NULL; return 1;
         }
     }
-    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_LING31_VQ && opt->mtp_draft_tokens > L31_MTP_DRAFTS) {
-        fprintf(stderr, "ds4: Ling-3.1 accepts at most %d recursive draft tokens (requested %d)\n",
-                L31_MTP_DRAFTS, opt->mtp_draft_tokens);
+    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_LING31_VQ && opt->mtp_draft_tokens > (int)ling31_max_drafts()) {
+        fprintf(stderr, "ds4: %s accepts at most %u draft tokens (requested %d)\n",
+                g_ds4_shape.name, ling31_max_drafts(), opt->mtp_draft_tokens);
         ds4_engine_close(e);
         *out = NULL;
         return 1;
@@ -75077,7 +75098,7 @@ int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt) {
              DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_GLM53 &&
              DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_STEP37 &&
              DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_LING3VL &&
-             DS4_MODEL_VARIANT != DS4_VARIANT_LING32_FLASH_VQ &&
+             !(DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_LING31_VQ && ling31_since_32()) &&
              DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_MIMO2 &&
              DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_HY4 &&
              DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_MINIMAX_VQ &&
@@ -75141,7 +75162,7 @@ int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt) {
         } else if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_INKLING2_VQ) {
             /* The release's vision part, staged per request like MiniMax's. */
             inkling2_vision_bind(&e->inkling2_vision, &e->vision_model);
-        } else if (DS4_MODEL_VARIANT == DS4_VARIANT_LING32_FLASH_VQ) {
+        } else if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_LING31_VQ) {
             /* Ling-3.0's tower with a 4096-wide projector; the release's
              * vision part, mapped like a --vision file. */
             ling3vl_vision_bind_width(&e->ling3vl_vision_weights, &e->vision_model, L31_EMBD);
@@ -76931,7 +76952,8 @@ static bool gemma4_session_fit(const ds4_engine *e, uint32_t ctx, uint32_t cap,
 
 static uint32_t ling31_session_drafts(const ds4_engine *e) {
     if (!ds4_engine_has_mtp((ds4_engine *)e)) { return 0; }
-    return e->mtp_draft_tokens < L31_MTP_DRAFTS ? (uint32_t)e->mtp_draft_tokens : L31_MTP_DRAFTS;
+    const uint32_t most = ling31_max_drafts();
+    return e->mtp_draft_tokens < (int)most ? (uint32_t)e->mtp_draft_tokens : most;
 }
 
 /* The live bank runtime a Ling-3.2 serial graph at `ctx` borrows, if any. */

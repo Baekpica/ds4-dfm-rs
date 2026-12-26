@@ -1,6 +1,7 @@
-// Ling-3.1 VQ's embedded MTP on the shared trial/commit contract: native
-// drafts and verifies, Rust keeps the accepted prefix.
-const TRIAL_CAP: usize = 4;
+// Ling VQ's embedded MTP, or Ling-3.3's DSpark, on the shared trial/commit
+// contract: native drafts and verifies, Rust keeps the accepted prefix.
+/// The anchor and DSpark's five proposals; an MTP trial fills at most four.
+const TRIAL_CAP: usize = 6;
 
 impl crate::Session<'_> {
     pub(super) fn eval_ling31_argmax(
