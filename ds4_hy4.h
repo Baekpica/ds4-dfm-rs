@@ -45,6 +45,8 @@ int ds4_gpu_hy4_add(ds4_gpu_tensor *out, const ds4_gpu_tensor *a, const ds4_gpu_
                     const float *gate, uint32_t n);
 int ds4_gpu_hy4_vision_pos(ds4_gpu_tensor *x, const ds4_gpu_tensor *table, uint32_t gh, uint32_t gw);
 int ds4_gpu_hy4_embed(ds4_gpu_tensor *streams, const ds4_gpu_tensor *embed, uint32_t rows);
+int ds4_gpu_hy4_mix(ds4_gpu_tensor *mix, ds4_gpu_tensor *streams, const ds4_gpu_tensor *branch,
+                    const ds4_gpu_tensor *post, const float *fn);
 int ds4_gpu_hy4_hc(ds4_gpu_tensor *out, ds4_gpu_tensor *post, const ds4_gpu_tensor *streams,
                    const ds4_gpu_tensor *mix, const float *scale, const float *base, uint32_t rows);
 int ds4_gpu_hy4_hc_step(ds4_gpu_tensor *streams, ds4_gpu_tensor *post, const ds4_gpu_tensor *branch,

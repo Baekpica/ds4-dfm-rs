@@ -82,7 +82,7 @@ Prefill +5.15%, first 2K +10.02%, appends +3.60%. Plain decode 17.814 both ways.
 
 ### HTTP
 
-Fresh `44d51c92b1d2` servers, one serial lane, 16,384 configured context, 2K chunks, automatic prefix reuse, empty 2 GiB disk KV and Q8_0 DFly2.1 depth two. Local streaming chat, temperature zero, reasoning off. Measure from request send to the first nonempty content delta. This excludes server startup and includes queueing, rendering, sampling and streaming. The benchmark CSV's first decode step measures a different interval.
+Fresh `44d51c92b1d2` servers, one continuous bank with serial requests, 16,384 configured context, 2K chunks, automatic prefix reuse, empty 2 GiB disk KV and Q8_0 DFly2.1 depth two. Local streaming chat, temperature zero, reasoning off. Measure from request send to the first nonempty content delta. This excludes server startup and includes queueing, rendering, sampling and streaming. The benchmark CSV's first decode step measures a different interval.
 
 Cold prompt SHA-256 `60f77547915c59871dc1cb859e7d4ef2763c5338a4f80ab771adb0eb0c6665b1` (request body). It asks for 6 × 7 following the first 6,800 characters of the corpus. Repeat it, append the answer and ask to add five, then ask two unrelated geography questions.
 
@@ -97,3 +97,35 @@ Cold prompt SHA-256 `60f77547915c59871dc1cb859e7d4ef2763c5338a4f80ab771adb0eb0c6
 Cold median 2,294.73 → 2,094.44 ms (−8.7%). The other requests add fewer than 64 rows and serve as controls. Request hashes, content, usage and cached counts agreed. Peak 59.74 °C, minimum available 10.12 GiB, full PSI 0.00%.
 
 The retained 2K trace took 1,692.72 ms. The gap before embed fell to 45.41 ms. The first Engram gap remained 99.63 ms.
+
+## Single-row hyper-connections
+
+At `e7e26618`, plain decode took 54.07 ms of kernels per token in a 2K/12 trace. Aligned Q8 GEMV accounted for 23.74 ms, HSS4 for 15.78, K/V heads for 2.94, F32 GEMV for 1.85 and residuals for 0.58. The output projection and gate total 3.898 GB of the released weights per token (30 windows, 11 Q8 sparse and one BF16 sparse layer). Their read floor alone is 16.24 ms at 240 GB/s. We kept those weights and the 5.125 BPW expert residuals.
+
+- At one row the isolated HSS4 layer's 72.75 MB gives a 0.303 ms read floor. NCU measured 281 and 138 µs for gate/up and down. A direct warp lookup feeding MMA registers skipped grouping and shared operand tiles, but took 0.593–0.638 ms across 256, 384 and 512 threads. A 16-column consumer overlapped the baseline (0.399–0.415 vs 0.400–0.427 ms). All matched the original output. Keep the tiled implementation.
+- The 84 iHC mixes read 33.03 MB of F32 coefficients, a 0.138 ms floor. A single block of eight warps per mix left 47 SMs idle. NCU confirmed one block per grid and 44 registers per thread. Replaying the 84 projections on separate synthetic matrices, the warp GEMV took 19.82–20.08 µs each. A dynamic 256-thread GEMV needed 23.06–23.33, a fixed unrolled block per output took 4.70–4.71. Splitting each stream's independent residual into 12 blocks took 1.54–1.78 µs vs 3.24–3.86. The wide fused kernel cost 47–48 µs vs about 33 for the old split sequence.
+
+`ds4_gpu_hy4_mix` uses an unrolled F32 dot and a block reduction on one Hy4.1 row. The BF16 residual boundary stays in place. No new buffers. In a retained 2K/24 trace the 84 mixes took 416 µs per token and residuals 171 µs, previously about 1,720 and 577. `hc_row` checks the four streams with and without a residual and all eight outputs against FP64.
+
+### Fixed text
+
+The `hy4_quality` harness consumed 1,024 tokens then 129 teacher tokens from each of `speed-bench/promessi_sposi.txt`, `docs/architecture/runtime.md` and `crates/ds4-core/src/hy4/engram.rs` at `e7e26618` with the release tokenizer and no added specials. Compare next-token predictions after positions 1024–1152 inclusive. The existing `DS4_LING3VL_NO_F32_VEC=1` switches the single-row F32 path to the block reduction and supplies a host-local reference. This is a 387-position arithmetic check.
+
+| Path | NLL | Mean absolute paired NLL difference | Top-1 changes | Correct next tokens |
+|---|---:|---:|---:|---:|
+| Old | 1.81528 | — | — | 249 |
+| Existing switch | 1.82990 | 0.07686 | 14 | 252 |
+| New iHC | 1.81706 | 0.06912 | 6 | 249 |
+
+### Throughput
+
+Binary `4836bb332427`, same four frontiers, **64** greedy tokens each. A sets `DS4_HY41_HC_ROW=0`.
+
+| Run | Prefill A | Prefill B | Decode A | Decode B |
+|---|---:|---:|---:|---:|
+| AB | 1207.94 | 1199.78 | 18.005 | 18.170 |
+| BA | 1202.23 | 1202.79 | 18.010 | 18.575 |
+
+Median plain decode +2.03%, prefill −0.32% with mixed signs. The generation prefixes matched for 12, 19, 10 and 20 tokens respectively before diverging with the changed reduction. All prefill logits matched. The two B runs generated identical IDs to each other but differed by 2.2% in rate. Busy clocks 2,184–2,190 MHz, peak 65.04 °C, minimum available 11.62 GiB, full PSI 0.00%. The variation is unresolved. Both pairs improved.
+
+A separate fresh pair timed only `ds4_bridge_eval` in the teacher harness with a monotonic clock. All 387 input IDs were checked in order. Rates rose 18.29 → 18.86 tok/s (+3.10%). By sequence, 18.19 → 18.73, 18.34 → 18.91 and 18.35 → 18.94. Both NLL and top-1 results reproduced.

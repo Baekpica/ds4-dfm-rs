@@ -302,6 +302,39 @@ static void q8_heads() {
     }
 }
 
+// One decode row, both before and after a residual. Check all four streams.
+static void hc_row() {
+    constexpr unsigned width = 3072, size = 4 * width;
+    std::vector<float> x(size), branch(width), post = {0.5f, 0.75f, 1.f, 1.25f}, fn(size * 8), got(8), state(size);
+    for (unsigned i = 0; i < size; i++) { x[i] = float(int(i % 59) - 23) / 41; }
+    for (unsigned i = 0; i < width; i++) { branch[i] = float(int(i % 23) - 9) / 32; }
+    for (unsigned i = 0; i < fn.size(); i++) { fn[i] = float(int(i % 73) - 33) / 128; }
+    check(ds4_gpu_set_model_map(fn.data(), fn.size() * 4), "iHC map");
+    const float *w = ds4_gpu_hy4_weight(fn.data(), fn.size() * 4, 0, fn.size() * 4);
+    auto *s = tensor(size * 4), *b = tensor(width * 4), *p = tensor(4 * 4), *y = tensor(8 * 4);
+    upload(s, x);
+    upload(b, branch);
+    upload(p, post);
+    for (const auto *prev : {static_cast<ds4_gpu_tensor *>(nullptr), b}) {
+        check(ds4_gpu_hy4_mix(y, s, prev, p, w) && ds4_gpu_tensor_read(y, 0, got.data(), 8 * 4) &&
+              ds4_gpu_tensor_read(s, 0, state.data(), size * 4), "decode iHC");
+        for (unsigned i = 0; i < size; i++) {
+            if (prev) { x[i] = __bfloat162float(__float2bfloat16(x[i] + post[i / width] * branch[i % width])); }
+            check(state[i] == x[i], "decode residual");
+        }
+        for (unsigned r = 0; r < 8; r++) {
+            double ref = 0, mag = 0;
+            for (unsigned i = 0; i < size; i++) {
+                const double v = double(fn[r * size + i]) * x[i];
+                ref += v;
+                mag += std::fabs(v);
+            }
+            check(std::fabs(got[r] - ref) <= 1e-5 * mag, "decode iHC dot");
+        }
+    }
+    for (auto *t : {s, b, p, y}) { ds4_gpu_tensor_free(t); }
+}
+
 // The Q8-only gate must leave q intact for the two-pass fallback.
 static void gate_output() {
     constexpr unsigned n = 65, in = 8192, out = 3072;
@@ -588,6 +621,7 @@ int main() {
     q8_heads();
     q8_wide();
     gate_output();
+    hc_row();
     hss_experts();
     engram_bf16();
     logit_correction();

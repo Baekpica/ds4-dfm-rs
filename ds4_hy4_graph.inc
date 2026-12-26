@@ -186,16 +186,9 @@ static bool hy4_pre_norm(ds4_hy4_graph *g, const ds4_model *m, const ds4_tensor 
     return hy4_norm(g->norm, m, w, g->input, n) &&
            (n == 1 || ds4_gpu_f32_to_bf16(g->norm_bf16, g->norm, (uint64_t)n * 3072));
 }
-static bool hy4_hc_pre(ds4_hy4_graph *g, const ds4_model *m, const ds4_tensor *fn, const ds4_tensor *scale,
-                       const ds4_tensor *base, const ds4_tensor *norm, uint32_t n) {
-    return hy4_mm(g->mix, m, fn, g->streams, n) &&
-           ds4_gpu_hy4_hc(g->input, g->post, g->streams, g->mix, hy4_weight(m, scale), hy4_weight(m, base),
-                          n) &&
-           hy4_pre_norm(g, m, norm, n);
-}
 /* Whether a branch's input step first applies the preceding branch. */
 typedef enum { HY4_FRESH, HY4_CARRY } hy4_carry;
-typedef enum { HY4_HC_SPLIT, HY4_HC_FUSED } hy4_hc_mode;
+typedef enum { HY4_HC_SPLIT, HY4_HC_FUSED, HY4_HC_ROW } hy4_hc_mode;
 // Residual, iHC and RMSNorm for the next branch: one pass (HY4_HC_FUSED) or
 // the residual, TF32 mix GEMM, combine and norm launches (DS4_HY4_HC_FUSED=0).
 static bool hy4_branch_in(ds4_hy4_graph *g, const ds4_model *m, const ds4_tensor *fn, const ds4_tensor *scale,
@@ -206,8 +199,16 @@ static bool hy4_branch_in(ds4_hy4_graph *g, const ds4_model *m, const ds4_tensor
                                    hy4_weight(m, scale), hy4_weight(m, base), hy4_weight(m, norm), g->norm,
                                    n > 1 ? g->norm_bf16 : NULL, n);
     }
-    return (carry == HY4_FRESH || ds4_gpu_hy4_residual(g->streams, g->branch, g->post, n)) &&
-           hy4_hc_pre(g, m, fn, scale, base, norm, n);
+    if (mode == HY4_HC_ROW) {
+        if (!ds4_gpu_hy4_mix(g->mix, g->streams, carry == HY4_CARRY ? g->branch : NULL, g->post, hy4_weight(m, fn))) {
+            return false;
+        }
+    } else if ((carry == HY4_CARRY && !ds4_gpu_hy4_residual(g->streams, g->branch, g->post, n)) ||
+               !hy4_mm(g->mix, m, fn, g->streams, n)) {
+        return false;
+    }
+    return ds4_gpu_hy4_hc(g->input, g->post, g->streams, g->mix, hy4_weight(m, scale), hy4_weight(m, base), n) &&
+           hy4_pre_norm(g, m, norm, n);
 }
 static bool hy4_mm_norm(ds4_hy4_graph *g, const ds4_model *m, ds4_gpu_tensor *out, const ds4_tensor *w, uint32_t n) {
     const int wide = n > 1 ? hy4_wide(out, m, w, g->norm_bf16, DS4_HY4_ROWS_BF16, n) : -1;
@@ -509,8 +510,13 @@ static bool hy4_forward(ds4_hy4_graph *g, const ds4_engine *e, const int *prev, 
     // One CTA per row: prefill widths only; a decode row ran 3 % slower fused.
     enum { HY4_HC_FUSED_MIN_ROWS = 16 };
     const char *hc_env = getenv("DS4_HY4_HC_FUSED");
-    const hy4_hc_mode mode = n < HY4_HC_FUSED_MIN_ROWS || (hc_env && strcmp(hc_env, "0") == 0) ? HY4_HC_SPLIT
-                                                                                                : HY4_HC_FUSED;
+    hy4_hc_mode mode = HY4_HC_SPLIT;
+    if (n >= HY4_HC_FUSED_MIN_ROWS && (!hc_env || strcmp(hc_env, "0"))) {
+        mode = HY4_HC_FUSED;
+    } else if (n == 1 && hy41()) {
+        const char *row = getenv("DS4_HY41_HC_ROW");
+        if (!row || strcmp(row, "0")) { mode = HY4_HC_ROW; }
+    }
     for (uint32_t il = 0; il < HY4_LAYERS; il++) {
         const ds4_layer_weights *l = &w->layer[il];
         // A layer's attention input carries the preceding FFN unless Engram

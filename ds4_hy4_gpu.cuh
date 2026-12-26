@@ -186,9 +186,21 @@ __global__ void gate_q8(float *q, const float *gate, uint8_t *out, unsigned widt
         ((float *)block)[(col % 128) / 32] = 1.0f / d_inv;
     }
 }
+// One block for each pre/post coefficient. Unroll the four 3072-wide streams.
+__global__ void mix_row(float *mix, const float *streams, const float *fn) {
+    constexpr uint32_t width = 4 * 3072;
+    float v = 0;
+    #pragma unroll
+    for (uint32_t i = threadIdx.x; i < width; i += 256) {
+        v += streams[i] * fn[blockIdx.x * width + i];
+    }
+    v = block_reduce_sum_256(v);
+    if (!threadIdx.x) { mix[blockIdx.x] = v; }
+}
+
 __global__ void residual(float *streams, const float *branch, const float *post) {
     const uint32_t row = blockIdx.y, c = blockIdx.x, i = row * 4 + c;
-    for (unsigned d = threadIdx.x; d < 3072; d += blockDim.x) {
+    for (unsigned d = blockIdx.z * blockDim.x + threadIdx.x; d < 3072; d += gridDim.z * blockDim.x) {
         streams[i * 3072 + d] = bf(streams[i * 3072 + d] + post[i] * branch[row * 3072 + d]);
     }
 }
@@ -319,6 +331,18 @@ extern "C" const float *ds4_gpu_hy4_weight(const void *map, uint64_t size, uint6
 extern "C" int ds4_gpu_hy4_embed(ds4_gpu_tensor *s, const ds4_gpu_tensor *x, uint32_t n) {
     hy4::embed<<<dim3(4, n), 256, 0, ds4_current_stream()>>>((float *)s->ptr, (const hy4::bf16 *)x->ptr);
     return cuda_ok(cudaGetLastError(), "Hy4 embedding");
+}
+extern "C" int ds4_gpu_hy4_mix(ds4_gpu_tensor *mix, ds4_gpu_tensor *streams, const ds4_gpu_tensor *branch,
+                               const ds4_gpu_tensor *post, const float *fn) {
+    if (!fn) { return 0; }
+    const cudaStream_t st = ds4_current_stream();
+    if (branch) {
+        // A single token has only four streams. Split their independent columns across the SMs.
+        hy4::residual<<<dim3(4, 1, 3072 / 256), 256, 0, st>>>(
+            (float *)streams->ptr, (const float *)branch->ptr, (const float *)post->ptr);
+    }
+    hy4::mix_row<<<8, 256, 0, st>>>((float *)mix->ptr, (const float *)streams->ptr, fn);
+    return cuda_ok(cudaGetLastError(), "Hy4.1 decode mix");
 }
 extern "C" int ds4_gpu_hy4_hc(ds4_gpu_tensor *out, ds4_gpu_tensor *post, const ds4_gpu_tensor *s,
                               const ds4_gpu_tensor *mix, const float *scale, const float *base,
