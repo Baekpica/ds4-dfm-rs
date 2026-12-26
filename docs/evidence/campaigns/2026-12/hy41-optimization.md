@@ -2,6 +2,33 @@
 
 The [original port](hy41-flash-gb10.md) reached 1,107.99 prefill and 19.82 decode tok/s with DFly2.1. Its 32-point sweep is a different workload from the short comparisons below.
 
+## End-to-end results
+
+Compare the same release before and after the twelve changes. Run order was optimized with DFly2.1, original with DFly2.1, original plain, optimized plain. Each row used one fresh process, 2,048 new tokens and 128 greedy outputs at each of 32 points from 2K to 64K. All rates are means of the per-point rates in tok/s, with the full range. The original executable was saved before editing. The optimized build used NVCC split compilation. Both use the same architecture, optimization flags and math mode. No profiler ran in these four processes.
+
+| Build and mode | Prefill | Decode | Verify calls / tokens per call | Data |
+|---|---:|---:|---:|---|
+| 4ffdc641 fixed two | 1,104.00 (1,041.96–1,124.47) | 19.74 (16.74–24.28) | 2,495 / 1.642 | [CSV](../../../../speed-bench/gb10_spark_hy41_vq_28b175b9.csv) · [Receipt](../../../../speed-bench/gb10_spark_hy41_vq_28b175b9.meta.txt) · [Plot](../../../../speed-bench/gb10_spark_hy41_vq_28b175b9_ts.svg) |
+| 2b5ecfd3 adaptive two | 1,170.21 (1,134.72–1,210.53) | 21.69 (18.82–29.58) | 2,612 / 1.568 | [CSV](../../../../speed-bench/gb10_spark_hy41_vq_77f0d9fe.csv) · [Receipt](../../../../speed-bench/gb10_spark_hy41_vq_77f0d9fe.meta.txt) · [Plot](../../../../speed-bench/gb10_spark_hy41_vq_77f0d9fe_ts.svg) |
+| 4ffdc641 plain | 1,102.60 (1,043.97–1,126.19) | 17.80 (17.37–18.18) | — | [CSV](../../../../speed-bench/gb10_spark_hy41_vq_28b175b9_plain.csv) · [Receipt](../../../../speed-bench/gb10_spark_hy41_vq_28b175b9_plain.meta.txt) · [Plot](../../../../speed-bench/gb10_spark_hy41_vq_28b175b9_plain_ts.svg) |
+| 2b5ecfd3 plain | 1,171.91 (1,135.41–1,211.38) | 18.56 (18.09–18.99) | — | [CSV](../../../../speed-bench/gb10_spark_hy41_vq_77f0d9fe_plain.csv) · [Receipt](../../../../speed-bench/gb10_spark_hy41_vq_77f0d9fe_plain.meta.txt) · [Plot](../../../../speed-bench/gb10_spark_hy41_vq_77f0d9fe_plain_ts.svg) |
+
+Drafted prefill **+6.00%**, drafted decode **+9.89%**, plain decode **+4.26%**. At 240 GB/s the 10.20 GB read floor for each plain token is 42.5 ms. The target reached 78.9% of that throughput. Drafts amortize shared reads across emitted tokens. Their acceptance depends on the input and the generated text.
+
+The drafted comparison raised prefill at all 32 points. The first 2K went from 1,041.96 to 1,203.06 tok/s (+15.46%). Across the other 31, prefill rose from 1,106.01 to 1,169.15 (+5.71%). From 34K to 64K it gained 5.10%. All 120,832 prefill logits matched at every frontier.
+
+Drafted generation improved at 29 of 32 points. At 22K, 44K and 60K it fell by 0.10, 0.64 and 0.39 tok/s. At 6K it peaked at 29.58. Only one 128-token output matched throughout, with a median common prefix of 21 tokens over all points. The adaptive build made more calls but spent less time on each. Inferred from the CSV rates, decode took 208.80 → 190.10 s for 4,096 tokens, or 83.69 → 72.78 ms per step. See [fixed-input verification](#fixed-input-verify) for the effect on the same teacher positions.
+
+Without drafting, prefill rose 6.29%. Plain decode improved at every point (+4.00% to +4.46%). The new iHC reduction changed all 32 continuations, with a median common prefix of 28. All four processes returned identical prefill logits at each position. On the optimized build, enabling the drafter improved mean decode 16.89%, winning 31 of 32 points. These are single full sweeps per mode. Shorter repeated comparisons below isolate the changes.
+
+| Phase | Commits | Checks |
+|---|---|---|
+| Prefill | `85f35104`, `1b4ecf64`, `42816eff` | [HSS4 tiles](#hss4-matrix-dimensions), [activation hints](#activation-lookahead), [gate packing](#pack-the-gate-for-the-output-projection) |
+| First response | `e7e26618` | [Embeddings and HTTP](#cold-input-and-first-response) |
+| Plain decode | `ea3770ae`, `6a232a76`, `781ae017` | [iHC](#single-row-hyper-connections), [RMSNorm](#narrow-rmsnorm), [K/V](#per-head-kv-projections) |
+| Drafting | `e7b9245f` | [Confidence and fixed-input replay](#dfly21-confidence) |
+| Vision | `fd55cc82`, `517ae9a9`, `0b08053a`, `2b5ecfd3` | [Mapping](#first-image-and-repeat-vision-reads), [attention](#large-frame-attention), [video](#repeated-frames), [prefix](#covered-visual-prefixes) |
+
 ## Protocol
 
 - Base `4ffdc641`, [Baekpica/Hy4.1-flash-VQ-GGUF at f881ea63](https://huggingface.co/Baekpica/Hy4.1-flash-VQ-GGUF/tree/f881ea63a1ae22e9df018ec7aebeb507cc302097), `common/body-q8_0-all.gguf`, HSS4, BF16 SSD Engram, aligned Q8 copies, FP8 sparse KV and BF16 window. The 111-file list and manifest match the [port receipt](../../../../speed-bench/gb10_spark_hy41_vq_74f2909a.meta.txt). All large-file download hashes match the list. No payload rehash.
@@ -325,3 +352,33 @@ All 200 requests matched by body hash, content and token usage across the ten pr
 | Tax follow-up | 1673.1 | 284.9 | 83.0% |
 
 On a changed blue image immediately after a hit, E cost 20 ms more than D (+3.6%, both pairs slower) and 3 ms more than A. The separate diagnostic trace timed every probe miss below 0.01 ms. The source of the extra time remains unresolved. The larger changed screenshot was within 0.2% of D. Keep the probe for the repeated-image and follow-up savings.
+
+## Serving checks
+
+Run `./ds4 --cuda -m "$model" --serving-check --ctx 4096 --prompt-file "$prompt"` with and without `--mtp "$model/common/dfly21-q8_0.gguf" --mtp-draft 2`. The prompt uses the first 2,990 unformatted tokens of the same corpus, decoded with the release tokenizer, then rendered by the CLI (3,016 tokens, split at 2,048). CLI SHA-256 `5be3d9cd0e60`, same code as `2b5ecfd3`.
+
+- With drafting, 11 items passed. Replay checked 16 greedy and eight sampled positions (temperature 0.8), accepted up to three tokens per step, matched the one-row streams, and passed prefix, stop and snapshot checks. Without drafting, all ten applicable items passed.
+- Both runs kept 2,048 rows for prefix and rewind and 3,032 for continuation. The latter had one near tie in 17 rows (winning margin 0.052, measured allowance 0.908). Disk and snapshot restores matched all 17. Warm, forked, partial, disk-restored and concurrent banks matched every token.
+- Busy clocks 2,177–2,190 MHz. Minimum available 8.50 GiB drafted and 11.51 GiB plain, full PSI 0.00%. The HTTP server still reports `mtp_unverified`, 8,192 qualified context and 1,439 qualified prompt tokens. Its visual lane reports cold even for live media reuse. No change to declarations or context limits. The [1M retrieval and 50,159-position evaluation](hy41-flash-gb10.md) remain measurements of the original port.
+
+In a separate regular HTTP server using the same 16K settings, a 96-token story at temperature 0.8, seed 42, recorded 99 drafts and 33 hits. A greedy streamed `get_weather` call carried `{"city":"Seoul"}` and finished with `tool_calls`. Feeding back a synthetic tool result returned “22°C, sunny” and reused 217 of 241 prompt tokens. No external tool was invoked. Minimum available 10.21 GiB, busy clocks 2,184–2,190 MHz and full PSI 0.00%.
+
+## Chunk size
+
+Try larger prefill chunks only when the prompt is long and memory permits. The 512 experts see an average of 64 routed pairs per expert at 2K and 128 at 4K. Measure the whole graph, including the change in attention width. Use a fresh plain process for a cold 16,384-token prompt and 16 greedy outputs (`--ctx-start 16384 --ctx-max 16384 --gen-tokens 16`). The first pass used binary `7c876bb18e9b`, the reverse pass used `77f0d9fefdac`. One additional 4K launch lost its telemetry supervisor and was excluded. The two passes matched each other's logits and generated IDs at each shared width.
+
+| Order | `DS4_HY4_PREFILL_CHUNK` | Prefill tok/s | Decode tok/s | Minimum available GiB |
+|---|---:|---:|---:|---:|
+| Forward | 2,048 | 1,242.67 | 17.53 | 11.63 |
+| Forward | 4,096 | 1,349.49 | 17.35 | 9.72 |
+| Forward | 8,192 | 1,313.10 | 17.65 | 5.86 |
+| Reverse | 4,096 | 1,347.74 | 17.53 | 9.57 |
+| Reverse | 2,048 | 1,242.74 | 17.46 | 11.71 |
+
+Moving from 2,048 to 4,096 gave +8.52% prefill over the two pairs and left 2.03 GiB less available on average. The single 8,192 run was slower than 4,096. Its full PSI reached 0.18% and busy clocks dipped to 2,177 MHz. This is a sizing experiment. Short outputs do not establish decode rates. The top token stayed 39094. KL from 2,048 was 0.008172 at 4,096 and 0.003021 at 8,192, and the generated streams changed. Retain 2,048 by default. The larger chunks have no 1M, banked or quality qualification here.
+
+## Release checks
+
+- `make CUDA_ARCH=sm_121 gate-hy4` passed CUDA arithmetic, eight host tests and nine grouped-output tests. With `HY4_MODEL_PATH` set, the three ignored Hy4 tests also passed for SSD gathers, both drafter layouts and vision, and the two body inventories.
+- `make ci-lint` passed with existing warnings. The first workspace invocation inherited the `CUDA_ARCH` make override. Two scout tests rejected automatic replay with unreviewed environment controls. With that override removed, `env -u LD_LIBRARY_PATH make ci-rust` passed 2,315 tests, zero failures, 60 ignored. The replay guard is unchanged.
+- `cargo run --locked -q -p ds4-core --example serving_docs` reproduced the capability matrix. All four CSVs have 32 frontiers, each with 2,048 prompt tokens, 128 emitted tokens and a finite 120,832-way distribution. Each cycle log accounts for all 128 tokens.

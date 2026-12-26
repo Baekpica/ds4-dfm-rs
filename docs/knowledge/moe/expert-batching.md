@@ -42,6 +42,8 @@ A mixed CPU/GPU expert pool must remove missed routes from the GPU worklist. Dup
 
 Four real expert rows take 0.429–0.501 ms versus 1.36–1.39 ms. [Xing narrow decode](../../evidence/campaigns/2026-12/xing41-optimization.md#narrow-decode)
 
+Hy4.1 HSS4 with top-16 routing over 512 experts averages one 64-pair tile per expert at 2,048 rows. Doubling the chunk gained 8.5% on cold 16K prefill for about 2.0 GiB less headroom. The first choice matched but subsequent tokens changed. Keep 2,048 by default. [Paired runs and KL](../../evidence/campaigns/2026-12/hy41-optimization.md#chunk-size)
+
 For wide Xing workspaces, raising chunk 4,096 to 8,192 cost 2.83 GiB for 1.3–1.7% more long-context throughput. [Xing campaign](../../evidence/campaigns/2026-12/xing41-optimization.md#default-prefill-chunk)
 
 For R13+8, joining two layer-local codebooks into one signed dot saved 55.49 ms of routed GEMMs per 2,048 new tokens at 64K on Xing. Its 16K code NLL dispersion exceeded the measured chunk control, so the original E4M3 expert path remains the default. [Actual routes, counters and fixed targets](../../evidence/campaigns/2026-12/xing41-optimization.md#wide-routed-expert-arithmetic)
