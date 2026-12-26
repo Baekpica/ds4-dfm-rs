@@ -2,6 +2,7 @@
  * All leaf launches run on the calling graph's stream. */
 #include "ds4_hy4.h"
 #include "cuda/hy4_moe.cuh"
+#include "cuda/axk2_topk.cuh"
 #include <cub/block/block_radix_sort.cuh>
 
 namespace hy4 {
@@ -1257,9 +1258,30 @@ __global__ void index_scores(float *tile, const float *q, const float *weights, 
         }
     }
     if (!lane) {
-        tile[row * 1024 + j] = score;
+        tile[row * (gridDim.x * 8) + j] = score;
     }
 }
+// Wide radix selection orders ties by group ID. Restore score order for
+// attention and draft seeds. The last slot in each 512-entry row is padding.
+__global__ void index_order(int *ids, const float *tile, unsigned stride) {
+    using Sort = cub::BlockRadixSort<float, 128, 4, int>;
+    __shared__ typename Sort::TempStorage scratch;
+    ids += 512 * blockIdx.x;
+    tile += stride * blockIdx.x;
+    float scores[4];
+    int keys[4];
+    #pragma unroll
+    for (unsigned i = 0; i < 4; ++i) {
+        keys[i] = ids[4 * threadIdx.x + i];
+        scores[i] = tile[keys[i]];
+    }
+    Sort(scratch).SortDescending(scores, keys);
+    #pragma unroll
+    for (unsigned i = 0; i < 4; ++i) {
+        ids[4 * threadIdx.x + i] = keys[i];
+    }
+}
+
 __global__ void __launch_bounds__(GLMVQ_IDX_THREADS) index_mma(float *tile, const float *q,
         const float *w, const bf16 *groups, unsigned count, unsigned rows, unsigned pos, unsigned first) {
     glmvq_index_tile<bf16, true>(tile, q, w, groups + (uint64_t)first * 128, count, rows, pos, first);
@@ -1604,6 +1626,26 @@ extern "C" int ds4_gpu_hy4_index(ds4_gpu_tensor *ids, ds4_gpu_tensor *tile, ds4_
     const char *insert = getenv("DS4_HY41_INDEX_INSERT");
     const bool sparse = g_cuda_sm121 && family == DS4_HY41_VQ && rows >= 512 && (!insert || strcmp(insert, "0"));
     const uint32_t groups = (pos + rows - 1) / 4;
+    // Decode can fit the full score row in prefill scratch. Select once
+    // across the history instead of serializing a sort per 1,024 groups.
+    constexpr unsigned parts = 32;
+    const unsigned stride = (groups + 7) / 8 * 8;
+    const char *wide = getenv("DS4_HY41_INDEX_WIDE");
+    if (g_cuda_sm121 && family == DS4_HY41_VQ && rows <= 8 && groups >= 8192 &&
+        tile->bytes >= (uint64_t)rows * stride * sizeof(float) &&
+        best->bytes >= (uint64_t)rows * axk2_topk_wide_words(parts) * sizeof(uint32_t) &&
+        (!wide || strcmp(wide, "0"))) {
+        const auto stream = ds4_current_stream();
+        hy4::index_scores<<<dim3(stride / 8, rows), 256, 0, stream>>>(
+            (float *)tile->ptr, (const float *)q->ptr, (const float *)w->ptr,
+            (const hy4::bf16 *)c->groups->ptr, pos, 0);
+        if (!cuda_ok(axk2_topk_wide<512>((uint32_t *)ids->ptr, (float *)tile->ptr, rows, groups, stride,
+                                        (uint32_t *)best->ptr, parts, stream), "Hy4.1 index select")) {
+            return 0;
+        }
+        hy4::index_order<<<rows, 128, 0, stream>>>((int *)ids->ptr, (float *)tile->ptr, stride);
+        return cuda_ok(cudaGetLastError(), "Hy4.1 index order");
+    }
     for (uint32_t first = 0; first < groups; first += 1024) {
         if (mma) {
             score<<<grid, GLMVQ_IDX_THREADS, walk ? GLMVQ_IDW_SMEM : smem, ds4_current_stream()>>>(

@@ -144,8 +144,9 @@ static void attention(bool fp8, unsigned heads, unsigned pos, bool draft, unsign
 // The last slice adds tied winners one at a time, crossing the insertion limit.
 static void index_top(unsigned n, unsigned pos, unsigned ties = 0) {
     const unsigned count = (pos + n - 1) / 4;
-    auto *q = tensor(n * 16 * 128 * 4), *w = tensor(n * 16 * 4), *tile = tensor(n * 1024 * 4);
-    auto *ids = tensor(n * 512 * 4), *best = tensor(n * 512 * 4);
+    const unsigned scratch = n <= 8 ? 512 : n;
+    auto *q = tensor(n * 16 * 128 * 4), *w = tensor(n * 16 * 4), *tile = tensor(scratch * 1024 * 4);
+    auto *ids = tensor(n * 512 * 4), *best = tensor(scratch * 512 * 4);
     ds4_hy4_cache cache = {};
     cache.groups = tensor(count * 128 * 2);
     std::vector<__nv_bfloat16> keys(count * 128);
@@ -693,6 +694,9 @@ int main() {
     setenv("DS4_CUDA_COPY_MODEL", "1", 1);
     check(ds4_gpu_init(), "CUDA initialization");
     index_top(19, 4087);
+    index_top(1, 65539);
+    index_top(3, 65539);
+    index_top(8, 65539, 16384);
     index_top(1025, 8191);
     index_top(1025, 4 * 16384, 16384);
     verify_rows();

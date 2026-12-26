@@ -495,3 +495,30 @@ In an isolated sweep at 4K rows with random synthetic keys, score and selection 
 Under Nsight Systems on C, sort and insertion together took 2.278 s on cold 128K and 140.97 ms per following 4K append (−14.2%). Only the second half of the cold prompt can take the new path.
 
 In the same reverse and forward order, B → C raised 128K prefill from 1,302.16 to 1,305.06 and 1,301.87 to 1,304.43 tok/s. Appends 1,194.20 → 1,202.45 and 1,194.44 → 1,201.73. Decode 18.931 → 18.896 and 18.924 → 18.988. Frontier logits, IDs and draft cycles matched.
+
+### Select once for decode
+
+The 64K trace spent 17.54 ms in `index_scores` and 17.38 ms in `index_merge` in 16 tokens. Each target step launched both kernels once per 1,024 groups per sparse layer. At 1M this can reach 6,144 launches in one step. Isolated NCU at three rows showed 15.68 µs to score a slice, then 12.19 µs at 1.58% SM throughput to sort it with three blocks. The key reads alone on twelve layers at 1M have a 3.36 ms streaming floor at 240 GB/s.
+
+Use idle prefill scratch to hold all scores and the existing 32-part `axk2_topk_wide` histograms. Take 512 IDs, then sort just those by score. Stable ties put the smallest group ID first. Attention and draft seeds still read only the first 511. Keep the slice loop below 8,192 groups, above eight queries or if either buffer is too small. `DS4_HY41_INDEX_WIDE=0` restores the loop.
+
+Synthetic replay of 262,144 groups, CUDA events per layer. One row took 3,738 → 895 µs and three took 5,481 → 2,614 µs. At 2,048 groups three rows slowed from 41 to 63 µs. At 4,096 they were close (82 and 80 µs). At 8,192 they took 164 and 120 µs. Selected IDs matched across random and all-tied rows at widths 1–4 and 8, including partial slices up to 262,143 groups. The CUDA fixture checks 1, 3 and 8 rows against explicit group IDs.
+
+Nsight Systems over nine 32-token generations. C issued 85,740 score kernels and as many sorts. D issued 2,328 score kernels and 13,968 selection and ordering kernels. Average GPU time for these kernels per generation fell from 165.78 to 69.34 ms. This excludes the scratch clears. Measured decode wall time fell from 1,850.91 to 1,755.19 ms including clears.
+
+C → D without profiling, 18.896 → 20.104 and 18.988 → 20.237 decode tok/s. Combined prefill changed by +0.01% and +0.16%. The two uninstrumented passes used opposite orders. All 12 processes agreed on all nine 120,832-way finite frontier logits, generated token IDs and draft cycles. Busy clocks held 2,177–2,190 MHz. Minimum host availability was 6.25 GiB with profiling and 7.52 GiB without. Full PSI stayed at zero. Decode was slower under tracing, especially with many short launches. Use the uninstrumented rates for comparisons.
+
+| Run | Setting | Cold 128K | 4K appends | All prefill | Decode |
+|---|---|---:|---:|---:|---:|
+| profile | A | 1275.01 | 1146.50 | 1247.05 | 17.346 |
+| profile | B | 1302.09 | 1192.79 | 1278.66 | 17.303 |
+| profile | C | 1303.12 | 1200.56 | 1281.23 | 17.290 |
+| profile | D | 1304.68 | 1199.33 | 1282.16 | 18.232 |
+| reverse | A | 1276.31 | 1147.30 | 1248.24 | 18.941 |
+| reverse | B | 1302.16 | 1194.20 | 1279.03 | 18.931 |
+| reverse | C | 1305.06 | 1202.45 | 1283.16 | 18.896 |
+| reverse | D | 1305.52 | 1201.24 | 1283.24 | 20.104 |
+| forward | A | 1276.32 | 1146.77 | 1248.12 | 18.941 |
+| forward | B | 1301.87 | 1194.44 | 1278.86 | 18.924 |
+| forward | C | 1304.43 | 1201.73 | 1282.51 | 18.988 |
+| forward | D | 1306.94 | 1202.02 | 1284.52 | 20.237 |

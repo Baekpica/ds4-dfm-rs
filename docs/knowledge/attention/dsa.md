@@ -14,6 +14,8 @@ When there are enough queries, hold them in registers across the key tiles. Hy4.
 
 When the old top K is sorted, strict newcomers above its cutoff can be ranked directly. Hy4.1 tries up to 32 per slice after 16,384 groups, then falls back without changing the old row. Earlier groups win ties. Check ties, masked rows and overflow in `index_top`. Selection fell from 164 to 141 ms per 4K append at 128K–160K. [Hy4.1 GB10](../../evidence/campaigns/2026-12/hy41-optimization.md#update-a-short-list-of-winners)
 
+For one to eight queries, fit the entire score row and split histogram in idle prefill buffers. Hy4.1 uses the A.X-K2 wide selector from 8,192 groups. Sort its 512 results stably by score before using 511 as attention and draft indices. Test partial groups and ties in `index_top`. At 128K–160K the index kernels took 166 → 69 ms per 32 generated tokens. [Hy4.1 GB10](../../evidence/campaigns/2026-12/hy41-optimization.md#select-once-for-decode)
+
 For full 2,048-row lists, one resident FP8 K/V pair per index and 32
 query heads, expand the selected rows in shared memory and merge four
 partial softmax results per head. On GB10 this took 180 ms across 1,152
