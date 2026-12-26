@@ -620,7 +620,7 @@ fn quote_native_rows(
             let staging = u64::from(native) * u64::from(s.n_embd) * SIZEOF_F32;
             let scratch =
                 ling31_workspace_bytes(s, u64::from(native)) + ling31_control_bytes(s) + staging;
-            let mtp = if dspark && req.mtp_mode == MtpMode::On {
+            let mtp = if dspark && quote_serial_draft(req, caps, facts) {
                 ling33_draft_bytes(s, u64::from(native))
             } else if drafts > 0 {
                 drafts * state
@@ -1389,10 +1389,12 @@ pub fn attach_host_quote(
     {
         mtp_bytes += crate::hy4::DRAFT_HEAD_BYTES;
     }
-    // Ling-3.1 maps its embedded MTP part beside the trunk only when drafting.
-    if let (ModelFamily::Ling31Vq, MtpMode::On, Some(path)) =
-        (caps.family, req.mtp_mode, model_path)
-    {
+    // Ling maps its MTP or DSpark parts beside the trunk only when drafting,
+    // which 3.3's qualified drafter also does under auto.
+    if let Some(path) = model_path.filter(|_| {
+        caps.family == ModelFamily::Ling31Vq
+            && (req.mtp_mode == MtpMode::On || quote_serial_draft(req, caps, facts))
+    }) {
         let part = |feature| crate::ling31_vq::part_bytes(path, feature).unwrap_or(0);
         mtp_bytes =
             part(crate::Ling31Feature::Mtp).saturating_sub(part(crate::Ling31Feature::Trunk));
@@ -2551,7 +2553,7 @@ fn quote_serial_draft(req: &ServingRequest, caps: ServingCaps, facts: &EngineFac
     req.backend == Backend::Cuda
         && (req.mtp_mode == MtpMode::On
             || (req.mtp_mode == MtpMode::Auto && caps.mtp_support == Support::Qualified))
-        && req.mtp_draft.unwrap_or(caps.spec_draft_min) >= caps.spec_draft_min
+        && req.mtp_draft.unwrap_or(caps.default_draft()) >= caps.spec_draft_min
         && !quote_bank_lane(req, caps, facts)
 }
 

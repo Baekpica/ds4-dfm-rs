@@ -28,6 +28,9 @@ pub(crate) const LING31_NATIVE_CTX: u32 = 262_144;
 const LING31_CTX_MAX: u32 = 4 * LING31_NATIVE_CTX;
 /// Ling-3.3's max_position_embeddings (rope_scaling null).
 const LING33_CTX_MAX: u32 = 1_048_576;
+const QUOTE_OVERFLOW: &str = "quote_overflow";
+/// DSpark's block: five proposals after the anchor.
+const LING33_DRAFTS: i32 = 5;
 /// Beam's max_position_embeddings: NoPE full layers, no RoPE scaling.
 const BEAM_CTX_MAX: u32 = 1_048_576;
 /// MiniMax-M3.1's max_position_embeddings (rope_scaling null).
@@ -982,13 +985,13 @@ pub fn serving_caps(family: ModelFamily, variant: Variant) -> ServingCaps {
             family,
             variant,
             banks: BankLane::OptIn,
-            bank_support: Support::Present,
+            bank_support: Support::Qualified,
             reuse: ReuseKind::Partial,
-            reuse_support: Support::Present,
-            disk: Support::Present,
-            snapshot: Support::Present,
+            reuse_support: Support::Qualified,
+            disk: Support::Qualified,
+            snapshot: Support::Qualified,
             mtp: MtpKind::Embedded,
-            mtp_support: Support::Present,
+            mtp_support: Support::Qualified,
             spec_lane: SpecLane::Serial,
             // A one-token draft is the open's default with MTP off.
             spec_draft_min: 2,
@@ -1581,7 +1584,7 @@ pub fn resolve_plan(
     let (mtp_mode, mtp_weights) = resolve_mtp(req, caps, facts, driver, &mut issues);
     // A draft below the family minimum allocates no speculative runtime, so
     // the plan would claim a feature that runs ordinary decode.
-    let draft = req.mtp_draft.unwrap_or(caps.spec_draft_min);
+    let draft = req.mtp_draft.unwrap_or(caps.default_draft());
     if matches!(
         caps.family,
         ModelFamily::Glm53
@@ -1926,6 +1929,16 @@ pub fn resolve_plan(
 }
 
 impl ServingCaps {
+    /// Drafts a boot runs without `--mtp-draft`: the family's fewest, or
+    /// Ling-3.3's whole block, of which each pass verifies the proposals
+    /// their confidence is worth ([`crate::ling31_mtp`]).
+    pub(crate) fn default_draft(self) -> i32 {
+        match self.variant {
+            Variant::Ling33FlashVq => LING33_DRAFTS,
+            _ => self.spec_draft_min,
+        }
+    }
+
     fn variant_name(self) -> &'static str {
         match self.variant {
             Variant::Flash => "deepseek4-flash",
@@ -1968,6 +1981,11 @@ impl ServingCaps {
 }
 
 impl ResolvedPlan {
+    /// The memory quote cannot host this plan even at one bank.
+    pub fn over_quote(&self) -> bool {
+        self.issues.iter().any(|issue| issue.code == QUOTE_OVERFLOW)
+    }
+
     pub fn has_errors(&self) -> bool {
         self.issues.iter().any(|i| i.level == IssueLevel::Error)
     }
@@ -2573,6 +2591,7 @@ fn partial_block(
         return (!matches!(
             family,
             ModelFamily::Ernie55Vq
+                | ModelFamily::Ling31Vq
                 | ModelFamily::Xing41Vq
                 | ModelFamily::NemochonkVq
                 | ModelFamily::Glm54Vq
@@ -2655,7 +2674,7 @@ fn apply_quote(
         }
         None => {
             issues.push(error(
-                "quote_overflow",
+                QUOTE_OVERFLOW,
                 "memory quote cannot host the mix at one bank",
             ));
             *max_seqs = 1;

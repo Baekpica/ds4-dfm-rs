@@ -539,19 +539,42 @@ fn main() {
             );
         }
     }
-    apply_host_quote(
-        &mut facts,
-        &serve_req,
-        caps,
-        ident.as_ref(),
-        model_path.as_deref(),
-        mtp_path.as_deref(),
-        vision_path.as_deref(),
-        dspark_path.as_deref(),
-        weight_slice,
-        vision_path.is_some(),
-        false,
-    );
+    let quote = |facts: &mut EngineFacts, req: &ServingRequest| {
+        apply_host_quote(
+            facts,
+            req,
+            caps,
+            ident.as_ref(),
+            model_path.as_deref(),
+            mtp_path.as_deref(),
+            vision_path.as_deref(),
+            dspark_path.as_deref(),
+            weight_slice,
+            vision_path.is_some(),
+            false,
+        );
+    };
+    // An automatic drafter is optional: where only it overflows the quote,
+    // the boot serves without it. The quote is taken again once the model is
+    // open, so the drafter must also leave room for what the open adds.
+    let planned = |req: &ServingRequest| {
+        let mut facts = facts.clone();
+        quote(&mut facts, req);
+        resolve_plan(req, caps, &facts)
+    };
+    if serve_req.mtp_mode == MtpMode::Auto && planned(&serve_req).effective.mtp_weights {
+        let mut plain = serve_req.clone();
+        plain.mtp_mode = MtpMode::Off;
+        let mut spare = serve_req.clone();
+        spare.mem_floor_gb += MODEL_OPEN_GB;
+        if planned(&spare).over_quote() && !planned(&plain).over_quote() {
+            eprintln!(
+                "ds4-server-rs: the drafter does not fit beside this context and floor; serving without it (--mtp-mode on requires it)"
+            );
+            serve_req = plain;
+        }
+    }
+    quote(&mut facts, &serve_req);
     if serve_req.check_config {
         // Nothing else opens the model on this path, so the check has to do
         // the open's own pre-device validation itself.
@@ -1059,6 +1082,10 @@ fn print_plan(cfg: &ServerConfig) {
 // its first serial allocation. Trim optional copies only under that pressure.
 const HY41_OPEN_BYTES: u64 = 4 << 30;
 const HY41_PREFILL_Q8: &str = "DS4_HY41_Q8_PREFILL";
+/// What opening a model takes beyond its quote: the CUDA context, host heap
+/// and page tables (Ling-3.3 on GB10: 118.35 GiB available before, 117.33
+/// after the weights are credited).
+const MODEL_OPEN_GB: u64 = 1;
 
 fn trim_hy41_q8(req: &ServingRequest, caps: ServingCaps, facts: &EngineFacts) -> bool {
     if caps.variant != ds4_core::Variant::Hy41FlashVq
