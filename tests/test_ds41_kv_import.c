@@ -57,6 +57,7 @@ static ds4_gpu_tensor *v41_alloc(uint64_t bytes, bool *ok) {
 
 static uint64_t ds4_gpu_tensor_bytes(const ds4_gpu_tensor *t) { return t->bytes; }
 static void ds4_gpu_tensor_free(ds4_gpu_tensor *t) {
+    if (!t) return;
     free(t->data); free(t);
     g_live_tensors--;
 }
