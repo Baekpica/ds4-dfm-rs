@@ -22,6 +22,10 @@ int ds4_gpu_hy4_draft_logits(ds4_gpu_tensor *logits, const ds4_gpu_tensor *head,
 /* DFly2.1: logits += out_proj (slot_scale[slot] low), out_proj [120832][128] Q8_0 or BF16. */
 int ds4_gpu_hy4_correct(ds4_gpu_tensor *logits, const void *map, uint64_t size, uint64_t offset, uint32_t type,
                         const ds4_gpu_tensor *low, const float *slot_scale, uint32_t slot);
+/* Append the DFly2.1 confidence to the proposal ID for one readback. */
+typedef struct { int32_t token; float score; } ds4_hy4_pick;
+int ds4_gpu_hy4_confidence(ds4_gpu_tensor *pick, const ds4_gpu_tensor *hidden, const ds4_gpu_tensor *low,
+                           const void *weight, const float *bias);
 int ds4_gpu_hy4_rows_bf16(ds4_gpu_tensor *out, const void *map, uint64_t size, uint64_t offset, uint32_t in,
                           uint32_t outs, const ds4_gpu_tensor *x, ds4_hy4_rows input, uint32_t n);
 

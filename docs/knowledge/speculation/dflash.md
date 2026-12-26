@@ -14,6 +14,8 @@ Beam's selector margin can shorten an expensive verify. In 521 ungated trials, p
 
 Price a verify row in weight bytes before raising depth. Hy4.1's DFly2.1 accepted 2.20 of seven drafts per trial on held-out text, yet depth two decoded fastest: 19.85 tok/s against 19.03 at three, 16.37 at four and 17.91 without the drafter. Each verify row streams its own 16 experts per layer, 2.98 GB. [Hy4.1-flash on GB10](../../evidence/campaigns/2026-12/hy41-flash-gb10.md#dfly21)
 
+A learned score can prune a costly verification tail. Hy4.1 Q8_0 DFly2.1 at depth two scores each draft before proposing the next one. The five taps write full-context sparse KV and leave IndexPool untouched. A shorter target pass cannot evict an older window row. On GB10 the adaptive prefix cut expert time from 30.57 to 23.40 ms per trial. Generated decode rose 12.47% on 10K–16K prompts held out of calibration. The 387-position top-1 changes matched the existing depth control. [Score test and verification](../../evidence/campaigns/2026-12/hy41-optimization.md#dfly21-confidence)
+
 ## Numerical constraints and performance bound
 
 Compare committed tokens against target rows at the same width, then score the generated sequence with a teacher-forced one-row target against its own measured numerical variability. Measure the extra tap cost during prefill. At `dab8bd75`, Beam's 12–15 ms draft plus 70–130 ms verify had to amortize against an ordinary ~44 ms step. Verify cost rises with the union of routed experts. [Beam gate and timing](../../models/beam-vq.md)

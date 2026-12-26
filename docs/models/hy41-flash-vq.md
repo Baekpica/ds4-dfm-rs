@@ -31,7 +31,7 @@ The Hy4 graph runs unchanged outside the experts. A layer's routed pairs are gro
 
 On a released layer with skewed routes, 2,048 tokens take 14.8 ms for gate, up and down. One token with fresh experts takes 0.40 ms a layer, 184 GB/s; eight rows reach 255 GB/s. Against the conversion's FP32 expert outputs the relative error is 0.4 %: 0.05 % from FP16 weights and operands, the rest from Hy4's BF16 SwiGLU boundaries.
 
-DFly2.1 proposes up to seven tokens from one forward of `N` rows: the last accepted token and `N − 1` mask tokens. The fusion of the target's hidden row and the token embedding enters rows 0, 1 and 2 through three gates. After the five blocks one head pass gives base logits for all rows. Slot `s` adds a rank-128 correction, `slot_scale[s] · out_proj · down(silu(gate z) ⊙ up z)` with `z = [hidden_norm(H[s]); embed_norm(E(previous))]`, and takes the argmax as the next draft. The confidence head is not read: the target verifies every draft.
+DFly2.1 proposes up to seven tokens from one forward of `N` rows: the last accepted token and `N − 1` mask tokens. The fusion of the target's hidden row and the token embedding enters rows 0, 1 and 2 through three gates. After the five blocks one head pass gives base logits for all rows. Slot `s` adds a rank-128 correction, `slot_scale[s] · out_proj · down(silu(gate z) ⊙ up z)` with `z = [hidden_norm(H[s]); embed_norm(E(previous))]`, and takes the argmax as the next draft. At configured depth two the Q8_0 drafter scores the normalized hidden row and raw rank-128 correction with its BF16 confidence head. Stop before the first score below 0.30. The target verifies the initiating token and every retained proposal with the request sampler. The BF16 sidecar and other depths keep their full proposed width. [Confidence measurements](../evidence/campaigns/2026-12/hy41-optimization.md#dfly21-confidence)
 
 ## Output protocol
 
@@ -47,7 +47,7 @@ model=Hy4.1-flash-VQ-GGUF
 
 Context defaults to the source's 1,048,576 tokens. Text banks, prefix reuse, snapshots and disk KV use the common `--max-seqs`, `--prefix-reuse`, `--kv-disk-dir` and `--kv-disk-space` options and Hy4's payloads; a snapshot's identity includes the manifest, the Engram tables, the chat template and the tokenizer configuration. Visual requests use the serial lane.
 
-`--mtp` takes one DFly2.1 file and `--mtp-draft` one to seven drafts. Depth two decodes fastest on GB10: each verify row streams its own 2.98 GB of experts. The Q8_0 file is 0.68 GiB smaller than BF16 and reproduced the reference's draft slots within 3 %.
+`--mtp` takes one DFly2.1 file and `--mtp-draft` one to seven drafts. Depth two is the measured configuration on GB10. Each extra verify row can add 2.98 GB of expert reads before reuse. The Q8_0 file is 0.68 GiB smaller than BF16 and reproduced the reference's draft slots within 3 %.
 
 One native-context history fits beside the weights. A 1,048,147-token request returned a reference string planted near token 262,274: cold prefill 762.0 tok/s, 20.1 decode tok/s, at least 8.61 GiB available. That run set `DS4_CUDA_NO_Q8_ALIGNED=1`, which drops the 5.76 GiB of aligned Q8 projection copies (plan 118.85 GB against 125.04 GB with them); the throughput records below keep the copies at 64K context. `ds4 --serving-check` passes all items with and without the drafter. [Serving checks](../evidence/campaigns/2026-12/hy41-flash-gb10.md#serving-checks)
 
@@ -79,11 +79,11 @@ The [Hy4 switches](hy4-flash-mxq.md) apply. `DS4_HY4_FP16_MOE=0` and the MMQ exp
 - `DS4_HY41_HC_ROW=0` restores the single-row warp mix. The [block reduction](../knowledge/kernels/hyper-connections.md) changes F32 rounding.
 - `DS4_HY41_NORM=0` disables the single-load RMSNorm at one to four rows.
 - `DS4_HY41_HEAD_TILE=0` restores 64-row Q8 K/V tiles on GB10.
+- `DS4_HY41_CONFIDENCE=0` restores fixed-width verification with Q8_0 DFly2.1 at depth two.
 
 ## Limits
 
 - One row of routed experts streams below the DRAM rate (163–184 GB/s). A direct one-row kernel is not built.
 - Depths above three are untuned: verify rows of five and more use cuBLAS for the BF16 projections.
-- DFly2.1's confidence head is not read.
 - `common/body-q8_0.gguf` loads but was not measured. `hVQ/dense-overlay.gguf` is not served.
 - Linux video input requires FFmpeg and FFprobe with the `fd` input protocol.

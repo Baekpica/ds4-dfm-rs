@@ -573,6 +573,29 @@ static void engram_bf16() {
     ds4_gpu_tensor_free(records);
     ds4_gpu_tensor_free(out);
 }
+// One readback must retain the ID and include both ends of the confidence head.
+static void draft_confidence() {
+    constexpr unsigned hidden = 3072, rank = 128;
+    std::vector<__nv_bfloat16> w(hidden + rank, __float2bfloat16(0.25f));
+    std::vector<float> x(hidden), y(rank), b = {-0.5f};
+    x.front() = -1.f;
+    x.back() = 2.f;
+    y.back() = -3.f;
+    auto *h = tensor(hidden * 4), *low = tensor(rank * 4), *weights = tensor(w.size() * 2);
+    auto *bias = tensor(4), *out = tensor(sizeof(ds4_hy4_pick));
+    upload(h, x);
+    upload(low, y);
+    upload(weights, w);
+    upload(bias, b);
+    ds4_hy4_pick pick = {120831, 0};
+    check(ds4_gpu_tensor_write(out, 0, &pick, sizeof(pick)) &&
+              ds4_gpu_hy4_confidence(out, h, low, ds4_gpu_tensor_ptr(weights),
+                                     (const float *)ds4_gpu_tensor_ptr(bias)) &&
+              ds4_gpu_tensor_read(out, 0, &pick, sizeof(pick)) && pick.token == 120831 &&
+              std::fabs(pick.score - 1. / (1. + std::exp(1.))) < 1e-6, "DFly2.1 confidence");
+    for (auto *p : {h, low, weights, bias, out}) { ds4_gpu_tensor_free(p); }
+}
+
 // DFly2.1's logit correction over a Q8_0 and a BF16 out_proj.
 static void logit_correction() {
     constexpr unsigned vocab = 120832, rank = 128, q8 = 8, bf16 = 30;
@@ -649,6 +672,7 @@ int main() {
     hss_experts();
     engram_bf16();
     logit_correction();
+    draft_confidence();
     for (unsigned rows : {16u, 4u}) {
         attention(false, 64, 536, false, rows);
         for (bool fp8 : {false, true}) {

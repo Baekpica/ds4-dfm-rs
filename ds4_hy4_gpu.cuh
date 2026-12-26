@@ -956,7 +956,30 @@ __global__ void correct(float *logits, const uint8_t *w, const float *low, const
     }
     logits[v] += scale[slot] * acc;
 }
+
+// Score the normed hidden row and raw rank-128 correction without concatenating them.
+__global__ void confidence(ds4_hy4_pick *pick, const float *h, const float *low, const bf16 *w, const float *bias) {
+    const unsigned t = threadIdx.x;
+    float v = t < CORRECT_RANK ? low[t] * __bfloat162float(w[HEAD_COLS + t]) : 0.f;
+    for (unsigned i = t; i < HEAD_COLS; i += blockDim.x) {
+        v += h[i] * __bfloat162float(w[i]);
+    }
+    const float dot = sum(v);
+    if (!t) { pick->score = sigmoid(dot + *bias); }
+}
 } // namespace hy4
+
+extern "C" int ds4_gpu_hy4_confidence(ds4_gpu_tensor *pick, const ds4_gpu_tensor *hidden,
+                                       const ds4_gpu_tensor *low, const void *weight, const float *bias) {
+    using namespace hy4;
+    if (!pick || !hidden || !low || !weight || !bias || pick->bytes < sizeof(ds4_hy4_pick) ||
+        hidden->bytes < HEAD_COLS * sizeof(float) || low->bytes < CORRECT_RANK * sizeof(float)) {
+        return 0;
+    }
+    confidence<<<1, 256, 0, ds4_current_stream()>>>((ds4_hy4_pick *)pick->ptr, (const float *)hidden->ptr,
+                                                   (const float *)low->ptr, (const bf16 *)weight, bias);
+    return cuda_ok(cudaGetLastError(), "DFly2.1 confidence");
+}
 extern "C" int ds4_gpu_hy4_correct(ds4_gpu_tensor *logits, const void *map, uint64_t size, uint64_t offset,
                                    uint32_t type, const ds4_gpu_tensor *low, const float *slot_scale,
                                    uint32_t slot) {

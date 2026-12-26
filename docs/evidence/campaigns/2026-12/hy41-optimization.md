@@ -174,3 +174,44 @@ With the narrow norms active, the 84 Q8 projections took 37.06 ms over 12 plain 
 Plain decode +0.80% (+0.79%, +0.80%). DFly2.1 +0.23% (tie, +0.46%), too close to claim a separate drafted gain. All outputs and cycle records matched. Prefill −0.32% and −0.33%. The comparison runs the same wide kernels in the same binary. Neither variant reaches the tile switch on 2,048 rows. Clocks averaged 2,188 MHz busy throughout, no pressure. The small prefill spread is unresolved.
 
 With both changes the 2K/36 drafted trace took 78.61 ms for 2,100 head projections, previously 83.95. The 5,921 narrow norms took 36.47 ms. Use Nsight Systems with CUDA graph node tracing for attribution. Timing with tracing off is in the tables.
+
+## DFly2.1 confidence
+
+At `781ae017`, the 2K/36 trace had 25 trials, 47 proposals and 11 matches. In 20 interior full steps, proposal kernels took 6.21 ms and target kernels 67.04 ms. HSS4 alone took 31.30 ms. Their wall intervals averaged 7.66 and 79.40 ms with node tracing enabled. An additional row of 16 experts per layer can add up to 2.98 GB before reuse, 12.4 ms at 240 GB/s.
+
+With tracing off and 128 outputs per frontier from 2K to 8K, fixed depth one ran at 21.08 tok/s, 339 trials, 72.72 ms/trial. Fixed depth two ran at 19.38 tok/s, 322 trials, 82.37 ms/trial. Different generated texts and shared experts make this a workload comparison. The 9.65 ms difference is an estimate.
+
+### Calibration
+
+A diagnostic link wrapper captured normed draft hidden rows, raw rank-128 corrections and corrected logits. It matched 637 proposals to the step and output records, checking the IDs of every accepted prefix. Among 317 full depth-two steps, 145 second slots scored below 0.2 under the released BF16 confidence head. Just four of those 145 reached the output. A threshold of 0.30 on either score would have removed 0.98 target rows per full trial and lost 18 of 505 emitted tokens at the recorded positions. A top-two logit gap below three would have removed 1.25 rows and lowered emissions from 1.59 to 1.44 per full trial. These replays ignore changed future positions. They select a candidate only.
+
+`hy4::confidence` computes the sigmoid of the learned projection over the two vectors plus its F32 bias. The score shares the token ID's readback. `draft_confidence` checks both vectors, bias and retention of the last vocabulary ID. For the Q8_0 sidecar configured at depth two, stop before the first proposal below 0.30. Always verify the initiating token and the retained prefix with the request sampler. The drafter writes only sparse layers 25, 29, 33, 37 and 41. These use full-context slots, skip the index update and cannot evict a window row. The target overwrites each slot before it enters the history. Its verified width controls the seed, proposal count and committed frontier.
+
+### Live trials
+
+Binary `7c876bb18e9b`, 128 tokens per frontier. Fixed A sets `DS4_HY41_CONFIDENCE=0`. The reverse pair starts cold at 10,240 tokens, then adds 2,048 per frontier. Those positions were held out of the threshold decision.
+
+| Frontiers, order | Mode | Prefill | Decode mean (range) | Trials | Tokens/trial | ms/trial |
+|---|---|---:|---:|---:|---:|---:|
+| 2K–8K AB | Fixed | 1212.39 | 19.44 (18.31–21.50) | 322 | 1.590 | 82.10 |
+| 2K–8K AB | Adaptive | 1200.32 | 22.77 (18.70–29.80) | 319 | 1.605 | 72.71 |
+| 10K–16K BA | Fixed | 1203.28 | 18.70 (16.82–20.52) | 336 | 1.524 | 82.01 |
+| 10K–16K BA | Adaptive | 1205.86 | 21.04 (19.77–23.14) | 345 | 1.484 | 70.84 |
+
+Decode +17.13% and +12.47%. Prefill −1.00% and +0.21%, same code path and identical logits. At the new widths the generated sequences shared 21, 19, 10, 16, 5, 128, 16 and 72 tokens respectively. Acceptance and text changed. The 29.80 tok/s point at 6K is especially sensitive to that. Clocks 2,184–2,190 MHz, peak 68.66 °C, at least 10.48 GiB available and full PSI 0.00%.
+
+At 2K/36 the new trace offered 22 drafts (12 matches) across 24 trials. Eleven verified only the initiating token, four verified two rows and nine verified three. The 36 confidence kernels totaled 0.14 ms. HSS4 time per trial fell from 30.57 to 23.40 ms. The generated texts differ.
+
+### Fixed-input verify
+
+The same 387 teacher positions as the iHC check, now stepping the drafter with each teacher token and committing just that token. Reference noise comes from switching the existing fixed draft depth from two to one.
+
+| Path | NLL | Mean absolute paired NLL difference | Top-1 changes | Correct next tokens |
+|---|---:|---:|---:|---:|
+| Fixed two | 1.82291 | — | — | 249 |
+| Fixed one | 1.80762 | 0.07696 | 10 | 250 |
+| Adaptive two | 1.79660 | 0.07406 | 10 | 253 |
+
+Paired distance and top-1 changes are within that control. This small set establishes no general quality improvement.
+
+An independent pair measured trial through commit with a monotonic clock. Verify time averaged 82.22 → 77.29 ms per teacher step (−5.99%) on the identical 387 inputs. By document, 82.68 → 68.43, 82.13 → 81.29 and 81.85 → 82.16 ms. Most of the gain came from prose. The technical and Rust inputs often used all three target rows. There were 414 matching proposals of 771 offered at fixed depth and 409 of 591 adaptive. The NLL and top-1 measurements reproduced.
