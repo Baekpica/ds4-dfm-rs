@@ -97,6 +97,19 @@ fn tojson_with_indent() {
     assert_eq!(out, "{\n  \"a\": 1,\n  \"b\": 2\n}");
 }
 
+/// Python's `list.index`: the first match, an error for a missing value.
+#[test]
+fn list_index_matches_python() {
+    let find = |src: &str| {
+        let tmpl = ChatTemplate::from_str(src).unwrap();
+        tmpl.render_context(&json!({ "ids": ["b", 2, "a", "b"] }))
+            .ok()
+    };
+    let hits = find("{{ ids.index('a') }}{{ ids.index(2) }}{{ ids.index('b') }}");
+    assert_eq!(hits.as_deref(), Some("210"));
+    assert_eq!(find("{{ ids.index('c') }}"), None);
+}
+
 /// raise_exception must surface as the distinct `TemplateRaised` variant carrying the message,
 /// never as a generic render error — callers branch on this.
 #[test]
