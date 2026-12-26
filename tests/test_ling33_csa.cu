@@ -7,7 +7,7 @@
  *   attend  picked and unfinished-block rows against FP64, FP8 and BF16 rows,
  *           split decode rows and one block per row; and bit for bit against
  *           the same rows in a ring and a stage, by row and by slot */
-#include "cuda/l33_csa.cuh"
+#include "cuda/l33_fa8.cuh"
 
 #include <algorithm>
 #include <cmath>
@@ -205,7 +205,10 @@ struct tiered {
     }
 };
 
-static bool attend(uint32_t pos, uint32_t rows, bool fp8, bool split, std::mt19937 &rng) {
+// A few rows split their keys over blocks; wide chunks take a block a row, FP8 rows on the BF16 or the E4M3 tile.
+enum tile_path { SPLIT, WIDE, WIDE_E4M3 };
+static bool attend(uint32_t pos, uint32_t rows, bool fp8, tile_path path, std::mt19937 &rng) {
+    const bool split = path == SPLIT;
     constexpr uint32_t H = GLMVQ_FA_HEADS, L = GLMVQ_FA_LATENT, R = L31_FA_ROPE, K = L31_FA_KEY, TOP = DS4_L33_TOP;
     const uint32_t cap = pos + rows + 3;
     const auto q = normals((uint64_t)rows * H * K, rng), q_abs = normals((uint64_t)rows * H * L, rng, 0.5f);
@@ -237,8 +240,8 @@ static bool attend(uint32_t pos, uint32_t rows, bool fp8, bool split, std::mt199
     const auto *exps = fp8 ? (const int8_t *)(rows8.p + (uint64_t)cap * L) : nullptr;
     const float scale = 1.0f / sqrtf((float)K);
     const auto run = [&](const uint8_t *latents, const int8_t *e, const bf16 *p, const l33_keys &keys) {
-        return check(split
-            ? l33_fa_launch<float>(low.p, scratch.p, d_q.p, d_abs.p, latents, e, p, keys, rows, scale, GLMVQ_LAUNCH_PLAIN, 0)
+        return check(path == WIDE_E4M3 ? l33_fa8::launch(low16.p, d_q.p, d_abs16.p, latents, e, p, keys, rows, scale, 0)
+            : split ? l33_fa_launch<float>(low.p, scratch.p, d_q.p, d_abs.p, latents, e, p, keys, rows, scale, GLMVQ_LAUNCH_PLAIN, 0)
             : l33_fa_launch<bf16>(low16.p, nullptr, d_q.p, d_abs16.p, latents, e, p, keys, rows, scale, GLMVQ_LAUNCH_PLAIN, 0),
             "attend") && check(cudaDeviceSynchronize(), "attend");
     };
@@ -289,9 +292,10 @@ static bool attend(uint32_t pos, uint32_t rows, bool fp8, bool split, std::mt199
             worst = std::max(worst, std::sqrt(err / std::max(norm, 1e-30)));
         }
     }
-    ok = ok && worst < 1.0e-2;   // BF16 queries, probabilities and outputs
-    printf("attend pos=%u rows=%u %s %s: rel_rms %.2e %s\n", pos, rows, fp8 ? "fp8" : "bf16", split ? "split" : "wide",
-        worst, ok ? "ok" : "FAIL");
+    // BF16 queries, probabilities and outputs; E4M3's keep three mantissa bits.
+    ok = ok && worst < (path == WIDE_E4M3 ? 5.0e-2 : 1.0e-2);
+    printf("attend pos=%u rows=%u %s %s: rel_rms %.2e %s\n", pos, rows, fp8 ? "fp8" : "bf16",
+        split ? "split" : path == WIDE ? "wide" : "wide e4m3", worst, ok ? "ok" : "FAIL");
     return ok;
 }
 
@@ -311,7 +315,8 @@ int main() {
     ok = select(200001, 40, rng) && ok;
     for (bool fp8 : {true, false}) {
         for (uint32_t pos : {2047u, 2050u, 6001u}) {
-            ok = attend(pos, 1, fp8, true, rng) && attend(pos, 6, fp8, true, rng) && attend(pos, 19, fp8, false, rng) && ok;
+            ok = attend(pos, 1, fp8, SPLIT, rng) && attend(pos, 6, fp8, SPLIT, rng) && attend(pos, 19, fp8, WIDE, rng) && ok;
+            if (fp8) { ok = attend(pos, 19, fp8, WIDE_E4M3, rng) && ok; }
         }
     }
     puts(ok ? "LING33_CSA_PASS" : "LING33_CSA_FAIL");
