@@ -252,12 +252,47 @@ pub fn video_budget(_: &[u8], _: &mut MediaBudget) -> Result<Visual, Error> {
     Err("Hy4 MP4 decoding requires Linux".into())
 }
 
+#[derive(Clone, Copy)]
+enum FrameMode {
+    Every,
+    Reuse,
+}
+
 impl Visual {
     pub fn token(&self) -> i32 {
         self.token
     }
     pub fn tokens(&self) -> u32 {
         self.frames * (self.height / 32) * (self.width / 32 + 1)
+    }
+
+    // Each frame has its own independent tower pass. Reuse only exact RGB
+    // repeats and still emit every feature row, including the newlines.
+    fn project(
+        &self,
+        mode: FrameMode,
+        mut encode: impl FnMut(&[u8], &mut [f32]) -> crate::Result<()>,
+    ) -> crate::Result<Vec<f32>> {
+        let mut out = vec![0.; self.tokens() as usize * 3072];
+        let bytes = (self.width * self.height * 3) as usize;
+        let values = out.len() / self.frames as usize;
+        let mut prev: Option<(&[u8], &[f32])> = None;
+        for (frame, rows) in self
+            .rgb
+            .chunks_exact(bytes)
+            .zip(out.chunks_exact_mut(values))
+        {
+            if let Some((_, features)) = prev.filter(|(pixels, _)| *pixels == frame) {
+                rows.copy_from_slice(features);
+                continue;
+            }
+
+            encode(frame, rows)?;
+            if matches!(mode, FrameMode::Reuse) {
+                prev = Some((frame, rows));
+            }
+        }
+        Ok(out)
     }
 
     fn patches(&self, frame: &[u8]) -> Vec<f32> {
@@ -280,6 +315,29 @@ impl Visual {
 }
 
 impl crate::Session<'_> {
+    fn project_hy4(&self, v: &Visual, mode: FrameMode) -> crate::Result<Vec<f32>> {
+        v.project(mode, |frame, rows| {
+            let patches = v.patches(frame);
+            let mut err = [0u8; 512];
+            // SAFETY: The validated geometry sizes both slices for one synchronous pass.
+            let rc = unsafe {
+                ds4_sys::ds4_bridge_hy4_encode_vision(
+                    self.raw.as_ptr(),
+                    patches.as_ptr(),
+                    v.height / 16,
+                    v.width / 16,
+                    rows.as_mut_ptr(),
+                    err.as_mut_ptr().cast(),
+                    err.len(),
+                )
+            };
+            if rc != 0 {
+                return Err(crate::fail(rc, &err));
+            }
+            Ok(())
+        })
+    }
+
     pub fn sync_hy4_media(
         &mut self,
         tokens: &crate::TokenBuffer,
@@ -297,7 +355,13 @@ impl crate::Session<'_> {
         }
         let mut hash = Sha256::new();
         let mut spans = Vec::with_capacity(visuals.len());
-        let mut features = Vec::with_capacity(visuals.len());
+        let mode = if self.shape.variant == crate::Variant::Hy41FlashVq
+            && std::env::var_os("DS4_HY41_REPEAT_FRAME").is_none_or(|v| v != "0")
+        {
+            FrameMode::Reuse
+        } else {
+            FrameMode::Every
+        };
         let mut last = 0;
         for &(start, v) in visuals {
             let end = start
@@ -315,44 +379,20 @@ impl crate::Session<'_> {
                 hash.update(x.to_le_bytes());
             }
             hash.update(&v.rgb);
-            let mut out = vec![0.; v.tokens() as usize * 3072];
-            let frame_bytes = (v.width * v.height * 3) as usize;
-            let frame_values = out.len() / v.frames as usize;
-            for (frame, rows) in v
-                .rgb
-                .chunks_exact(frame_bytes)
-                .zip(out.chunks_exact_mut(frame_values))
-            {
-                let patches = v.patches(frame);
-                let mut err = [0u8; 512];
-                let rc = unsafe {
-                    ds4_sys::ds4_bridge_hy4_encode_vision(
-                        self.raw.as_ptr(),
-                        patches.as_ptr(),
-                        v.height / 16,
-                        v.width / 16,
-                        rows.as_mut_ptr(),
-                        err.as_mut_ptr().cast(),
-                        err.len(),
-                    )
-                };
-                if rc != 0 {
-                    return Err(crate::fail(rc, &err));
-                }
-            }
             spans.push(ds4_sys::ds4_hy4_span {
                 start,
                 frames: v.frames,
                 height: v.height / 32,
                 width: v.width / 32,
                 token: v.token,
-                features: out.as_ptr(),
+                features: std::ptr::null(),
             });
-            features.push(out);
         }
         let tag = u64::from_le_bytes(hash.finalize()[..8].try_into().unwrap()).max(1);
         let mut err = [0u8; 512];
-        let rc = unsafe {
+        // SAFETY: Native reads the spans synchronously. Feature pointers are
+        // either all null or backed by the live vectors until sync returns.
+        let mut sync = |spans: &[ds4_sys::ds4_hy4_span]| unsafe {
             ds4_sys::ds4_bridge_hy4_sync_media(
                 self.raw.as_ptr(),
                 ids.as_ptr(),
@@ -364,6 +404,25 @@ impl crate::Session<'_> {
                 err.len(),
             )
         };
+        // A null feature plane asks native to check the media tag, token
+        // prefix and actual ring coverage before changing the session.
+        const NEEDS_FEATURES: i32 = 2;
+        let mut rc = NEEDS_FEATURES;
+        if self.shape.variant == crate::Variant::Hy41FlashVq
+            && self.pos() >= last as i32
+            && std::env::var_os("DS4_HY41_MEDIA_REUSE").is_none_or(|v| v != "0")
+        {
+            rc = sync(&spans);
+        }
+        if rc == NEEDS_FEATURES {
+            let mut features = Vec::with_capacity(spans.len());
+            for (span, &(_, v)) in spans.iter_mut().zip(visuals) {
+                let out = self.project_hy4(v, mode)?;
+                span.features = out.as_ptr();
+                features.push(out);
+            }
+            rc = sync(&spans);
+        }
         self.host.invalidate();
         if rc != 0 {
             return Err(crate::fail(rc, &err));
@@ -394,6 +453,37 @@ mod tests {
         ));
         admit_visual(&mut measured, 64, 32, 2, 0).unwrap();
         assert_eq!(measured.reserve_bytes() - bytes, 6 * 3072 * 4);
+    }
+
+    #[test]
+    fn repeat_keeps_frame_rows() {
+        let bytes = 32 * 32 * 3;
+        let mut v = Visual {
+            width: 32,
+            height: 32,
+            frames: 5,
+            rgb: vec![0; 5 * bytes],
+            token: VIDEO,
+        };
+        for i in [3, 4] {
+            v.rgb[i * bytes - 1] = 1;
+        }
+        let render = |mode| {
+            let mut calls = 0;
+            let out = v
+                .project(mode, |frame, rows| {
+                    calls += 1;
+                    rows.fill(f32::from(frame[bytes - 1]));
+                    Ok(())
+                })
+                .unwrap();
+            (calls, out)
+        };
+        let (full, expected) = render(FrameMode::Every);
+        let (unique, got) = render(FrameMode::Reuse);
+        assert_eq!((full, unique), (5, 3));
+        assert_eq!(expected, got);
+        assert_eq!(got.len(), 5 * 2 * 3072);
     }
 
     #[test]

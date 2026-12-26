@@ -86,7 +86,9 @@ Hy4 checks the target distribution at the width that verified the drafts. The
 gate replays the same prefix at each possible cut, samples the resulting
 logits independently and checks the final RNG state. It reports agreement with
 one-row greedy and seeded decoding separately. Batched MoE arithmetic can
-change those streams. [Hy4 qualification](../models/hy4-flash-mxq.md).
+change those streams. With Hy4.1 and Q8_0 DFly2.1 configured for two drafts,
+the [confidence score](../models/hy41-flash-vq.md) can shorten a proposal
+before target sampling. It never accepts a token. [Hy4 qualification](../models/hy4-flash-mxq.md).
 
 ERNIE uses the same width-matched target replay for greedy and sampled trials. The three draft blocks attend to the recent prompt and the entire requested query block. The host commits accepted rows through the shared stop and rollback path. [ERNIE qualification](../models/ernie55-vq.md)
 

@@ -30,7 +30,7 @@ typedef struct {
     const ds4_tensor *enorm, *hnorm, *fusion, *gate, *hidden_norm, *embed_norm, *correct_gate, *correct_up,
         *correct_down, *norm;
     // DFly2.1: the fusion gates of rows 1 and 2 and the rank-128 logit correction.
-    const ds4_tensor *gate1, *gate2, *out_proj, *slot_scale;
+    const ds4_tensor *gate1, *gate2, *out_proj, *slot_scale, *confidence, *conf_bias;
     // Q8_0 copy of the target's BF16 output head for draft tokens; NULL: BF16.
     ds4_gpu_tensor *head;
 } ds4_hy4_draft;
@@ -71,6 +71,8 @@ static void hy4_draft_bind(ds4_hy4_draft *d, const ds4_model *m) {
         HY4_DW(correct_up, "logit_correction.up_proj");
         HY4_DW(correct_down, "logit_correction.down_proj");
         HY4_DW(out_proj, "logit_correction.out_proj");
+        HY4_DW(confidence, "conf_proj");
+        d->conf_bias = required_tensor(m, "dfly.conf_proj.bias");
         d->slot_scale = required_tensor(m, "dfly.logit_correction.slot_scale");
     } else {
         HY4_DW(hidden_norm, "correction.hidden_norm");

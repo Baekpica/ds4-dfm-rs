@@ -12,6 +12,9 @@ static bool hy4_vis_vec(const ds4_model *m, const ds4_tensor *t, ds4_gpu_tensor 
 static bool hy4_vis_frame(const ds4_model *m, const float *patches, uint32_t gh, uint32_t gw, float *out,
                           void *stage) {
     const uint32_t n = gh * gw, d = 1152, groups = n / 4;
+    const char *env = getenv("DS4_HY41_VISION_FLASH");
+    enum { FLASH_MIN_PATCHES = 1024 };
+    const bool flash = hy41() && n >= FLASH_MIN_PATCHES && (!env || strcmp(env, "0"));
     bool ok = true;
     ds4_gpu_tensor *x = v41_alloc((uint64_t)n * d * 4, &ok), *xn = v41_alloc((uint64_t)n * d * 4, &ok);
     ds4_gpu_tensor *qkv = v41_alloc((uint64_t)n * 3 * d * 4, &ok),
@@ -39,7 +42,8 @@ static bool hy4_vis_frame(const ds4_model *m, const float *patches, uint32_t gh,
                  hy4_vis_vec(m, required_tensorf(m, biases[j], il), &b, j * d, 3 * d);
         }
         ok = ok && mm_vis_linear(qkv, w, b, d, 3 * d, xn, n) &&
-             ds4_gpu_v41_dense_attn_tensor(xn, qkv, n, 16, 72);
+             (flash ? ds4_gpu_hy4_vision_attn(xn, qkv, mid, n)
+                    : ds4_gpu_v41_dense_attn_tensor(xn, qkv, n, 16, 72));
 #define HY4_VLINEAR(name, from, to, dst, src)                                                              \
     (mm_vis_bf16(m, HY4_VT(name ".weight"), &w, 0, HY4_VT(name ".weight")->bytes, stage) &&                \
      hy4_vis_vec(m, HY4_VT(name ".bias"), &b, 0, to) && mm_vis_linear(dst, w, b, from, to, src, n))
@@ -87,13 +91,23 @@ int ds4_session_hy4_encode_vision(ds4_session *s, const float *pixels, uint32_t 
 #if !defined(DS4_NO_GPU) && !defined(__APPLE__)
     if (ds4_session_is_hy4(s) && s->engine->vision_model.map && pixels && rows && gh && gw &&
         !(gh % 2 || gw % 2) && (uint64_t)gh * gw <= 16384) {
+        const char *env = getenv("DS4_HY41_VISION_READAHEAD");
+        const bool reuse = hy41() && (!env || strcmp(env, "0"));
+        if (reuse && !s->hy4_graph.vision_prefetched) {
+            ds4_gpu_l32_prefetch(s->engine->vision_model.map, s->engine->vision_model.size);
+            s->hy4_graph.vision_prefetched = true;
+        }
         void *stage = ds4_gpu_host_alloc(V41_VIS_STAGE_BYTES);
         bool ok = stage && hy4_vis_frame(&s->engine->vision_model, pixels, gh, gw, rows, stage);
         if (stage) {
             ds4_gpu_host_free(stage);
         }
         ok = ds4_gpu_minimax_vit_clear() && ok;
-        v41_vis_drop_pages(&s->engine->vision_model);
+        // Keep clean, reclaimable PTEs across frames. Dropping them costs
+        // thousands of minor faults on each pass over the same projector.
+        if (!reuse || !ok) {
+            v41_vis_drop_pages(&s->engine->vision_model);
+        }
         if (ok) {
             return 0;
         }

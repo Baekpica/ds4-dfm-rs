@@ -1,0 +1,17 @@
+Hy4.1-flash VQ on DGX Spark, 2026-12-26T11:05:46+09:00
+Inference source 4ffdc641c23056ceeb40f328046b9c8a132950f9
+ds4-bench SHA256 28b175b99fd2ef1bff8e64497fdc56db502776e995584435ee9945d6d4c1f30c
+CUDA build make CUDA_ARCH=sm_121 ds4-bench, CUDA 13.5.79 (sm_121a)
+Artifact Baekpica/Hy4.1-flash-VQ-GGUF @ f881ea63a1ae22e9df018ec7aebeb507cc302097, common/body-q8_0-all.gguf with HSS4 experts
+Release manifest SHA256 00a1d4e58f317826c721358517cf94c9b3423e221c30df6d71dd5c764215022e
+Artifact checksum list SHA256 ea969b539bc1182f6b7410407feaaba9f8cec9f87a86b72b52d1f1dde86fa521, 111 release entries. Large payload hashes from download metadata
+Corpus speed-bench/promessi_sposi.txt SHA256 f53e0d80cb2d4492d24ebd63c7000c397b16ae70f9bf09b3763e5d8323ec209f
+GB10, 48 SMs, 121.6 GiB unified, driver 620.70.10, boot 24b100b7-8a3f-4e6d-9dec-cf4b19c0a358
+300-2200 MHz policy active, busy SM clocks 2184-2190 MHz in 574 samples at >=70% utilization, peak 71.42 C
+Fresh Rust process, cores 5-9 and 15-19. Context 65665, FP8 sparse KV, BF16 SWA, SSD Engram and BF16 embedding, aligned Q8, 2048-row chunks
+32 incremental frontiers, 2048 new tokens and 128 greedy tokens each, target only. Arithmetic means of per-frontier rates
+Prefill 1102.60406 (1043.97 to 1126.19) tok/s
+Decode 17.79750 (17.37 to 18.18) tok/s
+4096 steps, 1.00000 emitted non-EOS tokens per step
+Host guard reserve/trip 2 GiB, minimum available 10.76 GiB, maximum PSI full avg10 0.00%, exit 0
+Command DS4_HY4_PREFILL_CHUNK=2048 ./ds4-bench --cuda -m "$model" --prompt-file speed-bench/promessi_sposi.txt --ctx-start 2048 --ctx-max 65536 --step-incr 2048 --gen-tokens 128 --dump-frontier-logits-dir "$dump" --csv "$csv"

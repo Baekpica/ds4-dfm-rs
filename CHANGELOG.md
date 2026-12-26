@@ -8,6 +8,13 @@ for exact provenance. Historical entries retain their original scope.
 
 ## Unreleased
 
+- [Hy4.1-flash VQ](docs/models/hy41-flash-vq.md) on GB10 now averages
+  1,170 prefill and 21.69 decode tok/s over 2K–64K with Q8_0 DFly2.1.
+  At depth two the confidence head limits the number of drafts verified.
+  Target-only decode averaged 18.56 tok/s. Faster embedding reads,
+  tiled vision attention and visual prefix reuse reduced first-token latency.
+  [Comparisons and quality checks](docs/evidence/campaigns/2026-12/hy41-optimization.md)
+
 - Baekpica added [Hy4.1-flash VQ](docs/models/hy41-flash-vq.md) to the CUDA
   hosts. The Hy4 graph now reads `HSS4` sign-split hVQ experts at 5.125
   bits a weight, BF16 Engram rows and the DFly2.1 drafter with its logit

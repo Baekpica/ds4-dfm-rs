@@ -19,6 +19,10 @@ As separate kernels over an F32 state (expand, norm, mix product, split, weighte
 
 ## Validated and rejected techniques
 
+For Hy4.1's single 12,288-element row, the eight-warp F32 projection occupied only one SM. Give each coefficient a block and unroll the fixed width. Split the four independent residual streams across 48 blocks. On GB10, 84 mixes fell from 1.72 to 0.42 ms per token. Plain decode gained 2.03% across two pairs and 3.10% on fixed tokens. `tests/test_hy4_cuda` checks the FP64 dot. Top-1 changed at 6 of 387 teacher positions against 14 under the existing F32 fallback. [Hy4.1 single-row measurements](../../evidence/campaigns/2026-12/hy41-optimization.md#single-row-hyper-connections)
+
+For the 3,072 and 1,024 channel RMS norms at one to four rows, keep inputs live through the sum. Finish the 256-way reduction with warp shuffles. Hy4.1's norm time fell from 1.67 to 1.32 ms per plain token on GB10. Plain decode rose 0.81%, depth-two DFly2.1 rose 0.28%. `narrow_norm` in `tests/test_hy4_cuda` checks in-place BF16 results. [Narrow RMSNorm](../../evidence/campaigns/2026-12/hy41-optimization.md#narrow-rmsnorm)
+
 `flash_hc::step` does a whole visit in one kernel and rewrites a BF16 state in place. Its first pass forms S', multiplies it by `fn` on the F16 tensor cores and sums the ten products S'[j] . S'[k]. Both norms follow from those ten numbers, the second one before x exists. So the second pass reads S' once more, from L2, and writes x in each format its readers take: F16, E4M3 at one scale, E4M3 at a scale per 128 channels. After the routed experts it also adds their six rows a token, straight from the tiles. The adjacent matrices then read codes and write BF16, and no F32 row of the state's width is left between the first and the last layer.
 
 | INTELLECT-4, 4,096 tokens on GB10 | Separate kernels | One visit |

@@ -270,7 +270,7 @@ static void q8_heads() {
         }
     }
     check(ds4_gpu_set_model_map(codes.data(), codes.size()), "Q8_0 head map");
-    for (unsigned n : {3u, 16u}) {
+    for (unsigned n : {1u, 3u, 4u, 16u}) {
         std::vector<__nv_bfloat16> x((size_t)n * h * stride);
         for (size_t i = 0; i < x.size(); i++) {
             x[i] = __float2bfloat16(float(int(i * 2246822519u % 1001) - 500) / 256.f);
@@ -278,7 +278,7 @@ static void q8_heads() {
         auto *pack = tensor(x.size() * 2), *out = tensor((size_t)n * h * width * 4);
         upload(pack, x);
         check(ds4_gpu_hy4_head_mm(out, pack, pack, codes.data(), codes.size(), 0, n, h, in, stride, width,
-                                  DS4_HY4_HEAD_PACKED, DS4_HY4_HEAD_OUT_F32, 8),
+                                  DS4_HY4_HEAD_PACKED, DS4_HY4_HEAD_OUT_F32, 8, DS4_HY41_VQ),
               "Q8_0 head projection");
         std::vector<float> got((size_t)n * h * width);
         check(ds4_gpu_tensor_read(out, 0, got.data(), got.size() * 4), "read Q8_0 heads");
@@ -300,6 +300,87 @@ static void q8_heads() {
         ds4_gpu_tensor_free(pack);
         ds4_gpu_tensor_free(out);
     }
+}
+
+// The narrow norm must also work in place on verifier rows.
+static void narrow_norm() {
+    for (unsigned width : {1024u, 3072u}) {
+        std::vector<float> w(width), x(width * 4), got(x.size()), ref(x.size());
+        for (unsigned i = 0; i < width; i++) { w[i] = float(3 + i % 29) / 16; }
+        for (unsigned i = 0; i < x.size(); i++) { x[i] = float(int(i * 997 % 601) - 300) / 101; }
+        check(ds4_gpu_set_model_map(w.data(), w.size() * 4), "norm map");
+        const float *weight = ds4_gpu_hy4_weight(w.data(), w.size() * 4, 0, w.size() * 4);
+        auto *q = tensor(x.size() * 4), *out = tensor(x.size() * 4);
+        for (unsigned rows : {1u, 3u, 4u}) {
+            const size_t bytes = rows * width * 4;
+            upload(q, x);
+            check(ds4_gpu_motif3_rms_norm_round_bf16_rows_tensor(out, q, w.data(), w.size() * 4, 0, width, rows,
+                                                                  1e-5f) &&
+                  ds4_gpu_hy4_norm(q, q, weight, width, rows) &&
+                  ds4_gpu_tensor_read(q, 0, got.data(), bytes) && ds4_gpu_tensor_read(out, 0, ref.data(), bytes) &&
+                  !std::memcmp(ref.data(), got.data(), bytes), "in-place narrow norm");
+        }
+        ds4_gpu_tensor_free(q);
+        ds4_gpu_tensor_free(out);
+    }
+}
+
+// One decode row, both before and after a residual. Check all four streams.
+static void hc_row() {
+    constexpr unsigned width = 3072, size = 4 * width;
+    std::vector<float> x(size), branch(width), post = {0.5f, 0.75f, 1.f, 1.25f}, fn(size * 8), got(8), state(size);
+    for (unsigned i = 0; i < size; i++) { x[i] = float(int(i % 59) - 23) / 41; }
+    for (unsigned i = 0; i < width; i++) { branch[i] = float(int(i % 23) - 9) / 32; }
+    for (unsigned i = 0; i < fn.size(); i++) { fn[i] = float(int(i % 73) - 33) / 128; }
+    check(ds4_gpu_set_model_map(fn.data(), fn.size() * 4), "iHC map");
+    const float *w = ds4_gpu_hy4_weight(fn.data(), fn.size() * 4, 0, fn.size() * 4);
+    auto *s = tensor(size * 4), *b = tensor(width * 4), *p = tensor(4 * 4), *y = tensor(8 * 4);
+    upload(s, x);
+    upload(b, branch);
+    upload(p, post);
+    for (const auto *prev : {static_cast<ds4_gpu_tensor *>(nullptr), b}) {
+        check(ds4_gpu_hy4_mix(y, s, prev, p, w) && ds4_gpu_tensor_read(y, 0, got.data(), 8 * 4) &&
+              ds4_gpu_tensor_read(s, 0, state.data(), size * 4), "decode iHC");
+        for (unsigned i = 0; i < size; i++) {
+            if (prev) { x[i] = __bfloat162float(__float2bfloat16(x[i] + post[i / width] * branch[i % width])); }
+            check(state[i] == x[i], "decode residual");
+        }
+        for (unsigned r = 0; r < 8; r++) {
+            double ref = 0, mag = 0;
+            for (unsigned i = 0; i < size; i++) {
+                const double v = double(fn[r * size + i]) * x[i];
+                ref += v;
+                mag += std::fabs(v);
+            }
+            check(std::fabs(got[r] - ref) <= 1e-5 * mag, "decode iHC dot");
+        }
+    }
+    for (auto *t : {s, b, p, y}) { ds4_gpu_tensor_free(t); }
+}
+
+// The Q8-only gate must leave q intact for the two-pass fallback.
+static void gate_output() {
+    constexpr unsigned n = 65, in = 8192, out = 3072;
+    std::vector<uint8_t> codes((size_t)in * out / 32 * 34);
+    for (size_t i = 0; i < codes.size(); i += 34) {
+        const __half d = __float2half(1.f / 512);
+        memcpy(codes.data() + i, &d, 2);
+        for (unsigned k = 0; k < 32; k++) { codes[i + 2 + k] = uint8_t(i * 7 + k * 31); }
+    }
+    check(ds4_gpu_set_model_map(codes.data(), codes.size()), "Hy4.1 output map");
+    std::vector<float> x(n * in), ref(n * out), got(ref.size());
+    for (size_t i = 0; i < x.size(); i++) { x[i] = float(int(i * 97 % 2039) - 1019) / 256.f; }
+    auto *q = tensor(x.size() * 4), *gate = tensor(x.size() * 4), *y = tensor(ref.size() * 4);
+    upload(q, x);
+    upload(gate, x);
+    const void *w = ds4_gpu_hy4_weight(codes.data(), codes.size(), 0, codes.size());
+    check(ds4_gpu_hy4_gate_out(y, q, gate, w, n, in) == 1 &&
+          ds4_gpu_tensor_read(y, 0, got.data(), got.size() * 4), "Hy4.1 direct gate");
+    check(ds4_gpu_hy4_gate(q, gate, n, in) &&
+          ds4_gpu_matmul_q8_0_tensor(y, codes.data(), codes.size(), 0, in, out, q, n) &&
+          ds4_gpu_tensor_read(y, 0, ref.data(), ref.size() * 4), "Hy4.1 original gate");
+    check(ref == got, "Hy4.1 gate projection");
+    for (auto *t : {q, gate, y}) { ds4_gpu_tensor_free(t); }
 }
 
 // Prefill rows of MQ-Q5-Q8's Q8_0 dense matrices on widened BF16 weights,
@@ -409,7 +490,10 @@ static void hss_experts() {
         }
         return acc;
     };
-    for (unsigned n : {1u, 3u, 70u}) {
+    const uint32_t input_seed = seed;
+    std::vector<__nv_bfloat16> first;
+    for (unsigned n : {1u, 3u, 63u, 64u, 70u}) {
+        seed = input_seed;
         const unsigned rows = n * used;
         std::vector<float> x((size_t)n * dim);
         std::vector<int> route(rows);
@@ -428,6 +512,12 @@ static void hss_experts() {
               "HSS4 experts");
         std::vector<__nv_bfloat16> got((size_t)rows * dim);
         check(ds4_gpu_tensor_read(gate, 0, got.data(), got.size() * 2), "read HSS4 rows");
+        // Changing the number of tiles must not change the first token's 16 expert rows.
+        if (n == 1) {
+            first.assign(got.begin(), got.begin() + used * dim);
+        } else {
+            check(!std::memcmp(first.data(), got.data(), first.size() * sizeof(first[0])), "HSS4 tile boundaries");
+        }
         // Every row of the narrow widths, a sample of the wide one.
         for (unsigned i = 0; i < rows; i += n > 3 ? 37 : 1) {
             const std::vector<double> in(x.begin() + (size_t)(i / used) * dim, x.begin() + (size_t)(i / used + 1) * dim);
@@ -483,6 +573,51 @@ static void engram_bf16() {
     ds4_gpu_tensor_free(records);
     ds4_gpu_tensor_free(out);
 }
+// A non-tile-aligned frame, including the last head and query.
+static void visual_attention() {
+    constexpr unsigned n = 1040, width = 16 * 72, count = n * width;
+    std::vector<float> x(3 * count), got(count), ref(count);
+    for (unsigned i = 0; i < x.size(); i++) {
+        x[i] = float(int((i * 2654435761u) % 401) - 200) / 128.f;
+    }
+    auto *qkv = tensor(x.size() * 4), *out = tensor(count * 4), *mid = tensor(3 * count * 2);
+    upload(qkv, x);
+    check(ds4_gpu_hy4_vision_attn(out, qkv, nullptr, n) &&
+              ds4_gpu_tensor_read(out, 0, ref.data(), count * 4) &&
+              ds4_gpu_hy4_vision_attn(out, qkv, mid, n) &&
+              ds4_gpu_tensor_read(out, 0, got.data(), count * 4), "vision attention");
+    double diff = 0, norm = 0;
+    for (unsigned i = 0; i < count; i++) {
+        diff += (got[i] - ref[i]) * (got[i] - ref[i]);
+        norm += ref[i] * ref[i];
+    }
+    check(norm > 0 && std::sqrt(diff / norm) < 0.01, "vision QKV planes and tail");
+    for (auto *p : {qkv, out, mid}) { ds4_gpu_tensor_free(p); }
+}
+
+// One readback must retain the ID and include both ends of the confidence head.
+static void draft_confidence() {
+    constexpr unsigned hidden = 3072, rank = 128;
+    std::vector<__nv_bfloat16> w(hidden + rank, __float2bfloat16(0.25f));
+    std::vector<float> x(hidden), y(rank), b = {-0.5f};
+    x.front() = -1.f;
+    x.back() = 2.f;
+    y.back() = -3.f;
+    auto *h = tensor(hidden * 4), *low = tensor(rank * 4), *weights = tensor(w.size() * 2);
+    auto *bias = tensor(4), *out = tensor(sizeof(ds4_hy4_pick));
+    upload(h, x);
+    upload(low, y);
+    upload(weights, w);
+    upload(bias, b);
+    ds4_hy4_pick pick = {120831, 0};
+    check(ds4_gpu_tensor_write(out, 0, &pick, sizeof(pick)) &&
+              ds4_gpu_hy4_confidence(out, h, low, ds4_gpu_tensor_ptr(weights),
+                                     (const float *)ds4_gpu_tensor_ptr(bias)) &&
+              ds4_gpu_tensor_read(out, 0, &pick, sizeof(pick)) && pick.token == 120831 &&
+              std::fabs(pick.score - 1. / (1. + std::exp(1.))) < 1e-6, "DFly2.1 confidence");
+    for (auto *p : {h, low, weights, bias, out}) { ds4_gpu_tensor_free(p); }
+}
+
 // DFly2.1's logit correction over a Q8_0 and a BF16 out_proj.
 static void logit_correction() {
     constexpr unsigned vocab = 120832, rank = 128, q8 = 8, bf16 = 30;
@@ -553,9 +688,14 @@ int main() {
     bf16_router();
     q8_heads();
     q8_wide();
+    gate_output();
+    hc_row();
+    narrow_norm();
     hss_experts();
     engram_bf16();
     logit_correction();
+    draft_confidence();
+    visual_attention();
     for (unsigned rows : {16u, 4u}) {
         attention(false, 64, 536, false, rows);
         for (bool fp8 : {false, true}) {

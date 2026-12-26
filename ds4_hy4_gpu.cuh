@@ -155,6 +155,7 @@ __global__ void __launch_bounds__(256) hc_step(float *streams, float *post, cons
  * attn_output GEMM's Q8_0 operand: 144-byte blocks of four F32 scales and
  * 128 int8, block (k / 128) * rows + row, with quantize_mmq_q8_1<D4>'s lane
  * mapping, shuffles and rounding. */
+template <bool KEEP>
 __global__ void gate_q8(float *q, const float *gate, uint8_t *out, unsigned width, unsigned rows) {
     const unsigned col = (blockIdx.y * blockDim.x + threadIdx.x) * 4;
     if (col >= width) {
@@ -165,7 +166,7 @@ __global__ void gate_q8(float *q, const float *gate, uint8_t *out, unsigned widt
     const float4 x = *qp, g = *(const float4 *)(gate + (uint64_t)row * width + col);
     const float4 v = make_float4(x.x / (1.0f + expf(-g.x)), x.y / (1.0f + expf(-g.y)), x.z / (1.0f + expf(-g.z)),
                                  x.w / (1.0f + expf(-g.w)));
-    *qp = v;
+    if constexpr (KEEP) { *qp = v; }
     float amax = fabsf(v.x);
     amax = fmaxf(amax, fabsf(v.y));
     amax = fmaxf(amax, fabsf(v.z));
@@ -185,9 +186,52 @@ __global__ void gate_q8(float *q, const float *gate, uint8_t *out, unsigned widt
         ((float *)block)[(col % 128) / 32] = 1.0f / d_inv;
     }
 }
+// A few rows of RMSNorm. Load once and finish the 256-way sum inside the first warp.
+template <unsigned WIDTH>
+__global__ void small_norm(float *out, const float *x, const float *w) {
+    constexpr unsigned items = WIDTH / 256;
+    const unsigned base = blockIdx.x * WIDTH, t = threadIdx.x;
+    float v[items], sq = 0;
+    #pragma unroll
+    for (unsigned i = 0; i < items; i++) {
+        v[i] = x[base + t + i * 256];
+        sq += v[i] * v[i];
+    }
+    __shared__ float partial[256];
+    partial[t] = sq;
+    __syncthreads();
+    if (t < 128) { partial[t] += partial[t + 128]; }
+    __syncthreads();
+    if (t < 64) { partial[t] += partial[t + 64]; }
+    __syncthreads();
+    if (t < 32) {
+        float sum = partial[t] + partial[t + 32];
+        for (int d = 16; d; d >>= 1) { sum += __shfl_down_sync(0xffffffffu, sum, d); }
+        if (!t) { partial[0] = rsqrtf(sum / WIDTH + 1e-5f); }
+    }
+    __syncthreads();
+    #pragma unroll
+    for (unsigned i = 0; i < items; i++) {
+        const unsigned d = t + i * 256;
+        out[base + d] = bf(v[i] * partial[0] * w[d]);
+    }
+}
+
+// One block for each pre/post coefficient. Unroll the four 3072-wide streams.
+__global__ void mix_row(float *mix, const float *streams, const float *fn) {
+    constexpr uint32_t width = 4 * 3072;
+    float v = 0;
+    #pragma unroll
+    for (uint32_t i = threadIdx.x; i < width; i += 256) {
+        v += streams[i] * fn[blockIdx.x * width + i];
+    }
+    v = block_reduce_sum_256(v);
+    if (!threadIdx.x) { mix[blockIdx.x] = v; }
+}
+
 __global__ void residual(float *streams, const float *branch, const float *post) {
     const uint32_t row = blockIdx.y, c = blockIdx.x, i = row * 4 + c;
-    for (unsigned d = threadIdx.x; d < 3072; d += blockDim.x) {
+    for (unsigned d = blockIdx.z * blockDim.x + threadIdx.x; d < 3072; d += gridDim.z * blockDim.x) {
         streams[i * 3072 + d] = bf(streams[i * 3072 + d] + post[i] * branch[row * 3072 + d]);
     }
 }
@@ -319,6 +363,26 @@ extern "C" int ds4_gpu_hy4_embed(ds4_gpu_tensor *s, const ds4_gpu_tensor *x, uin
     hy4::embed<<<dim3(4, n), 256, 0, ds4_current_stream()>>>((float *)s->ptr, (const hy4::bf16 *)x->ptr);
     return cuda_ok(cudaGetLastError(), "Hy4 embedding");
 }
+extern "C" int ds4_gpu_hy4_norm(ds4_gpu_tensor *out, const ds4_gpu_tensor *x, const float *w, uint32_t width,
+                                uint32_t n) {
+    if (!w || (width != 3072 && width != 1024) || !n || n > 4) { return 0; }
+    cuda_norm_q8_invalidate(out->ptr);
+    auto kernel = width == 3072 ? hy4::small_norm<3072> : hy4::small_norm<1024>;
+    kernel<<<n, 256, 0, ds4_current_stream()>>>((float *)out->ptr, (const float *)x->ptr, w);
+    return cuda_ok(cudaGetLastError(), "Hy4.1 narrow RMSNorm");
+}
+extern "C" int ds4_gpu_hy4_mix(ds4_gpu_tensor *mix, ds4_gpu_tensor *streams, const ds4_gpu_tensor *branch,
+                               const ds4_gpu_tensor *post, const float *fn) {
+    if (!fn) { return 0; }
+    const cudaStream_t st = ds4_current_stream();
+    if (branch) {
+        // A single token has only four streams. Split their independent columns across the SMs.
+        hy4::residual<<<dim3(4, 1, 3072 / 256), 256, 0, st>>>(
+            (float *)streams->ptr, (const float *)branch->ptr, (const float *)post->ptr);
+    }
+    hy4::mix_row<<<8, 256, 0, st>>>((float *)mix->ptr, (const float *)streams->ptr, fn);
+    return cuda_ok(cudaGetLastError(), "Hy4.1 decode mix");
+}
 extern "C" int ds4_gpu_hy4_hc(ds4_gpu_tensor *out, ds4_gpu_tensor *post, const ds4_gpu_tensor *s,
                               const ds4_gpu_tensor *mix, const float *scale, const float *base,
                               uint32_t n) {
@@ -342,6 +406,29 @@ extern "C" int ds4_gpu_hy4_hc_step(ds4_gpu_tensor *streams, ds4_gpu_tensor *post
         norm_w, (float *)norm->ptr, norm_bf16 ? (hy4::bf16 *)norm_bf16->ptr : nullptr);
     return cuda_ok(cudaGetLastError(), "Hy4 residual and iHC");
 }
+// Only the MMQ consumer needs these rows. Leave q untouched for a declined projection.
+extern "C" int ds4_gpu_hy4_gate_out(ds4_gpu_tensor *out, const ds4_gpu_tensor *q, const ds4_gpu_tensor *gate,
+                                    const void *weight, uint32_t rows, uint32_t width) {
+    const char *env = getenv("DS4_HY41_GATE_OUT");
+    if (!out || !q || !gate || !weight || (width != 8192 && width != 16384) ||
+        out->bytes < (uint64_t)rows * 3072 * sizeof(float) || q->bytes < (uint64_t)rows * width * sizeof(float) ||
+        gate->bytes < (uint64_t)rows * width * sizeof(float)) { return -1; }
+    if (!ds4_cuda_use_mmq() || getenv("DS4_MMQ_DENSE_D2R_MAX_K") || (env && !strcmp(env, "0"))) {
+        return -1;
+    }
+    size_t payload = 0;
+    char *q8 = cuda_norm_q8_prepare(rows, width, &payload);
+    if (!q8) { return -1; }
+
+    // Reuse the shared operand buffer without publishing the old F32 source.
+    g_norm_q8_reg.src = nullptr;
+    hy4::gate_q8<false><<<dim3(rows, width / 512), 128, 0, ds4_current_stream()>>>(
+        (float *)q->ptr, (const float *)gate->ptr, (uint8_t *)q8, width, rows);
+    if (!cuda_ok(cudaGetLastError(), "Hy4.1 gate operand")) { return 0; }
+
+    return ds4_mmq_q8_0_dense_preq(weight, q8, g_norm_q8_cap, (float *)out->ptr, 3072, rows, width,
+                                    ds4_mmq_stream_for_call()) == 0 ? 1 : -1;
+}
 /* Prefill gates the attention output and publishes its Q8 operand for the
  * attn_output GEMM, which then skips its own quantize pass; decode rows (and
  * DS4_CUDA_NO_NORM_Q8EMIT) take the plain gate. */
@@ -351,7 +438,7 @@ extern "C" int ds4_gpu_hy4_gate(ds4_gpu_tensor *q, const ds4_gpu_tensor *gate, u
     if (!q8) {
         return ds4_gpu_solar_sigmoid_gate_tensor(q, q, gate, (uint64_t)rows * width);
     }
-    hy4::gate_q8<<<dim3(rows, (width + 511) / 512), 128, 0, ds4_current_stream()>>>(
+    hy4::gate_q8<true><<<dim3(rows, (width + 511) / 512), 128, 0, ds4_current_stream()>>>(
         (float *)q->ptr, (const float *)gate->ptr, (uint8_t *)q8, width, rows);
     if (!cuda_ok(cudaGetLastError(), "Hy4 gate and Q8")) {
         return 0;
@@ -464,15 +551,19 @@ extern "C" int ds4_gpu_hy4_experts(ds4_gpu_tensor *gate, ds4_gpu_tensor *up, ds4
     }
     using kernel = void (*)(const uint8_t *, const uint8_t *, const __half *, const uint32_t *, const float *, void *,
                             const uint32_t *, const uint4 *, const uint32_t *, uint32_t, uint32_t, const uint32_t *);
-    enum { HSS_KERNELS = 2 };
-    static const kernel kernels[3][3] = {
+    enum { HSS_DYNAMIC = 2, HSS_FIXED, HSS_PREFETCH, TYPES };
+    constexpr uint32_t AHEAD = 2;
+    static const kernel kernels[TYPES][3] = {
         {hy4m_gemm<HY4M_Q4, HY4M_F32>, hy4m_gemm<HY4M_Q4, HY4M_BF16>, hy4m_gemm<HY4M_Q4, HY4M_GLU>},
         {hy4m_gemm<HY4M_Q5, HY4M_F32>, hy4m_gemm<HY4M_Q5, HY4M_BF16>, hy4m_gemm<HY4M_Q5, HY4M_GLU>},
-        {hy4m_gemm<HY4M_HSS, HY4M_F32>, hy4m_gemm<HY4M_HSS, HY4M_BF16>, hy4m_gemm<HY4M_HSS, HY4M_GLU>}};
+        {hy4m_gemm<HY4M_HSS, HY4M_F32>, hy4m_gemm<HY4M_HSS, HY4M_BF16>, hy4m_gemm<HY4M_HSS, HY4M_GLU>},
+        {hy4m_gemm<HY4M_HSS, HY4M_F32, DIM>, hy4m_gemm<HY4M_HSS, HY4M_BF16, DIM>, hy4m_gemm<HY4M_HSS, HY4M_GLU, DIM>},
+        {hy4m_gemm<HY4M_HSS, HY4M_F32, DIM>, hy4m_gemm<HY4M_HSS, HY4M_BF16, DIM, AHEAD>,
+         hy4m_gemm<HY4M_HSS, HY4M_GLU, DIM, AHEAD>}};
     static const bool ready = [] {
-        for (uint32_t t = 0; t < 3; t++) {
+        for (uint32_t t = 0; t < TYPES; t++) {
             for (uint32_t o = 0; o < 3; o++) {
-                const uint32_t smem = hy4m_smem(t == HSS_KERNELS ? HY4M_HSS : HY4M_Q4, (hy4m_out)o);
+                const uint32_t smem = hy4m_smem(t >= HSS_DYNAMIC ? HY4M_HSS : HY4M_Q4, (hy4m_out)o);
                 if (cudaFuncSetAttribute(kernels[t][o], cudaFuncAttributeMaxDynamicSharedMemorySize, smem) !=
                     cudaSuccess) {
                     return false;
@@ -519,9 +610,15 @@ extern "C" int ds4_gpu_hy4_experts(ds4_gpu_tensor *gate, ds4_gpu_tensor *up, ds4
     hy4m_items<<<EXPERTS, 128, 0, st>>>(items, n_items, bounds, DIM / HY4M_BM);
     glmvq_q4p_prep<float><<<tokens, GLMVQ_Q4P_PREP, 0, st>>>((const float *)x->ptr, xh, xscale, DIM);
     hy4m_rows<<<(rows + 255) / 256, 256, 0, st>>>(src, scale, sorted, xscale, rows, USED);
+    static const auto hss_wide = [] {
+        const char *hint = getenv("DS4_HY41_HSS_PREFETCH");
+        return hint && !strcmp(hint, "0") ? HSS_FIXED : HSS_PREFETCH;
+    }();
+    const char *fixed = getenv("DS4_HY41_HSS_FIXED");
+    const uint32_t hss_kernel = fixed && !strcmp(fixed, "0") ? HSS_DYNAMIC : tokens < HY4M_BN ? HSS_FIXED : hss_wide;
     auto gemm = [&](uint32_t i, hy4m_out out_mode, const __half *in, const uint32_t *in_src, const float *in_scale,
                     void *out, const uint4 *list, const uint32_t *n) {
-        kernels[hss ? HSS_KERNELS : w->type[i] == Q5_K][out_mode]<<<
+        kernels[hss ? hss_kernel : w->type[i] == Q5_K][out_mode]<<<
             sms, HY4M_THREADS, hy4m_smem(hss ? HY4M_HSS : HY4M_Q4, out_mode), st>>>(
             weight[i], weight[1], in, in_src, in_scale, out, sorted, list, n, DIM, DIM,
             hss ? tables + i * (HY4M_HSS_TABLE / sizeof(uint32_t)) : nullptr);
@@ -859,7 +956,30 @@ __global__ void correct(float *logits, const uint8_t *w, const float *low, const
     }
     logits[v] += scale[slot] * acc;
 }
+
+// Score the normed hidden row and raw rank-128 correction without concatenating them.
+__global__ void confidence(ds4_hy4_pick *pick, const float *h, const float *low, const bf16 *w, const float *bias) {
+    const unsigned t = threadIdx.x;
+    float v = t < CORRECT_RANK ? low[t] * __bfloat162float(w[HEAD_COLS + t]) : 0.f;
+    for (unsigned i = t; i < HEAD_COLS; i += blockDim.x) {
+        v += h[i] * __bfloat162float(w[i]);
+    }
+    const float dot = sum(v);
+    if (!t) { pick->score = sigmoid(dot + *bias); }
+}
 } // namespace hy4
+
+extern "C" int ds4_gpu_hy4_confidence(ds4_gpu_tensor *pick, const ds4_gpu_tensor *hidden,
+                                       const ds4_gpu_tensor *low, const void *weight, const float *bias) {
+    using namespace hy4;
+    if (!pick || !hidden || !low || !weight || !bias || pick->bytes < sizeof(ds4_hy4_pick) ||
+        hidden->bytes < HEAD_COLS * sizeof(float) || low->bytes < CORRECT_RANK * sizeof(float)) {
+        return 0;
+    }
+    confidence<<<1, 256, 0, ds4_current_stream()>>>((ds4_hy4_pick *)pick->ptr, (const float *)hidden->ptr,
+                                                   (const float *)low->ptr, (const bf16 *)weight, bias);
+    return cuda_ok(cudaGetLastError(), "DFly2.1 confidence");
+}
 extern "C" int ds4_gpu_hy4_correct(ds4_gpu_tensor *logits, const void *map, uint64_t size, uint64_t offset,
                                    uint32_t type, const ds4_gpu_tensor *low, const float *slot_scale,
                                    uint32_t slot) {
@@ -884,22 +1004,22 @@ extern "C" int ds4_gpu_hy4_correct(ds4_gpu_tensor *logits, const void *map, uint
 }
 namespace hy4 {
 /* Decode and verify rows of a Q8_0 per-head projection (MQ-Q5-Q8's k_b and
- * v_b). A CTA stages 64 consecutive weight rows of one head, with 16-byte
+ * v_b). A CTA stages 32 or 64 consecutive weight rows of one head, with 16-byte
  * copies where the span allows (Q8_0 blocks are 34 bytes), and each warp dots
- * eight of them with every row's BF16 input, loading each input block once for
- * all eight. Weights round to BF16 like the prefill GEMM's widened copy. */
-enum { HEAD_Q8_ROWS = 64, HEAD_Q8_WARPS = 8, HEAD_Q8_MAX_N = 4, Q8_0_TYPE = 8 };
-template <unsigned N>
+ * four or eight with every row's BF16 input, loading each input block once for
+ * all of them. Weights round to BF16 like the prefill GEMM's widened copy. */
+enum { HEAD_Q8_ROWS = 64, HEAD_Q8_SMALL = 32, HEAD_Q8_WARPS = 8, HEAD_Q8_MAX_N = 4, Q8_0_TYPE = 8 };
+template <unsigned N, unsigned TILE>
 __global__ void __launch_bounds__(HEAD_Q8_WARPS * 32) head_q8(void *out, const uint8_t *w, const bf16 *x, unsigned h,
                                                               unsigned in, unsigned stride, unsigned width,
                                                               bool bf16_out) {
-    constexpr unsigned R = HEAD_Q8_ROWS / HEAD_Q8_WARPS;
+    constexpr unsigned R = TILE / HEAD_Q8_WARPS;
     extern __shared__ uint4 stage[];
-    const unsigned head = blockIdx.x, row0 = blockIdx.y * HEAD_Q8_ROWS, blocks = in / 32, rowbytes = blocks * 34;
-    const unsigned rows = min((unsigned)HEAD_Q8_ROWS, width - row0), bytes = rows * rowbytes;
+    const unsigned head = blockIdx.x, row0 = blockIdx.y * TILE, blocks = in / 32, rowbytes = blocks * 34;
+    const unsigned rows = min((unsigned)TILE, width - row0), bytes = rows * rowbytes;
     const uint8_t *src = w + ((uint64_t)head * width + row0) * rowbytes;
 
-    // Hy4's 64-row spans are in x 17/16 bytes: 16-byte copies. 4 bytes otherwise.
+    // Hy4's tile spans are in x 17/16 bytes: 16-byte copies. 4 bytes otherwise.
     if (((uintptr_t)src & 15u) == 0 && bytes % 16u == 0) {
         for (unsigned i = threadIdx.x; i < bytes / 16; i += blockDim.x) {
             stage[i] = __ldg((const uint4 *)src + i);
@@ -915,6 +1035,7 @@ __global__ void __launch_bounds__(HEAD_Q8_WARPS * 32) head_q8(void *out, const u
     const uint8_t *s = (const uint8_t *)stage;
     const unsigned warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;
     float sum[R][N] = {};
+    #pragma unroll (TILE == HEAD_Q8_SMALL ? 2 : 1)
     for (unsigned b = 0; b < blocks; b++) {
         float xv[N];
         #pragma unroll
@@ -965,7 +1086,7 @@ __global__ void head_q8_widen(bf16 *out, const uint8_t *w, uint64_t values) {
 extern "C" int ds4_gpu_hy4_head_mm(ds4_gpu_tensor *out, ds4_gpu_tensor *pack, const ds4_gpu_tensor *x,
                                    const void *map, uint64_t size, uint64_t offset, uint32_t n, uint32_t h,
                                    uint32_t in, uint32_t stride, uint32_t width, ds4_hy4_head_input input,
-                                   ds4_hy4_head_output output, uint32_t type) {
+                                   ds4_hy4_head_output output, uint32_t type, ds4_hy4_family family) {
     const bool q8 = type == hy4::Q8_0_TYPE;
     const uint64_t values = (uint64_t)h * in * width, bytes = q8 ? values / 32 * 34 : values * 2;
     const void *weight = ds4_gpu_hy4_weight(map, size, offset, bytes);
@@ -974,19 +1095,22 @@ extern "C" int ds4_gpu_hy4_head_mm(ds4_gpu_tensor *out, ds4_gpu_tensor *pack, co
         return 0;
     }
     const cudaStream_t st = ds4_current_stream();
-    if (q8 && n <= hy4::HEAD_Q8_MAX_N) {
-        const dim3 grid(h, (width + hy4::HEAD_Q8_ROWS - 1) / hy4::HEAD_Q8_ROWS);
-        const size_t smem = (size_t)hy4::HEAD_Q8_ROWS * (in / 32) * 34;
+    if (q8 && n && n <= hy4::HEAD_Q8_MAX_N) {
+        // Halving the staged rows gives GB10 more resident blocks, especially at K=512.
+        const char *env = getenv("DS4_HY41_HEAD_TILE");
+        const bool small = g_cuda_sm121 && family == DS4_HY41_VQ && (!env || strcmp(env, "0"));
+        const unsigned tile = small ? hy4::HEAD_Q8_SMALL : hy4::HEAD_Q8_ROWS;
+        const dim3 grid(h, (width + tile - 1) / tile);
+        const size_t smem = (size_t)tile * (in / 32) * 34;
         const auto *codes = (const uint8_t *)weight;
         const auto *xb = (const hy4::bf16 *)pack->ptr;
         const bool bf16_out = output == DS4_HY4_HEAD_OUT_BF16;
         const unsigned threads = hy4::HEAD_Q8_WARPS * 32;
-        switch (n) {
-        case 1: hy4::head_q8<1><<<grid, threads, smem, st>>>(out->ptr, codes, xb, h, in, stride, width, bf16_out); break;
-        case 2: hy4::head_q8<2><<<grid, threads, smem, st>>>(out->ptr, codes, xb, h, in, stride, width, bf16_out); break;
-        case 3: hy4::head_q8<3><<<grid, threads, smem, st>>>(out->ptr, codes, xb, h, in, stride, width, bf16_out); break;
-        default: hy4::head_q8<4><<<grid, threads, smem, st>>>(out->ptr, codes, xb, h, in, stride, width, bf16_out); break;
-        }
+        constexpr unsigned wide = hy4::HEAD_Q8_ROWS, half = hy4::HEAD_Q8_SMALL;
+        static const decltype(&hy4::head_q8<1, wide>) kernels[][hy4::HEAD_Q8_MAX_N] = {
+            {hy4::head_q8<1, wide>, hy4::head_q8<2, wide>, hy4::head_q8<3, wide>, hy4::head_q8<4, wide>},
+            {hy4::head_q8<1, half>, hy4::head_q8<2, half>, hy4::head_q8<3, half>, hy4::head_q8<4, half>}};
+        kernels[small][n - 1]<<<grid, threads, smem, st>>>(out->ptr, codes, xb, h, in, stride, width, bf16_out);
         return cuda_ok(cudaGetLastError(), "Hy4 Q8_0 head projection");
     }
     if (q8) {
@@ -1456,6 +1580,23 @@ __global__ static void hy4_vision_pos(float *x, const __nv_bfloat16 *table, uint
         x[row * 1152 + d] = hy4::bf(x[row * 1152 + d] + hy4::bf(fmaf(y - y0, bottom - top, top)));
     }
 }
+// SigLIP2 has the same 16 x 72 full-frame attention as Ling-3.2. Its idle
+// FFN buffer holds all three BF16 planes until the output projection.
+extern "C" int ds4_gpu_hy4_vision_attn(ds4_gpu_tensor *out, const ds4_gpu_tensor *qkv, ds4_gpu_tensor *mid,
+                                        uint32_t rows) {
+    const uint64_t plane = (uint64_t)rows * L32_VIT_WIDTH;
+    if (!rows || rows > 16384 || !out || !qkv || out->bytes < plane * sizeof(float) ||
+        qkv->bytes < 3 * plane * sizeof(float)) {
+        return 0;
+    }
+    if (!g_cuda_sm121 || !mid || mid->bytes < 3 * plane * sizeof(hy4::bf16)) {
+        return ds4_gpu_v41_dense_attn_tensor(out, qkv, rows, 16, 72);
+    }
+    auto *q = (hy4::bf16 *)mid->ptr;
+    return cuda_ok(l32_vit_flash((float *)out->ptr, (const float *)qkv->ptr, q, q + plane, rows, 0, rows,
+                                 ds4_current_stream()), "Hy4.1 vision attention");
+}
+
 extern "C" int ds4_gpu_hy4_vision_pos(ds4_gpu_tensor *x, const ds4_gpu_tensor *table, uint32_t gh,
                                       uint32_t gw) {
     if (!gh || !gw || (uint64_t)gh * gw > 16384 || !x || !table) {

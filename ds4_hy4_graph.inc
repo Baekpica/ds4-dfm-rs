@@ -3,7 +3,7 @@
  * of the unpooled index. Engram history is the bank's accepted token prefix. */
 typedef struct {
     uint32_t context, cap, position, high, restored;
-    bool ready, failed, borrowed, prefill_queued;
+    bool ready, failed, borrowed, prefill_queued, vision_prefetched;
     ds4_hy4_span media[4];
     uint32_t media_count;
     uint64_t media_tag;
@@ -177,6 +177,12 @@ static const float *hy4_weight(const ds4_model *m, const ds4_tensor *w) {
 }
 static bool hy4_norm(ds4_gpu_tensor *out, const ds4_model *m, const ds4_tensor *w, const ds4_gpu_tensor *x,
                      uint32_t n) {
+    if (hy41() && n <= 4 && (w->dim[0] == 3072 || w->dim[0] == 1024)) {
+        const char *fast = getenv("DS4_HY41_NORM");
+        if (!fast || strcmp(fast, "0")) {
+            return ds4_gpu_hy4_norm(out, x, hy4_weight(m, w), (uint32_t)w->dim[0], n);
+        }
+    }
     return ds4_gpu_motif3_rms_norm_round_bf16_rows_tensor(out, x, m->map, m->size, w->abs_offset,
                                                           (uint32_t)w->dim[0], n, 1e-5f);
 }
@@ -186,16 +192,9 @@ static bool hy4_pre_norm(ds4_hy4_graph *g, const ds4_model *m, const ds4_tensor 
     return hy4_norm(g->norm, m, w, g->input, n) &&
            (n == 1 || ds4_gpu_f32_to_bf16(g->norm_bf16, g->norm, (uint64_t)n * 3072));
 }
-static bool hy4_hc_pre(ds4_hy4_graph *g, const ds4_model *m, const ds4_tensor *fn, const ds4_tensor *scale,
-                       const ds4_tensor *base, const ds4_tensor *norm, uint32_t n) {
-    return hy4_mm(g->mix, m, fn, g->streams, n) &&
-           ds4_gpu_hy4_hc(g->input, g->post, g->streams, g->mix, hy4_weight(m, scale), hy4_weight(m, base),
-                          n) &&
-           hy4_pre_norm(g, m, norm, n);
-}
 /* Whether a branch's input step first applies the preceding branch. */
 typedef enum { HY4_FRESH, HY4_CARRY } hy4_carry;
-typedef enum { HY4_HC_SPLIT, HY4_HC_FUSED } hy4_hc_mode;
+typedef enum { HY4_HC_SPLIT, HY4_HC_FUSED, HY4_HC_ROW } hy4_hc_mode;
 // Residual, iHC and RMSNorm for the next branch: one pass (HY4_HC_FUSED) or
 // the residual, TF32 mix GEMM, combine and norm launches (DS4_HY4_HC_FUSED=0).
 static bool hy4_branch_in(ds4_hy4_graph *g, const ds4_model *m, const ds4_tensor *fn, const ds4_tensor *scale,
@@ -206,8 +205,16 @@ static bool hy4_branch_in(ds4_hy4_graph *g, const ds4_model *m, const ds4_tensor
                                    hy4_weight(m, scale), hy4_weight(m, base), hy4_weight(m, norm), g->norm,
                                    n > 1 ? g->norm_bf16 : NULL, n);
     }
-    return (carry == HY4_FRESH || ds4_gpu_hy4_residual(g->streams, g->branch, g->post, n)) &&
-           hy4_hc_pre(g, m, fn, scale, base, norm, n);
+    if (mode == HY4_HC_ROW) {
+        if (!ds4_gpu_hy4_mix(g->mix, g->streams, carry == HY4_CARRY ? g->branch : NULL, g->post, hy4_weight(m, fn))) {
+            return false;
+        }
+    } else if ((carry == HY4_CARRY && !ds4_gpu_hy4_residual(g->streams, g->branch, g->post, n)) ||
+               !hy4_mm(g->mix, m, fn, g->streams, n)) {
+        return false;
+    }
+    return ds4_gpu_hy4_hc(g->input, g->post, g->streams, g->mix, hy4_weight(m, scale), hy4_weight(m, base), n) &&
+           hy4_pre_norm(g, m, norm, n);
 }
 static bool hy4_mm_norm(ds4_hy4_graph *g, const ds4_model *m, ds4_gpu_tensor *out, const ds4_tensor *w, uint32_t n) {
     const int wide = n > 1 ? hy4_wide(out, m, w, g->norm_bf16, DS4_HY4_ROWS_BF16, n) : -1;
@@ -245,6 +252,14 @@ static bool hy4_run_index(ds4_hy4_graph *g, const ds4_model *m, const ds4_layer_
             ds4_gpu_hy4_index(g->groups, g->tile, g->best, g->index_q, g->index_w, c, pos, n));
 }
 
+static bool hy4_gate_out(ds4_hy4_graph *g, const ds4_model *m, const ds4_tensor *w, uint32_t n, uint32_t width) {
+    if (hy41() && n >= HY4_WIDE_ROWS && w->type == DS4_TENSOR_Q8_0) {
+        const int rc = ds4_gpu_hy4_gate_out(g->branch, g->q, g->attn_gate, hy4_weight(m, w), n, width);
+        if (rc >= 0) { return rc != 0; }
+    }
+    return ds4_gpu_hy4_gate(g->q, g->attn_gate, n, width) && hy4_mm(g->branch, m, w, g->q, n);
+}
+
 static bool hy4_attention(ds4_hy4_graph *g, const ds4_model *m, const ds4_layer_weights *l, uint32_t il,
                           uint32_t n, uint32_t pos, const ds4_gpu_tensor *draft_groups) {
     const bool sparse = hy4_sparse(il);
@@ -252,6 +267,7 @@ static bool hy4_attention(ds4_hy4_graph *g, const ds4_model *m, const ds4_layer_
     const float theta = sparse ? 1e7f : 1e4f;
     ds4_hy4_cache *c = &g->layer[il];
     // The tiled kernel rounds q_abs to BF16 as it loads it.
+    const ds4_hy4_family family = hy41() ? DS4_HY41_VQ : DS4_HY4_MXQ;
     const ds4_hy4_head_output q_abs = ds4_gpu_hy4_flash(n, draft_groups != NULL) ? DS4_HY4_HEAD_OUT_BF16
                                                                                   : DS4_HY4_HEAD_OUT_F32;
     if (!hy4_mm_norm(g, m, g->qa, l->attn_q_a, n) || !hy4_norm(g->qa, m, l->attn_q_a_norm, g->qa, n) ||
@@ -261,7 +277,7 @@ static bool hy4_attention(ds4_hy4_graph *g, const ds4_model *m, const ds4_layer_
         !ds4_gpu_hy4_store(c, g->kv, hy4_weight(m, l->attn_kv_a_norm), pos, n) ||
         (sparse && !draft_groups && !hy4_run_index(g, m, l, c, n, pos)) ||
         !ds4_gpu_hy4_head_mm(g->absorbed, g->packed, g->q, m->map, m->size, l->attn_k_b->abs_offset, n, h, 192,
-                             256, 512, DS4_HY4_HEAD_F32, q_abs, l->attn_k_b->type)) {
+                             256, 512, DS4_HY4_HEAD_F32, q_abs, l->attn_k_b->type, family)) {
         return false;
     }
     // Prefill attention leaves the v_b operand packed as BF16.
@@ -271,10 +287,9 @@ static bool hy4_attention(ds4_hy4_graph *g, const ds4_model *m, const ds4_layer_
     return attended >= 0 &&
            ds4_gpu_hy4_head_mm(g->q, g->packed, g->attended, m->map, m->size, l->attn_v_b->abs_offset, n, h,
                                512, 512, 256, (ds4_hy4_head_input)attended, DS4_HY4_HEAD_OUT_F32,
-                               l->attn_v_b->type) &&
+                               l->attn_v_b->type, family) &&
            hy4_mm(g->attn_gate, m, l->attn_gate, g->norm, n) &&
-           ds4_gpu_hy4_gate(g->q, g->attn_gate, n, h * 256) &&
-           hy4_mm(g->branch, m, l->attn_output, g->q, n) &&
+           hy4_gate_out(g, m, l->attn_output, n, h * 256) &&
            hy4_norm(g->branch, m, l->attn_output_norm, g->branch, n);
 }
 static bool hy4_dense(ds4_hy4_graph *g, const ds4_model *m, ds4_gpu_tensor *out, const ds4_tensor *gate,
@@ -447,6 +462,24 @@ static bool hy4_read_engram(ds4_hy4_graph *g, const ds4_engine *e, const int *pr
     return e->hy4.rows(e->hy4.user, prev, np, tokens, n, first, layers, g->host_records, bytes) &&
            ds4_gpu_tensor_write(g->records, first * stride, g->host_records, bytes);
 }
+// Queue only the requested BF16 rows. The gather still validates every ID.
+static void hy4_hint_embeddings(const uint8_t *emb, const int *tokens, uint32_t n) {
+#if defined(__linux__) && defined(MADV_WILLNEED)
+    const char *hint = getenv("DS4_HY41_EMBED_READAHEAD");
+    if (hint && !strcmp(hint, "0")) { return; }
+    const long page = sysconf(_SC_PAGESIZE);
+    if (page <= 0) { return; }
+
+    const size_t stride = HY4_HIDDEN * sizeof(uint16_t);
+    for (uint32_t i = 0; i < n; i++) {
+        if ((uint32_t)tokens[i] >= 120832) { continue; }
+        const uintptr_t row = (uintptr_t)emb + (size_t)tokens[i] * stride;
+        const size_t skip = row % (size_t)page;
+        (void)madvise((void *)(row - skip), skip + stride, MADV_WILLNEED);
+    }
+#endif
+}
+
 static bool hy4_forward(ds4_hy4_graph *g, const ds4_engine *e, const int *prev, unsigned np,
                         const int *tokens, uint32_t n, uint32_t pos, bool head) {
     if (!g->ready || g->failed || !n || n > g->cap || pos != g->position || n > g->context - pos ||
@@ -460,6 +493,9 @@ static bool hy4_forward(ds4_hy4_graph *g, const ds4_engine *e, const int *prev, 
     // A decode or verify step starts idle: layer 0 hides the first table.
     const bool staged = !g->prefill_queued && (!layer_reads || strcmp(layer_reads, "0") != 0);
     const uint8_t *emb = m->map + w->token_embd->abs_offset;
+    if (hy41() && n >= HY4_WIDE_ROWS) {
+        hy4_hint_embeddings(emb, tokens, n);
+    }
     if (!staged && !hy4_read_engram(g, e, prev, np, tokens, n, 0, 4)) {
         return false;
     }
@@ -481,8 +517,13 @@ static bool hy4_forward(ds4_hy4_graph *g, const ds4_engine *e, const int *prev, 
     // One CTA per row: prefill widths only; a decode row ran 3 % slower fused.
     enum { HY4_HC_FUSED_MIN_ROWS = 16 };
     const char *hc_env = getenv("DS4_HY4_HC_FUSED");
-    const hy4_hc_mode mode = n < HY4_HC_FUSED_MIN_ROWS || (hc_env && strcmp(hc_env, "0") == 0) ? HY4_HC_SPLIT
-                                                                                                : HY4_HC_FUSED;
+    hy4_hc_mode mode = HY4_HC_SPLIT;
+    if (n >= HY4_HC_FUSED_MIN_ROWS && (!hc_env || strcmp(hc_env, "0"))) {
+        mode = HY4_HC_FUSED;
+    } else if (n == 1 && hy41()) {
+        const char *row = getenv("DS4_HY41_HC_ROW");
+        if (!row || strcmp(row, "0")) { mode = HY4_HC_ROW; }
+    }
     for (uint32_t il = 0; il < HY4_LAYERS; il++) {
         const ds4_layer_weights *l = &w->layer[il];
         // A layer's attention input carries the preceding FFN unless Engram

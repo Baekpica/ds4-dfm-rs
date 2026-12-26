@@ -41,7 +41,7 @@ documented whole-model results are omitted.
 |---|---:|---:|---|
 | Qwen3.8 Flash Next Q5, FP8 PLE | 1,323.1 | 28.93 | [2K–64K sweep, MTP 2](docs/benchmarks/performance.md#qwen) |
 | Tencent Hy4-flash MXQ | 1,170.10 | 20.97 | [2K–64K incremental, MQ-Q5-Q8, Q8_0 DFly2 depth 2](docs/benchmarks/performance.md#hy4-flash-mxq) |
-| Tencent Hy4.1-flash VQ | 1,107.99 | 19.82 | [2K–64K incremental, Q8_0 DFly2.1 depth 2](docs/benchmarks/performance.md#hy41-flash-vq) |
+| Tencent Hy4.1-flash VQ | 1,170.21 | 21.69 | [2K–64K incremental, Q8_0 DFly2.1 up to 2 drafts](docs/benchmarks/performance.md#hy41-flash-vq) |
 | NemoChonk-Flash 422B-A24B Preview hVQ | 1,486.97 | 37.63 | [2K–64K incremental, MTP 3, six frontiers](docs/benchmarks/performance.md#nemochonk-flash-preview-hvq) |
 | GLM-5.4 hVQ, experts partly on SSD | 386.76 | 7.10 | [2K–64K incremental, MTP 2, six frontiers](docs/benchmarks/performance.md#glm-54-hvq) |
 | INTELLECT-4 hVQ | 2,565.41 | 24.49 | [2K–64K incremental, plain, six frontiers](docs/benchmarks/performance.md#intellect-4-hvq) |

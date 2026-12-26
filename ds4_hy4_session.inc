@@ -38,10 +38,11 @@ static int hy4_sync_input(ds4_session *s, const ds4_tokens *prompt, const ds4_hy
         payload_set_err(err, len, "Hy4 prompt length is outside context");
         return 1;
     }
+    const bool probe = count && hy41() && !spans[0].features;
     uint32_t last = 0;
     for (uint32_t i = 0; i < count; i++) {
         const ds4_hy4_span *v = &spans[i];
-        if (!v->features || !v->height || !v->width || v->height > 8192 || v->width > 8192 || !v->frames ||
+        if ((!v->features) != probe || !v->height || !v->width || v->height > 8192 || v->width > 8192 || !v->frames ||
             v->frames > 2048 || (v->token != 120120 && v->token != 120124) ||
             (v->token == 120120 && v->frames != 1) || v->start < last ||
             v->start >= (uint32_t)prompt->len) {
@@ -74,6 +75,12 @@ static int hy4_sync_input(ds4_session *s, const ds4_tokens *prompt, const ds4_hy
     }
     ds4_hy4_graph *g = &s->hy4_graph;
     uint32_t pos = tag == g->media_tag ? hy4_sync_keep(s, prompt) : 0, end = (uint32_t)prompt->len;
+    // Null feature planes are safe only when every visual precedes the
+    // retained frontier. A miss must leave the live graph untouched.
+    if (probe && pos < last) {
+        enum { HY4_NEEDS_FEATURES = 2 };
+        return HY4_NEEDS_FEATURES;
+    }
     g->media_tag = tag;
     g->media_count = count;
     if (count) {

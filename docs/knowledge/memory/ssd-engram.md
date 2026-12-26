@@ -12,6 +12,8 @@ Deduplicate reads across prompt rows and submit aligned I/O at depth. At a fresh
 
 Four isolated Hy4 tables needed 373–390 ms for 2,048-token batches. Reading each table at its layer improved appends but hurt cold prefill in both initial pairs. The final schedule restored cold throughput and improved 2K append by 13.9% vs bulk on the final binary. Four rings on four threads did not improve one table's full-queue time (104 vs 100 ms).
 
+Time the input embedding and Engram separately. On Hy4.1, 646 major faults in a 2K host gather came from row-read embeddings. Queuing page-aligned Linux hints for the requested rows before copying reduced the pre-embed gap from 213 to 45 ms on GB10, leaving the first Engram wait near 100 ms. Cold streamed TTFT fell 8.7% with matching logits, cached counts and continuations. [Input row measurements](../../evidence/campaigns/2026-12/hy41-optimization.md#cold-input-and-first-response)
+
 ## Numerical constraints and performance bound
 
 Changing read order must preserve mapped IDs, exact sidecar bytes, logit rows and continuation. All seven matched runs agreed on the measured frontier logits and eight greedy IDs. Bound queue throughput with the production rotation of files. A warm reread in 45 ms understated the cost of streaming four tables on the DRAM-less Phison E27T.

@@ -178,7 +178,7 @@ __device__ __forceinline__ void hy4m_wait(const uint64_t *bar, uint32_t parity) 
 /* The HSS4 producer of hy4m_gemm: lane (mt, g, c) decodes rows 16 mt + g and
  * + 8 of the tile, blocks 16 kt + 8 n + 2 c + kh of stage kt. A GLU tile
  * takes its odd 16-row blocks from the up matrix and its table. */
-template <hy4m_out OUT>
+template <hy4m_out OUT, uint32_t AHEAD>
 __device__ __forceinline__ void hy4m_hss_produce(const uint8_t *weight, const __half *xh, const uint32_t *src,
         const uint4 *items, uint32_t n_items, uint32_t M, uint32_t K, uint8_t *sa, uint8_t *sb, uint64_t *full,
         uint64_t *empty, const uint32_t *tables) {
@@ -283,6 +283,15 @@ __device__ __forceinline__ void hy4m_hss_produce(const uint8_t *weight, const __
             for (uint32_t p = 0; p < 4; p++, ring++) {
                 const uint32_t kt = 4 * kq + p, s = ring % STAGES, use = ring / STAGES;
                 if (kt + 2 < steps) { raw(kt + 2, w[(p + 2) & 3], nb[(p + 2) & 3]); }
+                // One lane per source row brings its next 128-byte stage into L2.
+                if (AHEAD && !chunk && kt + AHEAD < steps) {
+                    #pragma unroll
+                    for (uint32_t i = 0; i < ROWS; i++) {
+                        if (b_src[i]) {
+                            asm volatile("prefetch.global.L2 [%0];" :: "l"(b_src[i] + (kt + AHEAD) * HY4M_BK));
+                        }
+                    }
+                }
                 prefetch(nxt, kt);
                 if (kt == 3) { rows_of(nxt, rows_cur); }
                 if (use) { hy4m_wait(empty + s, (use - 1) & 1); }
@@ -324,10 +333,12 @@ __device__ __forceinline__ void hy4m_hss_produce(const uint8_t *weight, const __
     asm volatile("cp.async.wait_all;" ::: "memory");
 }
 
-template <uint32_t BYTES, hy4m_out OUT>
+template <uint32_t BYTES, hy4m_out OUT, uint32_t DIM = 0, uint32_t AHEAD = 0>
 __global__ void __launch_bounds__(HY4M_THREADS, 1) hy4m_gemm(const uint8_t *weight, const uint8_t *weight2,
         const __half *xh, const uint32_t *src, const float *scale, void *out, const uint32_t *sorted,
         const uint4 *items, const uint32_t *item_count, uint32_t M, uint32_t K, const uint32_t *tables) {
+    // Fold the HSS4 plane strides and prefetch divisions for the square expert.
+    if constexpr (DIM) { M = K = DIM; }
     constexpr uint32_t STAGES = hy4m_stages(BYTES, OUT), NT = HY4M_NT, CONSUMERS = HY4M_CONSUMERS, PRODUCERS = HY4M_PRODUCERS;
     constexpr bool Q5 = BYTES == HY4M_Q5;
     extern __shared__ __align__(16) uint8_t hy4m_shared[];
@@ -360,7 +371,7 @@ __global__ void __launch_bounds__(HY4M_THREADS, 1) hy4m_gemm(const uint8_t *weig
 
     if constexpr (BYTES == HY4M_HSS) {
         if (tid >= CONSUMERS) {
-            hy4m_hss_produce<OUT>(weight, xh, src, items, n_items, M, K, sa, sb, full, empty, book);
+            hy4m_hss_produce<OUT, AHEAD>(weight, xh, src, items, n_items, M, K, sa, sb, full, empty, book);
             return;
         }
     }
