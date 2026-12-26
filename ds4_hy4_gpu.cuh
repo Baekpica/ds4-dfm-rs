@@ -155,6 +155,7 @@ __global__ void __launch_bounds__(256) hc_step(float *streams, float *post, cons
  * attn_output GEMM's Q8_0 operand: 144-byte blocks of four F32 scales and
  * 128 int8, block (k / 128) * rows + row, with quantize_mmq_q8_1<D4>'s lane
  * mapping, shuffles and rounding. */
+template <bool KEEP>
 __global__ void gate_q8(float *q, const float *gate, uint8_t *out, unsigned width, unsigned rows) {
     const unsigned col = (blockIdx.y * blockDim.x + threadIdx.x) * 4;
     if (col >= width) {
@@ -165,7 +166,7 @@ __global__ void gate_q8(float *q, const float *gate, uint8_t *out, unsigned widt
     const float4 x = *qp, g = *(const float4 *)(gate + (uint64_t)row * width + col);
     const float4 v = make_float4(x.x / (1.0f + expf(-g.x)), x.y / (1.0f + expf(-g.y)), x.z / (1.0f + expf(-g.z)),
                                  x.w / (1.0f + expf(-g.w)));
-    *qp = v;
+    if constexpr (KEEP) { *qp = v; }
     float amax = fabsf(v.x);
     amax = fmaxf(amax, fabsf(v.y));
     amax = fmaxf(amax, fabsf(v.z));
@@ -342,6 +343,29 @@ extern "C" int ds4_gpu_hy4_hc_step(ds4_gpu_tensor *streams, ds4_gpu_tensor *post
         norm_w, (float *)norm->ptr, norm_bf16 ? (hy4::bf16 *)norm_bf16->ptr : nullptr);
     return cuda_ok(cudaGetLastError(), "Hy4 residual and iHC");
 }
+// Only the MMQ consumer needs these rows. Leave q untouched for a declined projection.
+extern "C" int ds4_gpu_hy4_gate_out(ds4_gpu_tensor *out, const ds4_gpu_tensor *q, const ds4_gpu_tensor *gate,
+                                    const void *weight, uint32_t rows, uint32_t width) {
+    const char *env = getenv("DS4_HY41_GATE_OUT");
+    if (!out || !q || !gate || !weight || (width != 8192 && width != 16384) ||
+        out->bytes < (uint64_t)rows * 3072 * sizeof(float) || q->bytes < (uint64_t)rows * width * sizeof(float) ||
+        gate->bytes < (uint64_t)rows * width * sizeof(float)) { return -1; }
+    if (!ds4_cuda_use_mmq() || getenv("DS4_MMQ_DENSE_D2R_MAX_K") || (env && !strcmp(env, "0"))) {
+        return -1;
+    }
+    size_t payload = 0;
+    char *q8 = cuda_norm_q8_prepare(rows, width, &payload);
+    if (!q8) { return -1; }
+
+    // Reuse the shared operand buffer without publishing the old F32 source.
+    g_norm_q8_reg.src = nullptr;
+    hy4::gate_q8<false><<<dim3(rows, width / 512), 128, 0, ds4_current_stream()>>>(
+        (float *)q->ptr, (const float *)gate->ptr, (uint8_t *)q8, width, rows);
+    if (!cuda_ok(cudaGetLastError(), "Hy4.1 gate operand")) { return 0; }
+
+    return ds4_mmq_q8_0_dense_preq(weight, q8, g_norm_q8_cap, (float *)out->ptr, 3072, rows, width,
+                                    ds4_mmq_stream_for_call()) == 0 ? 1 : -1;
+}
 /* Prefill gates the attention output and publishes its Q8 operand for the
  * attn_output GEMM, which then skips its own quantize pass; decode rows (and
  * DS4_CUDA_NO_NORM_Q8EMIT) take the plain gate. */
@@ -351,7 +375,7 @@ extern "C" int ds4_gpu_hy4_gate(ds4_gpu_tensor *q, const ds4_gpu_tensor *gate, u
     if (!q8) {
         return ds4_gpu_solar_sigmoid_gate_tensor(q, q, gate, (uint64_t)rows * width);
     }
-    hy4::gate_q8<<<dim3(rows, (width + 511) / 512), 128, 0, ds4_current_stream()>>>(
+    hy4::gate_q8<true><<<dim3(rows, (width + 511) / 512), 128, 0, ds4_current_stream()>>>(
         (float *)q->ptr, (const float *)gate->ptr, (uint8_t *)q8, width, rows);
     if (!cuda_ok(cudaGetLastError(), "Hy4 gate and Q8")) {
         return 0;

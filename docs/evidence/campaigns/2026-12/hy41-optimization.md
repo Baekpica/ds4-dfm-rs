@@ -46,3 +46,21 @@ Binary `fd16317f01a6`, A sets `DS4_HY41_HSS_PREFETCH=0`.
 Median prefill +1.37%, appends +1.36%. Decode −0.24% (−0.68 to −0.03%), inside the preceding run spread with unchanged single-row dispatch. Peak 61.59 °C, clocks 2,184–2,190 MHz, minimum available 11.52 GiB, full PSI 0.00%. Logits, IDs and cycles matched. The FP64 fixture now straddles 63 and 64 rows.
 
 The next full trace gave 395.13 ms gate/up and 203.46 down, 598.59 ms combined (−4.83%).
+
+## Pack the gate for the output projection
+
+At `1b4ecf64` the 42 sigmoid gates accounted for 73.87 ms of 1,895.73 ms at 2K. With 30 window and 12 sparse layers the gate processes 1,207,959,552 values per chunk. Reading two F32 arrays and writing F32 and Q8 costs 15.85 GB (66.1 ms at 240 GB/s). The Q8 output projections consume only the packed array. Their 30 wide and 11 narrow gates can skip 4.76 GB of stores. The remaining BF16 layer needs the float result.
+
+The isolated 2,048 × 16,384 gate took 2.06 ms in NCU at 3.38% SM throughput. CUDA events on contiguous synthetic values gave 2.02–2.12 ms vs 1.33–1.37 ms, and 1.02–1.03 vs 0.66–0.72 at width 8,192. Packed bytes matched. Direct MMQ uses the existing Q8 buffer, clears its old association and leaves the F32 source intact for fallback. D2R overrides, disabled operand reuse, small batches and other weights keep the original path.
+
+Binary `71f49ea5f3d2`, A sets `DS4_HY41_GATE_OUT=0`.
+
+| Run | Prefill A | Prefill B | Decode A | Decode B |
+|---|---:|---:|---:|---:|
+| AB | 1125.22 | 1145.71 | 17.890 | 17.875 |
+| BA | 1117.06 | 1137.01 | 17.900 | 17.863 |
+| AB | 1124.76 | 1146.66 | 17.855 | 17.898 |
+
+Median prefill +1.86%, appends +1.59%, plain decode −0.08%, steady decode +0.03%. Clocks 2,184–2,190 MHz, peak 62.74 °C, minimum available 11.46 GiB, full PSI 0.00%. `gate_output` in `tests/test_hy4_cuda` compares a 65-row projection with the two-stage result, including reuse of the original input. All measured frontier logits, IDs and cycles matched.
+
+In the next trace 42 gate calls took 48.92 ms (−33.8%) and the 41 MMQ consumers took 105.34 ms (previously 108.70).

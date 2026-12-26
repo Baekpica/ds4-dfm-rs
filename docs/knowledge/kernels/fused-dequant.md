@@ -10,6 +10,8 @@ For wide GEMMs, overlap unpacking with compute across stages. GLM uses this path
 
 ## Validated and rejected techniques
 
+Hy4.1's Q8_0 output projection consumes a packed sigmoid-gated activation. Pass it directly to MMQ from 64 rows when the original F32 output has no other reader. Keep the source valid on decline and invalidate any old association with the reused Q8 scratch. This removes 4.76 GB of stores per 2K tokens on GB10. Gate time fell 73.87 to 48.92 ms, prefill gained 1.86%, and the 65-row `gate_output` test and frontier logits matched. [Hy4.1 gate](../../evidence/campaigns/2026-12/hy41-optimization.md#pack-the-gate-for-the-output-projection)
+
 On NemoChonk the 5,632-column GDP key projection used 90 of 108 FP16
 TFLOP/s. E4M3 per input row reduced total Q4_K preparation and projection
 time by 26% and lifted 4K–16K prefill by 9.9–11.4%. The largest story

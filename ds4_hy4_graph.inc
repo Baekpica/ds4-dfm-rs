@@ -245,6 +245,14 @@ static bool hy4_run_index(ds4_hy4_graph *g, const ds4_model *m, const ds4_layer_
             ds4_gpu_hy4_index(g->groups, g->tile, g->best, g->index_q, g->index_w, c, pos, n));
 }
 
+static bool hy4_gate_out(ds4_hy4_graph *g, const ds4_model *m, const ds4_tensor *w, uint32_t n, uint32_t width) {
+    if (hy41() && n >= HY4_WIDE_ROWS && w->type == DS4_TENSOR_Q8_0) {
+        const int rc = ds4_gpu_hy4_gate_out(g->branch, g->q, g->attn_gate, hy4_weight(m, w), n, width);
+        if (rc >= 0) { return rc != 0; }
+    }
+    return ds4_gpu_hy4_gate(g->q, g->attn_gate, n, width) && hy4_mm(g->branch, m, w, g->q, n);
+}
+
 static bool hy4_attention(ds4_hy4_graph *g, const ds4_model *m, const ds4_layer_weights *l, uint32_t il,
                           uint32_t n, uint32_t pos, const ds4_gpu_tensor *draft_groups) {
     const bool sparse = hy4_sparse(il);
@@ -273,8 +281,7 @@ static bool hy4_attention(ds4_hy4_graph *g, const ds4_model *m, const ds4_layer_
                                512, 512, 256, (ds4_hy4_head_input)attended, DS4_HY4_HEAD_OUT_F32,
                                l->attn_v_b->type) &&
            hy4_mm(g->attn_gate, m, l->attn_gate, g->norm, n) &&
-           ds4_gpu_hy4_gate(g->q, g->attn_gate, n, h * 256) &&
-           hy4_mm(g->branch, m, l->attn_output, g->q, n) &&
+           hy4_gate_out(g, m, l->attn_output, n, h * 256) &&
            hy4_norm(g->branch, m, l->attn_output_norm, g->branch, n);
 }
 static bool hy4_dense(ds4_hy4_graph *g, const ds4_model *m, ds4_gpu_tensor *out, const ds4_tensor *gate,

@@ -302,6 +302,31 @@ static void q8_heads() {
     }
 }
 
+// The Q8-only gate must leave q intact for the two-pass fallback.
+static void gate_output() {
+    constexpr unsigned n = 65, in = 8192, out = 3072;
+    std::vector<uint8_t> codes((size_t)in * out / 32 * 34);
+    for (size_t i = 0; i < codes.size(); i += 34) {
+        const __half d = __float2half(1.f / 512);
+        memcpy(codes.data() + i, &d, 2);
+        for (unsigned k = 0; k < 32; k++) { codes[i + 2 + k] = uint8_t(i * 7 + k * 31); }
+    }
+    check(ds4_gpu_set_model_map(codes.data(), codes.size()), "Hy4.1 output map");
+    std::vector<float> x(n * in), ref(n * out), got(ref.size());
+    for (size_t i = 0; i < x.size(); i++) { x[i] = float(int(i * 97 % 2039) - 1019) / 256.f; }
+    auto *q = tensor(x.size() * 4), *gate = tensor(x.size() * 4), *y = tensor(ref.size() * 4);
+    upload(q, x);
+    upload(gate, x);
+    const void *w = ds4_gpu_hy4_weight(codes.data(), codes.size(), 0, codes.size());
+    check(ds4_gpu_hy4_gate_out(y, q, gate, w, n, in) == 1 &&
+          ds4_gpu_tensor_read(y, 0, got.data(), got.size() * 4), "Hy4.1 direct gate");
+    check(ds4_gpu_hy4_gate(q, gate, n, in) &&
+          ds4_gpu_matmul_q8_0_tensor(y, codes.data(), codes.size(), 0, in, out, q, n) &&
+          ds4_gpu_tensor_read(y, 0, ref.data(), ref.size() * 4), "Hy4.1 original gate");
+    check(ref == got, "Hy4.1 gate projection");
+    for (auto *t : {q, gate, y}) { ds4_gpu_tensor_free(t); }
+}
+
 // Prefill rows of MQ-Q5-Q8's Q8_0 dense matrices on widened BF16 weights,
 // from F32 and from BF16 input rows, match a host dot.
 static void q8_wide() {
@@ -562,6 +587,7 @@ int main() {
     bf16_router();
     q8_heads();
     q8_wide();
+    gate_output();
     hss_experts();
     engram_bf16();
     logit_correction();
