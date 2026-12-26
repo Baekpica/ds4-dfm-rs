@@ -8,6 +8,10 @@ for exact provenance. Historical entries retain their original scope.
 
 ## Unreleased
 
+- [Hy4.1-flash VQ](docs/models/hy41-flash-vq.md) now defaults to a 4,096-token
+  prefill cap. On GB10, cold 16K prefill gained 8.5% for about 2 GiB more
+  per workspace. The server reduces the cap to fit memory. Hy4 MXQ stays at 2,048.
+
 - [Hy4.1-flash VQ](docs/models/hy41-flash-vq.md) on GB10 now averages
   1,170 prefill and 21.69 decode tok/s over 2K–64K with Q8_0 DFly2.1.
   At depth two the confidence head limits the number of drafts verified.

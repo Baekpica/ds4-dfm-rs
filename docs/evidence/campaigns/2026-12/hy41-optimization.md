@@ -375,7 +375,15 @@ Try larger prefill chunks only when the prompt is long and memory permits. The 5
 | Reverse | 4,096 | 1,347.74 | 17.53 | 9.57 |
 | Reverse | 2,048 | 1,242.74 | 17.46 | 11.71 |
 
-Moving from 2,048 to 4,096 gave +8.52% prefill over the two pairs and left 2.03 GiB less available on average. The single 8,192 run was slower than 4,096. Its full PSI reached 0.18% and busy clocks dipped to 2,177 MHz. This is a sizing experiment. Short outputs do not establish decode rates. The top token stayed 39094. KL from 2,048 was 0.008172 at 4,096 and 0.003021 at 8,192, and the generated streams changed. Retain 2,048 by default. The larger chunks have no 1M, banked or quality qualification here.
+Moving from 2,048 to 4,096 gave +8.52% prefill over the two pairs and left 2.03 GiB less available on average. The single 8,192 run was slower than 4,096. Its full PSI reached 0.18% and busy clocks dipped to 2,177 MHz. This is a sizing experiment. Short outputs do not establish decode rates. The top token stayed 39094. KL from 2,048 was 0.008172 at 4,096 and 0.003021 at 8,192, and the generated streams changed. The initial campaign retained 2,048. These runs alone establish neither 1M nor banked quality.
+
+### Fitting the single-user default
+
+On top of `6ad42ae0`, Hy4.1 starts at 4,096 rows. `hy4_sync_input` processes the smaller of the cap and the pending suffix. The server also limits scheduler work. An active decode can use the smaller live chunk. `quote_native_rows` tries one bank for automatic width and honors an explicit bank count before shrinking the chunk. The regression `hy41_fits_chunk_before_banks` exercises a one-byte shortfall, context clipping and override precedence.
+
+With one bank at 16,384 context, Q8_0 DFly2.1 depth two and disk KV enabled, the same 7,987-token HTTP input took 6.437 s to first content at 2K and 6.019 s at 4K. The next two requests computed one and 22 new tokens. All 20 request hashes, answers, token counts and cache counts matched across the two processes. The first image took 0.817 and 4.038 s respectively. Allocating a second 4K workspace for media left 5.09 GiB available and full PSI avg10 peaked at 17.79%. The 2K run left 8.77 GiB. These are individual samples.
+
+On the same build (server `ce2ce6a29916`, CLI `2a887eabe804`), `--serving-check` at 8,192 context with a 5,126-token prompt split at 4,096 and depth two passed all 11 items. Continuation agreed on 16/17 top tokens with one near tie. Snapshot, disk, both banks and greedy and sampled target replay passed. Minimum available was 5.01 GiB. Busy clocks across these checks held 2,177–2,190 MHz.
 
 ## Release checks
 

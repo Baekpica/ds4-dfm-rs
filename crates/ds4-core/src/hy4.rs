@@ -20,9 +20,9 @@ pub(crate) use vq::part_layout;
 use crate::{GgufFile, ValidateError};
 
 pub(crate) const PREFILL_MAX: u32 = 8192;
-/// 2,048 rows put ~64 routed rows on each expert; the planner halves to
-/// `PREFILL_MIN` when a long context leaves no room for the workspace.
 pub(crate) const PREFILL: u32 = 2048;
+/// Hy4.1 amortizes HSS4 reads over ~128 assignments per expert at 4K.
+pub(crate) const PREFILL_41: u32 = 4096;
 pub(crate) const PREFILL_MIN: u32 = 512;
 pub(crate) const CONTEXT: u32 = 1_048_576;
 /// DFly2 drafts against a Q8_0 copy of the BF16 output head: int8 quants

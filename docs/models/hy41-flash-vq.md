@@ -66,7 +66,9 @@ Each row uses one process for 32 incremental frontiers from 2K to 64K. Each poin
 
 A decoded token reads 10.20 GB of weights, which bounds plain decode near 23.5 tok/s at GB10's 240 GB/s. [Graph and receipts](../benchmarks/performance.md#hy41-flash-vq) · [Speed and numerical gates](../evidence/campaigns/2026-12/hy41-optimization.md)
 
-For long prompts in a single plain session, `DS4_HY4_PREFILL_CHUNK=4096` raised cold 16K prefill 8.5% with about 2.0 GiB less memory available. It can change output. The default remains 2,048. [Sizing and limits](../evidence/campaigns/2026-12/hy41-optimization.md#chunk-size)
+Hy4.1 now defaults to a 4,096-token prefill cap. A 512-token suffix runs immediately in one pass. A 5,000-token suffix takes 4,096 then 904 rows. At 16K this raised cold prefill 8.5% for about 2 GiB more per workspace. Chunk boundaries can change logits and generated tokens. Use `DS4_HY4_PREFILL_CHUNK=2048` for the previous cap.
+
+The server prices one bank first in auto mode. It can keep a second if memory permits. An explicit bank count takes priority. The planner halves the default down to 512 rows if needed. Check the effective `native_chunk` and `sched_chunk` with `--check-config`. The CLI and benchmark use the standalone cap, bounded by context. Hy4 MXQ stays at 2,048. [Sizing and limits](../evidence/campaigns/2026-12/hy41-optimization.md#chunk-size)
 
 ## Quality
 

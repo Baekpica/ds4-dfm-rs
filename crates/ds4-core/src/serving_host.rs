@@ -1199,10 +1199,12 @@ fn quote_native_rows(
     let mut fitted = req.clone();
     // Price the requested banks before reducing their count. Width changes
     // workspace, while context, MTP and checkpoint state retain their budget.
-    // Free memory bounds Ling-3.1's banks, so it prices one at Auto.
+    // Families that prioritize the single-user chunk price one bank at Auto.
     fitted.max_seqs = match req.max_seqs {
         MaxSeqs::Fixed(n) => MaxSeqs::Fixed(n),
         MaxSeqs::Off => MaxSeqs::Off,
+        // Auto can trade the second Hy4.1 bank for faster single-user prefill.
+        MaxSeqs::Auto if caps.variant == Variant::Hy41FlashVq => MaxSeqs::Fixed(1),
         MaxSeqs::Auto
             if matches!(
                 caps.family,
@@ -1223,7 +1225,12 @@ fn quote_native_rows(
     };
     let too_wide = crate::resolve_plan(&fitted, Some(caps), facts)
         .quote
-        .is_some_and(|quote| quote.total > quote.available);
+        .is_some_and(|quote| {
+            // A narrower quote can fit while refusing an explicit bank count.
+            quote.total > quote.available
+                || (caps.variant == Variant::Hy41FlashVq
+                    && matches!(req.max_seqs, MaxSeqs::Fixed(n) if quote.banks < n))
+        });
     if !too_wide {
         return;
     }
@@ -1887,7 +1894,11 @@ fn family_native_chunk(caps: ServingCaps, ctx: u32) -> u32 {
     let cap = match caps.family {
         ModelFamily::Hy4 => env_u32(
             "DS4_HY4_PREFILL_CHUNK",
-            crate::hy4::PREFILL,
+            if caps.variant == Variant::Hy41FlashVq {
+                crate::hy4::PREFILL_41
+            } else {
+                crate::hy4::PREFILL
+            },
             1,
             crate::hy4::PREFILL_MAX,
         ),
@@ -6183,6 +6194,61 @@ mod tests {
         assert_eq!(quote(119 * GIB), Some(crate::hy4::PREFILL / 2));
         // Halving stops at the floor even when nothing fits.
         assert_eq!(quote(100 * GIB), Some(crate::hy4::PREFILL_MIN));
+    }
+
+    #[test]
+    fn hy41_fits_chunk_before_banks() {
+        let _env = lock_test_env();
+        let _rows = EnvGuard::unset("DS4_HY4_PREFILL_CHUNK");
+        let caps = serving_caps(ModelFamily::Hy4, Variant::Hy41FlashVq);
+        assert_eq!(family_native_chunk(caps, 65_536), 4096);
+        assert_eq!(family_native_chunk(caps, 1000), 1000);
+
+        let mut req = ServingRequest {
+            ctx: 65_536,
+            max_seqs: MaxSeqs::Fixed(2),
+            ..Default::default()
+        };
+        let quote = |req: &ServingRequest, available_bytes| {
+            let host = QuoteHost {
+                weights_bytes: 102 * GIB,
+                mtp_bytes: GIB,
+                available_bytes,
+                native_chunk: None,
+                vision: true,
+            };
+            let facts = fill_family(
+                caps.family,
+                caps.variant,
+                crate::shape::SHAPE_HY41,
+                req,
+                host,
+            );
+            resolve_plan(req, Some(caps), &facts)
+        };
+        let wide = quote(&req, 128 * GIB);
+        assert_eq!(wide.effective.native_chunk, Some(4096));
+        assert_eq!(wide.effective.sched_chunk, 4096);
+
+        // One byte short for two banks with the wide workspace. A fixed
+        // width keeps both banks by halving the chunk.
+        let limit = wide.quote.unwrap().total - 1;
+        let small = quote(&req, limit);
+        assert!(!small.has_errors(), "{:?}", small.issues);
+        assert_eq!(small.effective.max_seqs, 2);
+        assert_eq!(small.effective.native_chunk, Some(2048));
+        assert_eq!(small.effective.sched_chunk, 2048);
+        req.max_seqs = MaxSeqs::Auto;
+        let auto = quote(&req, limit);
+        assert_eq!(auto.effective.max_seqs, 1);
+        assert_eq!(auto.effective.native_chunk, Some(4096));
+        req.max_seqs = MaxSeqs::Fixed(1);
+        assert_eq!(quote(&req, limit).effective.native_chunk, Some(4096));
+
+        let _pin = EnvGuard::set("DS4_HY4_PREFILL_CHUNK", "1024");
+        assert_eq!(quote(&req, limit).effective.native_chunk, Some(1024));
+        req.native_chunk = Some(2048);
+        assert_eq!(quote(&req, limit).effective.native_chunk, Some(2048));
     }
 
     #[test]
