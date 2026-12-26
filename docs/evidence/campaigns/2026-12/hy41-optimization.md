@@ -215,3 +215,35 @@ The same 387 teacher positions as the iHC check, now stepping the drafter with e
 Paired distance and top-1 changes are within that control. This small set establishes no general quality improvement.
 
 An independent pair measured trial through commit with a monotonic clock. Verify time averaged 82.22 → 77.29 ms per teacher step (−5.99%) on the identical 387 inputs. By document, 82.68 → 68.43, 82.13 → 81.29 and 81.85 → 82.16 ms. Most of the gain came from prose. The technical and Rust inputs often used all three target rows. There were 414 matching proposals of 771 offered at fixed depth and 409 of 591 adaptive. The NLL and top-1 measurements reproduced.
+
+## First image and repeat vision reads
+
+In a traced server at `e7b9245f` the first 448 × 320 still took 1,412 ms to the first content delta. Of the 915 ms before text embedding only 21 ms were GPU kernels. Replaying the 0.87 GiB mapped projector with 8 MiB host copies showed 908–920 ms cold. The existing GB10 Linux `ds4_gpu_l32_prefetch` helper queues 128 KiB windows on first use. That replay took 210 ms including the hints.
+
+Combining those hints with per-frame page drops was a poor trade. The first HTTP image took 862 instead of 1,502 ms but four green frames took 1,332 instead of 1,084. In a second host replay, dropping the mapping's page table entries caused 14,254 minor faults on the next pass with hints (74 ms) versus 7,131 without (43 ms). Leaving it mapped gave 32–33 ms and zero faults either way. The retained path leaves clean file-backed pages reclaimable, does no extra device allocation and keeps layer staging. Linux may reclaim up to 0.87 GiB of projector cache. Text does no read ahead on this file.
+
+### HTTP comparison
+
+Regular server `117fc1193e19`, [HTTP setup](#http) including the five text requests, then 14 visual prompts and fresh arithmetic. Each comparison uses two fresh processes per side, increasing then decreasing the enabled set. All times below are milliseconds to the first nonempty streaming delta. The pairs are listed in run order within each setting. The changes accumulate in this order.
+
+| Setting | Added operation | Switch to turn it off |
+|---|---|---|
+| A | Original media execution | |
+| B | First-use hints and retain clean mapping | `DS4_HY41_VISION_READAHEAD=0` |
+| C | Large-frame tiled attention | `DS4_HY41_VISION_FLASH=0` |
+| D | Consecutive equal video frames | `DS4_HY41_REPEAT_FRAME=0` |
+| E | Covered media prefix | `DS4_HY41_MEDIA_REUSE=0` |
+
+The sequence asks for the dominant color of 448 × 320 red, red again, blue, 1,024² gold and purple PNGs, then the color of a green MP4, temporal order in a red-to-blue MP4 and the colors of the red and blue stills together. Both clips have four 320 × 224 frames at 2 fps. Then use [the checked-in images](../../../../tests/fixtures/qwen-images/README.md) to ask for the failed count, the changed failed count, invoice total twice, tax as a follow-up and the planet. A final text request asks for 8 + 9.
+
+A separate diagnostic link captured every projected plane and 120,832 finite logits per prompt. The hinted dense run matched all 14 original dense logits and planes. These captures and profiles are excluded from the HTTP latency pairs.
+
+| Request | A ms | B ms | Median change |
+|---|---:|---:|---:|
+| Text, 2,238 tokens | 2105.5, 2112.1 | 2106.8, 2100.9 | -0.2% |
+| First red | 1376.1, 1459.2 | 794.0, 827.3 | -42.8% |
+| Red resend | 264.9, 245.0 | 242.7, 242.1 | -4.9% |
+| Blue | 563.1, 564.9 | 553.6, 549.7 | -2.2% |
+| Red → blue MP4 | 969.4, 957.0 | 894.5, 911.2 | -6.3% |
+| Invoice | 2768.6, 2739.3 | 2721.2, 2738.4 | -0.9% |
+| Final text | 215.0, 215.7 | 213.7, 213.8 | -0.7% |

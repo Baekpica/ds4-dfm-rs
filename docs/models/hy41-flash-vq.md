@@ -80,6 +80,7 @@ The [Hy4 switches](hy4-flash-mxq.md) apply. `DS4_HY4_FP16_MOE=0` and the MMQ exp
 - `DS4_HY41_NORM=0` disables the single-load RMSNorm at one to four rows.
 - `DS4_HY41_HEAD_TILE=0` restores 64-row Q8 K/V tiles on GB10.
 - `DS4_HY41_CONFIDENCE=0` restores fixed-width verification with Q8_0 DFly2.1 at depth two.
+- `DS4_HY41_VISION_READAHEAD=0` restores per-frame page drops and skips the first projector read ahead.
 
 ## Limits
 

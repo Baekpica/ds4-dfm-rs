@@ -87,13 +87,23 @@ int ds4_session_hy4_encode_vision(ds4_session *s, const float *pixels, uint32_t 
 #if !defined(DS4_NO_GPU) && !defined(__APPLE__)
     if (ds4_session_is_hy4(s) && s->engine->vision_model.map && pixels && rows && gh && gw &&
         !(gh % 2 || gw % 2) && (uint64_t)gh * gw <= 16384) {
+        const char *env = getenv("DS4_HY41_VISION_READAHEAD");
+        const bool reuse = hy41() && (!env || strcmp(env, "0"));
+        if (reuse && !s->hy4_graph.vision_prefetched) {
+            ds4_gpu_l32_prefetch(s->engine->vision_model.map, s->engine->vision_model.size);
+            s->hy4_graph.vision_prefetched = true;
+        }
         void *stage = ds4_gpu_host_alloc(V41_VIS_STAGE_BYTES);
         bool ok = stage && hy4_vis_frame(&s->engine->vision_model, pixels, gh, gw, rows, stage);
         if (stage) {
             ds4_gpu_host_free(stage);
         }
         ok = ds4_gpu_minimax_vit_clear() && ok;
-        v41_vis_drop_pages(&s->engine->vision_model);
+        // Keep clean, reclaimable PTEs across frames. Dropping them costs
+        // thousands of minor faults on each pass over the same projector.
+        if (!reuse || !ok) {
+            v41_vis_drop_pages(&s->engine->vision_model);
+        }
         if (ok) {
             return 0;
         }

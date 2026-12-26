@@ -20,6 +20,8 @@ matched all 17 image top choices on [GB10](../../evidence/campaigns/2026-12/nemo
 
 For Darwin on GB10, 16 heads × 72 dimensions, packing shared K/V reduced shared-load instructions from 226.5M to 75.5M at 3,072 rows. Four-image TTFT fell from 5.569 to 5.092 s. In a separate MiMo mixed-quant/BF16 projector campaign, padded coalesced key tiles helped 512–3,072 rows. Larger shapes regressed and kept the previous path. [Darwin counter and HTTP comparisons](../../evidence/campaigns/2026-10/qwen-vision-followup-2026-10-02.md) · [MiMo video round](../../benchmarks/mimo2-media-2026-09-26/README.md)
 
+On Hy4.1, hint the 0.87 GiB mapped projector once and keep clean pages reclaimable. First-image TTFT fell 42.8% with matching features and logits. Dropping pages after each pass increased warm video latency. [Mapping replay and HTTP pairs](../../evidence/campaigns/2026-12/hy41-optimization.md#first-image-and-repeat-vision-reads)
+
 ## Numerical constraints and performance bound
 
 Compare processor output geometry and positions, projected rows, logits and task responses on the identical bytes. Include segment-crossing tiles, multiple inputs, a cache hit and a changed-pixel miss. At Darwin's measured shape, baseline LSU utilization was 92.78% with few bank conflicts. The gain came from fewer shared-load instructions; apply this result only after profiling the actual tile. [Darwin source 7d5ba917 plus recorded diff and gates](../../evidence/campaigns/2026-10/qwen-vision-followup-2026-10-02.md)

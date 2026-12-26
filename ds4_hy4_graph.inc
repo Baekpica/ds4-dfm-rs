@@ -3,7 +3,7 @@
  * of the unpooled index. Engram history is the bank's accepted token prefix. */
 typedef struct {
     uint32_t context, cap, position, high, restored;
-    bool ready, failed, borrowed, prefill_queued;
+    bool ready, failed, borrowed, prefill_queued, vision_prefetched;
     ds4_hy4_span media[4];
     uint32_t media_count;
     uint64_t media_tag;
