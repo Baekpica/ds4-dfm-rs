@@ -57,54 +57,92 @@ static int ling31_payload_skip(FILE *fp, uint64_t bytes, uint8_t *buf, uint64_t 
     return rc;
 }
 
-static int ling31_payload_state(ling31_payload_dir dir, FILE *fp, ds4_ling31_graph *g, uint32_t n,
-        ling31_payload_kind kind, uint8_t *buf, uint64_t *left, char *err, size_t errlen) {
-    // The state, up to four spans per attention layer, two per context ring.
-    enum { SPANS = 1 + 4 * (LING31_MLA_LAYERS + 1) + 2 * DS4_L33_DRAFT_LAYERS };
-    ds4_gpu_tensor *spans[SPANS];
-    uint64_t offsets[SPANS], bytes[SPANS];
-    uint32_t count = 0;
-    spans[count] = g->state_pool;
-    offsets[count] = 0;
-    bytes[count++] = g->state_bytes;
+// Where a snapshot's bytes come from or go to.
+typedef struct {
+    ling31_payload_dir dir;
+    FILE *fp;
+    uint8_t *buf;
+    uint64_t *left;
+    char *err;
+    size_t errlen;
+} l31_payload_io;
+
+static int l31_payload_span(const l31_payload_io *io, ds4_gpu_tensor *t, uint64_t offset, uint64_t bytes) {
+    if (!bytes) { return 0; }
+    return io->dir == L31_PAYLOAD_LOAD
+        ? payload_read_tensor_span(io->fp, t, offset, bytes, io->buf, DS4_SESSION_IO_CHUNK, io->left, io->err, io->errlen)
+        : payload_write_tensor_span(io->fp, t, offset, bytes, io->buf, DS4_SESSION_IO_CHUNK, io->err, io->errlen);
+}
+
+#ifndef __APPLE__
+/* Rows [0, n) of attention layer `a` in a tiered context, the same bytes a
+ * resident one saves: from the file up to `filed`, then from the ring. A
+ * restore writes every complete block to the file and the newest rows to the
+ * ring too. */
+static int l33_payload_rows(const l31_payload_io *io, l33_kv *kv, uint32_t a, uint32_t n) {
+    const uint32_t full = n / DS4_L33_POOL * DS4_L33_POOL, ringed = n > kv->ring ? n - kv->ring : 0u;
+    int rc = 0;
+    for (uint32_t p = 0; p < L33_PLANES; p++) {
+        const uint64_t width = l33_row_bytes[p];
+        uint8_t *here = kv->stage[p] + kv->older * width;
+        int8_t *exps = kv->exps + (size_t)a * kv->rows;
+        for (uint32_t row = 0, k; !rc && row < n; row += k) {
+            const uint64_t ring = l33_at(kv, p, (uint64_t)a * kv->ring + (row & (kv->ring - 1u)));
+            bool ok = true;
+            if (io->dir == L31_PAYLOAD_SAVE) {
+                const bool filed = row < kv->filed;
+                k = l33_run(kv, row, filed ? kv->filed : n);
+                if (!filed) { ok = ds4_gpu_tensor_read(kv->range, ring, here, k * width) != 0; }
+                else if (p == L33_EXPONENTS) { memcpy(here, exps + row, k); }
+                else { ok = l33_io(kv, L33_READ, here, k * width, l33_file_at(kv, a, p, row)); }
+                if (ok) { rc = payload_write_bytes(io->fp, here, k * width, io->err, io->errlen); }
+            } else {
+                k = l33_run(kv, row, n);
+                rc = payload_read_bytes(io->fp, here, k * width, io->left, io->err, io->errlen);
+                if (rc) { break; }
+                const uint32_t whole = row + k < full ? k : full - row;
+                if (p == L33_EXPONENTS) { memcpy(exps + row, here, k); }
+                else { ok = l33_io(kv, L33_WRITE, here, whole * width, l33_file_at(kv, a, p, row)); }
+                if (row + k > ringed) { ok = ok && ds4_gpu_tensor_write(kv->range, ring, here, k * width); }
+            }
+            if (!ok) {
+                payload_set_err(io->err, io->errlen, "Ling-3.3 row file failed");
+                rc = 1;
+            }
+        }
+    }
+    return rc;
+}
+#endif
+
+static int ling31_payload_state(const l31_payload_io *io, ds4_ling31_graph *g, uint32_t n, ling31_payload_kind kind) {
+    int rc = l31_payload_span(io, g->state_pool, 0u, g->state_bytes);
     const bool fp8 = g->latent_mode == DS4_L31_LATENT_FP8;
     const uint32_t layers = g->mtp_drafts && !ling31_is_33() ? LING31_LAYERS + 1u : LING31_LAYERS;
-    for (uint32_t il = 0; il < layers; il++) {
+    for (uint32_t il = 0; !rc && il < layers; il++) {
         if (!ds4_ling31_layer_is_mla(il)) { continue; }
-        const uint32_t rows = il == LING31_MTP ? n - 1u : n;
-        spans[count] = g->latent[il];
-        offsets[count] = 0;
-        bytes[count++] = (uint64_t)rows * (fp8 ? L31_KV_LORA : L31_KV_LORA * sizeof(uint16_t));
-        if (fp8) {
-            spans[count] = g->latent[il];
-            offsets[count] = (uint64_t)g->ctx_cap * L31_KV_LORA;
-            bytes[count++] = rows;
+        const uint64_t rows = il == LING31_MTP ? n - 1u : n;
+        if (g->kv.ring) {
+#ifndef __APPLE__
+            rc = l33_payload_rows(io, &g->kv, il / LING31_LAYER_GROUP, n);
+#endif
+        } else {
+            rc = l31_payload_span(io, g->latent[il], 0u, rows * (fp8 ? L31_KV_LORA : L31_KV_LORA * sizeof(uint16_t)));
+            if (!rc && fp8) { rc = l31_payload_span(io, g->latent[il], (uint64_t)g->ctx_cap * L31_KV_LORA, rows); }
+            if (!rc) { rc = l31_payload_span(io, g->k_pe[il], 0u, rows * L31_ROPE * sizeof(uint16_t)); }
         }
-        spans[count] = g->k_pe[il];
-        offsets[count] = 0;
-        bytes[count++] = (uint64_t)rows * L31_ROPE * sizeof(uint16_t);
-        if (!ling31_is_33()) { continue; }
-        spans[count] = g->keys[il];
-        offsets[count] = 0;
-        bytes[count++] = (uint64_t)(rows / DS4_L33_POOL) * DS4_L33_KEY * sizeof(uint16_t);
+        if (!rc && ling31_is_33()) {
+            rc = l31_payload_span(io, g->keys[il], 0u, rows / DS4_L33_POOL * DS4_L33_KEY * sizeof(uint16_t));
+        }
     }
     const bool rings = ling31_is_33() && kind == L31_PAYLOAD_ROWS_AND_DRAFT;
-    for (uint32_t b = 0; rings && g->mtp_drafts && b < DS4_L33_DRAFT_LAYERS; b++) {
-        ds4_gpu_tensor *const ring[] = {g->dspark.latent[b], g->dspark.k_pe[b]};
-        for (uint32_t i = 0; i < 2u; i++) {
-            spans[count] = ring[i];
-            offsets[count] = 0;
-            bytes[count++] = (uint64_t)DS4_L33_RING * (i ? L31_ROPE : L31_KV_LORA) * sizeof(uint16_t);
-        }
+    for (uint32_t b = 0; !rc && rings && g->mtp_drafts && b < DS4_L33_DRAFT_LAYERS; b++) {
+        rc = l31_payload_span(io, g->dspark.latent[b], 0u, (uint64_t)DS4_L33_RING * L31_KV_LORA * sizeof(uint16_t));
+        if (!rc) { rc = l31_payload_span(io, g->dspark.k_pe[b], 0u, (uint64_t)DS4_L33_RING * L31_ROPE * sizeof(uint16_t)); }
     }
-    int rc = 0;
-    for (uint32_t i = 0; !rc && i < count; i++) {
-        if (!bytes[i]) { continue; }
-        rc = dir == L31_PAYLOAD_LOAD
-            ? payload_read_tensor_span(fp, spans[i], offsets[i], bytes[i], buf, DS4_SESSION_IO_CHUNK, left, err, errlen)
-            : payload_write_tensor_span(fp, spans[i], offsets[i], bytes[i], buf, DS4_SESSION_IO_CHUNK, err, errlen);
+    if (!rc && rings && !g->mtp_drafts) {
+        rc = ling31_payload_skip(io->fp, ling33_ring_bytes(), io->buf, io->left, io->err, io->errlen);
     }
-    if (!rc && rings && !g->mtp_drafts) { rc = ling31_payload_skip(fp, ling33_ring_bytes(), buf, left, err, errlen); }
     return rc;
 }
 
@@ -142,7 +180,9 @@ static int ling31_payload_save(ds4_ling31_graph *g, const int *tokens, uint32_t 
     for (uint32_t i = 0; !rc && i < DS4_SESSION_PAYLOAD_U32_FIELDS; i++) { rc = payload_write_u32(fp, h[i], err, errlen); }
     for (uint32_t i = 0; !rc && i < n; i++) { rc = payload_write_u32(fp, (uint32_t)tokens[i], err, errlen); }
     if (!rc) { rc = payload_write_logits(fp, logits, buf, err, errlen); }
-    if (!rc) { rc = ling31_payload_state(L31_PAYLOAD_SAVE, fp, g, n, ling31_payload_kind_of(g), buf, NULL, err, errlen); }
+    if (!rc) {
+        rc = ling31_payload_state(&(l31_payload_io){L31_PAYLOAD_SAVE, fp, buf, NULL, err, errlen}, g, n, ling31_payload_kind_of(g));
+    }
     free(buf);
     return rc;
 }
@@ -164,6 +204,7 @@ static int ling31_payload_restore(ds4_ling31_graph *g, FILE *fp, uint64_t *left,
     const bool draft_ok = ling31_is_33() ? h[12] <= n : h[8] == (g->mtp_drafts ? 1u : 0u) && h[12] == n;
 #ifndef __APPLE__
     l33_draft_reset(g);
+    l33_kv_reset(&g->kv);
 #endif
     if (!g->ready || !n || n > g->ctx_cap || h[0] != DS4_SESSION_PAYLOAD_MAGIC ||
         h[1] != DS4_SESSION_PAYLOAD_VERSION || h[2] < n || h[2] > L31_CONTEXT || !h[3] || h[3] > h[2] ||
@@ -197,7 +238,7 @@ static int ling31_payload_restore(ds4_ling31_graph *g, FILE *fp, uint64_t *left,
     for (uint32_t i = 0; !rc && i < DS4_N_VOCAB; i++) {
         if (!isfinite(logits[i])) { payload_set_err(err, errlen, "invalid Ling-3.1 snapshot logits"); rc = 1; }
     }
-    if (!rc) { rc = ling31_payload_state(L31_PAYLOAD_LOAD, fp, g, n, kind, buf, left, err, errlen); }
+    if (!rc) { rc = ling31_payload_state(&(l31_payload_io){L31_PAYLOAD_LOAD, fp, buf, left, err, errlen}, g, n, kind); }
     if (!rc && (*left || !ds4_gpu_tensor_write(g->logits, 0, logits, (uint64_t)DS4_N_VOCAB * sizeof(float)) ||
                 !ds4_gpu_synchronize())) {
         payload_set_err(err, errlen, "Ling-3.1 restore finalization failed");
@@ -209,6 +250,8 @@ static int ling31_payload_restore(ds4_ling31_graph *g, FILE *fp, uint64_t *left,
     g->mtp_len = g->mtp_drafts ? n - 1u : 0u;
     g->dspark.low = kind == L31_PAYLOAD_ROWS_AND_DRAFT ? h[12] : n;
     g->dspark.high = n;
+    g->kv.high = n;
+    g->kv.filed = n / DS4_L33_POOL * DS4_L33_POOL;
     g->failed = false;
     *tokens_out = tokens;
     return 0;

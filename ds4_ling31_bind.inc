@@ -369,6 +369,37 @@ static uint64_t ling31_latent_bytes(uint32_t ctx) {
         (ling31_is_33() ? ling33_key_bytes(ctx) : 0u);
 }
 
+/* Rows per layer that stay resident when a context outgrows them
+ * (ds4_ling33_kv.inc): 1.4 GiB of rows, plus 0.5 GiB at 1M for the stage.
+ * DS4_LING33_RING_ROWS: another power of two, at least two chunks. */
+enum { L33_RING_ROWS = 262144, L33_FILE_ROWS = 4096, L33_VMM_PAGE = 2 * 1024 * 1024 };
+
+// 0: every row stays resident.
+static uint32_t ling33_ring_rows(uint32_t ctx) {
+    if (!ling31_is_33() || ling31_latent_mode() != DS4_L31_LATENT_FP8) { return 0u; }
+    const char *env = getenv("DS4_LING33_RING_ROWS");
+    const unsigned long v = env && *env ? strtoul(env, NULL, 10) : 0u;
+    const bool set = v >= 2u * L31_PREFILL_MAX && v <= L31_CONTEXT && !(v & (v - 1u));
+    const uint32_t ring = set ? (uint32_t)v : L33_RING_ROWS;
+    return ctx > ring ? ring : 0u;
+}
+
+// Every attention layer's rows and index keys.
+static uint64_t ling31_kv_bytes(uint32_t ctx) {
+    const uint32_t ring = ling33_ring_rows(ctx);
+    if (!ring) { return LING31_MLA_LAYERS * ling31_latent_bytes(ctx); }
+    const uint64_t rows = ((uint64_t)ctx + DS4_L33_POOL - 1u) / DS4_L33_POOL * DS4_L33_POOL;
+    const uint64_t staged = rows - ring + L33_FILE_ROWS;
+    const uint64_t planes[] = {L31_KV_LORA, 1u, L31_ROPE * sizeof(uint16_t)};
+    // The keys, each block's stage slot, and the exponents of rows in the file.
+    uint64_t bytes = LING31_MLA_LAYERS * (ling33_key_bytes(ctx) + rows / DS4_L33_POOL * sizeof(int32_t) + rows);
+    for (uint32_t p = 0; p < sizeof(planes) / sizeof(planes[0]); p++) {
+        bytes += (LING31_MLA_LAYERS * ring * planes[p] + L33_VMM_PAGE - 1u) / L33_VMM_PAGE * L33_VMM_PAGE +
+            (staged * planes[p] + L33_VMM_PAGE - 1u) / L33_VMM_PAGE * L33_VMM_PAGE;
+    }
+    return bytes;
+}
+
 #if !defined(DS4_NO_GPU) && !defined(__APPLE__)
 // Prefill KDA runs on tensor cores and stages only its chunk records; the
 // Solar chunked kernels behind DS4_GLMVQ_KDA_MMA=0 also need six F32 planes
@@ -459,11 +490,9 @@ static uint64_t ling31_mtp_bytes(uint32_t ctx, uint32_t drafts) {
 static ds4_context_memory ling31_memory(uint32_t ctx, uint32_t cap) {
     ds4_context_memory m = {0};
     if (!ctx || !cap || cap > ctx || ctx > L31_CONTEXT) { return m; }
-    uint32_t kda, mla;
-    ling31_layers(&kda, &mla);
     m.raw_cap = ctx;
     m.prefill_cap = cap;
-    m.raw_bytes = (uint64_t)mla * ling31_latent_bytes(ctx) + ling31_state_bytes();
+    m.raw_bytes = ling31_kv_bytes(ctx) + ling31_state_bytes();
     // Reserve bounded host embedding staging, used by the 1019 recipe.
     m.scratch_bytes = ling31_workspace_bytes(cap) + ling31_control_bytes() +
         (uint64_t)cap * L31_EMBD * sizeof(float);

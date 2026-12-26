@@ -94,13 +94,17 @@ struct l33_keys {
     static constexpr bool contiguous = false, has_sinks = false;
     uint32_t pos0;
     const uint32_t *blocks;
+    uint32_t mask = ~0u, cold = 0, stage = 0;   // ds4_l33_cache
+    const int32_t *slots = nullptr;
     __device__ uint32_t count(uint32_t position) const {
         return DS4_L33_TOP * DS4_L33_POOL + (position + 1) % DS4_L33_POOL;
     }
     __device__ uint32_t at(uint32_t row, uint32_t position, uint32_t slot) const {
         const uint32_t i = slot / DS4_L33_POOL;
         const uint32_t block = i < DS4_L33_TOP ? blocks[(uint64_t)row * DS4_L33_TOP + i] : (position + 1) / DS4_L33_POOL;
-        return block * DS4_L33_POOL + slot % DS4_L33_POOL;
+        const uint32_t at = block * DS4_L33_POOL + slot % DS4_L33_POOL;
+        if (at >= cold) { return at & mask; }
+        return stage + (slots ? (uint32_t)slots[block] * DS4_L33_POOL + slot % DS4_L33_POOL : at);
     }
 };
 

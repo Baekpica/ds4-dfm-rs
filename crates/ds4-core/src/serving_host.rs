@@ -131,6 +131,12 @@ const LING31_WS_ITEM_BYTES: u64 = 32;
 const LING33_POOL: u64 = 4;
 const LING33_KEY_BYTES: u64 = 128 * SIZEOF_U16;
 const LING33_RECENT_BYTES: u64 = 16 * 256 * SIZEOF_F32;
+// C ling33_ring_rows and ling31_kv_bytes: resident rows per layer of a longer
+// context, rows a file write takes, and the mapping granularity.
+const LING33_RING_ENV: &str = "DS4_LING33_RING_ROWS";
+const LING33_RING_ROWS_DEFAULT: u64 = 262_144;
+const LING33_FILE_ROWS: u64 = 4096;
+const LING33_VMM_PAGE: u64 = 2 * MIB;
 // DSpark: tapped layers and drafter blocks (three each), tapped rows, context
 // ring rows, verify rows, and the union expert pass's scratch (0.9 MiB).
 const LING33_DRAFT_LAYERS: u64 = 3;
@@ -603,7 +609,11 @@ fn quote_native_rows(
             let state = ling31_state_bytes(s);
             let mla = u64::from(s.n_full_attn_count) + u64::from(drafts > 0);
             let logits = u64::from(s.n_vocab) * SIZEOF_F32;
-            let bank = state + mla * ling31_latent_bytes(s, ctx) + logits + ctx * SIZEOF_I32;
+            let rows = match ling33_ring_rows(s, ctx) {
+                Some(ring) => ling33_tier_bytes(s, ctx, ring),
+                None => mla * ling31_latent_bytes(s, ctx),
+            };
+            let bank = state + rows + logits + ctx * SIZEOF_I32;
             // The 1019 recipe gathers BF16 embedding rows on the host and
             // widens them to the F32 residual. Reserve this bounded staging
             // for this family; older device-embedding recipes leave it unused.
@@ -3429,6 +3439,39 @@ fn ling31_latent_bytes(s: Shape, ctx: u64) -> u64 {
     latent + ctx * u64::from(s.n_rot) * SIZEOF_U16 + keys
 }
 
+/// C ling33_ring_rows: resident rows per layer when a context outgrows them;
+/// `None` keeps every row resident.
+fn ling33_ring_rows(s: Shape, ctx: u64) -> Option<u64> {
+    if s.variant != Variant::Ling33FlashVq || !ling31_latent_fp8() {
+        return None;
+    }
+    let set = std::env::var(LING33_RING_ENV)
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&v| {
+            v.is_power_of_two()
+                && (2 * u64::from(LING31_NATIVE_MAX)..=u64::from(s.rope_orig_ctx)).contains(&v)
+        });
+    let ring = set.unwrap_or(LING33_RING_ROWS_DEFAULT);
+    (ctx > ring).then_some(ring)
+}
+
+/// C ling31_kv_bytes of a tiered context: index keys, stage slots and file
+/// exponents of every row, then the three planes of ring and stage rows.
+fn ling33_tier_bytes(s: Shape, ctx: u64, ring: u64) -> u64 {
+    let layers = u64::from(s.n_full_attn_count);
+    let rows = ctx.div_ceil(LING33_POOL) * LING33_POOL;
+    let staged = rows - ring + LING33_FILE_ROWS;
+    let page = |bytes: u64| bytes.div_ceil(LING33_VMM_PAGE) * LING33_VMM_PAGE;
+    let planes = [u64::from(s.n_kv_lora), 1, u64::from(s.n_rot) * SIZEOF_U16];
+    let index = rows / LING33_POOL * (LING33_KEY_BYTES + SIZEOF_I32) + rows;
+    layers * index
+        + planes
+            .iter()
+            .map(|width| page(layers * ring * width) + page(staged * width))
+            .sum::<u64>()
+}
+
 // C ling33_draft_bytes: what DSpark adds to a graph of `rows` rows. Tapped
 // hidden rows, each block's context ring and latent maps, a second recurrent
 // state with the verify's raw KDA rows (q, k, v, forget, beta), its logits.
@@ -5036,6 +5079,7 @@ mod tests {
 
     #[test]
     fn ling33_quote_adds_the_index() {
+        let _env = lock_test_env();
         // Per CSA layer: a 256-byte key per four rows, 16 KiB of operands in
         // the state; no control set for an MTP block.
         let _latent = EnvGuard::unset(LING31_LATENT_ENV);
@@ -5055,6 +5099,13 @@ mod tests {
             ling31_workspace_bytes(old, 4096),
             ling31_workspace_bytes(new, 4096)
         );
+        // Past 262,144 rows a layer keeps that many: 1M takes 2.6 GiB, not 6.2.
+        let _ring = EnvGuard::unset(LING33_RING_ENV);
+        assert_eq!(ling33_ring_rows(new, 262_144), None);
+        assert_eq!(ling33_ring_rows(old, 1 << 20), None);
+        assert_eq!(ling33_ring_rows(new, 1 << 20), Some(262_144));
+        let tiered = ling33_tier_bytes(new, 1 << 20, 262_144) as f64 / GIB as f64;
+        assert!((tiered - 2.48).abs() < 0.02, "{tiered} GiB");
         // Taps 48 MiB, rings 6.8, maps 48, the second state 275.6, its rows
         // 47.3, logits 3.6, union scratch 1.
         let draft = ling33_draft_bytes(new, 4096);

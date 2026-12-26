@@ -55,7 +55,8 @@ static int ling31_session_sync(ds4_session *s, const ds4_tokens *prompt, ds4_l32
     const int slot = start && start < (uint32_t)s->checkpoint.len ? serial_ckpt_find(s, start) : -1;
     if (start && start >= (uint32_t)s->checkpoint.len) {
         if (start == (uint32_t)prompt->len) { return 0; }
-    } else if (slot >= 0 && serial_ckpt_restore(s, slot, &(serial_part){g->state_pool, g->state_bytes}, 1)) {
+    } else if (slot >= 0 && serial_ckpt_restore(s, slot, &(serial_part){g->state_pool, g->state_bytes}, 1) &&
+            l33_kv_rewind(&g->kv, start)) {
         ling31_frontier(g, start);
         session_rewound(s, start);
     } else {

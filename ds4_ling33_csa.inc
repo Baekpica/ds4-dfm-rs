@@ -7,7 +7,18 @@
  *      query + head weights + picked blocks while rows attend */
 
 static ds4_l33_cache l33_cache(const ds4_ling31_graph *g, uint32_t il) {
-    return (ds4_l33_cache){g->latent[il], g->k_pe[il], g->keys[il], g->recent[il], g->ctx_cap, g->latent_mode};
+    const l33_kv *kv = &g->kv;
+    const uint32_t a = il / LING31_LAYER_GROUP;
+    return (ds4_l33_cache){g->latent[il], g->k_pe[il], g->keys[il], g->recent[il], g->ctx_cap, g->latent_mode,
+        l31_layout(g, il), kv->ring ? kv->ring - 1u : UINT32_MAX, kv->cold, kv->stage_at - a * kv->ring,
+        kv->cached ? kv->slots[a] : NULL};
+}
+
+/* The older rows that `rows` picked rows of layer il read, staged. */
+static bool l33_stage(ds4_ling31_graph *g, uint32_t il, const ds4_gpu_tensor *blocks, uint32_t rows) {
+    const uint32_t a = il / LING31_LAYER_GROUP;
+    if (!g->kv.cold) { return true; }
+    return rows >= L33_STREAM_ROWS ? l33_stage_rows(&g->kv, a) : l33_stage_blocks(&g->kv, a, blocks, rows);
 }
 
 // A BF16 projection of the normalized rows, in whichever type they are.
@@ -62,7 +73,7 @@ static bool l33_sparse(ds4_ling31_graph *g, const ds4_model *m, const ds4_layer_
         v[i] = ds4_gpu_tensor_view(spans[i].of, spans[i].skip, rows * spans[i].row);
         ok = ok && v[i];
     }
-    const ds4_l33_cache cache = l33_cache(g, il);
+    ds4_l33_cache cache = l33_cache(g, il);
     // Short calls keep F32 operands in the 64-row absorbed buffers.
     const bool wide = rows >= L31_MLA_EXPAND_MIN;
     const ds4_l33_scratch scratch = {wide ? g->k : g->q_abs, wide ? g->v : g->latent_out, g->f};
@@ -71,8 +82,11 @@ static bool l33_sparse(ds4_ling31_graph *g, const ds4_model *m, const ds4_layer_
         ds4_gpu_ling3vl_mrope(v[QUERY], v[POSITIONS], g->inv_freq, rows, DS4_L33_HEADS, DS4_L33_KEY, 0u, L31_ROPE,
             L31_ROPE / 2u, 0u, L31_HW_PAIRS, g->rope_attn) &&
         ds4_gpu_l33_select(g->gvq, v[BLOCKS], v[QUERY], v[WEIGHTS], &cache, pos + row0, rows, g->f) &&
-        ds4_gpu_l33_attend(g->gvq, v[HEADS], v[Q], v[BLOCKS], &cache, g->k_b[il], g->v_b[il], pos + row0, rows, scale,
-            &scratch);
+        l33_stage(g, il, v[BLOCKS], rows);
+    cache = l33_cache(g, il);
+    ok = ok && ds4_gpu_l33_attend(g->gvq, v[HEADS], v[Q], v[BLOCKS], &cache, g->k_b[il], g->v_b[il], pos + row0, rows,
+            scale, &scratch) &&
+        (!cache.cold || ds4_gpu_minimax_mark());
     for (uint32_t i = 0; i < VIEWS; i++) { ds4_gpu_tensor_free(v[i]); }
     if (!ok) { fprintf(stderr, "ds4: Ling-3.3 sparse attention failed (%u rows at %u)\n", rows, pos + row0); }
     return ok;

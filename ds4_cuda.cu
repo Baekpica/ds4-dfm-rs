@@ -5169,7 +5169,7 @@ extern "C" ds4_gpu_tensor *ds4_gpu_tensor_reserve(uint64_t bytes) {
     return t;
 }
 
-extern "C" int ds4_gpu_tensor_ensure(const ds4_gpu_tensor *tensor, uint64_t offset, uint64_t bytes) {
+static int cuda_vmm_ensure(const ds4_gpu_tensor *tensor, uint64_t offset, uint64_t bytes, CUmemLocationType where) {
     if (!tensor) return 0;
     if (bytes == 0) return 1;
     if (offset > tensor->bytes || bytes > tensor->bytes - offset) return 0;
@@ -5185,8 +5185,8 @@ extern "C" int ds4_gpu_tensor_ensure(const ds4_gpu_tensor *tensor, uint64_t offs
         CUmemAllocationProp prop;
         memset(&prop, 0, sizeof(prop));
         prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
-        prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
-        prop.location.id = dev;
+        prop.location.type = where;
+        prop.location.id = where == CU_MEM_LOCATION_TYPE_DEVICE ? dev : 0;
         prop.requestedHandleTypes = CU_MEM_HANDLE_TYPE_NONE;
         CUmemGenericAllocationHandle h;
         memset(&h, 0, sizeof(h));
@@ -5197,12 +5197,14 @@ extern "C" int ds4_gpu_tensor_ensure(const ds4_gpu_tensor *tensor, uint64_t offs
             (void)cuMemRelease(h);
             return 0;
         }
-        CUmemAccessDesc access;
-        memset(&access, 0, sizeof(access));
-        access.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
-        access.location.id = dev;
-        access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-        if (!driver_ok(cuMemSetAccess(pa, (size_t)d->page, &access, 1), "VMM demand page access")) {
+        CUmemAccessDesc access[2];
+        memset(access, 0, sizeof(access));
+        access[0].location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+        access[0].location.id = dev;
+        access[1].location = prop.location;
+        access[0].flags = access[1].flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+        const size_t readers = where == CU_MEM_LOCATION_TYPE_DEVICE ? 1u : 2u;
+        if (!driver_ok(cuMemSetAccess(pa, (size_t)d->page, access, readers), "VMM demand page access")) {
             (void)cuMemUnmap(pa, (size_t)d->page);
             (void)cuMemRelease(h);
             return 0;
@@ -5213,6 +5215,14 @@ extern "C" int ds4_gpu_tensor_ensure(const ds4_gpu_tensor *tensor, uint64_t offs
                             d->page, d->page);
     }
     return 1;
+}
+
+extern "C" int ds4_gpu_tensor_ensure(const ds4_gpu_tensor *tensor, uint64_t offset, uint64_t bytes) {
+    return cuda_vmm_ensure(tensor, offset, bytes, CU_MEM_LOCATION_TYPE_DEVICE);
+}
+
+extern "C" int ds4_gpu_tensor_ensure_host(const ds4_gpu_tensor *tensor, uint64_t offset, uint64_t bytes) {
+    return cuda_vmm_ensure(tensor, offset, bytes, CU_MEM_LOCATION_TYPE_HOST_NUMA);
 }
 
 extern "C" uint64_t ds4_gpu_tensor_resident(const ds4_gpu_tensor *tensor, uint64_t offset, uint64_t bytes) {

@@ -39,6 +39,41 @@ static uint64_t ling32_media_bytes(uint32_t ctx) {
         (rows * L31_EMBD + frames) * sizeof(float);
 }
 
+/* Ling-3.3 rows of a context longer than the ring (ds4_ling33_kv.inc). */
+enum { L33_LATENTS, L33_EXPONENTS, L33_ROPES, L33_PLANES };
+enum {
+    L33_STREAM_ROWS = 256, // a chunk this wide stages every older row
+    L33_AIO_DEPTH = 1024,
+};
+
+typedef struct {
+    uint8_t *to;
+    uint64_t at, bytes;
+} l33_read;
+
+typedef struct {
+    uint32_t ring;             // resident rows of a layer; 0: no tier
+    uint32_t rows, older;      // the context in whole blocks, and what the ring leaves of it
+    uint32_t stage_at;         // the stage's first row in the address range, `span` rows a plane
+    uint64_t span;
+    uint32_t high;             // rows ever written since the last rewind
+    uint32_t filed, cold;      // rows below: in the file; staged for this forward
+    ds4_gpu_tensor *range;
+    uint8_t *stage[L33_PLANES];
+    int8_t *exps;              // [attention layer][row], rows in the file
+    // The stage as a cache: block -> stage block, and per stage block its owner and last call.
+    bool cached;
+    int32_t *slot;             // pinned [attention layer][block]
+    ds4_gpu_tensor *slot_gpu, *slots[LING31_MLA_LAYERS];
+    uint32_t *owner, *used, hand, call;
+    bool *again;
+    int32_t *picks;
+    l33_read *reads;
+    uint32_t queued;
+    int fd;
+    unsigned long aio;
+} l33_kv;
+
 /* Ling-3.3 DSpark on a graph that drafts (ds4_ling33_draft.inc). */
 typedef struct {
 #ifndef __APPLE__
@@ -85,6 +120,7 @@ typedef struct {
     // Ling-3.3 (ds4_ling33_csa.inc): index keys, and views of the operands the state carries.
     ds4_gpu_tensor *keys[DS4_MAX_LAYER], *recent[DS4_MAX_LAYER];
     int32_t carried[3]; // position of the unfinished block's first row
+    l33_kv kv;
     uint32_t matrices[LING31_LAYERS + 1u][3u * L31_EXPERTS];
     int32_t *host_positions;
     float *host_embed; // 1019: requested BF16 SSD rows widened exactly for cur.
@@ -109,6 +145,9 @@ typedef struct {
  * serialized, so scratch, controls and MTP verify buffers are shared. */
 static void l33_draft_free(ds4_ling31_graph *g);
 static void l33_draft_reset(ds4_ling31_graph *g);
+#ifndef __APPLE__
+#include "ds4_ling33_kv.inc"
+#endif
 
 static void ling31_graph_free(ds4_ling31_graph *g) {
     if (!g) { return; }
@@ -120,6 +159,9 @@ static void ling31_graph_free(ds4_ling31_graph *g) {
             g->latent[il], g->k_pe[il], g->keys[il], g->recent[il]};
         for (size_t i = 0; i < sizeof(t) / sizeof(t[0]); i++) { ds4_gpu_tensor_free(t[i]); }
     }
+#ifndef __APPLE__
+    l33_kv_close(&g->kv);
+#endif
     ds4_gpu_tensor_free(g->last_hidden);
     ds4_gpu_tensor_free(g->state_pool);
     ds4_gpu_tensor_free(g->media.features);
@@ -161,6 +203,7 @@ static bool ling31_graph_reset(ds4_ling31_graph *g) {
     g->mtp_len = g->mtp_n = 0u;
 #ifndef __APPLE__
     l33_draft_reset(g);
+    l33_kv_reset(&g->kv);
 #endif
     ds4_gpu_tensor_free(g->media.features);
     memset(&g->media, 0, sizeof(g->media));
@@ -231,6 +274,11 @@ static bool ling31_latent_zero_exps(const ds4_ling31_graph *g, ds4_gpu_tensor *l
     return ok;
 }
 
+// Rows of latents before the exponents in attention layer il's FP8 layout.
+static uint32_t l31_layout(const ds4_ling31_graph *g, uint32_t il) {
+    return g->kv.ring ? l33_layout(&g->kv, il / LING31_LAYER_GROUP) : g->ctx_cap;
+}
+
 static bool ling31_graph_state(ds4_ling31_graph *g, uint32_t layers) {
     g->state_bytes = ling31_state_bytes();
     g->state_pool = ds4_gpu_tensor_alloc(g->state_bytes);
@@ -250,18 +298,27 @@ static bool ling31_graph_state(ds4_ling31_graph *g, uint32_t layers) {
         if (ds4_ling31_layer_is_mla(il) &&
             !ling31_take(&g->recent[il], g->state_pool, &cursor, ling33_recent_bytes())) { return false; }
     }
-    if (cursor != g->state_bytes) { return false; }
+    if (cursor != g->state_bytes || !l33_kv_open(&g->kv, g->ctx_cap)) { return false; }
     for (uint32_t il = 0; il < layers; il++) {
         if (!ds4_ling31_layer_is_mla(il)) { continue; }
-        g->latent[il] = ds4_gpu_tensor_alloc(ds4_l31_latent_bytes(g->ctx_cap, g->latent_mode));
-        g->k_pe[il] = ds4_gpu_tensor_alloc((uint64_t)g->ctx_cap * L31_ROPE * sizeof(uint16_t));
-        if (!g->latent[il] || !g->k_pe[il] || !ling31_latent_zero_exps(g, g->latent[il])) { return false; }
+        const uint64_t latents = ds4_l31_latent_bytes(l31_layout(g, il), g->latent_mode);
+        const uint64_t ropes = (uint64_t)l31_layout(g, il) * L31_ROPE * sizeof(uint16_t);
+        if (g->kv.ring) {
+            const uint64_t first = (uint64_t)(il / LING31_LAYER_GROUP) * g->kv.ring;
+            g->latent[il] = ds4_gpu_tensor_view(g->kv.range, l33_at(&g->kv, L33_LATENTS, first), latents);
+            g->k_pe[il] = ds4_gpu_tensor_view(g->kv.range, l33_at(&g->kv, L33_ROPES, first), ropes);
+        } else {
+            g->latent[il] = ds4_gpu_tensor_alloc(latents);
+            g->k_pe[il] = ds4_gpu_tensor_alloc(ropes);
+        }
+        if (!g->latent[il] || !g->k_pe[il] || (!g->kv.ring && !ling31_latent_zero_exps(g, g->latent[il]))) { return false; }
         if (ling31_is_33()) {
             g->keys[il] = ds4_gpu_tensor_alloc(ling33_key_bytes(g->ctx_cap));
             if (!g->keys[il]) { return false; }
         }
         g->kv_bytes += ling31_latent_bytes(g->ctx_cap);
     }
+    if (g->kv.ring) { g->kv_bytes = ling31_kv_bytes(g->ctx_cap); }
     return true;
 }
 
@@ -396,6 +453,7 @@ static bool ling31_graph_alloc(ds4_ling31_graph *g, const ds4_model *m, const ds
 // A bank graph: its own state pool and latent rows, everything else borrowed.
 static bool ling31_graph_bank(ds4_ling31_graph *g, const ds4_ling31_graph *owner) {
     *g = *owner;
+    memset(&g->kv, 0, sizeof(g->kv));
     g->borrowed = true;
     memset(&g->media, 0, sizeof(g->media)); // media stays on the serial graph
     memset(&g->dspark, 0, sizeof(g->dspark)); // so does DSpark
@@ -597,7 +655,7 @@ static bool l31_mla_expanded(ds4_ling31_graph *g, uint32_t il, uint32_t rows, ui
         const uint32_t limit = seg0 < pos ? pos : end;
         const uint32_t len = limit - seg0 < keys ? limit - seg0 : keys;
         if (!ds4_gpu_l31_expand(g->k_full, g->value, g->latent[il], g->split_rope ? NULL : g->k_pe[il],
-                g->k_b[il], g->v_b[il], seg0, len, g->ctx_cap, g->latent_mode, latent, flat_k) ||
+                g->k_b[il], g->v_b[il], seg0, len, l31_layout(g, il), g->latent_mode, latent, flat_k) ||
             !l31_range_attn(g, g->split_rope ? g->k_pe[il] : NULL, rows, pos, len, seg0, scale, segment)) {
             return false;
         }
@@ -614,7 +672,7 @@ static bool l31_mla_absorbed(ds4_ling31_graph *g, uint32_t il, uint32_t rows, ui
     // Decode and verify rows stream every latent key once on tensor cores:
     // 64K keys 1.7 ms -> 0.33 ms per layer against Motif's FP32 kernel.
     if (g->flash && ds4_gpu_l31_flash(g->gvq, g->latent_out, g->q, g->q_abs, g->latent[il], g->k_pe[il],
-            rows, pos, scale, g->ctx_cap, g->latent_mode)) {
+            rows, pos, scale, l31_layout(g, il), g->latent_mode)) {
         return ds4_gpu_l31_value(g->heads, g->latent_out, g->v_b[il], rows);
     }
     // FP8 rows take the tensor-core kernel at every width below 64.
@@ -643,6 +701,25 @@ static bool l31_mla_absorbed(ds4_ling31_graph *g, uint32_t il, uint32_t rows, ui
 
 #include "ds4_ling33_csa.inc"
 
+// The chunk's latent and rotary rows into the cache, around the ring's seam.
+static bool l31_store(ds4_ling31_graph *g, uint32_t il, uint32_t rows, uint32_t pos) {
+    const uint32_t ring = g->kv.ring, at = ring ? pos & (ring - 1u) : pos, layout = l31_layout(g, il);
+    const uint32_t head = ring && rows > ring - at ? ring - at : rows, tail = rows - head;
+    if (!ds4_gpu_l31_store_latent(g->latent[il], g->k_pe[il], g->kv_norm, g->kv_raw, head, at, layout, g->latent_mode)) {
+        return false;
+    }
+    if (!tail) { return true; }
+    ds4_gpu_tensor *norm = ds4_gpu_tensor_view(g->kv_norm, (uint64_t)head * L31_KV_LORA * sizeof(float),
+        (uint64_t)tail * L31_KV_LORA * sizeof(float));
+    ds4_gpu_tensor *raw = ds4_gpu_tensor_view(g->kv_raw, (uint64_t)head * L31_KV_ROW * sizeof(float),
+        (uint64_t)tail * L31_KV_ROW * sizeof(float));
+    const bool ok = norm && raw &&
+        ds4_gpu_l31_store_latent(g->latent[il], g->k_pe[il], norm, raw, tail, 0u, layout, g->latent_mode);
+    ds4_gpu_tensor_free(raw);
+    ds4_gpu_tensor_free(norm);
+    return ok;
+}
+
 static bool l31_mla(ds4_ling31_graph *g, const ds4_model *m, const ds4_layer_weights *l,
         uint32_t il, uint32_t rows, uint32_t pos, ds4_gvq_rows in_rows) {
     const float scale = 1.0f / sqrtf((float)L31_KEY);
@@ -666,8 +743,7 @@ static bool l31_mla(ds4_ling31_graph *g, const ds4_model *m, const ds4_layer_wei
         !ds4_gpu_ling3vl_mrope(g->kv_raw, g->positions, g->inv_freq, rows, 1u, L31_KV_ROW,
             L31_KV_LORA, L31_ROPE, L31_ROPE / 2u, 0u, L31_HW_PAIRS, g->rope_attn) ||
         !ds4_gpu_l31_latent_norm(g->kv_norm, g->kv_raw, g->kv_norm_w[il], rows, DS4_RMS_EPS) ||
-        !ds4_gpu_l31_store_latent(g->latent[il], g->k_pe[il], g->kv_norm, g->kv_raw, rows, pos,
-            g->ctx_cap, g->latent_mode)) { return false; }
+        !l31_store(g, il, rows, pos)) { return false; }
     if (ling31_is_33() && !l33_index(g, m, l, il, rows, pos, in_rows)) { return false; }
     const uint32_t dense = ling31_is_33() ? l33_dense_rows(pos, rows) : rows;
     const bool attended = (!dense || (dense >= L31_MLA_EXPAND_MIN
@@ -788,6 +864,7 @@ static bool l31_layer(ds4_ling31_graph *g, const ds4_model *m, const ds4_weights
 // The 72 trunk layers over the embedded rows in cur.
 static bool l31_trunk(ds4_ling31_graph *g, const ds4_model *m, const ds4_weights *w,
         uint32_t rows, uint32_t pos) {
+    if (!l33_kv_begin(&g->kv, rows, pos)) { return false; }
     if (!l31_norm(g, m, g->norm, g->cur, w->layer[0].attn_norm, rows, L31_EMBD)) { return false; }
     ds4_gvq_rows attn = DS4_GVQ_ROWS_F32;
     const uint32_t compact_min_rows = 64u; // Decode and verify keep F32 rows.
@@ -935,5 +1012,12 @@ static bool ling31_forward(ds4_ling31_graph *g, const ds4_model *m, const ds4_we
 static bool ling31_graph_bank(ds4_ling31_graph *g, const ds4_ling31_graph *owner) {
     (void)g; (void)owner;
     return false;
+}
+
+static bool ling31_state_home(ds4_ling31_graph *g) { return g != NULL; }
+
+static bool l33_kv_rewind(l33_kv *kv, uint32_t keep) {
+    (void)keep;
+    return !kv->ring;
 }
 #endif

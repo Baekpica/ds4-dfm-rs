@@ -5,7 +5,8 @@
  *   select  a decoded row's 512 blocks against an FP64 ranking, and against
  *           the wide rows' picks: from score rows, or past 4,096 blocks by floor
  *   attend  picked and unfinished-block rows against FP64, FP8 and BF16 rows,
- *           split decode rows and one block per row */
+ *           split decode rows and one block per row; and bit for bit against
+ *           the same rows in a ring and a stage, by row and by slot */
 #include "cuda/l33_csa.cuh"
 
 #include <algorithm>
@@ -178,6 +179,32 @@ static bool select(uint32_t pos, uint32_t rows, std::mt19937 &rng) {
 #endif
 }
 
+// The FP8 rows [0, end) as a tiered context holds them: the newest in a ring
+// of 4,096, older ones behind it by row or in shuffled blocks.
+struct tiered {
+    static constexpr uint32_t RING = 4096;
+    uint32_t cold;
+    std::vector<int32_t> slot;
+    std::vector<uint8_t> rows;
+    std::vector<bf16> rope;
+    tiered(const std::vector<uint8_t> &r, const std::vector<bf16> &p, uint32_t cap, uint32_t end, std::mt19937 *rng) {
+        constexpr uint32_t L = GLMVQ_FA_LATENT, R = L31_FA_ROPE;
+        cold = (end - RING + 3) / 4 * 4;
+        slot.resize(cold / 4);
+        for (uint32_t b = 0; b < slot.size(); b++) { slot[b] = (int32_t)b; }
+        if (rng) { std::shuffle(slot.begin(), slot.end(), *rng); }
+        const uint64_t all = RING + cold;
+        rows.resize(all * (L + 1));
+        rope.resize(all * R);
+        for (uint64_t k = 0; k < end; k++) {
+            const uint64_t at = k >= cold ? k % RING : RING + (uint64_t)slot[k / 4] * 4 + k % 4;
+            std::copy_n(&r[k * L], L, &rows[at * L]);
+            rows[all * L + at] = r[(uint64_t)cap * L + k];
+            std::copy_n(&p[k * R], R, &rope[at * R]);
+        }
+    }
+};
+
 static bool attend(uint32_t pos, uint32_t rows, bool fp8, bool split, std::mt19937 &rng) {
     constexpr uint32_t H = GLMVQ_FA_HEADS, L = GLMVQ_FA_LATENT, R = L31_FA_ROPE, K = L31_FA_KEY, TOP = DS4_L33_TOP;
     const uint32_t cap = pos + rows + 3;
@@ -209,13 +236,30 @@ static bool attend(uint32_t pos, uint32_t rows, bool fp8, bool split, std::mt199
     }
     const auto *exps = fp8 ? (const int8_t *)(rows8.p + (uint64_t)cap * L) : nullptr;
     const float scale = 1.0f / sqrtf((float)K);
-    const l33_keys keys{pos, d_blocks.p};
-    bool ok = check(split
-        ? l33_fa_launch<float>(low.p, scratch.p, d_q.p, d_abs.p, rows8.p, exps, d_rope.p, keys, rows, scale, GLMVQ_LAUNCH_PLAIN, 0)
-        : l33_fa_launch<bf16>(low16.p, nullptr, d_q.p, d_abs16.p, rows8.p, exps, d_rope.p, keys, rows, scale, GLMVQ_LAUNCH_PLAIN, 0),
-        "attend") && check(cudaDeviceSynchronize(), "attend");
+    const auto run = [&](const uint8_t *latents, const int8_t *e, const bf16 *p, const l33_keys &keys) {
+        return check(split
+            ? l33_fa_launch<float>(low.p, scratch.p, d_q.p, d_abs.p, latents, e, p, keys, rows, scale, GLMVQ_LAUNCH_PLAIN, 0)
+            : l33_fa_launch<bf16>(low16.p, nullptr, d_q.p, d_abs16.p, latents, e, p, keys, rows, scale, GLMVQ_LAUNCH_PLAIN, 0),
+            "attend") && check(cudaDeviceSynchronize(), "attend");
+    };
+    bool ok = run(rows8.p, exps, d_rope.p, l33_keys{pos, d_blocks.p});
     const auto v = values.read(), got16 = low16.read();
     const auto got32 = low.read();
+    for (uint32_t by_slot = 0; ok && fp8 && pos + rows > tiered::RING && by_slot < 2; by_slot++) {
+        const tiered t(rows8.read(), d_rope.read(), cap, pos + rows, by_slot ? &rng : nullptr);
+        const device<uint8_t> t_rows(t.rows);
+        const device<bf16> t_rope(t.rope);
+        const device<int32_t> t_slot(t.slot);
+        const uint64_t all = tiered::RING + t.cold;
+        ok = run(t_rows.p, (const int8_t *)(t_rows.p + all * L), t_rope.p, l33_keys{pos, d_blocks.p, tiered::RING - 1, t.cold,
+            tiered::RING, by_slot ? t_slot.p : nullptr});
+        const auto again16 = low16.read();
+        const auto again32 = low.read();
+        const bool same = !memcmp(again16.data(), got16.data(), got16.size() * sizeof(bf16)) &&
+            !memcmp(again32.data(), got32.data(), got32.size() * sizeof(float));
+        if (!same) { printf("attend pos=%u rows=%u: tiered rows differ (%s)\n", pos, rows, by_slot ? "slots" : "rows"); }
+        ok = ok && same;
+    }
     double worst = 0.0;
     for (uint32_t r = 0; ok && r < rows; r++) {
         std::vector<uint32_t> seen;

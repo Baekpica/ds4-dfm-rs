@@ -6,8 +6,9 @@
 static bool l33_cache_ok(const ds4_l33_cache *c) {
     const uint64_t cap = c ? c->cap : 0;
     return cap && c->latent && c->k_pe && c->keys && c->recent &&
-        c->latent->bytes >= ds4_l31_latent_bytes(c->cap, c->mode) &&
-        c->k_pe->bytes >= cap * DS4_L31_ROPE * sizeof(__nv_bfloat16) &&
+        c->latent->bytes >= ds4_l31_latent_bytes(c->layout, c->mode) &&
+        c->k_pe->bytes >= (uint64_t)c->layout * DS4_L31_ROPE * sizeof(__nv_bfloat16) &&
+        (!c->slots || c->slots->bytes >= cap / DS4_L33_POOL * sizeof(int32_t)) &&
         c->keys->bytes >= cap / DS4_L33_POOL * DS4_L33_KEY * sizeof(__nv_bfloat16) &&
         c->recent->bytes >= (uint64_t)DS4_L33_RECENT * DS4_L33_OPERANDS * sizeof(float);
 }
@@ -144,14 +145,18 @@ extern "C" int ds4_gpu_l33_attend(ds4_gvq_ctx *ctx, ds4_gpu_tensor *heads, const
         blocks->bytes < (uint64_t)rows * DS4_L33_TOP * sizeof(int32_t) || !k_b || k_b->bytes < H * R * D * sizeof(bf16) ||
         !v_b || v_b->bytes < H * R * D * sizeof(bf16) || !scratch || !scratch->q_abs || !scratch->low || !gvq_stream(ctx)) { return 0; }
     const auto *exps = cache->mode == DS4_L31_LATENT_FP8
-        ? (const int8_t *)cache->latent->ptr + (uint64_t)cache->cap * R : nullptr;
+        ? (const int8_t *)cache->latent->ptr + (uint64_t)cache->layout * R : nullptr;
+    const auto keys = [&](uint32_t first, const uint32_t *picked) {
+        return l33_keys{first, picked, cache->mask, cache->cold, cache->stage,
+            cache->slots ? (const int32_t *)cache->slots->ptr : nullptr};
+    };
     const auto *rope = (const bf16 *)cache->k_pe->ptr;
     const auto *picks = (const uint32_t *)blocks->ptr;
     if (rows <= L33_FEW_ROWS) {
         return ctx->scratch->bytes >= l31_fa_scratch_bytes() && ds4_gpu_l31_absorb(scratch->q_abs, q, k_b, rows) &&
             gvq_floats(scratch->low, rows * H * R) &&
             cuda_ok(l33_fa_launch<float>((float *)scratch->low->ptr, ctx->scratch->ptr, (const float *)q->ptr,
-                (const float *)scratch->q_abs->ptr, cache->latent->ptr, exps, rope, l33_keys{pos, picks}, rows, scale,
+                (const float *)scratch->q_abs->ptr, cache->latent->ptr, exps, rope, keys(pos, picks), rows, scale,
                 gvq_mode(rows), ctx->stream), "Ling-3.3 decode attention") &&
             ds4_gpu_l31_value(heads, scratch->low, v_b, rows);
     }
@@ -176,7 +181,7 @@ extern "C" int ds4_gpu_l33_attend(ds4_gvq_ctx *ctx, ds4_gpu_tensor *heads, const
         glmvq_convert<<<(uint32_t)((nq + GLMVQ_THREADS - 1) / GLMVQ_THREADS), GLMVQ_THREADS, 0, ctx->stream>>>(rows_q, work, nq);
         if (!project(R, D, n, k_b, work, K, q_abs) ||
             !cuda_ok(l33_fa_launch<bf16>(low, nullptr, rows_q, q_abs, cache->latent->ptr, exps, rope,
-                l33_keys{pos + done, picks + (uint64_t)done * DS4_L33_TOP}, n, scale, GLMVQ_LAUNCH_PLAIN, ctx->stream),
+                keys(pos + done, picks + (uint64_t)done * DS4_L33_TOP), n, scale, GLMVQ_LAUNCH_PLAIN, ctx->stream),
                 "Ling-3.3 attention") ||
             !project(D, R, n, v_b, low, R, work)) { return 0; }
         glmvq_convert<<<(uint32_t)((nv + GLMVQ_THREADS - 1) / GLMVQ_THREADS), GLMVQ_THREADS, 0, ctx->stream>>>(

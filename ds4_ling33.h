@@ -28,6 +28,11 @@ typedef struct {
     ds4_gpu_tensor *recent;              /* F32 [16][raw 128, gate 128] ring */
     uint32_t cap;
     ds4_l31_latent mode;
+    /* Where row r lies (ds4_ling33_kv.inc): at r & mask from `cold` on; below
+     * it `stage` rows further, by row or, with `slots`, by the block's slot.
+     * FP8 exponents start `layout` rows of latents after the first. */
+    uint32_t layout, mask, cold, stage;
+    const ds4_gpu_tensor *slots;
 } ds4_l33_cache;
 
 /* BF16 k_b [heads][latent][nope] and v_b [heads][value][latent] from the

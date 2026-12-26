@@ -60,6 +60,9 @@ ds4_gpu_tensor *ds4_gpu_tensor_view(const ds4_gpu_tensor *base, uint64_t offset,
  * then returns NULL and callers fall back to eager allocation. */
 ds4_gpu_tensor *ds4_gpu_tensor_reserve(uint64_t bytes);
 int ds4_gpu_tensor_ensure(const ds4_gpu_tensor *tensor, uint64_t offset, uint64_t bytes);
+/* The same with pinned host pages: host code and O_DIRECT reach them at the
+ * tensor's address (CUDA). */
+int ds4_gpu_tensor_ensure_host(const ds4_gpu_tensor *tensor, uint64_t offset, uint64_t bytes);
 uint64_t ds4_gpu_tensor_resident(const ds4_gpu_tensor *tensor, uint64_t offset, uint64_t bytes);
 uint64_t ds4_gpu_tensor_trim(const ds4_gpu_tensor *tensor, uint64_t offset, uint64_t bytes);
 /* memgov D4-2: the exact preimage of ds4_gpu_tensor_trim -- mapped bytes of

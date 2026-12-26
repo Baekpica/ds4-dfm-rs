@@ -63445,6 +63445,10 @@ static int ling31_batch_ctx_create_impl(ds4_engine *e, int ctx_size, int max_seq
         LBC_ERR("batch_ctx_create: Ling-3.1 needs a valid context");
         return 1;
     }
+    if (ling33_ring_rows(ctx)) {
+        LBC_ERR("batch_ctx_create: Ling-3.3 banks hold at most %u tokens; a longer context serves one session", ling33_ring_rows(ctx));
+        return 1;
+    }
     uint32_t chosen = (uint32_t)max_seq;
     if (chosen > L31_BANK_MAX && mode == L31_STRICT_BANKS) {
         LBC_ERR("batch_ctx_create: Ling-3.1 supports at most %d banks", L31_BANK_MAX);
