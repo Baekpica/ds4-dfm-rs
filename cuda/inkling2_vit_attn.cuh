@@ -69,9 +69,13 @@ __device__ __forceinline__ uint32_t ink2_fa_pack(float lo, float hi) {
     return *reinterpret_cast<const uint32_t *>(&v);
 }
 
+__device__ __forceinline__ void ink2_fa_store(float *o, __nv_bfloat16 v) { *o = __bfloat162float(v); }
+__device__ __forceinline__ void ink2_fa_store(__nv_bfloat16 *o, __nv_bfloat16 v) { *o = v; }
+
 // Each CTA computes 64 queries of one head over a single image or frame pair.
-template<uint32_t head>
-__global__ void __launch_bounds__(INK2_FA_THREADS) ink2_vit_flash_kernel(float *o, const __nv_bfloat16 *q,
+// `Out` is what holds the BF16 result: F32, or BF16 for a product that reads it.
+template<uint32_t head, typename Out>
+__global__ void __launch_bounds__(INK2_FA_THREADS) ink2_vit_flash_kernel(Out *o, const __nv_bfloat16 *q,
         const __nv_bfloat16 *k_plane, const __nv_bfloat16 *v, uint32_t n, uint32_t q0, uint32_t m) {
     static_assert(head == INK2_FA_HEAD || head == L32_VIT_HEAD);
     constexpr uint32_t cols = head / 8u, steps = (head + 15u) / 16u;
@@ -179,11 +183,11 @@ __global__ void __launch_bounds__(INK2_FA_THREADS) ink2_vit_flash_kernel(float *
     for (uint32_t i = 0; i < 2u; i++) {
         const uint32_t row = row0 + w * 16u + g + 8u * i;
         if (row >= end) { continue; }
-        float *out = o + (uint64_t)(row - q0) * (INK2_FA_HEADS * head) + qc + 2u * t;
+        Out *out = o + (uint64_t)(row - q0) * (INK2_FA_HEADS * head) + qc + 2u * t;
         const float inv = 1.0f / sum[i];
         for (uint32_t j = 0; j < cols; j++) {
-            out[j * 8u] = __bfloat162float(__float2bfloat16_rn(acc[j][2u * i] * inv));
-            out[j * 8u + 1u] = __bfloat162float(__float2bfloat16_rn(acc[j][2u * i + 1u] * inv));
+            ink2_fa_store(out + j * 8u, __float2bfloat16_rn(acc[j][2u * i] * inv));
+            ink2_fa_store(out + j * 8u + 1u, __float2bfloat16_rn(acc[j][2u * i + 1u] * inv));
         }
     }
 }
@@ -208,13 +212,19 @@ __global__ void l32_vit_pack(__nv_bfloat16 *q, __nv_bfloat16 *kv, const float *s
     }
 }
 
-static inline cudaError_t l32_vit_flash(float *out, const float *src, __nv_bfloat16 *q, __nv_bfloat16 *kv,
-        uint32_t n, uint32_t q0, uint32_t m, cudaStream_t stream) {
-    l32_vit_pack<<<dim3(n, 3), 128, 0, stream>>>(q, kv, src, n);
-    const cudaError_t status = cudaGetLastError();
-    if (status != cudaSuccess) { return status; }
+// Packed planes in: q, then k and v of all n rows.
+template<typename Out>
+static inline cudaError_t l32_vit_planes(Out *out, const __nv_bfloat16 *q, const __nv_bfloat16 *kv, uint32_t n,
+        uint32_t q0, uint32_t m, cudaStream_t stream) {
     const dim3 grid((m + INK2_FA_BQ - 1u) / INK2_FA_BQ, INK2_FA_HEADS);
     ink2_vit_flash_kernel<L32_VIT_HEAD><<<grid, INK2_FA_THREADS, 0, stream>>>(
         out, q, kv, kv + n * L32_VIT_WIDTH, n, q0, m);
     return cudaGetLastError();
+}
+
+static inline cudaError_t l32_vit_flash(float *out, const float *src, __nv_bfloat16 *q, __nv_bfloat16 *kv,
+        uint32_t n, uint32_t q0, uint32_t m, cudaStream_t stream) {
+    l32_vit_pack<<<dim3(n, 3), 128, 0, stream>>>(q, kv, src, n);
+    const cudaError_t status = cudaGetLastError();
+    return status == cudaSuccess ? l32_vit_planes(out, q, kv, n, q0, m, stream) : status;
 }

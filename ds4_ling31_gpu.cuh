@@ -19,6 +19,7 @@
 #include "cuda/l31_latent.cuh"
 #include "cuda/l31_flash.cuh"
 #include "cuda/inkling2_vit_attn.cuh"
+#include "cuda/l32_vit_rows.cuh"
 
 extern "C" void ds4_gpu_l32_prefetch(const void *map, uint64_t bytes) {
 #if defined(__linux__) && defined(MADV_WILLNEED)
@@ -71,6 +72,62 @@ extern "C" int ds4_gpu_l32_vit_attn(ds4_gpu_tensor *out, const ds4_gpu_tensor *q
     }
     return cuda_ok(l32_vit_flash((float *)out->ptr, (const float *)qkv->ptr, (__nv_bfloat16 *)q->ptr,
         (__nv_bfloat16 *)kv->ptr, rows, 0, rows, ds4_current_stream()), "Ling-3.2 vision attention");
+}
+
+// The tower's `rows` F32 or BF16 rows of `width`, and one of its F32 vectors.
+static bool l32_vit_rows(const ds4_gpu_tensor *t, uint64_t rows, uint64_t width, uint64_t size) {
+    return t && t->bytes >= rows * width * size;
+}
+
+static const float *l32_vit_vector(const void *map, uint64_t size, uint64_t offset, uint32_t n) {
+    const uint64_t bytes = (uint64_t)n * sizeof(float);
+    if (offset > size || bytes > size - offset) { return nullptr; }
+    return (const float *)cuda_model_range_ptr(map, offset, bytes, "Ling tower vector");
+}
+
+extern "C" int ds4_gpu_l32_vit_fuses(void) {
+    const char *flash = getenv("DS4_LING32_VIT_FLASH"), *fused = getenv("DS4_LING32_VIT_FUSED");
+    return g_cuda_sm121 && !(flash && !strcmp(flash, "0")) && !(fused && !strcmp(fused, "0"));
+}
+
+extern "C" int ds4_gpu_l32_vit_norm(ds4_gpu_tensor *out, ds4_gpu_tensor *hidden, const ds4_gpu_tensor *x,
+        const void *map, uint64_t size, uint64_t bias, uint64_t gain, uint64_t shift, uint32_t rows, float eps) {
+    const float *b = l32_vit_vector(map, size, bias, L32_VIT_WIDTH);
+    const float *w = l32_vit_vector(map, size, gain, L32_VIT_WIDTH), *c = l32_vit_vector(map, size, shift, L32_VIT_WIDTH);
+    if (!rows || !b || !w || !c || !l32_vit_rows(out, rows, L32_VIT_WIDTH, sizeof(__nv_bfloat16)) ||
+        !l32_vit_rows(hidden, rows, L32_VIT_WIDTH, sizeof(float)) ||
+        (x && !l32_vit_rows(x, rows, L32_VIT_WIDTH, sizeof(float)))) { return 0; }
+    l32_vit_norm<<<rows, L32_VIT_LN_THREADS, 0, ds4_current_stream()>>>((__nv_bfloat16 *)out->ptr,
+        (float *)hidden->ptr, x ? (const float *)x->ptr : nullptr, b, w, c, eps);
+    return cuda_ok(cudaGetLastError(), "Ling tower norm");
+}
+
+extern "C" int ds4_gpu_l32_vit_fused_attn(ds4_gpu_tensor *out, const ds4_gpu_tensor *qkv, ds4_gpu_tensor *q,
+        ds4_gpu_tensor *kv, const void *map, uint64_t size, uint64_t bias, const ds4_gpu_tensor *height,
+        const ds4_gpu_tensor *width, uint32_t rows, float base) {
+    const float *b = l32_vit_vector(map, size, bias, 3 * L32_VIT_WIDTH);
+    if (!rows || !b || !l32_vit_rows(out, rows, L32_VIT_WIDTH, sizeof(__nv_bfloat16)) ||
+        !l32_vit_rows(qkv, rows, 3 * L32_VIT_WIDTH, sizeof(float)) ||
+        !l32_vit_rows(q, rows, L32_VIT_WIDTH, sizeof(__nv_bfloat16)) ||
+        !l32_vit_rows(kv, rows, 2 * L32_VIT_WIDTH, sizeof(__nv_bfloat16)) ||
+        !l32_vit_rows(height, rows, 1, sizeof(int32_t)) || !l32_vit_rows(width, rows, 1, sizeof(int32_t))) { return 0; }
+    auto *q16 = (__nv_bfloat16 *)q->ptr, *kv16 = (__nv_bfloat16 *)kv->ptr;
+    l32_vit_qkv<<<rows, L32_VIT_LANES * L32_VIT_HALF, 0, ds4_current_stream()>>>(q16, kv16, (const float *)qkv->ptr, b,
+        (const int32_t *)height->ptr, (const int32_t *)width->ptr, rows, base);
+    return cuda_ok(cudaGetLastError(), "Ling tower qkv") &&
+        cuda_ok(l32_vit_planes((__nv_bfloat16 *)out->ptr, q16, kv16, rows, 0, rows, ds4_current_stream()), "Ling tower attention");
+}
+
+extern "C" int ds4_gpu_l32_vit_gelu(ds4_gpu_tensor *out, const ds4_gpu_tensor *x, const void *map, uint64_t size,
+        uint64_t bias, uint32_t rows, uint32_t width, ds4_l32_gelu form) {
+    const float *b = l32_vit_vector(map, size, bias, width);
+    const uint64_t count = (uint64_t)rows * width;
+    if (!count || !b || !l32_vit_rows(out, rows, width, sizeof(__nv_bfloat16)) ||
+        !l32_vit_rows(x, rows, width, sizeof(float))) { return 0; }
+    auto *kernel = form == DS4_L32_GELU_EXACT ? l32_vit_gelu<true> : l32_vit_gelu<false>;
+    kernel<<<(uint32_t)((count + GLMVQ_THREADS - 1) / GLMVQ_THREADS), GLMVQ_THREADS, 0, ds4_current_stream()>>>(
+        (__nv_bfloat16 *)out->ptr, (const float *)x->ptr, b, count, width);
+    return cuda_ok(cudaGetLastError(), "Ling tower GELU");
 }
 
 enum { L31_EXPERTS = DS4_L31_EXPERTS, L31_USED = DS4_L31_USED, L31_HIDDEN = DS4_L31_HIDDEN,

@@ -200,6 +200,7 @@ typedef struct {
     uint32_t capacity, ff_rows;
     uint64_t bytes;
     bool read_ahead; // Ling-3.2 on: the CPU reads each block's pages in before the GPU does.
+    bool fused; // Ling-3.2 on: products take the BF16 rows the pass before them wrote.
 } ds4_ling3vl_vision;
 
 static const ds4_tensor *ling3vl_vision_tensor(const ds4_model *m,
@@ -535,6 +536,55 @@ static bool ling3vl_vision_embed(ds4_ling3vl_vision *v, const ds4_model *m,
                                   L3V_VIT_HIDDEN, v->patches, p);
 }
 
+#ifndef __APPLE__
+static int ling32_vision_matmul(ds4_gpu_tensor *out, const ds4_model *m, uint64_t weight, uint64_t in, uint64_t width,
+                                const ds4_gpu_tensor *rows16, uint64_t rows) {
+    return ds4_gpu_matmul_bf16_input_tensor(out, m->map, m->size, weight, in, width, rows16, rows);
+}
+
+/* The blocks and the merger with one pass between products: `norm` holds the
+ * next product's BF16 rows, `projected` and `layer_out` the attention's
+ * planes, and `qkv`, idle in the MLP, its BF16 activations. */
+static bool ling32_vision_blocks(ds4_ling3vl_vision *v, const ds4_model *m, const ds4_ling3vl_vision_weights *w,
+                                 uint32_t p) {
+    const uint32_t merged = p / 4u, width = w->width;
+    const uint64_t in16 = (uint64_t)L3V_VIT_HIDDEN * sizeof(uint16_t), out32 = (uint64_t)L3V_VIT_HIDDEN * sizeof(float);
+    bool ok = ds4_gpu_l32_vit_norm(v->norm, v->hidden, NULL, m->map, m->size, w->layer[0].out_b, w->layer[0].ln1_w,
+                                   w->layer[0].ln1_b, p, L3V_VIT_LN_EPS);
+    for (uint32_t il = 0; ok && il < L3V_VIT_LAYERS; il++) {
+        const ds4_ling3vl_vision_layer *l = &w->layer[il], *next = il + 1u < L3V_VIT_LAYERS ? l + 1 : NULL;
+        ling3vl_vision_read(v, m, l->range);
+        ok = ling32_vision_matmul(v->qkv, m, l->qkv_w, L3V_VIT_HIDDEN, 3u * L3V_VIT_HIDDEN, v->norm, p) &&
+            ds4_gpu_l32_vit_fused_attn(v->norm, v->qkv, v->projected, v->layer_out, m->map, m->size, l->qkv_b,
+                                       v->height, v->width, p, L3V_VIT_ROPE_BASE) &&
+            ling32_vision_matmul(v->layer_out, m, l->out_w, L3V_VIT_HIDDEN, L3V_VIT_HIDDEN, v->norm, p) &&
+            ds4_gpu_l32_vit_norm(v->norm, v->hidden, v->layer_out, m->map, m->size, l->out_b, l->ln2_w, l->ln2_b, p,
+                                 L3V_VIT_LN_EPS);
+        for (uint32_t r = 0; ok && r < p; r += v->ff_rows) {
+            const uint32_t n = p - r < v->ff_rows ? p - r : v->ff_rows;
+            ds4_gpu_tensor *in = ds4_gpu_tensor_view(v->norm, r * in16, n * in16);
+            ds4_gpu_tensor *out = ds4_gpu_tensor_view(v->layer_out, r * out32, n * out32);
+            ok = in && out && ling32_vision_matmul(v->ff, m, l->up_w, L3V_VIT_HIDDEN, L3V_VIT_FF, in, n) &&
+                ds4_gpu_l32_vit_gelu(v->qkv, v->ff, m->map, m->size, l->up_b, n, L3V_VIT_FF, DS4_L32_GELU_TANH) &&
+                ling32_vision_matmul(out, m, l->down_w, L3V_VIT_FF, L3V_VIT_HIDDEN, v->qkv, n);
+            ds4_gpu_tensor_free(in);
+            ds4_gpu_tensor_free(out);
+        }
+        // The next block's first norm, or the merger's.
+        ok = ok && ds4_gpu_l32_vit_norm(v->norm, v->hidden, v->layer_out, m->map, m->size, l->down_b,
+                                        next ? next->ln1_w : w->post_ln_w, next ? next->ln1_b : w->post_ln_b, p,
+                                        L3V_VIT_LN_EPS);
+        if (!ok) { fprintf(stderr, "ds4: Ling vision failed at block %u\n", il); }
+    }
+    ling3vl_vision_read(v, m, w->merger);
+    return ok &&
+        ling32_vision_matmul(v->hidden, m, w->mm0->abs_offset, L3V_VIT_MERGED, width, v->norm, merged) &&
+        ds4_gpu_l32_vit_gelu(v->qkv, v->hidden, m->map, m->size, w->mm0_bias, merged, width, DS4_L32_GELU_EXACT) &&
+        ling32_vision_matmul(v->projected, m, w->mm2->abs_offset, width, width, v->qkv, merged) &&
+        ds4_gpu_qwen4exp_vision_bias_tensor(v->projected, m->map, m->size, w->mm2_bias, merged, width);
+}
+#endif
+
 static bool ling3vl_vision_forward(ds4_ling3vl_vision *v, const ds4_model *m,
                                    const ds4_ling3vl_vision_weights *w,
                                    uint32_t patches) {
@@ -554,6 +604,9 @@ static bool ling3vl_vision_forward(ds4_ling3vl_vision *v, const ds4_model *m,
             L3V_VIT_POSITIONS)) {
         return false;
     }
+#ifndef __APPLE__
+    if (v->fused) { return ling32_vision_blocks(v, m, w, p); }
+#endif
     for (uint32_t il = 0; il < L3V_VIT_LAYERS; il++) {
         const ds4_ling3vl_vision_layer *l = &w->layer[il];
         ling3vl_vision_read(v, m, l->range);

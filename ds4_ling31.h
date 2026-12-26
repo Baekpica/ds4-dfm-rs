@@ -37,6 +37,20 @@ int ds4_gpu_l32_narrow(ds4_gpu_tensor *out, uint64_t skip, const ds4_gpu_tensor 
 int ds4_gpu_l32_vit_attn(ds4_gpu_tensor *out, const ds4_gpu_tensor *qkv, ds4_gpu_tensor *q,
     ds4_gpu_tensor *kv, const ds4_gpu_tensor *start, const ds4_gpu_tensor *end, uint32_t rows);
 
+/* The tower with one pass between products (cuda/l32_vit_rows.cuh); the
+ * offsets name F32 vectors in the mapped file. Rows out are the next
+ * product's BF16 input. DS4_LING32_VIT_FUSED=0 keeps a pass per step. */
+typedef enum { DS4_L32_GELU_TANH, DS4_L32_GELU_EXACT } ds4_l32_gelu;
+int ds4_gpu_l32_vit_fuses(void);
+/* `x` NULL: `hidden` is normed as it is. */
+int ds4_gpu_l32_vit_norm(ds4_gpu_tensor *out, ds4_gpu_tensor *hidden, const ds4_gpu_tensor *x, const void *map,
+    uint64_t size, uint64_t bias, uint64_t gain, uint64_t shift, uint32_t rows, float eps);
+int ds4_gpu_l32_vit_fused_attn(ds4_gpu_tensor *out, const ds4_gpu_tensor *qkv, ds4_gpu_tensor *q, ds4_gpu_tensor *kv,
+    const void *map, uint64_t size, uint64_t bias, const ds4_gpu_tensor *height, const ds4_gpu_tensor *width,
+    uint32_t rows, float base);
+int ds4_gpu_l32_vit_gelu(ds4_gpu_tensor *out, const ds4_gpu_tensor *x, const void *map, uint64_t size, uint64_t bias,
+    uint32_t rows, uint32_t width, ds4_l32_gelu form);
+
 /* Routed-expert scratch for `rows` (prefill FP8 planes, decode/verify items
  * and the per-layer device routing tables). */
 uint64_t ds4_gpu_l31_moe_bytes(uint32_t rows);
