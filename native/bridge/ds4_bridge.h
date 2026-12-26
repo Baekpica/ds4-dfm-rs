@@ -166,8 +166,10 @@ typedef struct {
 } ds4_bridge_inkling_audio;
 
 typedef struct {
-    const float *first;  /* borrowed [grid_h*grid_w,768] patch rows */
-    const float *second; /* the pair's other frame; NULL repeats first */
+    const uint8_t *first;  /* borrowed [grid_h*grid_w,768] patch rows of bytes */
+    const uint8_t *second; /* the pair's other frame; NULL repeats first */
+    const float *norm;     /* borrowed [3,256]: the value of a byte per channel */
+    uint64_t id;           /* names the pixels: equal ids, equal frames */
     uint32_t token_offset;
     uint32_t grid_h;
     uint32_t grid_w;

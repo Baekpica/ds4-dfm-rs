@@ -35,6 +35,29 @@ extern "C" void ds4_gpu_l32_prefetch(const void *map, uint64_t bytes) {
 #endif
 }
 
+// Patch rows are 3 channels of 16 x 16 bytes.
+__global__ void l32_patches(float *out, const uint8_t *bytes, const float *table, uint64_t count) {
+    enum { CHANNEL = 256, ROW = 3 * CHANNEL };
+    const uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) { out[i] = table[(i % ROW) / CHANNEL * CHANNEL + bytes[i]]; }
+}
+
+extern "C" int ds4_gpu_l32_patches(ds4_gpu_tensor *out, const ds4_gpu_tensor *bytes, const ds4_gpu_tensor *table,
+        uint64_t skip, uint32_t rows) {
+    const uint64_t count = (uint64_t)rows * 768;
+    if (!rows || !gvq_floats(out, count) || !gvq_floats(table, 768) || !bytes || skip % 768 || bytes->bytes < skip + count) { return 0; }
+    l32_patches<<<(uint32_t)((count + GLMVQ_THREADS - 1) / GLMVQ_THREADS), GLMVQ_THREADS, 0, ds4_current_stream()>>>(
+        (float *)out->ptr, (const uint8_t *)bytes->ptr + skip, (const float *)table->ptr, count);
+    return cuda_ok(cudaGetLastError(), "Ling patch rows");
+}
+
+extern "C" int ds4_gpu_l32_narrow(ds4_gpu_tensor *out, uint64_t skip, const ds4_gpu_tensor *in, uint64_t count) {
+    if (!count || !gvq_floats(in, count) || !out || out->bytes < (skip + count) * sizeof(__nv_bfloat16)) { return 0; }
+    glmvq_convert<<<(uint32_t)((count + GLMVQ_THREADS - 1) / GLMVQ_THREADS), GLMVQ_THREADS, 0, ds4_current_stream()>>>(
+        (const float *)in->ptr, (__nv_bfloat16 *)out->ptr + skip, count);
+    return cuda_ok(cudaGetLastError(), "Ling media features");
+}
+
 extern "C" int ds4_gpu_l32_vit_attn(ds4_gpu_tensor *out, const ds4_gpu_tensor *qkv, ds4_gpu_tensor *q,
         ds4_gpu_tensor *kv, const ds4_gpu_tensor *start, const ds4_gpu_tensor *end, uint32_t rows) {
     const char *flash = getenv("DS4_LING32_VIT_FLASH");

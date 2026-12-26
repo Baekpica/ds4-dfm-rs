@@ -472,7 +472,7 @@ int ds4_bridge_sync_ling32(ds4_bridge_session *s,
     ds4_ling32_span native_spans[MAX_SPANS];
     for (uint32_t i = 0; i < count; i++) {
         native_spans[i] = (ds4_ling32_span){.first = spans[i].first, .second = spans[i].second,
-            .token_offset = spans[i].token_offset, .grid_h = spans[i].grid_h,
+            .norm = spans[i].norm, .id = spans[i].id, .token_offset = spans[i].token_offset, .grid_h = spans[i].grid_h,
             .grid_w = spans[i].grid_w};
     }
     const ds4_tokens prompt = {.v = (int *)(void *)tokens, .len = n_tokens, .cap = n_tokens};

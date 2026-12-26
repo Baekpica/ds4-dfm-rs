@@ -3423,7 +3423,9 @@ impl Session<'_> {
             .iter()
             .map(|run| ds4_sys::ds4_bridge_ling32_span {
                 first: run.first.as_ptr(),
-                second: run.second.map_or(std::ptr::null(), <[f32]>::as_ptr),
+                second: run.second.map_or(std::ptr::null(), <[u8]>::as_ptr),
+                norm: ling32_media::norm_table(run.norm).as_ptr().cast(),
+                id: run.id,
                 token_offset: run.start,
                 grid_h: run.grid_h,
                 grid_w: run.grid_w,

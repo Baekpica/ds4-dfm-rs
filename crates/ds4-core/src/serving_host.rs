@@ -1173,7 +1173,7 @@ fn quote_native_rows(
             } else {
                 0
             };
-            ling32_media_bytes(caps.variant, ctx) + serial
+            shape.map_or(0, |s| ling32_media_bytes(s, ctx, native)) + serial
         } else {
             0
         }
@@ -2444,19 +2444,23 @@ fn ling_media_bytes(s: Shape, ctx: u64) -> u64 {
     (tower + rows * u64::from(s.n_embd)) * SIZEOF_F32
 }
 
-// C `ling32_media_bytes`: the tower's scratch for its largest frame pair (a
-// one-frame clip at 2304 x 4096, its MLP in 4,096-patch chunks), then the F32
-// feature rows and the host's packed frame pairs at the request row limit.
-fn ling32_media_bytes(variant: Variant, ctx: u64) -> u64 {
+// C `ling32_media_bytes`: the BF16 feature rows and the host's frame bytes at
+// the request row limit, and what the tower needs for its largest frame pair (a
+// one-frame clip at 2304 x 4096, its MLP in 4,096-patch chunks) past the row
+// buffers it borrows from the graph.
+fn ling32_media_bytes(s: Shape, ctx: u64, native: u32) -> u64 {
     const PATCHES: u64 = 36_864;
     const FF_ROWS: u64 = 4_096;
-    const WIDTH: u64 = 4096;
+    let width = u64::from(s.n_embd);
     let frame = u64::from(3 * ling3vl::VISION_PATCH * ling3vl::VISION_PATCH);
-    let tower = PATCHES * (2 * frame + 6 * ling3vl::VISION_EMBED + 12)
-        + FF_ROWS * ling3vl::VISION_FF
-        + PATCHES / 4 * WIDTH;
-    let rows = ctx.min(u64::from(crate::ling32_media::Limits::of(variant).rows));
-    (tower + rows * WIDTH + rows * 4 * 2 * frame) * SIZEOF_F32
+    let tower = PATCHES * 2 * frame
+        + (PATCHES * (6 * ling3vl::VISION_EMBED + 12)
+            + FF_ROWS * ling3vl::VISION_FF
+            + PATCHES / 4 * width)
+            * SIZEOF_F32;
+    let rows = ctx.min(u64::from(crate::ling32_media::Limits::of(s.variant).rows));
+    rows * (width * SIZEOF_U16 + 4 * 2 * frame)
+        + tower.saturating_sub(ling31_row_bytes(s, u64::from(native)))
 }
 
 // Native checkpoints contain only SWA windows; full prefixes stay in the bank.
@@ -3508,6 +3512,25 @@ fn ling31_control_bytes(s: Shape) -> u64 {
     ling31_kda_layers(s) * kda + u64::from(s.n_full_attn_count + s.n_nextn_predict) * mla
 }
 
+// C ling31_row_bytes, its alignment aside: the L31_ROW_BUFFERS slab.
+fn ling31_row_bytes(s: Shape, rows: u64) -> u64 {
+    let heads = u64::from(s.n_head);
+    // Four-byte rows: token, 3 positions, cur/norm/attn_out/ffn_out, q, k/v/f,
+    // g/heads, q ranks, kv_raw, kv_norm, head gate/beta, router, routes.
+    let row = 4
+        + 4 * u64::from(s.n_embd)
+        + heads * u64::from(s.n_key_mla)
+        + 3 * u64::from(s.n_ff_dense)
+        + 2 * heads * u64::from(s.n_kda_head_dim)
+        + 2 * u64::from(s.n_lora_q)
+        + u64::from(s.n_head_dim)
+        + u64::from(s.n_kv_lora)
+        + 2 * heads
+        + u64::from(s.n_expert)
+        + 2 * u64::from(s.n_expert_used);
+    rows * row * SIZEOF_F32
+}
+
 // C ling31_workspace_bytes on the CUDA kernels: logits, the L31_ROW_BUFFERS
 // rows, absorbed-MLA scores, the largest GVQ temporary, cuBLAS and experts.
 fn ling31_workspace_bytes(s: Shape, rows: u64) -> u64 {
@@ -3517,19 +3540,6 @@ fn ling31_workspace_bytes(s: Shape, rows: u64) -> u64 {
     let dense = u64::from(s.n_ff_dense);
     let used = u64::from(s.n_expert_used);
     let ff = u64::from(s.n_ff_exp);
-    // Four-byte rows: token, 3 positions, cur/norm/attn_out/ffn_out, q, k/v/f,
-    // g/heads, q ranks, kv_raw, kv_norm, head gate/beta, router, routes.
-    let row = 4
-        + 4 * hidden
-        + heads * u64::from(s.n_key_mla)
-        + 3 * dense
-        + 2 * dim
-        + 2 * u64::from(s.n_lora_q)
-        + u64::from(s.n_head_dim)
-        + u64::from(s.n_kv_lora)
-        + 2 * heads
-        + u64::from(s.n_expert)
-        + 2 * used;
     let absorbed = 2 * rows.min(LING31_MLA_EXPAND_MIN) * heads * u64::from(s.n_kv_lora);
     // ling31_gvq_scratch: tensor-core KDA records (Solar chunked planes under
     // DS4_GLMVQ_KDA_MMA=0), FP8 restores beside BF16 rows, the F32 router
@@ -3574,7 +3584,8 @@ fn ling31_workspace_bytes(s: Shape, rows: u64) -> u64 {
     } else {
         0
     };
-    (u64::from(s.n_vocab) + u64::from(s.n_rot) / 2 + rows * row + absorbed) * SIZEOF_F32
+    (u64::from(s.n_vocab) + u64::from(s.n_rot) / 2 + absorbed) * SIZEOF_F32
+        + ling31_row_bytes(s, rows)
         + gvq
         + GLMVQ_CUBLAS_WORKSPACE
         + rows * used * SIZEOF_U32

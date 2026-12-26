@@ -186,14 +186,17 @@ typedef struct {
     uint32_t token_count;
 } ds4_inkling_audio;
 
-/* Ling-3.2-flash media span: one still image or one video temporal patch.
- * Each frame is grid_h * grid_w normalized 16x16 patch rows, (c, y, x) per
+/* Ling-3.2 and 3.3 media span: one still image or one video temporal patch.
+ * Each frame is grid_h * grid_w rows of 16x16 RGB patch bytes, (c, y, x) per
  * row, in 2x2-block order; `second` is the pair's other frame (NULL: a still
- * repeats `first`). The span covers grid_h * grid_w / 4 placeholders from
- * `token_offset`. */
+ * repeats `first`) and `norm` [3][256] a byte's value per channel. The span
+ * covers grid_h * grid_w / 4 placeholders from `token_offset`; equal `id`s
+ * name equal frames. */
 typedef struct {
-    const float *first;
-    const float *second;
+    const uint8_t *first;
+    const uint8_t *second;
+    const float *norm;
+    uint64_t id;
     uint32_t token_offset;
     uint32_t grid_h;
     uint32_t grid_w;

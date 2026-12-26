@@ -80615,7 +80615,7 @@ int ds4_session_sync_keep(ds4_session *s, const int *tokens, int n_tokens) {
     if (ds4_session_is_ling3vl(s)) { return (int)ling3vl_sync_keep(s, &prompt); }
     if (ds4_session_is_solar(s)) { return (int)solar_sync_keep(s, &prompt); }
     if (ds4_session_is_glm53(s)) { return (int)glm53_sync_keep(s, &prompt); }
-    if (ds4_session_is_ling31(s)) { return s->ling31_graph_ready ? (int)ling31_sync_keep(s, &prompt) : 0; }
+    if (ds4_session_is_ling31(s)) { return s->ling31_graph_ready ? (int)ling31_sync_keep(s, &prompt, NULL) : 0; }
     if (ds4_session_is_gemma4(s)) { return s->gemma4_graph_ready ? (int)gemma4_sync_keep(s, &prompt) : 0; }
     if (ds4_session_is_qwen4exp(s)) { return (int)qwen4exp_sync_keep(s, &prompt); }
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_DEEPSEEK4 && !s->distributed && !ds4_session_is_cpu(s)) {
@@ -80632,7 +80632,7 @@ int ds4_session_sync(ds4_session *s, const ds4_tokens *prompt, char *err, size_t
     }
 #ifndef DS4_NO_GPU
     if (ds4_session_is_iquest(s)) { return iquest_session_sync(s, prompt, err, errlen); }
-    if (ds4_session_is_ling31(s)) { return ling31_session_sync(s, prompt, NULL, err, errlen); }
+    if (ds4_session_is_ling31(s)) { return ling31_session_sync(s, prompt, NULL, NULL, err, errlen); }
     if (ds4_session_is_gemma4(s)) { return gemma4_session_sync(s, prompt, err, errlen); }
     if (ds4_session_is_beam(s)) { return beam_session_sync(s, prompt, err, errlen); }
     if (ds4_session_is_minimax(s)) { return minimax_session_sync(s, prompt, err, errlen); }

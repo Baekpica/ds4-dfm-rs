@@ -329,8 +329,10 @@ pub struct ds4_bridge_step37_pixels {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct ds4_bridge_ling32_span {
-    pub first: *const f32,
-    pub second: *const f32,
+    pub first: *const u8,
+    pub second: *const u8,
+    pub norm: *const f32,
+    pub id: u64,
     pub token_offset: u32,
     pub grid_h: u32,
     pub grid_w: u32,

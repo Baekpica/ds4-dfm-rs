@@ -104,15 +104,17 @@ pub fn serves(model_id: i32) -> bool {
         .any(|&v| v as i32 == model_id)
 }
 
-/// One still or one video: per frame pair, the first frame's patch rows and
-/// the second's (None: the first repeated).
+/// One still or one video: per frame pair, the RGB bytes of the first frame's
+/// patch rows and the second's (None: the first repeated).
 #[derive(Clone, Debug)]
 pub struct Visual {
-    pub pairs: Vec<(Vec<f32>, Option<Vec<f32>>)>,
+    pub pairs: Vec<(Vec<u8>, Option<Vec<u8>>)>,
     pub grid_h: u32,
     pub grid_w: u32,
     /// Seconds printed before each pair; empty for a still.
     pub timestamps: Vec<f64>,
+    /// Names the source file: a later prompt with the same media resumes.
+    pub id: u64,
 }
 
 impl Visual {
@@ -134,14 +136,27 @@ pub enum Norm {
     Video,
 }
 
-/// Normalized value of byte `u` in each channel.
-pub fn norm_table(norm: Norm) -> [[f32; 256]; 3] {
-    std::array::from_fn(|c| {
-        std::array::from_fn(|u| match norm {
-            Norm::Image => ((u as f64 * (1.0 / 255.0)) as f32 - MEAN[c]) / STD[c],
-            Norm::Video => (u as f32 * (1.0f64 / 255.0) as f32 - MEAN[c]) / STD[c],
+/// Normalized value of byte `u` in each channel; the tower looks its patch
+/// bytes up in it.
+pub fn norm_table(norm: Norm) -> &'static [[f32; 256]; 3] {
+    static TABLES: std::sync::OnceLock<[[[f32; 256]; 3]; 2]> = std::sync::OnceLock::new();
+    let tables = TABLES.get_or_init(|| {
+        [Norm::Image, Norm::Video].map(|norm| {
+            std::array::from_fn(|c| {
+                std::array::from_fn(|u| match norm {
+                    Norm::Image => ((u as f64 * (1.0 / 255.0)) as f32 - MEAN[c]) / STD[c],
+                    Norm::Video => (u as f32 * (1.0f64 / 255.0) as f32 - MEAN[c]) / STD[c],
+                })
+            })
         })
-    })
+    });
+    &tables[norm as usize]
+}
+
+fn source_id(data: &[u8]) -> u64 {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(data);
+    u64::from_le_bytes(std::array::from_fn(|i| digest[i]))
 }
 
 fn round_by(v: f64) -> f64 {
@@ -206,7 +221,7 @@ fn resized(rgb: vit_image::Rgb, width: u32, height: u32) -> vit_image::Rgb {
 }
 
 /// One frame's rows in 2x2-block order, (c, y, x) per row.
-pub fn pack(rgb: &[u8], height: u32, width: u32, table: &[[f32; 256]; 3]) -> Vec<f32> {
+pub fn pack(rgb: &[u8], height: u32, width: u32) -> Vec<u8> {
     let (gh, gw, w) = (height / PATCH, width / PATCH, width as usize);
     let mut out = Vec::with_capacity((gh * gw) as usize * PATCH_VALUES);
     for by in 0..gh / 2 {
@@ -216,10 +231,10 @@ pub fn pack(rgb: &[u8], height: u32, width: u32, table: &[[f32; 256]; 3]) -> Vec
                     ((2 * by + iy) * PATCH) as usize,
                     ((2 * bx + ix) * PATCH) as usize,
                 );
-                for (c, lut) in table.iter().enumerate() {
+                for c in 0..3 {
                     for y in py..py + PATCH as usize {
                         let line = &rgb[(y * w + px) * 3..(y * w + px + PATCH as usize) * 3];
-                        out.extend(line.chunks_exact(3).map(|p| lut[p[c] as usize]));
+                        out.extend(line.chunks_exact(3).map(|p| p[c]));
                     }
                 }
             }
@@ -247,10 +262,11 @@ pub fn image(data: &[u8]) -> Result<Visual, String> {
     let (h, w) = processor_size(h, w)?;
     let rgb = resized(rgb, w, h);
     Ok(Visual {
-        pairs: vec![(pack(&rgb.data, h, w, &norm_table(Norm::Image)), None)],
+        pairs: vec![(pack(&rgb.data, h, w), None)],
         grid_h: h / PATCH,
         grid_w: w / PATCH,
         timestamps: Vec::new(),
+        id: source_id(data),
     })
 }
 
@@ -363,7 +379,10 @@ pub fn video(data: &[u8], limits: Limits) -> Result<Visual, String> {
         .write_all(data)
         .and_then(|_| input.rewind())
         .map_err(|e| format!("video memfd: {e}"))?;
-    video_file(input, limits)
+    Ok(Visual {
+        id: source_id(data),
+        ..video_file(input, limits)?
+    })
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -459,7 +478,6 @@ fn video_file(mut input: std::fs::File, limits: Limits) -> Result<Visual, String
         .stderr(std::process::Stdio::null())
         .spawn()
         .map_err(|e| format!("ffmpeg failed to start: {e}"))?;
-    let table = norm_table(Norm::Video);
     let (sw, sh, tw, th) = (sw as usize, sh as usize, tw as usize, th as usize);
     let mut stdout = child.stdout.take().ok_or("ffmpeg has no output")?;
     let mut frame = vec![0u8; sw * sh * 3];
@@ -471,7 +489,7 @@ fn video_file(mut input: std::fs::File, limits: Limits) -> Result<Visual, String
         } else {
             cv_cubic(&frame, sw, sh, tw, th)
         };
-        frames.push(pack(&pixels, th as u32, tw as u32, &table));
+        frames.push(pack(&pixels, th as u32, tw as u32));
     }
     drop(stdout);
     let _ = child.kill();
@@ -498,6 +516,7 @@ fn video_file(mut input: std::fs::File, limits: Limits) -> Result<Visual, String
         grid_h: th as u32 / PATCH,
         grid_w: tw as u32 / PATCH,
         timestamps: times.chunks(2).map(|t| (t[0] + t[1]) / 2.0).collect(),
+        id: 0,
     })
 }
 
@@ -600,19 +619,25 @@ pub fn expand(
 /// One placeholder run of an expanded prompt and the frame pair it shows.
 pub struct Run<'a> {
     pub start: u32,
-    pub first: &'a [f32],
-    pub second: Option<&'a [f32]>,
+    pub first: &'a [u8],
+    pub second: Option<&'a [u8]>,
+    pub norm: Norm,
     pub grid_h: u32,
     pub grid_w: u32,
+    /// The source file and the pair's place in it.
+    pub id: u64,
 }
 
 /// Pair each placeholder run of `ids` with the next frame pair in prompt
 /// order: a still takes one run, a video one per pair. Runs, kinds and
 /// frame lengths must agree; the tower reads the frames by grid.
 pub fn runs<'a>(ids: &[i32], visuals: &[&'a Visual]) -> Result<Vec<Run<'a>>, String> {
-    let mut frames = visuals
-        .iter()
-        .flat_map(|v| v.pairs.iter().map(move |pair| (*v, pair)));
+    let mut frames = visuals.iter().flat_map(|v| {
+        v.pairs
+            .iter()
+            .enumerate()
+            .map(move |(k, pair)| (*v, k, pair))
+    });
     let mut out = Vec::new();
     let mut index = 0usize;
     while index < ids.len() {
@@ -625,9 +650,9 @@ pub fn runs<'a>(ids: &[i32], visuals: &[&'a Visual]) -> Result<Vec<Run<'a>>, Str
         while index < ids.len() && ids[index] == pad {
             index += 1;
         }
-        let (visual, (first, second)) = frames.next().ok_or("more media runs than frames")?;
+        let (visual, pair, (first, second)) = frames.next().ok_or("more media runs than frames")?;
         let values = (visual.grid_h * visual.grid_w) as usize * PATCH_VALUES;
-        let fits = |frame: &[f32]| frame.len() == values;
+        let fits = |frame: &[u8]| frame.len() == values;
         if visual.is_video() != (pad == VIDEO_PAD)
             || index - start != visual.pair_tokens() as usize
             || !fits(first)
@@ -639,8 +664,14 @@ pub fn runs<'a>(ids: &[i32], visuals: &[&'a Visual]) -> Result<Vec<Run<'a>>, Str
             start: start as u32,
             first,
             second: second.as_deref(),
+            norm: if visual.is_video() {
+                Norm::Video
+            } else {
+                Norm::Image
+            },
             grid_h: visual.grid_h,
             grid_w: visual.grid_w,
+            id: visual.id.wrapping_add(pair as u64),
         });
     }
     if frames.next().is_some() {
@@ -659,7 +690,7 @@ mod tests {
     const IMAGE_TABLE: &str = "5d23c0b115c373c73875b37dce36aa6a54af484dd4332d5f9d07d6ebecb20900";
     const VIDEO_TABLE: &str = "980e4820bb40b08c7be80427ae1a880d4bb2c459900a07d146fb17284d9af6e5";
 
-    fn digest(table: [[f32; 256]; 3]) -> String {
+    fn digest(table: &[[f32; 256]; 3]) -> String {
         let bytes: Vec<u8> = table
             .iter()
             .flatten()

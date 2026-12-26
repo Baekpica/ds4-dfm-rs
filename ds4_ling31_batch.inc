@@ -81,6 +81,9 @@ static bool ling31_latent_copy(ds4_ling31_graph *dst, const ds4_ling31_graph *sr
 }
 
 static void ling31_frontier(ds4_ling31_graph *g, uint32_t pos) {
+    // Context rows past `pos` are gone; older ones the ring still holds stay.
+    if (g->dspark.high > pos) { g->dspark.high = pos; }
+    if (g->dspark.low > pos) { g->dspark.low = pos; }
     g->position = pos;
     g->mtp_len = g->mtp_drafts && pos ? pos - 1u : 0u;
     g->mtp_n = 0u;

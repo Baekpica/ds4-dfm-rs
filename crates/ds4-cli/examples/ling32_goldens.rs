@@ -113,14 +113,9 @@ fn npy(path: &Path) -> Result<(Vec<usize>, Vec<u8>), Box<dyn std::error::Error>>
 /// golden row's printed seconds.
 fn visual(frames: &[u8], shape: &[usize], times: Option<Vec<f64>>) -> Visual {
     let (h, w) = (shape[1] as u32, shape[2] as u32);
-    let table = ling32_media::norm_table(if times.is_some() {
-        Norm::Video
-    } else {
-        Norm::Image
-    });
     let mut packed = frames
         .chunks_exact((h * w * 3) as usize)
-        .map(|f| ling32_media::pack(f, h, w, &table));
+        .map(|f| ling32_media::pack(f, h, w));
     let mut pairs = Vec::new();
     while let Some(first) = packed.next() {
         pairs.push((first, packed.next()));
@@ -130,6 +125,7 @@ fn visual(frames: &[u8], shape: &[usize], times: Option<Vec<f64>>) -> Visual {
         pairs,
         grid_h: h / 16,
         grid_w: w / 16,
+        id: 0,
     }
 }
 
@@ -188,6 +184,7 @@ fn vision_checks(model: &Model, path: &Path) -> Result<bool, Box<dyn std::error:
             video.then(|| times(case["row_text"].as_str().unwrap_or(""))),
         );
         let (_, want) = bytes(&t, &format!("{name}.pixel_values"), "F32")?;
+        let table = ling32_media::norm_table(if video { Norm::Video } else { Norm::Image });
         let rows = (v.grid_h * v.grid_w) as usize;
         let mut mismatch = 0usize;
         for (p, (first, second)) in v.pairs.iter().enumerate() {
@@ -200,7 +197,7 @@ fn vision_checks(model: &Model, path: &Path) -> Result<bool, Box<dyn std::error:
                     mismatch += ours
                         .iter()
                         .zip(golden)
-                        .filter(|(a, b)| a.to_le_bytes() != **b)
+                        .filter(|(&a, b)| table[c][a as usize].to_le_bytes() != **b)
                         .count();
                 }
             }

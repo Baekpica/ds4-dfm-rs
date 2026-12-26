@@ -25,18 +25,18 @@ enum { L32_MEDIA_SPANS = 256, L32_MEDIA_ROWS = 16384, L33_MEDIA_ROWS = 36864 };
 static uint32_t ling_media_rows(void) { return ling31_is_33() ? L33_MEDIA_ROWS : L32_MEDIA_ROWS; }
 
 typedef struct {
-    ds4_gpu_tensor *features;
+    ds4_gpu_tensor *features; // BF16 rows of the spans this prefill reads
     ds4_ling3vl_image_span spans[L32_MEDIA_SPANS];
-    uint32_t count, rows;
+    uint64_t ids[L32_MEDIA_SPANS];
+    uint32_t count;
 } ds4_l32_media;
 
-/* Ling-3.2 media work at its limits: the tower for the largest frame pair,
- * the F32 feature rows and the host's packed frame pairs. */
+/* Media work at its limits: the BF16 feature rows, the host's frame bytes,
+ * and what the largest frame pair needs past the graph's row buffers. */
 static uint64_t ling32_media_bytes(uint32_t ctx) {
     const uint64_t rows = ctx < ling_media_rows() ? ctx : ling_media_rows();
-    const uint64_t frames = rows * 4u * 2u * L3V_VIT_PATCH_DIM;
-    return ling3vl_vision_pair_bytes(L3V_VIT_PATCH_LIMIT, L31_EMBD) +
-        (rows * L31_EMBD + frames) * sizeof(float);
+    const uint64_t tower = ling3vl_pair_bytes(L3V_VIT_PATCH_LIMIT, L31_EMBD), slab = ling31_row_bytes(ling31_prefill_cap(ctx));
+    return rows * (L31_EMBD * sizeof(uint16_t) + 4u * 2u * L3V_VIT_PATCH_DIM) + (tower > slab ? tower - slab : 0u);
 }
 
 /* Ling-3.3 rows of a context longer than the ring (ds4_ling33_kv.inc). */
@@ -103,6 +103,7 @@ typedef struct {
     ds4_l31_latent latent_mode;
     ds4_ling_route route_mode;
     uint64_t workspace_bytes, state_bytes, control_bytes, kv_bytes;
+    ds4_gpu_tensor *row_slab;                    // holds the row buffers; the vision tower's between prompts
 #define L31_FIELD(field, cols, type) ds4_gpu_tensor *field;
     L31_ROW_BUFFERS(L31_FIELD)
 #undef L31_FIELD
@@ -176,6 +177,7 @@ static void ling31_graph_free(ds4_ling31_graph *g) {
 #define L31_FREE(field, cols, type) ds4_gpu_tensor_free(g->field);
     L31_ROW_BUFFERS(L31_FREE)
 #undef L31_FREE
+    ds4_gpu_tensor_free(g->row_slab);
     ds4_gpu_tensor *views[] = {g->k_full, g->value, g->attn_tmp, g->lse, g->lse_tmp};
     for (size_t i = 0; i < sizeof(views) / sizeof(views[0]); i++) { ds4_gpu_tensor_free(views[i]); }
     for (uint32_t il = 0; il < DS4_MAX_LAYER; il++) {
@@ -359,17 +361,19 @@ static bool ling31_graph_alloc(ds4_ling31_graph *g, const ds4_model *m, const ds
     g->moe = g->gvq ? ds4_gpu_l31_moe_create(g->gvq, cap) : NULL;
     if (!g->gvq || !g->moe) { ling31_graph_free(g); return false; }
     if (ling31_since_32()) { ds4_gpu_l32_linear(g->gvq); }
-#define L31_ALLOC(field, cols, type) do { \
-        const uint64_t bytes_ = (uint64_t)cap * (cols) * sizeof(type); \
-        g->field = ds4_gpu_tensor_alloc(bytes_); \
-        if (!g->field) { \
-            fprintf(stderr, "ds4: Ling-3.1 graph allocation failed: %s\n", #field); \
-            ling31_graph_free(g); \
-            return false; \
-        } \
-    } while (0);
-    L31_ROW_BUFFERS(L31_ALLOC)
-#undef L31_ALLOC
+    g->row_slab = ds4_gpu_tensor_alloc(ling31_row_bytes(cap));
+    bool rows_ok = g->row_slab != NULL;
+    uint64_t at = 0u;
+#define L31_VIEW(field, cols, type) \
+    rows_ok = rows_ok && ling31_take(&g->field, g->row_slab, &at, (uint64_t)cap * (cols) * sizeof(type)); \
+    at = (at + L31_ROW_ALIGN - 1u) / L31_ROW_ALIGN * L31_ROW_ALIGN;
+    L31_ROW_BUFFERS(L31_VIEW)
+#undef L31_VIEW
+    if (!rows_ok) {
+        fprintf(stderr, "ds4: Ling-3.1 graph allocation failed: row buffers\n");
+        ling31_graph_free(g);
+        return false;
+    }
     const uint32_t absorbed = cap < L31_MLA_EXPAND_MIN ? cap : L31_MLA_EXPAND_MIN;
     g->q_abs = ds4_gpu_tensor_alloc((uint64_t)absorbed * L31_LATENT * sizeof(float));
     g->latent_out = ds4_gpu_tensor_alloc((uint64_t)absorbed * L31_LATENT * sizeof(float));
@@ -917,17 +921,19 @@ static void l31_positions(const ds4_ling31_graph *g, int32_t *out, uint32_t rows
 /* Projected rows over the placeholder embeddings this chunk just wrote. */
 static bool l31_media_apply(ds4_ling31_graph *g, uint32_t rows, uint32_t pos) {
     const ds4_l32_media *media = &g->media;
-    const uint64_t row_bytes = (uint64_t)L31_EMBD * sizeof(float);
     for (uint32_t i = 0; i < media->count; i++) {
         const ds4_ling3vl_image_span *s = &media->spans[i];
         const uint32_t start = pos > s->position ? pos : s->position;
         const uint32_t stop = pos + rows < s->position + s->rows ? pos + rows : s->position + s->rows;
         if (start >= stop) { continue; }
         // A span row without its features would prefill a placeholder embedding.
-        if (!media->features ||
-            !ds4_gpu_tensor_copy(g->cur, (uint64_t)(start - pos) * row_bytes, media->features,
-                (uint64_t)(s->feature + start - s->position) * row_bytes,
-                (uint64_t)(stop - start) * row_bytes)) { return false; }
+        const uint64_t count = (uint64_t)(stop - start) * L31_EMBD;
+        ds4_gpu_tensor *to = ds4_gpu_tensor_view(g->cur, (uint64_t)(start - pos) * L31_EMBD * sizeof(float),
+            count * sizeof(float));
+        const bool ok = to && media->features &&
+            ds4_gpu_l33_widen(to, media->features, (uint64_t)(s->feature + start - s->position) * L31_EMBD, count);
+        ds4_gpu_tensor_free(to);
+        if (!ok) { return false; }
     }
     return true;
 }

@@ -431,11 +431,19 @@ static uint64_t ling31_gvq_scratch(uint32_t rows) {
 }
 #endif
 
-static uint64_t ling31_workspace_bytes(uint32_t rows) {
-    uint64_t bytes = (uint64_t)DS4_N_VOCAB * sizeof(float) + L31_ROPE / 2u * sizeof(float);
-#define L31_QUOTE(field, cols, type) bytes += (uint64_t)rows * (cols) * sizeof(type);
+// The row buffers of `rows` rows, in one slab.
+enum { L31_ROW_ALIGN = 256 };
+static uint64_t ling31_row_bytes(uint32_t rows) {
+    uint64_t bytes = 0u;
+#define L31_QUOTE(field, cols, type) \
+    bytes += ((uint64_t)rows * (cols) * sizeof(type) + L31_ROW_ALIGN - 1u) / L31_ROW_ALIGN * L31_ROW_ALIGN;
     L31_ROW_BUFFERS(L31_QUOTE)
 #undef L31_QUOTE
+    return bytes;
+}
+
+static uint64_t ling31_workspace_bytes(uint32_t rows) {
+    uint64_t bytes = (uint64_t)DS4_N_VOCAB * sizeof(float) + L31_ROPE / 2u * sizeof(float) + ling31_row_bytes(rows);
     const uint32_t absorbed = rows < L31_MLA_EXPAND_MIN ? rows : L31_MLA_EXPAND_MIN;
     bytes += 2u * (uint64_t)absorbed * L31_LATENT * sizeof(float);
 #if !defined(DS4_NO_GPU) && !defined(__APPLE__)

@@ -27,6 +27,12 @@ int ds4_gpu_l31_router(ds4_gpu_tensor *ids, ds4_gpu_tensor *weights, const ds4_g
 /* Best-effort read-ahead for the directly mapped vision sidecar. */
 void ds4_gpu_l32_prefetch(const void *map, uint64_t bytes);
 
+/* `rows` F32 patch rows of a frame's bytes from `skip` on, by the channel
+ * table; F32 values as BF16 from `skip` on. */
+int ds4_gpu_l32_patches(ds4_gpu_tensor *out, const ds4_gpu_tensor *bytes, const ds4_gpu_tensor *table, uint64_t skip,
+    uint32_t rows);
+int ds4_gpu_l32_narrow(ds4_gpu_tensor *out, uint64_t skip, const ds4_gpu_tensor *in, uint64_t count);
+
 /* A Ling-3.2 frame pair is one unmasked vision segment. */
 int ds4_gpu_l32_vit_attn(ds4_gpu_tensor *out, const ds4_gpu_tensor *qkv, ds4_gpu_tensor *q,
     ds4_gpu_tensor *kv, const ds4_gpu_tensor *start, const ds4_gpu_tensor *end, uint32_t rows);

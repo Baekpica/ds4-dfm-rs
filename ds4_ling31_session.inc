@@ -22,23 +22,68 @@ static bool ling31_read_logits(ds4_session *s) {
     return true;
 }
 
-/* Rows the live state keeps for `prompt`; 0 rebuilds. The MTP layer's rows
- * restart one behind the resume row, as a bank restore's. Media rows have no
- * token identity, so a session holding spans always rebuilds. */
-static uint32_t ling31_sync_keep(ds4_session *s, const ds4_tokens *prompt) {
+/* Rows of a common token prefix that show the same pixels: placeholder
+ * tokens alone do not identify media. */
+static uint32_t ling32_media_keep(const ds4_l32_media *live, const ds4_l32_media *next, uint32_t keep) {
+    const uint32_t count = next ? next->count : 0u;
+    for (uint32_t i = 0; i < live->count || i < count; i++) {
+        const ds4_ling3vl_image_span *a = i < live->count ? &live->spans[i] : NULL, *b = i < count ? &next->spans[i] : NULL;
+        const uint32_t first = !a ? b->position : !b || a->position < b->position ? a->position : b->position;
+        if (first >= keep) { return keep; }
+        if (!a || !b || a->position != b->position || a->grid_h != b->grid_h || a->grid_w != b->grid_w ||
+            live->ids[i] != next->ids[i]) { return first; }
+    }
+    return keep;
+}
+
+/* Rows the live state keeps for `prompt` (and its `media`, NULL for text); 0
+ * rebuilds. The MTP layer's rows restart one behind the resume row, as a
+ * bank restore's. */
+static uint32_t ling31_sync_keep(ds4_session *s, const ds4_tokens *prompt, const ds4_l32_media *media) {
     const ds4_ling31_graph *g = &s->ling31_graph;
-    if (!s->checkpoint_valid || g->failed || g->mtp_n || g->media.count ||
-        g->position != (uint32_t)s->checkpoint.len) { return 0; }
-    const uint32_t keep = session_keep_prefix(s, prompt);
+    if (!s->checkpoint_valid || g->failed || g->mtp_n || g->position != (uint32_t)s->checkpoint.len) { return 0; }
+    const uint32_t keep = ling32_media_keep(&g->media, media, session_keep_prefix(s, prompt));
     if (keep == g->position) { return keep; }
     const int slot = serial_ckpt_find(s, keep);
     return slot < 0 ? 0u : s->rewind.pos[slot];
 }
 
-/* `media` (Ling-3.2 spans with their encoded features) always refills from
- * row 0 and keeps no checkpoint: placeholder tokens do not identify media. */
-static int ling31_session_sync(ds4_session *s, const ds4_tokens *prompt, ds4_l32_media *media,
-        char *err, size_t errlen) {
+/* The spans that reach past row `start` through the tower, into one feature
+ * plane. The tower works in the graph's row buffers, idle until the prefill. */
+static bool ling32_media_encode(ds4_session *s, const ds4_ling32_span *spans, uint32_t start) {
+    ds4_engine *e = s->engine;
+    ds4_ling31_graph *g = &s->ling31_graph;
+    ds4_l32_media *media = &g->media;
+    uint32_t most = 0u, rows = 0u;
+    for (uint32_t i = 0; i < media->count; i++) {
+        ds4_ling3vl_image_span *span = &media->spans[i];
+        if (span->position + span->rows <= start) { continue; }
+        const uint32_t patches = span->grid_h * span->grid_w;
+        most = patches > most ? patches : most;
+        span->feature = rows;
+        rows += span->rows;
+    }
+    if (!rows) { return true; }
+    if (g->vision_prefetch) {
+        ds4_gpu_l32_prefetch(e->vision_model.map, e->vision_model.size);
+        g->vision_prefetch = false;
+    }
+    media->features = ds4_gpu_tensor_alloc((uint64_t)rows * L31_EMBD * sizeof(uint16_t));
+    ds4_ling3vl_vision *v = &s->ling3vl_vision;
+    bool ok = media->features && ling3vl_vision_pair(v, most, L31_EMBD, g->row_slab);
+    for (uint32_t i = 0; ok && i < media->count; i++) {
+        const ds4_ling3vl_image_span *span = &media->spans[i];
+        ok = span->position + span->rows <= start ||
+            ling32_vision_encode(v, &e->vision_model, &e->ling3vl_vision_weights, &spans[i], media->features, span->feature);
+    }
+    ling3vl_vision_free(v);
+    return ok;
+}
+
+/* `media` holds the prompt's checked spans and `spans` their frames; NULL for
+ * text. */
+static int ling31_session_sync(ds4_session *s, const ds4_tokens *prompt, const ds4_l32_media *media,
+        const ds4_ling32_span *spans, char *err, size_t errlen) {
     for (int i = 0; i < prompt->len; i++) {
         if (prompt->v[i] < 0 || (uint32_t)prompt->v[i] >= DS4_N_VOCAB) {
             payload_set_err(err, errlen, "Ling-3.1 prompt has an invalid token");
@@ -51,7 +96,7 @@ static int ling31_session_sync(ds4_session *s, const ds4_tokens *prompt, ds4_l32
     if (g->mtp_n) { payload_set_err(err, errlen, "Ling-3.1 MTP trial needs commit or invalidation"); return 1; }
     // Checkpoints copy the state pool, which a DSpark trial may have left for its twin.
     if (!ling31_state_home(g)) { return ling31_session_fail(s, err, errlen); }
-    uint32_t start = media ? 0u : ling31_sync_keep(s, prompt);
+    uint32_t start = ling31_sync_keep(s, prompt, media);
     const int slot = start && start < (uint32_t)s->checkpoint.len ? serial_ckpt_find(s, start) : -1;
     if (start && start >= (uint32_t)s->checkpoint.len) {
         if (start == (uint32_t)prompt->len) { return 0; }
@@ -63,10 +108,13 @@ static int ling31_session_sync(ds4_session *s, const ds4_tokens *prompt, ds4_l32
         start = 0;
         ds4_session_invalidate(s);
         if (g->failed) { payload_set_err(err, errlen, "Ling-3.1 graph reset failed"); return 1; }
-        if (media) {
-            g->media = *media;
-            memset(media, 0, sizeof(*media));
-        }
+    }
+    // Every later position (decode, MTP, verify) counts the spans before it.
+    g->media = media ? *media : (ds4_l32_media){0};
+    if (media && !ling32_media_encode(s, spans, start)) {
+        (void)ling31_session_fail(s, err, errlen);
+        payload_set_err(err, errlen, "Ling vision encode failed");
+        return 1;
     }
     const uint32_t resume = start, end = (uint32_t)prompt->len;
     while (start < end) {
@@ -74,7 +122,7 @@ static int ling31_session_sync(ds4_session *s, const ds4_tokens *prompt, ds4_l32
         // Only the final chunk's last row needs the vocabulary head.
         const ling31_head_mode head = start + n == end ? LING31_HEAD_LAST : LING31_HEAD_SKIP;
         // Where the final chunk starts: a resent turn resumes here.
-        if (head == LING31_HEAD_LAST && start > resume && !g->media.count) {
+        if (head == LING31_HEAD_LAST && start > resume) {
             (void)serial_ckpt_capture(s, &(serial_part){g->state_pool, g->state_bytes}, 1, start);
         }
         if (!ling31_forward(g, &s->engine->model, &s->engine->weights, prompt->v + start, n, start, head)) {
@@ -88,9 +136,7 @@ static int ling31_session_sync(ds4_session *s, const ds4_tokens *prompt, ds4_l32
     ds4_gpu_tensor_free(g->media.features);
     g->media.features = NULL;
     // The prompt's end: a re-rendered continuation resumes here.
-    if (!g->media.count) {
-        (void)serial_ckpt_capture(s, &(serial_part){g->state_pool, g->state_bytes}, 1, end);
-    }
+    (void)serial_ckpt_capture(s, &(serial_part){g->state_pool, g->state_bytes}, 1, end);
     ds4_tokens_copy(&s->checkpoint, prompt);
     s->checkpoint_valid = true;
     s->mtp_draft_valid = false;
@@ -115,11 +161,11 @@ static bool ling32_media_check(const ds4_tokens *prompt, const ds4_ling32_span *
     }
     ds4_l32_media media = {0};
     const uint32_t len = (uint32_t)prompt->len;
-    uint32_t previous = 0u;
+    uint32_t previous = 0u, rows = 0u;
     for (uint32_t i = 0; i < count; i++) {
         const ds4_ling32_span *span = &spans[i];
         const uint32_t gh = span->grid_h, gw = span->grid_w, start = span->token_offset;
-        if (!span->first || !gh || !gw || (gh & 1u) || (gw & 1u) ||
+        if (!span->first || !span->norm || !gh || !gw || (gh & 1u) || (gw & 1u) ||
             (uint64_t)gh * gw > L3V_VIT_PATCH_LIMIT) { return false; }
         const uint32_t n = gh * gw / 4u;
         if (start < previous || start >= len || n > len - start) { return false; }
@@ -129,42 +175,18 @@ static bool ling32_media_check(const ds4_tokens *prompt, const ds4_ling32_span *
             const int token = prompt->v[pos];
             if (pos >= start ? token != pad : ling32_is_pad(token)) { return false; }
         }
-        media.spans[i] = (ds4_ling3vl_image_span){.position = start, .rows = n,
-            .feature = media.rows, .grid_h = gh, .grid_w = gw};
-        media.rows += n;
+        media.spans[i] = (ds4_ling3vl_image_span){.position = start, .rows = n, .grid_h = gh, .grid_w = gw};
+        media.ids[i] = span->id;
+        rows += n;
         previous = start + n;
     }
     for (uint32_t pos = previous; pos < len; pos++) {
         if (ling32_is_pad(prompt->v[pos])) { return false; }
     }
-    if (media.rows > ling_media_rows()) { return false; }
+    if (rows > ling_media_rows()) { return false; }
     media.count = count;
     *out = media;
     return true;
-}
-
-/* Encode every span into one feature plane. The tower's scratch is sized to
- * the largest span and released before the prefill it feeds. */
-static bool ling32_media_encode(ds4_session *s, const ds4_ling32_span *spans, ds4_l32_media *media) {
-    ds4_engine *e = s->engine;
-    if (s->ling31_graph.vision_prefetch) {
-        ds4_gpu_l32_prefetch(e->vision_model.map, e->vision_model.size);
-        s->ling31_graph.vision_prefetch = false;
-    }
-    uint32_t most = 0u;
-    for (uint32_t i = 0; i < media->count; i++) {
-        const uint32_t patches = spans[i].grid_h * spans[i].grid_w;
-        most = patches > most ? patches : most;
-    }
-    media->features = ds4_gpu_tensor_alloc((uint64_t)media->rows * L31_EMBD * sizeof(float));
-    ds4_ling3vl_vision *v = &s->ling3vl_vision;
-    bool ok = media->features && ling3vl_vision_alloc_for(v, most, L31_EMBD, L3V_FRAMES_PAIR);
-    for (uint32_t i = 0; ok && i < media->count; i++) {
-        ok = ling32_vision_encode(v, &e->vision_model, &e->ling3vl_vision_weights, &spans[i],
-            media->features, media->spans[i].feature);
-    }
-    ling3vl_vision_free(v);
-    return ok;
 }
 
 static int ling32_session_sync(ds4_session *s, const ds4_tokens *prompt,
@@ -181,14 +203,7 @@ static int ling32_session_sync(ds4_session *s, const ds4_tokens *prompt,
         payload_set_err(err, errlen, "Ling-3.2 graph is not ready for media");
         return 1;
     }
-    if (!ling32_media_encode(s, spans, &media)) {
-        ds4_gpu_tensor_free(media.features);
-        payload_set_err(err, errlen, "Ling-3.2 vision encode failed");
-        return 1;
-    }
-    const int rc = ling31_session_sync(s, prompt, &media, err, errlen);
-    ds4_gpu_tensor_free(media.features); // still ours only if sync refused early
-    return rc;
+    return ling31_session_sync(s, prompt, &media, spans, err, errlen);
 }
 
 static int ling31_session_eval(ds4_session *s, int token, char *err, size_t errlen) {
