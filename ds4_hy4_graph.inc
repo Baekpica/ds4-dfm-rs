@@ -1,15 +1,17 @@
 /* All tensor weights are borrowed from the Rust-validated host inventory.
  * Per-bank state consists of MLA keys, complete pooled groups and the tail
  * of the unpooled index. Engram history is the bank's accepted token prefix. */
-typedef struct {
+typedef struct ds4_hy4_graph {
     uint32_t context, cap, position, high, restored;
     bool ready, failed, borrowed, prefill_queued, vision_prefetched;
+    struct ds4_hy4_graph *peer;
     ds4_hy4_span media[4];
     uint32_t media_count;
     uint64_t media_tag;
     ds4_hy4_cache layer[HY4_LAYERS];
 #define HY4_FIELD(field, cols, type) ds4_gpu_tensor *field;
-    HY4_BUFFERS(HY4_FIELD)
+    HY4_PHASE(HY4_FIELD)
+    HY4_MAIN(HY4_FIELD)
 #undef HY4_FIELD
     ds4_gpu_tensor *logits, *seed;
     float *verify_logits;
@@ -21,7 +23,25 @@ typedef struct {
     int32_t *host_positions;
 } ds4_hy4_graph;
 
+// Media runs after the banks drain. Borrow bank zero's scratch for one
+// serial graph on the same engine. KV, draft seeds and host logits stay private.
+static ds4_hy4_graph *hy4_workspace(const ds4_engine *e, uint32_t ctx, uint32_t cap) {
+    ds4_hy4_graph *g = e->hy41_bank;
+    return g && !g->peer && g->context == ctx && g->cap == cap ? g : NULL;
+}
+
+static uint64_t hy4_session_bytes(uint32_t ctx, uint32_t cap, const ds4_hy4_graph *owner) {
+    ds4_context_memory m = hy4_memory(ctx, cap);
+    return owner ? m.raw_bytes + m.compressed_bytes : m.total_bytes;
+}
+
 static void hy4_graph_free(ds4_hy4_graph *g) {
+    // Either graph may outlive the other. The survivor frees the scratch.
+    if (g->peer) {
+        g->peer->peer = NULL;
+        g->peer->borrowed = false;
+        g->borrowed = true;
+    }
     for (unsigned i = 0; i < HY4_LAYERS; i++) {
         ds4_hy4_cache *c = &g->layer[i];
         ds4_gpu_tensor_free(c->latent);
@@ -33,7 +53,8 @@ static void hy4_graph_free(ds4_hy4_graph *g) {
     free(g->verify_logits);
     if (!g->borrowed) {
 #define HY4_FREE(field, cols, type) ds4_gpu_tensor_free(g->field);
-        HY4_BUFFERS(HY4_FREE)
+        HY4_PHASE(HY4_FREE)
+        HY4_MAIN(HY4_FREE)
 #undef HY4_FREE
         ds4_gpu_tensor_free(g->logits);
         free(g->host_records);
@@ -68,7 +89,8 @@ static bool hy4_graph_alloc(ds4_hy4_graph *g, uint32_t ctx, uint32_t cap, ds4_hy
         }
         g->borrowed = true;
 #define HY4_BORROW(field, cols, type) g->field = owner->field;
-        HY4_BUFFERS(HY4_BORROW)
+        HY4_PHASE(HY4_BORROW)
+        HY4_MAIN(HY4_BORROW)
 #undef HY4_BORROW
         g->logits = owner->logits;
         g->host_records = owner->host_records;
@@ -78,7 +100,22 @@ static bool hy4_graph_alloc(ds4_hy4_graph *g, uint32_t ctx, uint32_t cap, ds4_hy
 #define HY4_ALLOC(field, cols, type)                                                                       \
     if (!(g->field = ds4_gpu_tensor_alloc((uint64_t)cap * (cols) * sizeof(type))))                         \
         return false;
-        HY4_BUFFERS(HY4_ALLOC)
+        HY4_MAIN(HY4_ALLOC)
+        if (hy41()) {
+            // V projection consumes attention before the gate. FFN runs next.
+            // Q holds 16,384 floats per row, enough for 13,824 dense floats or
+            // the 16 × 1,536 half values in the HSS4 intermediate.
+            const uint64_t row = (uint64_t)cap * sizeof(float);
+            g->attn_gate = ds4_gpu_tensor_view(g->absorbed, 0, row * 64 * 256);
+            g->ff_gate = ds4_gpu_tensor_view(g->absorbed, 0, row * 16 * 1536);
+            g->ff_up = ds4_gpu_tensor_view(g->attended, 0, row * 16 * 1536);
+            g->ff_mid = ds4_gpu_tensor_view(g->q, 0, row * 64 * 256);
+            if (!g->attn_gate || !g->ff_gate || !g->ff_up || !g->ff_mid) {
+                return false;
+            }
+        } else {
+            HY4_PHASE(HY4_ALLOC)
+        }
 #undef HY4_ALLOC
         g->logits = ds4_gpu_tensor_alloc((uint64_t)hy4_logit_rows() * 120832 * sizeof(float));
         if (!g->logits) {
@@ -249,7 +286,8 @@ static bool hy4_run_index(ds4_hy4_graph *g, const ds4_model *m, const ds4_layer_
            (hy4_mm(g->index_q, m, l->indexer_attn_q_b, g->qa, n) &&
             ds4_gpu_hy4_rope(g->index_q, g->positions, n, 16, 128, 64, 1e7f) &&
             hy4_mm(g->index_w, m, l->indexer_proj, g->norm, n) &&
-            ds4_gpu_hy4_index(g->groups, g->tile, g->best, g->index_q, g->index_w, c, pos, n));
+            ds4_gpu_hy4_index(g->groups, g->tile, g->best, g->index_q, g->index_w, c, pos, n,
+                              hy41() ? DS4_HY41_VQ : DS4_HY4_MXQ));
 }
 
 static bool hy4_gate_out(ds4_hy4_graph *g, const ds4_model *m, const ds4_tensor *w, uint32_t n, uint32_t width) {

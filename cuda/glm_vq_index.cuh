@@ -317,15 +317,19 @@ enum { GLMVQ_IDW_WARPS = 8, GLMVQ_IDW_SUB = 2, GLMVQ_IDW_ROWS = GLMVQ_IDW_WARPS 
        GLMVQ_IDW_POOLS = 128, GLMVQ_IDW_THREADS = 32 * GLMVQ_IDW_WARPS };
 static constexpr uint32_t GLMVQ_IDW_SMEM = 2u * GLMVQ_IDW_POOLS * GLMVQ_IDX_PITCH * sizeof(__nv_bfloat16);
 
-__global__ void __launch_bounds__(GLMVQ_IDW_THREADS, 1) glmvq_index_walk(float *out,
+// Hy4 walks one 1,024-key slice and writes the whole masked tail for
+// the following merge. GLM walks a variable span of its complete row.
+template <bool Hy4>
+__device__ __forceinline__ void glmvq_walk_rows(float *out,
         const float *query, const float *weights, const __nv_bfloat16 *pool,
-        uint32_t pools, uint32_t rows, uint32_t first, uint32_t span) {
+        uint32_t pools, uint32_t rows, uint32_t first, uint32_t span, uint32_t origin) {
     extern __shared__ __align__(16) uint8_t idw_shared[];
-    constexpr uint32_t D = DS4_GLM53_POOL_DIM, H = GLMVQ_INDEX_HEADS, TILES = H / 8, STEPS = D / 16;
+    constexpr uint32_t D = DS4_GLM53_POOL_DIM, H = Hy4 ? 16 : GLMVQ_INDEX_HEADS, TILES = H / 8, STEPS = D / 16;
     constexpr uint32_t SUB = GLMVQ_IDW_SUB;
     const uint32_t tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5;
     const uint32_t g = lane >> 2, t = lane & 3u;
-    const float q_scale = 1.0f / sqrtf((float)D), w_scale = 1.0f / sqrtf((float)H);
+    const float q_scale = Hy4 ? 1.f : 1.0f / sqrtf((float)D);
+    const float w_scale = Hy4 ? 1.f : 1.0f / sqrtf((float)H);
 
     // B fragments: head 8j + g of row r, dims 16s + 2t (+1) and + 8.
     uint32_t qb[SUB][TILES][STEPS][2], row[SUB];
@@ -365,7 +369,7 @@ __global__ void __launch_bounds__(GLMVQ_IDW_THREADS, 1) glmvq_index_walk(float *
     };
 
     const uint32_t first_tile = blockIdx.y * span;
-    const uint32_t tiles = min((pools + GLMVQ_IDW_POOLS - 1u) / GLMVQ_IDW_POOLS, first_tile + span);
+    const uint32_t tiles = Hy4 ? span : min((pools + GLMVQ_IDW_POOLS - 1u) / GLMVQ_IDW_POOLS, first_tile + span);
     // ldmatrix row of this lane: pool (lane & 15) of the 16, dims k + 8 * (lane >> 4).
     const uint32_t a_at = (lane & 15u) * GLMVQ_IDX_PITCH + (lane >> 4) * 8u;
     stage(first_tile);
@@ -403,25 +407,37 @@ __global__ void __launch_bounds__(GLMVQ_IDW_THREADS, 1) glmvq_index_walk(float *
                     #pragma unroll
                     for (uint32_t h = 0; h < 2; h++) {
                         part[h] = fmaxf(glmvq_mul(c[r][0][2 * e + h], q_scale), 0.0f) * w[r][0][h] +
-                            fmaxf(glmvq_mul(c[r][1][2 * e + h], q_scale), 0.0f) * w[r][1][h] +
-                            fmaxf(glmvq_mul(c[r][2][2 * e + h], q_scale), 0.0f) * w[r][2][h] +
-                            fmaxf(glmvq_mul(c[r][3][2 * e + h], q_scale), 0.0f) * w[r][3][h];
+                            fmaxf(glmvq_mul(c[r][1][2 * e + h], q_scale), 0.0f) * w[r][1][h];
+                        if constexpr (!Hy4) {
+                            part[h] += fmaxf(glmvq_mul(c[r][2][2 * e + h], q_scale), 0.0f) * w[r][2][h];
+                            part[h] += fmaxf(glmvq_mul(c[r][3][2 * e + h], q_scale), 0.0f) * w[r][3][h];
+                        }
                     }
                     sum[e] = part[0] + part[1];
                     sum[e] += __shfl_xor_sync(0xffffffffu, sum[e], 1);
                     sum[e] += __shfl_xor_sync(0xffffffffu, sum[e], 2);
                 }
                 if (t || row[r] >= rows) { continue; }
-                const uint32_t visible = (first + row[r] + 1u) / DS4_GLM53_POOL_SIZE;
+                const uint32_t visible = Hy4 ? (first + row[r]) / 4u : (first + row[r] + 1u) / DS4_GLM53_POOL_SIZE;
                 #pragma unroll
                 for (uint32_t e = 0; e < 2; e++) {
                     const uint32_t p = p0 + 8u * e;
-                    if (p < pools) { out[(uint64_t)row[r] * pools + p] = p < visible ? sum[e] : -FLT_MAX; }
+                    if constexpr (Hy4) {
+                        out[(uint64_t)row[r] * 1024 + p] = origin + p < visible ? sum[e] : -INFINITY;
+                    } else if (p < pools) {
+                        out[(uint64_t)row[r] * pools + p] = p < visible ? sum[e] : -FLT_MAX;
+                    }
                 }
             }
         }
         __syncthreads();
     }
+}
+
+__global__ void __launch_bounds__(GLMVQ_IDW_THREADS, 1) glmvq_index_walk(float *out,
+        const float *query, const float *weights, const __nv_bfloat16 *pool,
+        uint32_t pools, uint32_t rows, uint32_t first, uint32_t span) {
+    glmvq_walk_rows<false>(out, query, weights, pool, pools, rows, first, span, 0);
 }
 
 // One CTA per row group and pool span: spans only while row groups leave SMs idle.

@@ -1,0 +1,14 @@
+{
+  "title": "Hy4.1-flash VQ  ·  Cold prefill and decode on DGX Spark",
+  "subtitle": "4,096-token chunk cap  ·  2K–64K prompts  ·  No prefix reuse  ·  128 greedy output tokens",
+  "heading": "Hy4.1-flash VQ on GB10",
+  "labels": {
+    "run": "4K cap"
+  },
+  "footer": [
+    "Each point processes the full prompt from empty KV. The server stays loaded for all 32 requests.",
+    "Both legends show the mean across prompt lengths. The first point uses one 2,048-token chunk.",
+    "5.125-bit HSS4 experts  ·  Q8_0 DFly2.1 up to 2 drafts  ·  FP8 sparse KV  ·  SSD Engram",
+    "ds4-dfm-rs  ·  CUDA on one GB10  ·  300–2200 MHz  ·  2026-12-26"
+  ]
+}

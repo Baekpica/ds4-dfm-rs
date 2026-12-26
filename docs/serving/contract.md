@@ -29,7 +29,7 @@ the same object plus `last_request`.
 | `--ignore-eos` | Suppress EOS/EOT for the whole generation | |
 | `--kv-disk-dir`, `--kv-disk-space-mb` | Persistent checkpoint store | `--kv-disk-space 32G` |
 | `--prefill-chunk`, `--prefill-chunk-live` | Scheduler yield sizes, capped at 8,192 | `DS4_CONT_PREFILL_CHUNK`, `DS4_CONT_PREFILL_CHUNK_LIVE`, `DS4_CONT_PREFILL_NOFENCE=1` lifts the cap |
-| `--mem-floor-gb` | Single host floor | `DS4_MEM_FLOOR_GB` (published for native) |
+| `--mem-floor-gb` | Single host floor, [4 GiB by default](../../crates/ds4-core/src/serving.rs) | `DS4_MEM_FLOOR_GB` (published for native) |
 | `--print-plan` | Print resolved JSON and continue | |
 | `--check-config` | Print resolved JSON and exit | |
 

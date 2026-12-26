@@ -2,6 +2,8 @@
 
 The [original port](hy41-flash-gb10.md) reached 1,107.99 prefill and 19.82 decode tok/s with DFly2.1. Its 32-point sweep is a different workload from the short comparisons below.
 
+The follow-up measures [32 cold prompts and a 320-turn history](../../../benchmarks/hy41-vq-spark-64k-2026-12-26/README.md) with the [fitted 4K cap](#fitting-the-single-user-default) and [long-context kernels](#long-history-on-gb10). The first campaign below used 2K appends.
+
 ## End-to-end results
 
 Compare the same release before and after the twelve changes. Run order was optimized with DFly2.1, original with DFly2.1, original plain, optimized plain. Each row used one fresh process, 2,048 new tokens and 128 greedy outputs at each of 32 points from 2K to 64K. All rates are means of the per-point rates in tok/s, with the full range. The original executable was saved before editing. The optimized build used NVCC split compilation. Both use the same architecture, optimization flags and math mode. No profiler ran in these four processes.
@@ -375,10 +377,177 @@ Try larger prefill chunks only when the prompt is long and memory permits. The 5
 | Reverse | 4,096 | 1,347.74 | 17.53 | 9.57 |
 | Reverse | 2,048 | 1,242.74 | 17.46 | 11.71 |
 
-Moving from 2,048 to 4,096 gave +8.52% prefill over the two pairs and left 2.03 GiB less available on average. The single 8,192 run was slower than 4,096. Its full PSI reached 0.18% and busy clocks dipped to 2,177 MHz. This is a sizing experiment. Short outputs do not establish decode rates. The top token stayed 39094. KL from 2,048 was 0.008172 at 4,096 and 0.003021 at 8,192, and the generated streams changed. Retain 2,048 by default. The larger chunks have no 1M, banked or quality qualification here.
+Moving from 2,048 to 4,096 gave +8.52% prefill over the two pairs and left 2.03 GiB less available on average. The single 8,192 run was slower than 4,096. Its full PSI reached 0.18% and busy clocks dipped to 2,177 MHz. This is a sizing experiment. Short outputs do not establish decode rates. The top token stayed 39094. KL from 2,048 was 0.008172 at 4,096 and 0.003021 at 8,192, and the generated streams changed. The initial campaign retained 2,048. These runs alone establish neither 1M nor banked quality.
+
+### Fitting the single-user default
+
+On top of `6ad42ae0`, Hy4.1 starts at 4,096 rows. `hy4_sync_input` processes the smaller of the cap and the pending suffix. The server also limits scheduler work. An active decode can use the smaller live chunk. `quote_native_rows` tries one bank for automatic width and honors an explicit bank count before shrinking the chunk. The regression `hy41_fits_chunk_before_banks` exercises a one-byte shortfall, context clipping and override precedence.
+
+With one bank at 16,384 context, Q8_0 DFly2.1 depth two and disk KV enabled, the same 7,987-token HTTP input took 6.437 s to first content at 2K and 6.019 s at 4K. The next two requests computed one and 22 new tokens. All 20 request hashes, answers, token counts and cache counts matched across the two processes. The first image took 0.817 and 4.038 s respectively. Allocating a second 4K workspace for media left 5.09 GiB available and full PSI avg10 peaked at 17.79%. The 2K run left 8.77 GiB. These are individual samples.
+
+On the same build (server `ce2ce6a29916`, CLI `2a887eabe804`), `--serving-check` at 8,192 context with a 5,126-token prompt split at 4,096 and depth two passed all 11 items. Continuation agreed on 16/17 top tokens with one near tie. Snapshot, disk, both banks and greedy and sampled target replay passed. Minimum available was 5.01 GiB. Busy clocks across these checks held 2,177–2,190 MHz.
 
 ## Release checks
 
 - `make CUDA_ARCH=sm_121 gate-hy4` passed CUDA arithmetic, eight host tests and nine grouped-output tests. With `HY4_MODEL_PATH` set, the three ignored Hy4 tests also passed for SSD gathers, both drafter layouts and vision, and the two body inventories.
 - `make ci-lint` passed with existing warnings. The first workspace invocation inherited the `CUDA_ARCH` make override. Two scout tests rejected automatic replay with unreviewed environment controls. With that override removed, `env -u LD_LIBRARY_PATH make ci-rust` passed 2,315 tests, zero failures, 60 ignored. The replay guard is unchanged.
 - `cargo run --locked -q -p ds4-core --example serving_docs` reproduced the capability matrix. All four CSVs have 32 frontiers, each with 2,048 prompt tokens, 128 emitted tokens and a finite 120,832-way distribution. Each cycle log accounts for all 128 tokens.
+
+## One workspace for text and media
+
+At `da480a66`, a 4,096-row workspace costs 3.55 GiB in the server quote. Allocating a second copy on the first image reduced free memory by about 3 GiB. The scheduler drains live banks before fallback. Reuse bank zero's temporary buffers for at most one serial graph with the same engine, context and cap. Each graph keeps its KV, draft seeds, verify storage and host logits. The last graph frees the shared buffers. Other contexts and prewarm sessions still allocate independently. `hy41_fits_chunk_before_banks` checks that media adds one bank of state.
+
+Fresh one-bank servers at 16K context, automatic prefix reuse, 2 GiB disk cache, Q8_0 DFly2.1 depth two, 4K cap and the 7,987-token input above. The first five text requests precede the 14 image and video requests from the [media checks](#http-comparison). Finish with a fresh text request. Times below are to first content, in seconds. Each row lists both runs in order.
+
+| Server SHA-256 prefix | First text | First image | Sum over 14 media inputs | Minimum available GiB | Peak full PSI avg10 |
+|---|---|---|---|---|---|
+| Separate `ce2ce6a29916` | 6.019, 5.952 | 4.038, 0.844 | 17.060, 11.534 | 5.09, 4.81 | 17.79%, 0% |
+| Shared `d214a176f9a2` | 5.942, 5.959 | 0.771, 0.785 | 11.458, 11.422 | 8.08, 8.34 | 0%, 0% |
+
+All 20 request hashes, responses, usage and cache counts matched. Busy SM clocks were 2,177–2,190 MHz. The first run stalled under memory pressure. The repeat did not, so the repeatable benefit is the free memory. No kernel arithmetic changed.
+
+## Reusing attention storage in the FFN
+
+On top of `138ebc32`, Hy4.1 reuses three dead attention buffers per graph. The attention gate can reuse the absorbed query after V projection. Dense and shared FFNs need at most 13,824 floats per row. HSS4 needs 24,576 half values, so either fits in the 16,384-float Q buffer. The gate and up projections fit in the two 32,768-float attention buffers. The Q8 verify head still sees its original 24,576-float capacity. MXQ's F32 intermediate does not fit. It retains separate allocations.
+
+This saves 90,112 floats per row, or 1.375 GiB at 4K. The 4K scratch quote fell from 3.55 to 2.18 GiB. In the same 20-request test, `cb878fac6a37` matched both shared runs on every response and cache count. First text took 5.944 s, first image 0.781 s and all media 11.415 s. Minimum available rose to 9.50 GiB. Busy clocks were 2,184–2,190 MHz and full PSI was zero. This changes storage only.
+
+The synthetic 118 GiB case in `hy41_fits_chunk_before_banks` went from a 2K quote to 4K. A real 1M boot with Q8 copies still refused its first 7,987-token request after opening at 2K. Without the copies, a 4K server passed the first request, repeat, continuation and two fresh prompts with 8.40 GiB available at minimum. Both used Q8_0 DFly2.1 depth two and a 2 GiB disk cache. A quote alone cannot qualify the configuration.
+
+## Fitting native history
+
+A 1,048,576-context server priced 102.29 GiB of weights including 377 aligned Q8 copies. After open it cut the cap to 2,048. The first 7,987-token request still returned HTTP 503. The ready sample showed 13.23 GiB available on the host and 12.53 GiB from CUDA. The host quote for history, workspace and the 4 GiB floor was 13.47 GiB. On this integrated GPU `ds4_gpu_mem_observe` used the larger reading. Neither the watchdog nor the OOM killer stopped that run.
+
+Omitting every copy restored service but lost the aligned wide projections. In an Nsight Systems capture of one 65,536-token prefill at `138ebc32` (performance binary `f656525ddcb3`, 4K cap), `dense_q8_d2r_kernel` took 6.110 s of 49.526 s. The five grid sizes accounted for 2,720 launches, 170 per chunk. Keep copies for these projections only when the full set is too expensive. On this artifact they use 2.918 GiB, down from 5.758. The raw MMQ blocks stay resident in all modes. Narrow rows without a copy use the existing raw kernel.
+
+A local serial boot can select this layout once before the weight upload. For the full-copy quote, compare bytes left above the requested floor with the GB10 startup cost. With weights subtracted from the drop in host availability between launch and readiness, this ranged from 1.97 to 3.92 GiB across the six single-history runs. The 4 GiB comparison selects the layout. It does not increase the admission floor. Reprice the selected weights and leave the server's normal fit and request checks active. Explicit layout choices win. `hy41_serial_q8_budget` tests the threshold and `hy41_prices_q8_copies` prices both inventories against the native counts.
+
+### Repeated requests with 1M allocated
+
+Fresh one-history HTTP servers. Each processed 20 growing prefixes of the same novel through 65,536 tokens, with no disk cache. Append 1K, 2K, 5K, 4K, 4K four times. Request one greedy token per turn, then 128 on turn 20. The next prompt can also reuse that last token if it matches the novel. Divide total newly computed tokens by summed prefill seconds derived from reported rates. The 4K column includes just the eight 4K appends. Single runs per cell, Q8_0 DFly2.1 at depth two, no guard trips.
+
+| Q8 copies | Cap | New tokens | Overall tok/s | 4K appends tok/s | Last decode tok/s | Min host GiB | Peak full PSI avg10 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| None | 2K | 65,521 | 1,112.8 | 1,138.0 | 19.6 | 9.53 | 0% |
+| None | 4K | 65,522 | 1,173.9 | 1,225.2 | 20.7 | 8.30 | 0% |
+| Prefill | 4K | 65,521 | 1,214.7 | 1,272.3 | 19.6 | 5.09 | 0.18% |
+| Prefill | 2K | 65,521 | 1,160.5 | 1,189.3 | 19.7 | 6.44 | 0% |
+
+The 4K cap gained 5.49% without copies and 4.68% with the prefill set. Retaining this set gained 4.28% at 2K and 3.48% at 4K over no copies. The 170-copy runs used server `a344411d9c0e`, the no-copy runs `cb878fac6a37`. Busy clocks held 2,177–2,190 MHz. The short and overlapping 1K and 2K steps show no consistent gain. The last decode samples vary with accepted drafts.
+
+### Q8 layout and teacher forcing
+
+Changing the inventory can change the reduction used for narrow rows. Compare with all copies and use the original 1M no-copy layout as the arithmetic control. Run `hy4_quality` with Q8_0 DFly2.1 depth two. The 387-position check above showed a larger signed loss shift for the prefill set. Repeat with separate text at `6ad42ae0`. Take zero-based token IDs 2048–3328 inclusive from each of the novel, the optimization playbook, `serving_host.rs` and `ds4_hy4_gpu.cuh`. Start after 1,024 prompt tokens and compare predictions at positions 1024–1279 in each excerpt.
+
+| Positions | Copies | NLL | Mean absolute paired difference | Top-1 changes | Correct |
+|---|---|---:|---:|---:|---:|
+| 387 | All | 1.79660 | — | — | 253 |
+| 387 | None | 1.81128 | 0.10368 | 15 | 248 |
+| 387 | Prefill | 1.82578 | 0.10144 | 9 | 251 |
+| 1,024 | All | 2.47113 | — | — | 614 |
+| 1,024 | None | 2.47028 | 0.21364 | 56 | 612 |
+| 1,024 | Prefill | 2.47097 | 0.17261 | 55 | 614 |
+
+Paired distance and top-1 changes stayed within the control on both. The signed increase did not repeat. This tests the two layouts on short excerpts. It does not establish long-context accuracy.
+
+## Keeping one history before shrinking the cap
+
+At 524,288 context the text bank plus a separate idle media history cut the automatic cap to 1,024 even before engine open. Forcing the 170-copy layout admitted a 4K bank at preflight but the opened plan rejected the extra history (`quote_overflow`). Try the same cap with one serial graph first when automatic width allows it. An explicit bank count or partial lane still takes precedence. `hy41_fits_chunk_before_banks` covers both choices.
+
+With a single serial graph and all 377 copies, `57ffd36986fb` fit 4K at 524,288 context and matched the answers from the 20-request media check. It reused 7,989 tokens on continuation and 17 on the Korean prompt. The lane reported exact reuse. Minimum host availability was 6.04 GiB and minimum sampled CUDA free was 4.90 GiB. Full PSI peaked at 1.08% and busy clocks held 2,184–2,190 MHz. This check allocates the history and exercises the modalities with short prompts.
+
+## Long history on GB10
+
+With one history and a 4K cap, 20 requests adding about 64K tokens took 1,212.5 tok/s near the start and 620.9 tok/s near the native limit. The workspace fits, but processing a fixed amount of new text still gets slower as the twelve IndexPool layers search more keys.
+
+In the [64K trace](#fitting-native-history), a 4K slice ending at 8K took 2,975.51 ms. The last slice took 3,196.54 ms. Scoring grew from 19.58 to 163.11 ms and top-511 selection from 8.73 to 71.15 ms. These explain 206 ms of the 221 ms increase. The largest fixed cost, HSS4, took 14.42 s in the full prefill.
+
+### Matched runs
+
+Use the same release and host as above, with the fitted memory changes through `ec2700fa`. All four settings run on one build per instrument type. A disables the three new paths. B enables the score walk, C adds insertion and D adds wide selection for decode. New paths require Hy4.1 on sm_121. Start a fresh process for each setting, one at a time. Use Q8_0 DFly2.1 at depth two, full Q8 copies and the 4,096-row default.
+
+```sh
+./ds4-bench --cuda -m "$model" --mtp "$model/common/dfly21-q8_0.gguf" --mtp-draft 2 \
+  --prompt-file speed-bench/promessi_sposi.txt --ctx-start 131072 --ctx-max 163840 \
+  --step-incr 4096 --gen-tokens 32 --dump-frontier-logits-dir "$out" --csv "$out/bench.csv"
+```
+
+Prefill 128K once, then eight 4K appends. Save and restore the prefix outside the timers. Divide tokens by summed time per phase. Time 32 generated tokens at each of nine frontiers. Nsight Systems with CUDA and NVTX on `ds4-bench-perf` (SHA-256 prefix `1ae16e5d0ab6`) measures device time separately. The first append in this description begins after 131,072 tokens.
+
+### Reuse IndexPool queries
+
+On A, index scoring took 5.391 s of a 102.801 s cold prefill and 370.08 ms per 4K append. Each 1,024-group slice performs 17.18 GFLOP for 4,096 queries, 16 heads and 128 dimensions. The BF16 floor is 159 µs at 107.8 TFLOP/s. The old kernel stages each query eight times and reads each key for every four queries.
+
+Use the GLM query walk with Hy4 head count, scales and complete-group cutoff. Each block holds 16 queries across eight 128-key tiles with two shared buffers (68 KiB). Mask every tail element in the fixed-width slice before the merge. Keep the old grid below 512 queries. At 128 rows the walk lost 25.56 → 43.77 µs. At 256 rows it barely won 46.27 → 43.99 µs. At 512 rows the same synthetic slice fell from 87.86 to 46.55 µs.
+
+Isolated Nsight Compute, detailed set, clocks and cache uncontrolled by the profiler, one synthetic full slice at 4K. Time fell from 855.17 to 473.44 µs. L1 throughput fell from 35.19% to 14.85% of peak. Tensor utilization reached 33.8%, limited in part by eight active warps per SM. The 154-register walk did not spill. No additional global workspace. Random scores and selected groups matched on partial slices and the 1,025-row `index_top` test checks the causal edge. The shared GLM test passed.
+
+With B the 128K score time fell to 3.007 s. The 4K appends averaged 208.19 ms for scoring. Set `DS4_HY41_INDEX_WALK=0` for the four-query grid.
+
+Uninstrumented reverse and forward runs on `ds4-bench` (`156ea4c2f09e`). A → B, 128K prefill 1,276.31 → 1,302.16 and 1,276.32 → 1,301.87 tok/s. Appends 1,147.30 → 1,194.20 and 1,146.77 → 1,194.44. Decode 18.941 → 18.931 and 18.941 → 18.924. Frontier logits, IDs and draft cycles matched.
+
+### Update a short list of winners
+
+On B the sort took 2.373 s of the 100.662 s cold prefill and 164.35 ms per 4K append. A block sorted 1,535 candidates plus padding even if no group could beat the current 511th score. Isolated NCU on the initial sort took 376 µs for 4K queries at 69% L1 throughput. Reading 1,024 scores and writing 511 pairs per row already costs about 140 µs at 240 GB/s if it reaches DRAM. Later slices can avoid writes.
+
+From 16,384 previous groups and 512 queries, compact strict improvements over the current cutoff. If none, keep the row. Up to 32, rank against the sorted row by binary search and among the newcomers by score and group ID. Shift older entries once. Above that count, fall back to stable radix sort with the row untouched. On ties, older groups win. This uses 272 extra bytes of shared storage per block. `DS4_HY41_INDEX_INSERT=0` always sorts.
+
+In an isolated sweep at 4K rows with random synthetic keys, score and selection per layer fell from 48.39 to 42.08 ms at 65,536 groups and 200.28 to 155.25 ms at 262,144. Real keys can put more winners in a single slice. `index_top` tests an empty update, ties across slices, the 32-winner boundary, overflow and a partial final slice. The separate replay matched IDs and scores with 0, 1, 31, 32, 33, 128 and 1,024 strict improvements.
+
+Under Nsight Systems on C, sort and insertion together took 2.278 s on cold 128K and 140.97 ms per following 4K append (−14.2%). Only the second half of the cold prompt can take the new path.
+
+In the same reverse and forward order, B → C raised 128K prefill from 1,302.16 to 1,305.06 and 1,301.87 to 1,304.43 tok/s. Appends 1,194.20 → 1,202.45 and 1,194.44 → 1,201.73. Decode 18.931 → 18.896 and 18.924 → 18.988. Frontier logits, IDs and draft cycles matched.
+
+### Select once for decode
+
+The 64K trace spent 17.54 ms in `index_scores` and 17.38 ms in `index_merge` in 16 tokens. Each target step launched both kernels once per 1,024 groups per sparse layer. At 1M this can reach 6,144 launches in one step. Isolated NCU at three rows showed 15.68 µs to score a slice, then 12.19 µs at 1.58% SM throughput to sort it with three blocks. The key reads alone on twelve layers at 1M have a 3.36 ms streaming floor at 240 GB/s.
+
+Use idle prefill scratch to hold all scores and the existing 32-part `axk2_topk_wide` histograms. Take 512 IDs, then sort just those by score. Stable ties put the smallest group ID first. Attention and draft seeds still read only the first 511. Keep the slice loop below 8,192 groups, above eight queries or if either buffer is too small. `DS4_HY41_INDEX_WIDE=0` restores the loop.
+
+Synthetic replay of 262,144 groups, CUDA events per layer. One row took 3,738 → 895 µs and three took 5,481 → 2,614 µs. At 2,048 groups three rows slowed from 41 to 63 µs. At 4,096 they were close (82 and 80 µs). At 8,192 they took 164 and 120 µs. Selected IDs matched across random and all-tied rows at widths 1–4 and 8, including partial slices up to 262,143 groups. The CUDA fixture checks 1, 3 and 8 rows against explicit group IDs.
+
+Nsight Systems over nine 32-token generations. C issued 85,740 score kernels and as many sorts. D issued 2,328 score kernels and 13,968 selection and ordering kernels. Average GPU time for these kernels per generation fell from 165.78 to 69.34 ms. This excludes the scratch clears. Measured decode wall time fell from 1,850.91 to 1,755.19 ms including clears.
+
+C → D without profiling, 18.896 → 20.104 and 18.988 → 20.237 decode tok/s. Combined prefill changed by +0.01% and +0.16%. The two uninstrumented passes used opposite orders. All 12 processes agreed on all nine vectors of 120,832 finite frontier logits, generated token IDs and draft cycles. Busy clocks held 2,177–2,190 MHz. Minimum host availability was 6.25 GiB with profiling and 7.52 GiB without. Full PSI stayed at zero. Decode was slower under tracing, especially with many short launches. Use the uninstrumented rates for comparisons.
+
+| Run | Setting | Cold 128K | 4K appends | All prefill | Decode |
+|---|---|---:|---:|---:|---:|
+| profile | A | 1275.01 | 1146.50 | 1247.05 | 17.346 |
+| profile | B | 1302.09 | 1192.79 | 1278.66 | 17.303 |
+| profile | C | 1303.12 | 1200.56 | 1281.23 | 17.290 |
+| profile | D | 1304.68 | 1199.33 | 1282.16 | 18.232 |
+| reverse | A | 1276.31 | 1147.30 | 1248.24 | 18.941 |
+| reverse | B | 1302.16 | 1194.20 | 1279.03 | 18.931 |
+| reverse | C | 1305.06 | 1202.45 | 1283.16 | 18.896 |
+| reverse | D | 1305.52 | 1201.24 | 1283.24 | 20.104 |
+| forward | A | 1276.32 | 1146.77 | 1248.12 | 18.941 |
+| forward | B | 1301.87 | 1194.44 | 1278.86 | 18.924 |
+| forward | C | 1304.43 | 1201.73 | 1282.51 | 18.988 |
+| forward | D | 1306.94 | 1202.02 | 1284.52 | 20.237 |
+
+## Single-history server results
+
+[Per-turn rates and guard measurements](../../../benchmarks/hy41-vq-spark-64k-2026-12-26/README.md#growing-one-history) · [Nine-frontier CLI samples](../../../benchmarks/hy41-vq-spark-64k-2026-12-26/index.csv)
+
+At a 4K cap with one 1M history and the same 170 aligned copies on both builds, all 320 requests completed and every response matched. Total new-token throughput gained 19.1% (825.3 → 983.3 tok/s). The benefit rose with history length. In the final 20 turns after 960K, 1K appends gained 578.0 → 757.5, 2K gained 602.6 → 804.5, 4K gained 632.1 → 849.1 and 5K gained 622.4 → 835.6 tok/s. These four groups exclude the final shortened append. Last-request TTFT fell from 6.93 to 5.25 s. The 128-token decode went from 19.7 to 25.3 tok/s on that request.
+
+For these 1M runs we matched the external reserve and trip to the [server default](../../../../crates/ds4-core/src/serving.rs) of 4 GiB. The [dedicated resident guard example](../../../serving/host-memory-guard.md) uses 2 GiB. Minimum logged host availability was 4.84 GiB on the optimized server, 0.84 GiB above the server floor. The device reading after requests bottomed at 3.88 GiB. No admission failure, guard trip or census fault. The original [cold retrieval](hy41-flash-gb10.md) used a different layout.
+
+### Repository context in chat
+
+First nonempty content over local streaming chat, temperature zero, reasoning off, 16-token limit. Two fresh servers at `20424ba2`, context 131,072, one bank, automatic reuse, empty 2 GiB disk KV and Q8_0 DFly2.1 depth two. Run the 2K override first and then the 4K default. Both used the same three request bodies. Answers, token usage and cache hits matched with no fallback.
+
+| Request | Prompt | Reused | Answer | 2K cap | 4K cap |
+|---|---:|---:|---:|---:|---:|
+| Ask for Hy4.1's standalone cap | 65,609 | 0 | 4096 | 53.410 s | 48.837 s |
+| Same request | 65,609 | 65,608 | 4096 | 0.112 s | 0.114 s |
+| Ask for Hy4 MXQ's cap | 65,637 | 65,611 | 2048 | 0.266 s | 0.269 s |
+
+The repository input took the first 65,536 release tokens from `AGENTS.md`, `CONTRIBUTING.md`, `docs/architecture/runtime.md`, `crates/ds4-core/src/hy4.rs`, `ds4_hy4_bind.inc`, `crates/ds4-core/src/serving.rs` and `crates/ds4-core/src/serving_host.rs` at `da480a66`. Prefix each file with a third-level heading containing its path and append a newline. SHA-256 `070a1a6f4dd47c8402026b8404537e1173f7c0eaba82875d676e136dab5a1f29`. Busy clocks were 2,177–2,190 MHz, full PSI zero and minimum availability 10.15 and 9.13 GiB. This is one matched pair. The cap matters when processing the initial instructions. The follow-up only processed 26 new tokens.
+
+## Follow-up checks
+
+- On the same release at `20424ba2`, `make gate-hy4` passed CUDA arithmetic, ten Rust tests and nine grouped-output tests. The larger index fixture first exposed a stale map in the test. Both the verify and router fixtures had the same address and size (9,437,184 bytes). This failed even with all new kernels off. Keeping the first mapping alive made the check pass with the new paths and in two runs with all three disabled. The CUDA map cache is unchanged.
+- `make test-glm-vq-index-walk`, the three ignored Hy4 release tests and `hy41_serial_q8_budget` with the native server passed. The generated serving matrix matched. `make ci-lint` passed with existing warnings. `make ci-rust` passed 2,317 tests with 60 ignored.
+- Repeat the 8,192-context serving check above with the final CLI (`922ff68c0150`). All 11 items passed at a 4,096 split, including disk, snapshot, two banks and greedy and sampled target replay. Continuation had one near tie in 17 rows. Minimum host availability was 7.48 GiB and full PSI zero. This does not raise the declared qualification limits.
+- The [cold sweep](../../../benchmarks/hy41-vq-spark-64k-2026-12-26/run-1.csv) verified 32 exact token counts and prompt hashes, zero reused tokens, 128 outputs each, no fallbacks and no census faults. The [paired cap test](../../../benchmarks/hy41-vq-spark-64k-2026-12-26/chunk.csv) includes inputs smaller than either cap.

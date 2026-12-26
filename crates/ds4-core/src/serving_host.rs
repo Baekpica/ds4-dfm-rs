@@ -1121,12 +1121,15 @@ fn quote_native_rows(
             0
         }
     } else if caps.family == ModelFamily::Hy4 {
-        // Media prep prices actual frame geometry before decoding. Banks and
-        // a lazy serial graph can coexist, so reserve that graph at startup.
+        // Hy4.1 media runs after the text banks drain and borrows their scratch.
         if (host.vision || facts.vision_loaded) && quote_batch_alloc(req, caps, facts) {
-            let release = crate::hy4::Release::of(caps.variant);
-            let (kv, scratch) = crate::hy4::serving_bytes(ctx, native, release);
-            kv + scratch
+            if caps.variant == Variant::Hy41FlashVq {
+                per_bank
+            } else {
+                let release = crate::hy4::Release::of(caps.variant);
+                let (kv, scratch) = crate::hy4::serving_bytes(ctx, native, release);
+                kv + scratch
+            }
         } else {
             0
         }
@@ -1193,16 +1196,25 @@ fn quote_native_rows(
         ModelFamily::Hy4 => native > crate::hy4::PREFILL_MIN,
         _ => false,
     };
-    if !halves || host.available_bytes == 0 || facts.cont_lane == Some(true) {
+    // Let fill_quote_facts try the same width on one serial graph before
+    // shrinking a Hy4.1 default to retain a second history for media.
+    let try_serial = caps.variant == Variant::Hy41FlashVq
+        && req.backend == Backend::Cuda
+        && req.max_seqs == MaxSeqs::Auto
+        && req.prefix_reuse != PrefixReuse::Partial
+        && facts.cont_lane.is_none();
+    if !halves || host.available_bytes == 0 || facts.cont_lane == Some(true) || try_serial {
         return;
     }
     let mut fitted = req.clone();
     // Price the requested banks before reducing their count. Width changes
     // workspace, while context, MTP and checkpoint state retain their budget.
-    // Free memory bounds Ling-3.1's banks, so it prices one at Auto.
+    // Families that prioritize the single-user chunk price one bank at Auto.
     fitted.max_seqs = match req.max_seqs {
         MaxSeqs::Fixed(n) => MaxSeqs::Fixed(n),
         MaxSeqs::Off => MaxSeqs::Off,
+        // Auto can trade the second Hy4.1 bank for faster single-user prefill.
+        MaxSeqs::Auto if caps.variant == Variant::Hy41FlashVq => MaxSeqs::Fixed(1),
         MaxSeqs::Auto
             if matches!(
                 caps.family,
@@ -1223,7 +1235,12 @@ fn quote_native_rows(
     };
     let too_wide = crate::resolve_plan(&fitted, Some(caps), facts)
         .quote
-        .is_some_and(|quote| quote.total > quote.available);
+        .is_some_and(|quote| {
+            // A narrower quote can fit while refusing an explicit bank count.
+            quote.total > quote.available
+                || (caps.variant == Variant::Hy41FlashVq
+                    && matches!(req.max_seqs, MaxSeqs::Fixed(n) if quote.banks < n))
+        });
     if !too_wide {
         return;
     }
@@ -1241,6 +1258,26 @@ pub struct WeightSlice {
     /// Inclusive last layer; `u32::MAX` runs to the last block.
     pub end: u32,
     pub output: bool,
+}
+
+// Count only the additive copies. The Hy4.1 prefill set keeps Q-B, gate,
+// the two 3,072-output FFN matrices, Engram and the first dense gate/up.
+fn hy4_aligned_bytes(variant: Variant, recipe: Option<crate::hy4::Recipe>) -> u64 {
+    let heads = (11 * 32 + 30 * 64) * 256u64;
+    let dense = recipe.is_some_and(crate::hy4::Recipe::q8_dense);
+    let mut weights = heads * (1024 + 3072);
+    if dense {
+        weights += 41 * 2 * 3072 * 1536 + 4 * 1536 * 15360 + 2 * 3072 * 13824;
+    }
+    if variant != Variant::Hy41FlashVq || std::env::var("DS4_HY41_Q8_PREFILL").as_deref() != Ok("1")
+    {
+        // Output projection, Q-A, the three smaller FFN matrices and head.
+        weights += heads * 3072;
+        if dense {
+            weights += 42 * 3072 * 1024 + 41 * 3 * 3072 * 1536 + 3072 * 120832;
+        }
+    }
+    weights / Q8_0_WEIGHTS * Q8_0_BYTES
 }
 
 /// Live host observation + GGUF span. Used by the CLI pre-open and post-fit.
@@ -1293,25 +1330,9 @@ pub fn attach_host_quote(
             weights_bytes -= INTELLECT4_HALVED;
         }
     }
-    // All three Hy4 Q8 projections.
     if q8_copies && caps.family == ModelFamily::Hy4 {
-        // Eleven 32-head and thirty 64-head layers; 34 bytes per Q8_0 block.
-        weights_bytes += (11 * 32 + 30 * 64) * 256u64 * (1024 + 2 * 3072) / 32 * 34;
-        // MQ-Q5-Q8 adds the Q8_0 matrices the repack admits: 42 q_a, five
-        // 3072 x 1536 FFN projections in 41 layers, four engram_kv, the
-        // leading FFN's gate/up and the head (kv_a and k_b/v_b are not).
-        if model_path
-            .and_then(|p| crate::hy4::recipe(p).ok())
-            .is_some_and(|r| r.q8_dense())
-        {
-            weights_bytes += (42 * 3072 * 1024
-                + 41 * 5 * 3072 * 1536
-                + 4 * 1536 * 15360
-                + 2 * 3072 * 13824
-                + 3072 * 120832u64)
-                / 32
-                * 34;
-        }
+        let recipe = model_path.and_then(|p| crate::hy4::recipe(p).ok());
+        weights_bytes += hy4_aligned_bytes(caps.variant, recipe);
     }
     // A Gemma-4 host-cold lane does not put the mapping on the device: the
     // map install promotes every non-cold tensor and leaves each cold record
@@ -1887,7 +1908,11 @@ fn family_native_chunk(caps: ServingCaps, ctx: u32) -> u32 {
     let cap = match caps.family {
         ModelFamily::Hy4 => env_u32(
             "DS4_HY4_PREFILL_CHUNK",
-            crate::hy4::PREFILL,
+            if caps.variant == Variant::Hy41FlashVq {
+                crate::hy4::PREFILL_41
+            } else {
+                crate::hy4::PREFILL
+            },
             1,
             crate::hy4::PREFILL_MAX,
         ),
@@ -6183,6 +6208,105 @@ mod tests {
         assert_eq!(quote(119 * GIB), Some(crate::hy4::PREFILL / 2));
         // Halving stops at the floor even when nothing fits.
         assert_eq!(quote(100 * GIB), Some(crate::hy4::PREFILL_MIN));
+    }
+
+    #[test]
+    fn hy41_prices_q8_copies() {
+        let _env = lock_test_env();
+        let _mode = EnvGuard::unset("DS4_HY41_Q8_PREFILL");
+        let variant = Variant::Hy41FlashVq;
+        let full = hy4_aligned_bytes(variant, Some(crate::hy4::Recipe::VqQ8));
+        assert_eq!(full, 6_182_764_544);
+        let _pin = EnvGuard::set("DS4_HY41_Q8_PREFILL", "1");
+        assert_eq!(
+            hy4_aligned_bytes(variant, Some(crate::hy4::Recipe::VqQ8)),
+            3_132_882_944
+        );
+        assert_eq!(
+            hy4_aligned_bytes(Variant::Hy4FlashMxq, Some(crate::hy4::Recipe::Mq5Q8)),
+            full
+        );
+    }
+
+    #[test]
+    fn hy41_fits_chunk_before_banks() {
+        let _env = lock_test_env();
+        let _rows = EnvGuard::unset("DS4_HY4_PREFILL_CHUNK");
+        let caps = serving_caps(ModelFamily::Hy4, Variant::Hy41FlashVq);
+        assert_eq!(family_native_chunk(caps, 65_536), 4096);
+        assert_eq!(family_native_chunk(caps, 1000), 1000);
+
+        let mut req = ServingRequest {
+            ctx: 65_536,
+            max_seqs: MaxSeqs::Fixed(2),
+            ..Default::default()
+        };
+        let quote = |req: &ServingRequest, available_bytes| {
+            let host = QuoteHost {
+                weights_bytes: 102 * GIB,
+                mtp_bytes: GIB,
+                available_bytes,
+                native_chunk: None,
+                vision: true,
+            };
+            let facts = fill_family(
+                caps.family,
+                caps.variant,
+                crate::shape::SHAPE_HY41,
+                req,
+                host,
+            );
+            resolve_plan(req, Some(caps), &facts)
+        };
+        let wide = quote(&req, 128 * GIB);
+        assert_eq!(wide.effective.native_chunk, Some(4096));
+        assert_eq!(wide.effective.sched_chunk, 4096);
+
+        let budget = wide.quote.unwrap();
+        assert_eq!(budget.media_reserve, budget.per_bank);
+
+        // One byte short for two banks with the wide workspace. A fixed
+        // width keeps both banks by halving the chunk.
+        let limit = budget.total - 1;
+        let small = quote(&req, limit);
+        assert!(!small.has_errors(), "{:?}", small.issues);
+        assert_eq!(small.effective.max_seqs, 2);
+        assert_eq!(small.effective.native_chunk, Some(2048));
+        assert_eq!(small.effective.sched_chunk, 2048);
+        req.max_seqs = MaxSeqs::Auto;
+        let auto = quote(&req, limit);
+        assert_eq!(auto.effective.max_seqs, 1);
+        assert_eq!(auto.effective.native_chunk, Some(4096));
+        req.max_seqs = MaxSeqs::Fixed(1);
+        assert_eq!(quote(&req, limit).effective.native_chunk, Some(4096));
+
+        // One serial graph fits 512K. Keeping a spare media history would
+        // force narrower rows. An explicit partial lane still keeps both.
+        req.ctx = 524_288;
+        req.max_seqs = MaxSeqs::Auto;
+        let single = quote(&req, 118 * GIB);
+        assert_eq!(single.effective.native_chunk, Some(4096));
+        assert_eq!(single.quote.unwrap().media_reserve, 0);
+        req.prefix_reuse = PrefixReuse::Partial;
+        let partial = quote(&req, 118 * GIB);
+        assert!(partial.quote.unwrap().media_reserve > 0);
+        assert!(partial.effective.native_chunk.unwrap() < 4096);
+        req.prefix_reuse = PrefixReuse::Auto;
+
+        // A native history, aligned Q8 weights and DFly fit the 4K workspace.
+        req.ctx = 1_048_576;
+        req.max_seqs = MaxSeqs::Auto;
+        let native = quote(&req, 118 * GIB);
+        assert!(!native.has_errors(), "{:?}", native.issues);
+        assert_eq!(native.effective.native_chunk, Some(4096));
+        assert_eq!(native.effective.max_seqs, 1);
+
+        req.ctx = 65_536;
+        req.max_seqs = MaxSeqs::Fixed(1);
+        let _pin = EnvGuard::set("DS4_HY4_PREFILL_CHUNK", "1024");
+        assert_eq!(quote(&req, limit).effective.native_chunk, Some(1024));
+        req.native_chunk = Some(2048);
+        assert_eq!(quote(&req, limit).effective.native_chunk, Some(2048));
     }
 
     #[test]

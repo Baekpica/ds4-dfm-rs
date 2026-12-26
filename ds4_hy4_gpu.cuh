@@ -2,6 +2,7 @@
  * All leaf launches run on the calling graph's stream. */
 #include "ds4_hy4.h"
 #include "cuda/hy4_moe.cuh"
+#include "cuda/axk2_topk.cuh"
 #include <cub/block/block_radix_sort.cuh>
 
 namespace hy4 {
@@ -1257,18 +1258,122 @@ __global__ void index_scores(float *tile, const float *q, const float *weights, 
         }
     }
     if (!lane) {
-        tile[row * 1024 + j] = score;
+        tile[row * (gridDim.x * 8) + j] = score;
     }
 }
+// Wide radix selection orders ties by group ID. Restore score order for
+// attention and draft seeds. The last slot in each 512-entry row is padding.
+__global__ void index_order(int *ids, const float *tile, unsigned stride) {
+    using Sort = cub::BlockRadixSort<float, 128, 4, int>;
+    __shared__ typename Sort::TempStorage scratch;
+    ids += 512 * blockIdx.x;
+    tile += stride * blockIdx.x;
+    float scores[4];
+    int keys[4];
+    #pragma unroll
+    for (unsigned i = 0; i < 4; ++i) {
+        keys[i] = ids[4 * threadIdx.x + i];
+        scores[i] = tile[keys[i]];
+    }
+    Sort(scratch).SortDescending(scores, keys);
+    #pragma unroll
+    for (unsigned i = 0; i < 4; ++i) {
+        ids[4 * threadIdx.x + i] = keys[i];
+    }
+}
+
 __global__ void __launch_bounds__(GLMVQ_IDX_THREADS) index_mma(float *tile, const float *q,
         const float *w, const bf16 *groups, unsigned count, unsigned rows, unsigned pos, unsigned first) {
     glmvq_index_tile<bf16, true>(tile, q, w, groups + (uint64_t)first * 128, count, rows, pos, first);
 }
 
+__global__ void __launch_bounds__(GLMVQ_IDW_THREADS, 1) index_walk(float *tile, const float *q,
+        const float *w, const bf16 *groups, unsigned count, unsigned rows, unsigned pos, unsigned first) {
+    glmvq_walk_rows<true>(tile, q, w, groups + (uint64_t)first * 128, count, rows, pos,
+                          1024 / GLMVQ_IDW_POOLS, first);
+}
+
+// The older 511 entries are sorted and precede this slice on ties. Only
+// strict improvements can displace them. Rank a short list directly, or
+// leave the original rows untouched for the stable block sort.
+__device__ __forceinline__ bool index_insert(int *ids, float *best, const float *tile, unsigned first) {
+    constexpr unsigned limit = 32;
+    __shared__ unsigned count, added[limit];
+    __shared__ float top[limit];
+    const unsigned t = threadIdx.x;
+    if (!t) { count = 0; }
+    const float floor = best[510];
+    __syncthreads();
+    #pragma unroll
+    for (unsigned i = 0; i < 8; ++i) {
+        const unsigned j = i * 128 + t;
+        const float v = tile[j];
+        if (v > floor) {
+            const unsigned k = atomicAdd(&count, 1u);
+            if (k < limit) {
+                top[k] = v;
+                added[k] = first + j;
+            }
+        }
+    }
+    __syncthreads();
+    const unsigned n = count;
+    if (n > limit) { return false; }
+    if (!n) { return true; }
+
+    unsigned rank = 511;
+    if (t < n) {
+        unsigned lo = 0, hi = 511;
+        const float v = top[t];
+        #pragma unroll
+        for (unsigned k = 0; k < 9; ++k) {
+            const unsigned mid = (lo + hi) / 2;
+            if (best[mid] >= v) { lo = mid + 1; } else { hi = mid; }
+        }
+        rank = lo;
+        for (unsigned i = 0; i < n; ++i) {
+            rank += top[i] > v || (top[i] == v && added[i] < added[t]);
+        }
+    }
+    float old[4];
+    int keys[4];
+    unsigned pos[4];
+    #pragma unroll
+    for (unsigned i = 0; i < 4; ++i) {
+        const unsigned j = t + 128 * i;
+        old[i] = j < 511 ? best[j] : -INFINITY;
+        keys[i] = j < 511 ? ids[j] : -1;
+        pos[i] = j;
+    }
+    for (unsigned k = 0; k < n; ++k) {
+        #pragma unroll
+        for (unsigned i = 0; i < 4; ++i) {
+            pos[i] += top[k] > old[i];
+        }
+    }
+    __syncthreads();
+    if (rank < 511) {
+        best[rank] = top[t];
+        ids[rank] = (int)added[t];
+    }
+    #pragma unroll
+    for (unsigned i = 0; i < 4; ++i) {
+        if (pos[i] < 511) {
+            best[pos[i]] = old[i];
+            ids[pos[i]] = keys[i];
+        }
+    }
+    return true;
+}
+
+template <bool Insert>
 __global__ void index_merge(int *ids, float *best, const float *tile, unsigned first) {
     using Sort = cub::BlockRadixSort<float, 128, 12, int>;
     __shared__ typename Sort::TempStorage scratch;
     const unsigned r = blockIdx.x;
+    if (Insert && index_insert(ids + r * 512, best + r * 512, tile + r * 1024, first)) {
+        return;
+    }
     float scores[12];
     int values[12];
     for (unsigned i = 0; i < 12; i++) {
@@ -1500,18 +1605,50 @@ extern "C" int ds4_gpu_hy4_pool(ds4_hy4_cache *c, const ds4_gpu_tensor *v, const
 }
 extern "C" int ds4_gpu_hy4_index(ds4_gpu_tensor *ids, ds4_gpu_tensor *tile, ds4_gpu_tensor *best,
                                  const ds4_gpu_tensor *q, const ds4_gpu_tensor *w, const ds4_hy4_cache *c,
-                                 uint32_t pos, uint32_t rows) {
+                                 uint32_t pos, uint32_t rows, ds4_hy4_family family) {
     constexpr unsigned smem = (GLMVQ_IDX_ROWS * 16 + GLMVQ_IDX_POOLS) * GLMVQ_IDX_PITCH *
                               sizeof(hy4::bf16) + GLMVQ_IDX_ROWS * 16 * sizeof(float);
     static const bool supported = cudaFuncSetAttribute(hy4::index_mma, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                                        smem) == cudaSuccess;
     const char *env = getenv("DS4_HY4_INDEX_MMA");
     const bool mma = supported && rows >= 16 && !(env && strcmp(env, "0") == 0);
+    // A CTA walks all eight pool tiles with the same queries. Short
+    // batches need the older grid to fill the SMs.
+    static const bool walk_smem = g_cuda_sm121 &&
+        cudaFuncSetAttribute(hy4::index_walk, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                             GLMVQ_IDW_SMEM) == cudaSuccess;
+    const char *hint = getenv("DS4_HY41_INDEX_WALK");
+    const bool walk = g_cuda_sm121 && family == DS4_HY41_VQ && rows >= 512 && walk_smem &&
+                      (!hint || strcmp(hint, "0"));
+    const dim3 grid = walk ? dim3((rows + GLMVQ_IDW_ROWS - 1) / GLMVQ_IDW_ROWS)
+                           : dim3(1024 / GLMVQ_IDX_POOLS, (rows + GLMVQ_IDX_ROWS - 1) / GLMVQ_IDX_ROWS);
+    const auto score = walk ? hy4::index_walk : hy4::index_mma;
+    const char *insert = getenv("DS4_HY41_INDEX_INSERT");
+    const bool sparse = g_cuda_sm121 && family == DS4_HY41_VQ && rows >= 512 && (!insert || strcmp(insert, "0"));
     const uint32_t groups = (pos + rows - 1) / 4;
+    // Decode can fit the full score row in prefill scratch. Select once
+    // across the history instead of serializing a sort per 1,024 groups.
+    constexpr unsigned parts = 32;
+    const unsigned stride = (groups + 7) / 8 * 8;
+    const char *wide = getenv("DS4_HY41_INDEX_WIDE");
+    if (g_cuda_sm121 && family == DS4_HY41_VQ && rows <= 8 && groups >= 8192 &&
+        tile->bytes >= (uint64_t)rows * stride * sizeof(float) &&
+        best->bytes >= (uint64_t)rows * axk2_topk_wide_words(parts) * sizeof(uint32_t) &&
+        (!wide || strcmp(wide, "0"))) {
+        const auto stream = ds4_current_stream();
+        hy4::index_scores<<<dim3(stride / 8, rows), 256, 0, stream>>>(
+            (float *)tile->ptr, (const float *)q->ptr, (const float *)w->ptr,
+            (const hy4::bf16 *)c->groups->ptr, pos, 0);
+        if (!cuda_ok(axk2_topk_wide<512>((uint32_t *)ids->ptr, (float *)tile->ptr, rows, groups, stride,
+                                        (uint32_t *)best->ptr, parts, stream), "Hy4.1 index select")) {
+            return 0;
+        }
+        hy4::index_order<<<rows, 128, 0, stream>>>((int *)ids->ptr, (float *)tile->ptr, stride);
+        return cuda_ok(cudaGetLastError(), "Hy4.1 index order");
+    }
     for (uint32_t first = 0; first < groups; first += 1024) {
         if (mma) {
-            const dim3 grid(1024 / GLMVQ_IDX_POOLS, (rows + GLMVQ_IDX_ROWS - 1) / GLMVQ_IDX_ROWS);
-            hy4::index_mma<<<grid, GLMVQ_IDX_THREADS, smem, ds4_current_stream()>>>(
+            score<<<grid, GLMVQ_IDX_THREADS, walk ? GLMVQ_IDW_SMEM : smem, ds4_current_stream()>>>(
                 (float *)tile->ptr, (const float *)q->ptr, (const float *)w->ptr,
                 (const hy4::bf16 *)c->groups->ptr, std::min(1024u, groups - first), rows, pos, first);
         } else {
@@ -1519,8 +1656,9 @@ extern "C" int ds4_gpu_hy4_index(ds4_gpu_tensor *ids, ds4_gpu_tensor *tile, ds4_
                 (float *)tile->ptr, (const float *)q->ptr, (const float *)w->ptr,
                 (const hy4::bf16 *)c->groups->ptr, pos, first);
         }
-        hy4::index_merge<<<rows, 128, 0, ds4_current_stream()>>>((int *)ids->ptr, (float *)best->ptr,
-                                                                 (const float *)tile->ptr, first);
+        const auto merge = sparse && first >= 16384 ? hy4::index_merge<true> : hy4::index_merge<false>;
+        merge<<<rows, 128, 0, ds4_current_stream()>>>((int *)ids->ptr, (float *)best->ptr,
+                                                       (const float *)tile->ptr, first);
     }
     return cuda_ok(cudaGetLastError(), "Hy4 top complete groups");
 }

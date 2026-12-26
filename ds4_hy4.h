@@ -101,7 +101,7 @@ int ds4_gpu_hy4_pool(ds4_hy4_cache *cache, const ds4_gpu_tensor *values, const d
                      uint32_t rows);
 int ds4_gpu_hy4_index(ds4_gpu_tensor *selected, ds4_gpu_tensor *tiles, ds4_gpu_tensor *best,
                       const ds4_gpu_tensor *q, const ds4_gpu_tensor *w, const ds4_hy4_cache *cache,
-                      uint32_t pos, uint32_t rows);
+                      uint32_t pos, uint32_t rows, ds4_hy4_family family);
 int ds4_gpu_hy4_attention(ds4_gpu_tensor *out, ds4_gpu_tensor *pack, const ds4_gpu_tensor *q_abs,
                           const ds4_gpu_tensor *q, const ds4_hy4_cache *cache, const ds4_gpu_tensor *selected,
                           const float *sinks, uint32_t pos, uint32_t rows, uint32_t heads, int draft);

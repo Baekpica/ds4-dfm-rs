@@ -87,7 +87,23 @@ static void hy4_draft_bind(ds4_hy4_draft *d, const ds4_model *m) {
 static bool hy4_sparse(uint32_t layer) { return layer == 0 || layer % 4 == 1; }
 static bool hy4_engram(uint32_t layer) { return layer % 10 == 1 && layer <= 31; }
 
+// At tight budgets keep the D2R prefill weights. All projections retain
+// their original Q8 blocks, including the decode-only head.
+static bool hy41_raw_q8(const ds4_tensor *t) {
+    if (!hy41() || t->type != DS4_TENSOR_Q8_0 || t->ndim != 2) { return false; }
+    const char *mode = getenv("DS4_HY41_Q8_PREFILL");
+    return mode && !strcmp(mode, "1") &&
+           (t->dim[0] > 4096 || t->dim[1] < 2048 || t->dim[1] > 16384);
+}
+
 static void hy4_bind(ds4_weights *w, const ds4_model *m) {
+    if (hy41() && m->tensor_traits) {
+        for (uint64_t i = 0; i < m->n_tensors; i++) {
+            if (hy41_raw_q8(&m->tensors[i])) {
+                m->tensor_traits[i] &= (uint8_t)~DS4_TCAT_ARTIFACT_ADDITIVE;
+            }
+        }
+    }
     w->token_embd = required_tensor(m, "token_embd.weight");
     w->output = required_tensor(m, "output.weight");
     w->output_norm = required_tensor(m, "output_norm.weight");
@@ -164,7 +180,7 @@ static void hy4_bind(ds4_weights *w, const ds4_model *m) {
 }
 
 /* Same schema prices and allocates scratch, independent of context length. */
-#define HY4_BUFFERS(X) \
+#define HY4_MAIN(X) \
     X(streams, 12288, float) \
     X(embed, 3072, uint16_t) \
     X(records, hy4_engram_bytes() * 4, uint8_t) \
@@ -179,7 +195,6 @@ static void hy4_bind(ds4_weights *w, const ds4_model *m) {
     X(qa, 1024, float) \
     X(q, 64 * 256, float) \
     X(kv, 576, float) \
-    X(attn_gate, 64 * 256, float) \
     X(absorbed, 64 * 512, float) \
     X(attended, 64 * 512, float) \
     X(packed, 64 * 512, uint16_t) \
@@ -195,14 +210,17 @@ static void hy4_bind(ds4_weights *w, const ds4_model *m) {
     X(experts, 16, int32_t) \
     X(weights, 16, float) \
     X(latent, 1536, float) \
-    X(ff_gate, 16 * 1536, float) \
-    X(ff_up, 16 * 1536, float) \
-    X(ff_mid, 16 * 1536, float) \
     X(shared, 3072, float)
 
-// The host publishes its fitted cap; 2,048 rows is the standalone default.
+#define HY4_PHASE(X) \
+    X(attn_gate, 64 * 256, float) \
+    X(ff_gate, 16 * 1536, float) \
+    X(ff_up, 16 * 1536, float) \
+    X(ff_mid, 16 * 1536, float)
+
+// Match the Rust defaults for standalone sessions. The server publishes its fitted cap.
 static uint32_t hy4_prefill_cap(uint32_t ctx) {
-    uint32_t cap = 2048;
+    uint32_t cap = hy41() ? 4096 : 2048;
     const char *value = getenv("DS4_HY4_PREFILL_CHUNK");
     if (value && *value) {
         char *end = NULL;
@@ -236,7 +254,8 @@ static ds4_context_memory hy4_memory(uint32_t ctx, uint32_t cap) {
     m.compressed_bytes +=
         (uint64_t)12 * (((uint64_t)ctx + 3) / 4 * 256 + (uint64_t)hy4_recent(ctx, cap) * 259 * 4);
 #define HY4_PRICE(field, cols, type) m.scratch_bytes += (uint64_t)cap * (cols) * sizeof(type);
-    HY4_BUFFERS(HY4_PRICE)
+    HY4_MAIN(HY4_PRICE)
+    if (!hy41()) { HY4_PHASE(HY4_PRICE) }
 #undef HY4_PRICE
     m.raw_bytes += (1 + hy4_block()) * HY4_SEED_BYTES;
     m.scratch_bytes += (uint64_t)hy4_logit_rows() * 120832 * sizeof(float);

@@ -61,9 +61,13 @@ The published [Qwen3.8 Flash Next Base FP8-PLE measurements](../models/qwen38-pl
 
 ## Hy4.1-flash VQ
 
-One DGX Spark averaged **1,170.21 prefill and 21.69 decode tok/s** with the Q8_0 DFly2.1 drafter at depth two. Each of 32 points adds 2,048 tokens to one history and generates 128 greedy tokens. The release uses HSS4 experts at 5.125 bits per weight, SSD Engram, FP8 sparse latent KV and 2,048-row chunks. Prefill ranged from 1,134.72 to 1,210.53 tok/s. Decode ranged from 18.82 to 29.58. The confidence head kept up to two drafts per step, averaging 1.57 emitted tokens per verification. [CSV](../../speed-bench/gb10_spark_hy41_vq_77f0d9fe.csv) · [Receipt](../../speed-bench/gb10_spark_hy41_vq_77f0d9fe.meta.txt)
+One GB10 averaged **1,347.2 prefill and 21.32 decode tok/s** with a 4,096-token cap and Q8_0 DFly2.1 at depth two. Each of the 32 requests processed the entire prompt from empty KV, then generated 128 greedy tokens. Cold prefill at 64K was 1,341.5 tok/s. [Samples, paired caps and hardware](hy41-vq-spark-64k-2026-12-26/README.md)
 
-![Hy4.1-flash VQ incremental prefill and DFly2.1 decode](../../speed-bench/gb10_spark_hy41_vq_77f0d9fe_ts.svg)
+![Hy4.1-flash VQ full prompt prefill and DFly2.1 decode](hy41-vq-spark-64k-2026-12-26/throughput.png)
+
+With one 1M history, 320 requests averaged **983.3 new tokens/s** over prefill time. At 960K and above the same 4K cap reached 832.4 tok/s, up from 620.9 before the index changes. [Growth curve and limits](hy41-vq-spark-64k-2026-12-26/README.md#growing-one-history)
+
+The earlier incremental run averaged **1,170.21 prefill and 21.69 decode tok/s**. Each point added 2,048 tokens to one history and generated 128 tokens. [Earlier graph](../../speed-bench/gb10_spark_hy41_vq_77f0d9fe_ts.svg) · [CSV](../../speed-bench/gb10_spark_hy41_vq_77f0d9fe.csv) · [Receipt](../../speed-bench/gb10_spark_hy41_vq_77f0d9fe.meta.txt)
 
 Without drafting, the same build measured **1,171.91 / 18.56 tok/s**. Reading 10.20 GB of weights per token bounds plain decode near 23.5 tok/s at 240 GB/s. Each extra verify row can add 2.98 GB in routed weights. The realized gain depends on acceptance and expert overlap. [Target-only CSV](../../speed-bench/gb10_spark_hy41_vq_77f0d9fe_plain.csv) · [Receipt](../../speed-bench/gb10_spark_hy41_vq_77f0d9fe_plain.meta.txt) · [Paired builds, text and visual latency](../evidence/campaigns/2026-12/hy41-optimization.md) · [Original port](../evidence/campaigns/2026-12/hy41-flash-gb10.md)
 

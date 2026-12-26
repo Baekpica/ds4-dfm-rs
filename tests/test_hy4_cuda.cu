@@ -141,15 +141,21 @@ static void attention(bool fp8, unsigned heads, unsigned pos, bool draft, unsign
         ds4_gpu_tensor_free(t);
     }
 }
-static void index_top() {
-    constexpr unsigned n = 19, pos = 4087, count = (pos + n - 1) / 4;
-    auto *q = tensor(n * 16 * 128 * 4), *w = tensor(n * 16 * 4), *tile = tensor(n * 1024 * 4);
-    auto *ids = tensor(n * 512 * 4), *best = tensor(n * 512 * 4);
+// The last slice adds tied winners one at a time, crossing the insertion limit.
+static void index_top(unsigned n, unsigned pos, unsigned ties = 0) {
+    const unsigned count = (pos + n - 1) / 4;
+    const unsigned scratch = n <= 8 ? 512 : n;
+    auto *q = tensor(n * 16 * 128 * 4), *w = tensor(n * 16 * 4), *tile = tensor(scratch * 1024 * 4);
+    auto *ids = tensor(n * 512 * 4), *best = tensor(scratch * 512 * 4);
     ds4_hy4_cache cache = {};
     cache.groups = tensor(count * 128 * 2);
     std::vector<__nv_bfloat16> keys(count * 128);
     std::vector<float> queries(n * 16 * 128), weights(n * 16, 1.f);
     for (unsigned j = 0; j < count; ++j) {
+        if (ties) {
+            keys[j * 128] = __float2bfloat16(j >= ties ? 2 : 1);
+            continue;
+        }
         keys[j * 128] = __float2bfloat16(j / 128);
         keys[j * 128 + 1] = __float2bfloat16(j % 128);
     }
@@ -161,12 +167,15 @@ static void index_top() {
     upload(q, queries);
     upload(w, weights);
     upload(cache.groups, keys);
-    check(ds4_gpu_hy4_index(ids, tile, best, q, w, &cache, pos, n), "pooled index");
+    check(ds4_gpu_hy4_index(ids, tile, best, q, w, &cache, pos, n, DS4_HY41_VQ), "pooled index");
     std::vector<int> selected(n * 512);
     check(ds4_gpu_tensor_read(ids, 0, selected.data(), selected.size() * 4), "read index");
     for (unsigned i = 0; i < n; ++i) {
+        const unsigned visible = (pos + i) / 4;
+        const unsigned winners = visible - ties;
         for (unsigned j = 0; j < 511; ++j) {
-            check(selected[i * 512 + j] == int((pos + i) / 4 - j - 1), "top 511 complete groups");
+            const unsigned expected = ties ? (j < winners ? ties + j : j - winners) : visible - j - 1;
+            check(selected[i * 512 + j] == int(expected), "top 511 complete groups");
         }
     }
     for (auto *t : {q, w, tile, ids, best, cache.groups}) { ds4_gpu_tensor_free(t); }
@@ -176,7 +185,8 @@ static void index_top() {
 // results bit for bit, from F32 or BF16 input rows.
 static void verify_rows() {
     constexpr unsigned in = 3072, outs = 1536;
-    std::vector<__nv_bfloat16> w((size_t)in * outs);
+    // The next map has the same size. Keep this address distinct for the CUDA map cache.
+    static std::vector<__nv_bfloat16> w((size_t)in * outs);
     for (size_t i = 0; i < w.size(); i++) {
         w[i] = __float2bfloat16(float(int(i * 2654435761u % 2001) - 1000) / 1024.f);
     }
@@ -683,7 +693,12 @@ int main() {
     // The rows check maps a host weight buffer; copy it like a resident model.
     setenv("DS4_CUDA_COPY_MODEL", "1", 1);
     check(ds4_gpu_init(), "CUDA initialization");
-    index_top();
+    index_top(19, 4087);
+    index_top(1, 65539);
+    index_top(3, 65539);
+    index_top(8, 65539, 16384);
+    index_top(1025, 8191);
+    index_top(1025, 4 * 16384, 16384);
     verify_rows();
     bf16_router();
     q8_heads();

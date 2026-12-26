@@ -47,7 +47,7 @@ model=Hy4.1-flash-VQ-GGUF
 
 Context defaults to the source's 1,048,576 tokens. Text banks, prefix reuse, snapshots and disk KV use the common `--max-seqs`, `--prefix-reuse`, `--kv-disk-dir` and `--kv-disk-space` options and Hy4's payloads; a snapshot's identity includes the manifest, the Engram tables, the chat template and the tokenizer configuration.
 
-Visual requests use the serial lane. GB10 queues file reads on the first frame and uses tiled attention from 1,024 patches. Consecutive frames with identical decoded pixels share a projection. A retained prefix can skip projection only when it covers all visuals and matches their positions and pixels. The media lane still reports zero cached tokens. [HTTP checks](../evidence/campaigns/2026-12/hy41-optimization.md#http-comparison)
+Visual requests use the serial lane. Once text banks drain, a matching serial graph shares their workspace and keeps its own history. GB10 queues file reads on the first frame and uses tiled attention from 1,024 patches. Consecutive frames with identical decoded pixels share a projection. A retained prefix can skip projection only when it covers all visuals and matches their positions and pixels. The media lane still reports zero cached tokens. [HTTP checks](../evidence/campaigns/2026-12/hy41-optimization.md#http-comparison)
 
 `--mtp` takes one DFly2.1 file and `--mtp-draft` one to seven drafts. Depth two is the measured configuration on GB10. Each extra verify row can add 2.98 GB of expert reads before reuse. The Q8_0 file is 0.68 GiB smaller than BF16 and reproduced the reference's draft slots within 3 %.
 
@@ -57,7 +57,9 @@ At 4,096 context `ds4 --serving-check` passed 11 items with the Q8_0 drafter and
 
 ## Performance
 
-Each row uses one process for 32 incremental frontiers from 2K to 64K. Each point adds 2,048 new tokens in one chunk and generates 128 greedy tokens.
+At the 4,096-row default, 32 full prompts from 2K to 64K averaged **1,347.2 prefill and 21.32 decode tok/s** with Q8_0 DFly2.1. In a separate server run, 320 growing prompts reached 1,048,320 tokens with 319 exact reuse hits. New text in the final 20 requests ran at 832.4 tok/s, up from 620.9 before the [index changes](../knowledge/attention/dsa.md). Minimum host availability was 4.84 GiB with a 4 GiB floor. [Both curves and limits](../benchmarks/hy41-vq-spark-64k-2026-12-26/README.md)
+
+The earlier 2K-cap sweep added 2,048 new tokens at each of 32 frontiers and generated 128 greedy tokens.
 
 | Configuration | Prefill tok/s | Decode tok/s | Tokens per verify |
 |---|---:|---:|---:|
@@ -66,7 +68,9 @@ Each row uses one process for 32 incremental frontiers from 2K to 64K. Each poin
 
 A decoded token reads 10.20 GB of weights, which bounds plain decode near 23.5 tok/s at GB10's 240 GB/s. [Graph and receipts](../benchmarks/performance.md#hy41-flash-vq) · [Speed and numerical gates](../evidence/campaigns/2026-12/hy41-optimization.md)
 
-For long prompts in a single plain session, `DS4_HY4_PREFILL_CHUNK=4096` raised cold 16K prefill 8.5% with about 2.0 GiB less memory available. It can change output. The default remains 2,048. [Sizing and limits](../evidence/campaigns/2026-12/hy41-optimization.md#chunk-size)
+Hy4.1 now defaults to a 4,096-token prefill cap. A 512-token suffix runs immediately in one pass. A 5,000-token suffix takes 4,096 then 904 rows. At 16K this raised cold prefill 8.5%. With shared buffers the extra rows cost 1.09 GiB per workspace. Chunk boundaries can change logits and generated tokens. Use `DS4_HY4_PREFILL_CHUNK=2048` for the previous cap.
+
+The server prices one bank first in auto mode. It can keep a second if memory permits. If reserving a media history would shrink the cap, automatic width and reuse can share one serial history. An explicit bank count or partial reuse takes priority. The planner halves the default down to 512 rows if needed. Check the effective `native_chunk` and `sched_chunk` with `--check-config`. The CLI and benchmark use the standalone cap, bounded by context. Hy4 MXQ stays at 2,048. [Sizing and limits](../evidence/campaigns/2026-12/hy41-optimization.md#chunk-size)
 
 ## Quality
 
@@ -80,6 +84,10 @@ The single-row reduction, adaptive verification widths and large-frame attention
 
 The [Hy4 switches](hy4-flash-mxq.md) apply. `DS4_HY4_FP16_MOE=0` and the MMQ expert switches have no effect on `HSS4` experts.
 
+- `DS4_HY41_Q8_PREFILL=1` keeps aligned Q8 copies for 170 dense prefill matrices. The CUDA server selects this for a local serial history under [memory pressure](../evidence/campaigns/2026-12/hy41-optimization.md#fitting-native-history). Set it to `0` for all 377 or use `DS4_CUDA_NO_Q8_ALIGNED=1` for none.
+- `DS4_HY41_INDEX_WALK=0` disables query reuse at 512 or more rows. [GB10](../evidence/campaigns/2026-12/hy41-optimization.md#reuse-indexpool-queries)
+- `DS4_HY41_INDEX_INSERT=0` always sorts 1,024 new groups, even when at most 32 can enter the top 511. [GB10](../evidence/campaigns/2026-12/hy41-optimization.md#update-a-short-list-of-winners)
+- `DS4_HY41_INDEX_WIDE=0` restores serial slices for one to eight rows from 8,192 groups. [GB10](../evidence/campaigns/2026-12/hy41-optimization.md#select-once-for-decode)
 - `DS4_HY41_HSS_FIXED=0` restores runtime HSS4 strides. [Measurements](../evidence/campaigns/2026-12/hy41-optimization.md)
 - `DS4_HY41_HSS_PREFETCH=0` disables HSS4 activation lookahead from 64 rows.
 - `DS4_HY41_GATE_OUT=0` restores the float intermediate for [Q8 output projections](../knowledge/kernels/fused-dequant.md).
