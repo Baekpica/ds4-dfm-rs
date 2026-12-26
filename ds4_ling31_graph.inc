@@ -103,7 +103,7 @@ typedef struct {
      * the pipelined prefill range attention (DS4_LING31_FA_PIPE=0: Ling-3.0's,
      * bit-identical) and SSD embedding row prefetch (DS4_LING31_EMBED_PREFETCH=0,
      * bit-identical). Latent rows are FP8 (ling31_latent_mode). */
-    bool vision_prefetch; // Pending until the first media request.
+    bool vision_prefetch; // DS4_LING32_VIT_PREFETCH=0: the GPU faults the tower's pages in.
     bool fused, qkv_bf16, flash, pipe, split_rope, flat_k, router_tf32, q4_many, norm_bf16, residual_bf16, fold, embed_prefetch;
     ds4_l31_latent latent_mode;
     ds4_ling_route route_mode;

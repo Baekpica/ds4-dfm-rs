@@ -169,9 +169,13 @@ enum { L3V_VIT_LAYERS = 27, L3V_VIT_HIDDEN = 1152, L3V_VIT_FF = 4304,
 static const float L3V_IMAGE_MEAN[3] = {0.48145466f, 0.4578275f, 0.40821073f};
 static const float L3V_IMAGE_STD[3] = {0.26862954f, 0.26130258f, 0.27577711f};
 
+/* Where a step's tensors lie in the file: the writer keeps a block's together. */
+typedef struct { uint64_t first, end; } ds4_ling3vl_vision_range;
+
 typedef struct {
     uint64_t ln1_w, ln1_b, qkv_w, qkv_b, out_w, out_b;
     uint64_t ln2_w, ln2_b, up_w, up_b, down_w, down_b;
+    ds4_ling3vl_vision_range range;
 } ds4_ling3vl_vision_layer;
 
 typedef struct {
@@ -180,6 +184,7 @@ typedef struct {
     const ds4_tensor *mm0, *mm2;
     uint64_t mm0_bias, mm2_bias;
     ds4_ling3vl_vision_layer layer[L3V_VIT_LAYERS];
+    ds4_ling3vl_vision_range patch, merger;
     uint32_t width; /* projector output: Ling-3.0 2560, Ling-3.2 4096 */
     bool bound;
 } ds4_ling3vl_vision_weights;
@@ -194,6 +199,7 @@ typedef struct {
     ds4_gpu_tensor *seg_start, *seg_end;
     uint32_t capacity, ff_rows;
     uint64_t bytes;
+    bool read_ahead; // Ling-3.2 on: the CPU reads each block's pages in before the GPU does.
 } ds4_ling3vl_vision;
 
 static const ds4_tensor *ling3vl_vision_tensor(const ds4_model *m,
@@ -219,6 +225,18 @@ static uint64_t ling3vl_vision_offset(const ds4_model *m, const char *name,
                                       uint32_t type, uint32_t ndim,
                                       const uint64_t *dims) {
     return ling3vl_vision_tensor(m, name, type, ndim, dims)->abs_offset;
+}
+
+static ds4_ling3vl_vision_range ling3vl_vision_span(const ds4_model *m, const char *prefix) {
+    ds4_ling3vl_vision_range range = {UINT64_MAX, 0};
+    const size_t n = strlen(prefix);
+    for (uint64_t i = 0; i < m->n_tensors; i++) {
+        const ds4_tensor *t = &m->tensors[i];
+        if (t->name.len < n || memcmp(t->name.ptr, prefix, n)) { continue; }
+        range.first = t->abs_offset < range.first ? t->abs_offset : range.first;
+        range.end = t->abs_offset + t->bytes > range.end ? t->abs_offset + t->bytes : range.end;
+    }
+    return range;
 }
 
 static void ling3vl_vision_bind_width(ds4_ling3vl_vision_weights *w,
@@ -277,7 +295,11 @@ static void ling3vl_vision_bind_width(ds4_ling3vl_vision_weights *w,
         L3V_VIT_BIND(down_w, "ffn_down.weight", DS4_TENSOR_BF16, 2, down_w);
         L3V_VIT_BIND(down_b, "ffn_down.bias", DS4_TENSOR_F32, 1, vec);
 #undef L3V_VIT_BIND
+        snprintf(name, sizeof(name), "v.blk.%u.", il);
+        l->range = ling3vl_vision_span(m, name);
     }
+    w->patch = ling3vl_vision_span(m, "v.p"); // patch, position and post_ln
+    w->merger = ling3vl_vision_span(m, "mm.");
     w->width = width;
     w->bound = true;
 }
@@ -431,6 +453,22 @@ static bool ling3vl_vision_pack(const uint8_t *rgb, uint32_t width,
 }
 
 /* The MLP is per row: it runs over norm -> layer_out in ff_rows chunks. */
+/* Reads a byte of every page of a range the GPU is about to use in place. The
+ * kernel maps file pages ahead, and ages them where memory is short, with
+ * their access flag clear, and the GPU's first read of such a page is a fault
+ * (0.55 s over the tower, against 3-24 ms). Block by block, so a host that
+ * cannot keep the whole tower in its page cache still streams it. */
+static void ling3vl_vision_read(const ds4_ling3vl_vision *v, const ds4_model *m, ds4_ling3vl_vision_range range) {
+#ifndef __APPLE__
+    if (!v->read_ahead) { return; }
+    const uint64_t page = (uint64_t)sysconf(_SC_PAGESIZE), first = range.first / page * page;
+    ds4_gpu_l32_prefetch(m->map + first, range.end - first);
+    for (uint64_t at = first; at < range.end; at += page) { (void)*(volatile const uint8_t *)(m->map + at); }
+#else
+    (void)v; (void)m; (void)range;
+#endif
+}
+
 static bool ling3vl_vision_mlp(ds4_ling3vl_vision *v, const ds4_model *m,
                                const ds4_ling3vl_vision_layer *l, uint32_t p) {
     const uint64_t row = (uint64_t)L3V_VIT_HIDDEN * sizeof(float);
@@ -503,6 +541,7 @@ static bool ling3vl_vision_forward(ds4_ling3vl_vision *v, const ds4_model *m,
     if (!v || !m || !w || !w->bound || !patches || patches > v->capacity ||
         patches % 4u) { return false; }
     const uint32_t p = patches, merged = patches / 4u, width = w->width;
+    ling3vl_vision_read(v, m, w->patch);
     if (!ling3vl_vision_embed(v, m, w, p) ||
         /* A still image duplicates the frame across the temporal axis, so the
          * two Conv3D halves see the same pixels; a video pair feeds each half
@@ -517,6 +556,7 @@ static bool ling3vl_vision_forward(ds4_ling3vl_vision *v, const ds4_model *m,
     }
     for (uint32_t il = 0; il < L3V_VIT_LAYERS; il++) {
         const ds4_ling3vl_vision_layer *l = &w->layer[il];
+        ling3vl_vision_read(v, m, l->range);
         const bool ok =
             ds4_gpu_qwen4exp_vision_layernorm_tensor(
                 v->norm, v->hidden, m->map, m->size, l->ln1_w, l->ln1_b, p,
@@ -548,6 +588,7 @@ static bool ling3vl_vision_forward(ds4_ling3vl_vision *v, const ds4_model *m,
     /* The merger norm is per patch; the projection then reads each 2x2 block
      * as one 4608-wide row.  mm.0 already lands in the language width, so the
      * second projection is square. */
+    ling3vl_vision_read(v, m, w->merger);
     return ds4_gpu_qwen4exp_vision_layernorm_tensor(
                v->norm, v->hidden, m->map, m->size, w->post_ln_w, w->post_ln_b,
                p, L3V_VIT_HIDDEN, L3V_VIT_LN_EPS) &&

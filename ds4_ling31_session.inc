@@ -64,13 +64,10 @@ static bool ling32_media_encode(ds4_session *s, const ds4_ling32_span *spans, ui
         rows += span->rows;
     }
     if (!rows) { return true; }
-    if (g->vision_prefetch) {
-        ds4_gpu_l32_prefetch(e->vision_model.map, e->vision_model.size);
-        g->vision_prefetch = false;
-    }
     media->features = ds4_gpu_tensor_alloc((uint64_t)rows * L31_EMBD * sizeof(uint16_t));
     ds4_ling3vl_vision *v = &s->ling3vl_vision;
     bool ok = media->features && ling3vl_vision_pair(v, most, L31_EMBD, g->row_slab);
+    v->read_ahead = g->vision_prefetch;
     for (uint32_t i = 0; ok && i < media->count; i++) {
         const ds4_ling3vl_image_span *span = &media->spans[i];
         ok = span->position + span->rows <= start ||
