@@ -355,7 +355,6 @@ impl crate::Session<'_> {
         }
         let mut hash = Sha256::new();
         let mut spans = Vec::with_capacity(visuals.len());
-        let mut features = Vec::with_capacity(visuals.len());
         let mode = if self.shape.variant == crate::Variant::Hy41FlashVq
             && std::env::var_os("DS4_HY41_REPEAT_FRAME").is_none_or(|v| v != "0")
         {
@@ -380,20 +379,20 @@ impl crate::Session<'_> {
                 hash.update(x.to_le_bytes());
             }
             hash.update(&v.rgb);
-            let out = self.project_hy4(v, mode)?;
             spans.push(ds4_sys::ds4_hy4_span {
                 start,
                 frames: v.frames,
                 height: v.height / 32,
                 width: v.width / 32,
                 token: v.token,
-                features: out.as_ptr(),
+                features: std::ptr::null(),
             });
-            features.push(out);
         }
         let tag = u64::from_le_bytes(hash.finalize()[..8].try_into().unwrap()).max(1);
         let mut err = [0u8; 512];
-        let rc = unsafe {
+        // SAFETY: Native reads the spans synchronously. Feature pointers are
+        // either all null or backed by the live vectors until sync returns.
+        let mut sync = |spans: &[ds4_sys::ds4_hy4_span]| unsafe {
             ds4_sys::ds4_bridge_hy4_sync_media(
                 self.raw.as_ptr(),
                 ids.as_ptr(),
@@ -405,6 +404,25 @@ impl crate::Session<'_> {
                 err.len(),
             )
         };
+        // A null feature plane asks native to check the media tag, token
+        // prefix and actual ring coverage before changing the session.
+        const NEEDS_FEATURES: i32 = 2;
+        let mut rc = NEEDS_FEATURES;
+        if self.shape.variant == crate::Variant::Hy41FlashVq
+            && self.pos() >= last as i32
+            && std::env::var_os("DS4_HY41_MEDIA_REUSE").is_none_or(|v| v != "0")
+        {
+            rc = sync(&spans);
+        }
+        if rc == NEEDS_FEATURES {
+            let mut features = Vec::with_capacity(spans.len());
+            for (span, &(_, v)) in spans.iter_mut().zip(visuals) {
+                let out = self.project_hy4(v, mode)?;
+                span.features = out.as_ptr();
+                features.push(out);
+            }
+            rc = sync(&spans);
+        }
         self.host.invalidate();
         if rc != 0 {
             return Err(crate::fail(rc, &err));

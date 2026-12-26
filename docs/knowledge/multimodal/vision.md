@@ -26,6 +26,8 @@ For a single full-frame 16 × 72 segment on GB10, Hy4.1 uses the Ling-3.2 BF16 t
 
 When the tower processes frames independently, reuse the preceding projection on an exact RGB match. Preserve every separator and position. Four frames in two runs of color cut Hy4.1 TTFT 15.7% with matching features. [Last-byte regression and MP4 pairs](../../evidence/campaigns/2026-12/hy41-optimization.md#repeated-frames)
 
+Check pixel and layout identity plus actual token and ring coverage before encoding a repeated visual prefix. Hy4.1 saved 73.6% on an invoice resend. The changed screenshot missed and the count changed from 3 to 9. [Hit and miss checks](../../evidence/campaigns/2026-12/hy41-optimization.md#covered-visual-prefixes)
+
 ## Numerical constraints and performance bound
 
 Compare processor output geometry and positions, projected rows, logits and task responses on the identical bytes. Include segment-crossing tiles, multiple inputs, a cache hit and a changed-pixel miss. At Darwin's measured shape, baseline LSU utilization was 92.78% with few bank conflicts. The gain came from fewer shared-load instructions; apply this result only after profiling the actual tile. [Darwin source 7d5ba917 plus recorded diff and gates](../../evidence/campaigns/2026-10/qwen-vision-followup-2026-10-02.md)

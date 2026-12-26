@@ -290,3 +290,38 @@ SigLIP encodes one frame independently. In the dense profile four green frames t
 | Red → blue MP4 | 893.9, 904.3 | 759.0, 756.6 | -15.7% |
 | Two stills | 741.5, 735.1 | 725.1, 731.9 | -1.3% |
 | Final text | 215.7, 215.5 | 215.5, 217.6 | +0.4% |
+
+## Covered visual prefixes
+
+The existing Hy4 media identity hashes span positions, geometry, token kind and every RGB byte. The native prompt sync also checks the live common prefix and window coverage. These checks used to run after encoding all frames. For the invoice resend the large-frame kernel still took 461 ms to project the same pixels before a 55 ms sync.
+
+Hy4.1 first passes validated geometry with null feature pointers when the history is long enough. If the usable prefix does not include the end of the final visual, native returns a miss before it changes the frontier. Rust supplies the features and retries. This uses the existing KV. No pixel or feature cache survives the request.
+
+The encoder ran zero times for the repeated red image, repeated invoice and tax follow-up. The changed screen returned a miss, ran the encoder, and changed the answer from 3 to 9. The same held for red to blue. The covered requests' logits matched full encoding. The serial media lane still reported zero cached tokens in HTTP usage. The encoder call counts and sync traces establish reuse here.
+
+| Request | D ms | E ms | Median change |
+|---|---:|---:|---:|
+| Text, 2,238 tokens | 2099.8, 2099.3 | 2097.7, 2100.7 | -0.0% |
+| Red resend | 247.1, 239.0 | 147.1, 145.7 | -39.8% |
+| Blue | 545.9, 549.0 | 556.6, 577.4 | +3.6% |
+| Changed screen | 1102.7, 1111.0 | 1109.4, 1108.3 | +0.2% |
+| Invoice | 1798.2, 1772.6 | 1774.2, 1783.8 | -0.4% |
+| Invoice resend | 551.9, 565.2 | 147.5, 147.9 | -73.6% |
+| Tax follow-up | 683.4, 694.1 | 284.1, 285.7 | -58.6% |
+| Final text | 215.5, 217.6 | 213.7, 217.0 | -0.6% |
+
+To check cache identity, send `screen.png` then `screen-changed.png` with “How many tasks Failed? Answer only the number.” Then send `document.png` twice with “What is the invoice total, including tax? Answer only the amount including the currency symbol.” Append the assistant answer and ask “How much was the tax? Answer only the amount including the currency symbol.” Each image precedes the question. Expect 3, 9, $385.00, $385.00 and $35.00. The final arithmetic control returned 17.
+
+All 200 requests matched by body hash, content and token usage across the ten processes. Busy clocks 2177–2190 MHz, peak 68.57 °C, at least 7.79 GiB available and full PSI 0.00%. The two-run ranges include scheduler and file-cache variation.
+
+| Selected first deltas, ms | A median | E median | Reduction |
+|---|---:|---:|---:|
+| First red | 1417.7 | 801.6 | 43.5% |
+| Green MP4 | 1083.0 | 813.1 | 24.9% |
+| Red → blue MP4 | 963.2 | 761.8 | 20.9% |
+| Screen | 1347.1 | 1107.4 | 17.8% |
+| Invoice | 2754.0 | 1779.0 | 35.4% |
+| Invoice resend | 1534.4 | 147.7 | 90.4% |
+| Tax follow-up | 1673.1 | 284.9 | 83.0% |
+
+On a changed blue image immediately after a hit, E cost 20 ms more than D (+3.6%, both pairs slower) and 3 ms more than A. The separate diagnostic trace timed every probe miss below 0.01 ms. The source of the extra time remains unresolved. The larger changed screenshot was within 0.2% of D. Keep the probe for the repeated-image and follow-up savings.
