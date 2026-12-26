@@ -63,7 +63,10 @@ const RECIPE_33: &[u8] = b"ling33-hvq8-r12x60-r13x8-q4k-dspark3-visbf16-embssd-v
 const SOURCE_33: &str = "dc830a57e4d00d675978946b7a48f33115a6af6c";
 /// Revisions of inclusionAI/Ling-3.3-flash-dspark a release's drafter parts
 /// may come from. The trunk does not depend on which one.
-const DRAFTERS_33: [&str; 1] = ["5f452e1905d30e78829b2fb0b3bdd9ad461c80db"];
+const DRAFTERS_33: [&str; 2] = [
+    "75169994ab632375fed7c84011b090390ab04abc",
+    "5f452e1905d30e78829b2fb0b3bdd9ad461c80db",
+];
 /// `default` (13-bit books on the layers the release lists) or `all12`,
 /// which maps the 12-bit alternates of those layers and frees 0.94 GiB.
 const PROFILE_ENV: &str = "DS4_LING33_PROFILE";
