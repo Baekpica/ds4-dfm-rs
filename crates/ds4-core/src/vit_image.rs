@@ -400,9 +400,33 @@ fn pack_rows<const P: usize>(
     }
 }
 
+/// Threads of a resize, and the rows that are worth one.
+const RESIZE_WORKERS: usize = 4;
+const RESIZE_WORKER_ROWS: usize = 256;
+
+/// Fills `out`'s rows of `stride` bytes, split over threads: `fill` gets the
+/// first row of its part and the part.
+fn fill_rows(out: &mut [u8], stride: usize, fill: impl Fn(usize, &mut [u8]) + Sync) {
+    let rows = out.len() / stride;
+    let workers = std::thread::available_parallelism()
+        .map_or(1, |n| n.get().min(RESIZE_WORKERS))
+        .min(rows / RESIZE_WORKER_ROWS);
+    if workers < 2 {
+        return fill(0, out);
+    }
+    let share = rows.div_ceil(workers);
+    std::thread::scope(|scope| {
+        for (n, part) in out.chunks_mut(share * stride).enumerate() {
+            let fill = &fill;
+            scope.spawn(move || fill(n * share, part));
+        }
+    });
+}
+
 /// Separable antialiased bicubic (a = -0.5) in 22-bit fixed point; the
 /// horizontal pass runs first, as in Pillow. The vertical pass accumulates
-/// whole rows (exact integer sums, so the order is free).
+/// whole rows (exact integer sums, so the order is free). As in Pillow the
+/// sums fit 32 bits: the kernel's lobes keep them under 1.3 * 255 * 2^22.
 pub fn resize(src: &Rgb, width: u32, height: u32) -> Rgb {
     if src.width == width && src.height == height {
         return Rgb {
@@ -414,43 +438,42 @@ pub fn resize(src: &Rgb, width: u32, height: u32) -> Rgb {
     let horizontal = Axis::new(src.width, width);
     let vertical = Axis::new(src.height, height);
     let (sw, w) = (src.width as usize, width as usize);
-    let round = 1i64 << (RESIZE_PRECISION - 1);
+    let round = 1i32 << (RESIZE_PRECISION - 1);
     let mut tmp = vec![0u8; w * src.height as usize * 3];
-    for (row, out) in src
-        .data
-        .chunks_exact(sw * 3)
-        .zip(tmp.chunks_exact_mut(w * 3))
-    {
-        for (x, out) in out.as_chunks_mut::<3>().0.iter_mut().enumerate() {
-            let (first, taps) = horizontal.taps(x);
-            let mut acc = [round; 3];
-            for (&weight, px) in taps.iter().zip(row[first * 3..].as_chunks::<3>().0) {
-                let weight = i64::from(weight);
-                for (a, &v) in acc.iter_mut().zip(px) {
-                    *a += i64::from(v) * weight;
+    fill_rows(&mut tmp, w * 3, |at, part| {
+        let rows = src.data[at * sw * 3..].chunks_exact(sw * 3);
+        for (row, out) in rows.zip(part.chunks_exact_mut(w * 3)) {
+            for (x, out) in out.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+                let (first, taps) = horizontal.taps(x);
+                let mut acc = [round; 3];
+                for (&weight, px) in taps.iter().zip(row[first * 3..].as_chunks::<3>().0) {
+                    for (a, &v) in acc.iter_mut().zip(px) {
+                        *a += i32::from(v) * weight;
+                    }
+                }
+                for (o, a) in out.iter_mut().zip(acc) {
+                    *o = clip_fixed(a);
                 }
             }
-            for (o, a) in out.iter_mut().zip(acc) {
+        }
+    });
+    let mut data = vec![0u8; w * height as usize * 3];
+    fill_rows(&mut data, w * 3, |at, part| {
+        let mut acc = vec![0i32; w * 3];
+        for (y, out) in part.chunks_exact_mut(w * 3).enumerate() {
+            let (first, taps) = vertical.taps(at + y);
+            acc.fill(round);
+            for (k, &weight) in taps.iter().enumerate() {
+                let row = &tmp[(first + k) * w * 3..(first + k + 1) * w * 3];
+                for (a, &v) in acc.iter_mut().zip(row) {
+                    *a += i32::from(v) * weight;
+                }
+            }
+            for (o, &a) in out.iter_mut().zip(&acc) {
                 *o = clip_fixed(a);
             }
         }
-    }
-    let mut data = vec![0u8; w * height as usize * 3];
-    let mut acc = vec![0i64; w * 3];
-    for (y, out) in data.chunks_exact_mut(w * 3).enumerate() {
-        let (first, taps) = vertical.taps(y);
-        acc.fill(round);
-        for (k, &weight) in taps.iter().enumerate() {
-            let row = &tmp[(first + k) * w * 3..(first + k + 1) * w * 3];
-            let weight = i64::from(weight);
-            for (a, &v) in acc.iter_mut().zip(row) {
-                *a += i64::from(v) * weight;
-            }
-        }
-        for (o, &a) in out.iter_mut().zip(&acc) {
-            *o = clip_fixed(a);
-        }
-    }
+    });
     Rgb {
         width,
         height,
@@ -458,7 +481,7 @@ pub fn resize(src: &Rgb, width: u32, height: u32) -> Rgb {
     }
 }
 
-fn clip_fixed(acc: i64) -> u8 {
+fn clip_fixed(acc: i32) -> u8 {
     (acc >> RESIZE_PRECISION).clamp(0, 255) as u8
 }
 
