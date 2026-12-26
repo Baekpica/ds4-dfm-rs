@@ -411,7 +411,7 @@ static void hss_experts() {
     };
     const uint32_t input_seed = seed;
     std::vector<__nv_bfloat16> first;
-    for (unsigned n : {1u, 3u, 70u}) {
+    for (unsigned n : {1u, 3u, 63u, 64u, 70u}) {
         seed = input_seed;
         const unsigned rows = n * used;
         std::vector<float> x((size_t)n * dim);

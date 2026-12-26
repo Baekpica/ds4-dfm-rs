@@ -28,3 +28,21 @@ Fresh process means with binary `026cdbd78435`, tok/s. Set `DS4_HY41_HSS_FIXED=0
 Median prefill rose 2.21%, and 2.19% excluding the first chunk. Decode moved −0.13%, with mixed signs (−0.96 to +0.15%). All frontier logits, IDs and cycles matched. Busy clocks 2,184–2,190 MHz, peak 60.8 °C, minimum available 11.73 GiB, full PSI 0.00%. No extra workspace.
 
 In the retained 2K trace the same 41 calls took 414.38 and 214.56 ms (628.94 ms total, down 6.50%). This trace has no diagnostic readback. The wall range was 1,914.41 ms including 216.96 ms before embedding and 100.38 ms before the first Engram unpack. Use the unprofiled pairs for speed.
+
+## Activation lookahead
+
+At `85f35104` HSS4 still used 628.94 of 1,572.26 ms of prefill kernels. The isolated producer already streamed the next tile's weights, but each activation copy waited until its stage became free. Gate/up and down issued 0.29 and 0.26 warps per scheduler per clock in NCU (13.59 and 14.86 warp cycles per instruction). Only 12.8 bytes per global load sector were used.
+
+Tested L2 hints at one, two, four and eight 64-column stages ahead. The two-stage version took 13.51–14.04 ms over two replays of layer one (baseline 14.17–14.81). One and four overlapped this range, eight reached 14.40 ms. Hints leave the full tile's shared footprint unchanged. Only the first lane of each eight-lane copy group issues a hint, only for an actual source and an in-range stage. Short batches showed no clear gain (0.400–0.423 ms vs 0.401–0.419 at width one), so batches under 64 rows keep the previous kernel.
+
+Binary `fd16317f01a6`, A sets `DS4_HY41_HSS_PREFETCH=0`.
+
+| Run | Prefill A | Prefill B | Decode A | Decode B |
+|---|---:|---:|---:|---:|
+| AB | 1114.38 | 1128.72 | 17.875 | 17.843 |
+| BA | 1114.47 | 1129.76 | 17.905 | 17.900 |
+| AB | 1115.72 | 1133.50 | 17.885 | 17.763 |
+
+Median prefill +1.37%, appends +1.36%. Decode −0.24% (−0.68 to −0.03%), inside the preceding run spread with unchanged single-row dispatch. Peak 61.59 °C, clocks 2,184–2,190 MHz, minimum available 11.52 GiB, full PSI 0.00%. Logits, IDs and cycles matched. The FP64 fixture now straddles 63 and 64 rows.
+
+The next full trace gave 395.13 ms gate/up and 203.46 down, 598.59 ms combined (−4.83%).

@@ -464,12 +464,15 @@ extern "C" int ds4_gpu_hy4_experts(ds4_gpu_tensor *gate, ds4_gpu_tensor *up, ds4
     }
     using kernel = void (*)(const uint8_t *, const uint8_t *, const __half *, const uint32_t *, const float *, void *,
                             const uint32_t *, const uint4 *, const uint32_t *, uint32_t, uint32_t, const uint32_t *);
-    enum { HSS_DYNAMIC = 2, HSS_FIXED, TYPES };
+    enum { HSS_DYNAMIC = 2, HSS_FIXED, HSS_PREFETCH, TYPES };
+    constexpr uint32_t AHEAD = 2;
     static const kernel kernels[TYPES][3] = {
         {hy4m_gemm<HY4M_Q4, HY4M_F32>, hy4m_gemm<HY4M_Q4, HY4M_BF16>, hy4m_gemm<HY4M_Q4, HY4M_GLU>},
         {hy4m_gemm<HY4M_Q5, HY4M_F32>, hy4m_gemm<HY4M_Q5, HY4M_BF16>, hy4m_gemm<HY4M_Q5, HY4M_GLU>},
         {hy4m_gemm<HY4M_HSS, HY4M_F32>, hy4m_gemm<HY4M_HSS, HY4M_BF16>, hy4m_gemm<HY4M_HSS, HY4M_GLU>},
-        {hy4m_gemm<HY4M_HSS, HY4M_F32, DIM>, hy4m_gemm<HY4M_HSS, HY4M_BF16, DIM>, hy4m_gemm<HY4M_HSS, HY4M_GLU, DIM>}};
+        {hy4m_gemm<HY4M_HSS, HY4M_F32, DIM>, hy4m_gemm<HY4M_HSS, HY4M_BF16, DIM>, hy4m_gemm<HY4M_HSS, HY4M_GLU, DIM>},
+        {hy4m_gemm<HY4M_HSS, HY4M_F32, DIM>, hy4m_gemm<HY4M_HSS, HY4M_BF16, DIM, AHEAD>,
+         hy4m_gemm<HY4M_HSS, HY4M_GLU, DIM, AHEAD>}};
     static const bool ready = [] {
         for (uint32_t t = 0; t < TYPES; t++) {
             for (uint32_t o = 0; o < 3; o++) {
@@ -520,8 +523,12 @@ extern "C" int ds4_gpu_hy4_experts(ds4_gpu_tensor *gate, ds4_gpu_tensor *up, ds4
     hy4m_items<<<EXPERTS, 128, 0, st>>>(items, n_items, bounds, DIM / HY4M_BM);
     glmvq_q4p_prep<float><<<tokens, GLMVQ_Q4P_PREP, 0, st>>>((const float *)x->ptr, xh, xscale, DIM);
     hy4m_rows<<<(rows + 255) / 256, 256, 0, st>>>(src, scale, sorted, xscale, rows, USED);
-    static const char *fixed = getenv("DS4_HY41_HSS_FIXED");
-    const uint32_t hss_kernel = fixed && !strcmp(fixed, "0") ? HSS_DYNAMIC : HSS_FIXED;
+    static const auto hss_wide = [] {
+        const char *hint = getenv("DS4_HY41_HSS_PREFETCH");
+        return hint && !strcmp(hint, "0") ? HSS_FIXED : HSS_PREFETCH;
+    }();
+    const char *fixed = getenv("DS4_HY41_HSS_FIXED");
+    const uint32_t hss_kernel = fixed && !strcmp(fixed, "0") ? HSS_DYNAMIC : tokens < HY4M_BN ? HSS_FIXED : hss_wide;
     auto gemm = [&](uint32_t i, hy4m_out out_mode, const __half *in, const uint32_t *in_src, const float *in_scale,
                     void *out, const uint4 *list, const uint32_t *n) {
         kernels[hss ? hss_kernel : w->type[i] == Q5_K][out_mode]<<<

@@ -18,6 +18,8 @@ Hy4.1-flash's sign-split code spends 5.125 bits a weight: per four weights a 12-
 
 For square HSS4 experts (1,536 columns and rows), specialize the tensor-core producer's strides and tile divisions. This cut 2K expert time from 672.63 to 628.94 ms over 41 layers and raised 2K–8K plain prefill 2.21% on GB10. A wider tile spilled and lost. Check the FP64 formula and cross-width rows with `tests/test_hy4_cuda`, then compare full frontier logits and cycles. [Hy4.1-flash A/B](../../evidence/campaigns/2026-12/hy41-optimization.md#hss4-matrix-dimensions)
 
+For token batches of at least 64, the same producer hints the routed activation's 128-byte cache line two stages ahead. The full HSS4 time fell another 4.83%, prefill rose 1.37%, and 63/64-row tests and frontier logits matched. At one row the hints cost instructions without a clear gain. [Activation lookahead](../../evidence/campaigns/2026-12/hy41-optimization.md#activation-lookahead)
+
 ## Numerical constraints and performance bound
 
 Measure both agreement with the teacher and loss on the actual text. In the 26-case H200 evaluation, hVQ reduced generated-position KL vs iVQ from 0.2899 to 0.2408 while NLL rose from 1.3466 to 1.3589. Conversion can be memory-limited even on an accelerator sized for serving. Layer 0 peaked at 96.8 GiB device memory during conversion on this H200.

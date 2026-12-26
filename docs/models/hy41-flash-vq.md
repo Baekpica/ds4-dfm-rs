@@ -73,6 +73,7 @@ The conversion measured this configuration against the original weights in an FP
 The [Hy4 switches](hy4-flash-mxq.md) apply. `DS4_HY4_FP16_MOE=0` and the MMQ expert switches have no effect on `HSS4` experts.
 
 - `DS4_HY41_HSS_FIXED=0` restores runtime HSS4 strides. [Measurements](../evidence/campaigns/2026-12/hy41-optimization.md)
+- `DS4_HY41_HSS_PREFETCH=0` disables HSS4 activation lookahead from 64 rows.
 
 ## Limits
 
