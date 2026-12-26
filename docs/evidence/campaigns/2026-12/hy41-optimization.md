@@ -390,3 +390,16 @@ On the same build (server `ce2ce6a29916`, CLI `2a887eabe804`), `--serving-check`
 - `make CUDA_ARCH=sm_121 gate-hy4` passed CUDA arithmetic, eight host tests and nine grouped-output tests. With `HY4_MODEL_PATH` set, the three ignored Hy4 tests also passed for SSD gathers, both drafter layouts and vision, and the two body inventories.
 - `make ci-lint` passed with existing warnings. The first workspace invocation inherited the `CUDA_ARCH` make override. Two scout tests rejected automatic replay with unreviewed environment controls. With that override removed, `env -u LD_LIBRARY_PATH make ci-rust` passed 2,315 tests, zero failures, 60 ignored. The replay guard is unchanged.
 - `cargo run --locked -q -p ds4-core --example serving_docs` reproduced the capability matrix. All four CSVs have 32 frontiers, each with 2,048 prompt tokens, 128 emitted tokens and a finite 120,832-way distribution. Each cycle log accounts for all 128 tokens.
+
+## One workspace for text and media
+
+At `da480a66`, a 4,096-row workspace costs 3.55 GiB in the server quote. Allocating a second copy on the first image reduced free memory by about 3 GiB. The scheduler drains live banks before fallback. Reuse bank zero's temporary buffers for at most one serial graph with the same engine, context and cap. Each graph keeps its KV, draft seeds, verify storage and host logits. The last graph frees the shared buffers. Other contexts and prewarm sessions still allocate independently. `hy41_fits_chunk_before_banks` checks that media adds one bank of state.
+
+Fresh one-bank servers at 16K context, automatic prefix reuse, 2 GiB disk cache, Q8_0 DFly2.1 depth two, 4K cap and the 7,987-token input above. The first five text requests precede the 14 image and video requests from the [media checks](#http-comparison). Finish with a fresh text request. Times below are to first content, in seconds. Each row lists both runs in order.
+
+| Server SHA-256 prefix | First text | First image | Sum over 14 media inputs | Minimum available GiB | Peak full PSI avg10 |
+|---|---|---|---|---|---|
+| Separate `ce2ce6a29916` | 6.019, 5.952 | 4.038, 0.844 | 17.060, 11.534 | 5.09, 4.81 | 17.79%, 0% |
+| Shared `d214a176f9a2` | 5.942, 5.959 | 0.771, 0.785 | 11.458, 11.422 | 8.08, 8.34 | 0%, 0% |
+
+All 20 request hashes, responses, usage and cache counts matched. Busy SM clocks were 2,177–2,190 MHz. The first run stalled under memory pressure. The repeat did not, so the repeatable benefit is the free memory. No kernel arithmetic changed.

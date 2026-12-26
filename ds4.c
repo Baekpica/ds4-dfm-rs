@@ -38507,6 +38507,7 @@ struct ds4_engine {
     ds4_hy4_draft hy4_draft;
     // Hy4.1: each MoE layer's FP16 expert book tables.
     ds4_gpu_tensor *hy4_books[42];
+    struct ds4_hy4_graph *hy41_bank;
     ds4_ple_store *qwen_ple_store;
     ds4_qwen38_ple_cuda *qwen_ple_cuda;
     ds4_backend backend;
@@ -63832,6 +63833,7 @@ static int mla_bank_ctx_create(ds4_engine *e, int ctx_size, int max_seq,
     bc->bank_last_use = xcalloc(bc->max_seq, sizeof(*bc->bank_last_use));
     // Each bank reports whether its stored rows cover a requested prefix.
     bc->supports_partial_reuse = true;
+    if (bc->hy4 && hy41() && !e->hy41_bank) e->hy41_bank = bc->hy4->graph;
     ds4_metric_set(&ds4_metrics_get()->banks_total, bc->max_seq);
     *out = bc;
     return 0;
@@ -64975,6 +64977,7 @@ void ds4_batch_ctx_destroy(ds4_batch_ctx *ctx) {
         ling31_batch_free(ctx->ling31);
         beam_batch_free(ctx->beam);
         minimax_batch_free(ctx->minimax);
+        if (ctx->hy4 && ctx->e->hy41_bank == ctx->hy4->graph) ctx->e->hy41_bank = NULL;
         hy4_batch_free(ctx->hy4);
         axk2_batch_free(ctx->axk2);
         k2h_batch_free(ctx->k2h);
@@ -77298,16 +77301,21 @@ static int ds4_session_alloc_graph(ds4_session *s) {
     }
     if (ds4_session_is_hy4(s)) {
         const uint32_t ctx = (uint32_t)s->ctx_size;
-        const uint64_t bytes = hy4_memory(ctx, s->prefill_cap).total_bytes;
+        ds4_hy4_graph *owner = hy4_workspace(e, ctx, s->prefill_cap);
+        const uint64_t bytes = hy4_session_bytes(ctx, s->prefill_cap, owner);
         ds4_gov_publish_use(DS4_GOVC_SERIAL_SESSION, bytes, 0);
         const uint64_t before = session_tensors_census_live();
         ds4_gpu_mem_scope_begin(DS4_MEMC_SESSION_TENSORS);
-        const bool ok = session_cuda_fit_bytes(e, bytes, NULL) && hy4_graph_alloc(&s->hy4_graph, ctx, s->prefill_cap, NULL);
+        const bool ok = session_cuda_fit_bytes(e, bytes, NULL) && hy4_graph_alloc(&s->hy4_graph, ctx, s->prefill_cap, owner);
         ds4_gpu_mem_scope_end();
         if (!ok) {
             hy4_graph_free(&s->hy4_graph);
             ds4_gov_publish_use(DS4_GOVC_SERIAL_SESSION, 0, 0);
             return 1;
+        }
+        if (owner) {
+            owner->peer = &s->hy4_graph;
+            s->hy4_graph.peer = owner;
         }
         const uint64_t after = session_tensors_census_live();
         s->graph_alloc_bytes = after > before ? after - before : bytes;
@@ -77963,7 +77971,8 @@ int ds4_engine_session_graph_fit_quote(ds4_engine *e, int ctx_size,
     }
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_HY4) {
         const uint32_t ctx = (uint32_t)ctx_size;
-        return session_cuda_fit_bytes(e, hy4_memory(ctx, hy4_prefill_cap(ctx)).total_bytes, q);
+        const uint32_t cap = hy4_prefill_cap(ctx);
+        return session_cuda_fit_bytes(e, hy4_session_bytes(ctx, cap, hy4_workspace(e, ctx, cap)), q);
     }
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_XING41_VQ) {
         uint64_t bytes=xing_memory((uint32_t)ctx_size,e->weights.xing->mtp).total_bytes;

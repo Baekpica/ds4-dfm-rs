@@ -47,7 +47,7 @@ model=Hy4.1-flash-VQ-GGUF
 
 Context defaults to the source's 1,048,576 tokens. Text banks, prefix reuse, snapshots and disk KV use the common `--max-seqs`, `--prefix-reuse`, `--kv-disk-dir` and `--kv-disk-space` options and Hy4's payloads; a snapshot's identity includes the manifest, the Engram tables, the chat template and the tokenizer configuration.
 
-Visual requests use the serial lane. GB10 queues file reads on the first frame and uses tiled attention from 1,024 patches. Consecutive frames with identical decoded pixels share a projection. A retained prefix can skip projection only when it covers all visuals and matches their positions and pixels. The media lane still reports zero cached tokens. [HTTP checks](../evidence/campaigns/2026-12/hy41-optimization.md#http-comparison)
+Visual requests use the serial lane. Once text banks drain, a matching serial graph shares their workspace and keeps its own history. GB10 queues file reads on the first frame and uses tiled attention from 1,024 patches. Consecutive frames with identical decoded pixels share a projection. A retained prefix can skip projection only when it covers all visuals and matches their positions and pixels. The media lane still reports zero cached tokens. [HTTP checks](../evidence/campaigns/2026-12/hy41-optimization.md#http-comparison)
 
 `--mtp` takes one DFly2.1 file and `--mtp-draft` one to seven drafts. Depth two is the measured configuration on GB10. Each extra verify row can add 2.98 GB of expert reads before reuse. The Q8_0 file is 0.68 GiB smaller than BF16 and reproduced the reference's draft slots within 3 %.
 

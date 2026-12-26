@@ -1,9 +1,10 @@
 /* All tensor weights are borrowed from the Rust-validated host inventory.
  * Per-bank state consists of MLA keys, complete pooled groups and the tail
  * of the unpooled index. Engram history is the bank's accepted token prefix. */
-typedef struct {
+typedef struct ds4_hy4_graph {
     uint32_t context, cap, position, high, restored;
     bool ready, failed, borrowed, prefill_queued, vision_prefetched;
+    struct ds4_hy4_graph *peer;
     ds4_hy4_span media[4];
     uint32_t media_count;
     uint64_t media_tag;
@@ -21,7 +22,25 @@ typedef struct {
     int32_t *host_positions;
 } ds4_hy4_graph;
 
+// Media runs after the banks drain. Borrow bank zero's scratch for one
+// serial graph on the same engine. KV, draft seeds and host logits stay private.
+static ds4_hy4_graph *hy4_workspace(const ds4_engine *e, uint32_t ctx, uint32_t cap) {
+    ds4_hy4_graph *g = e->hy41_bank;
+    return g && !g->peer && g->context == ctx && g->cap == cap ? g : NULL;
+}
+
+static uint64_t hy4_session_bytes(uint32_t ctx, uint32_t cap, const ds4_hy4_graph *owner) {
+    ds4_context_memory m = hy4_memory(ctx, cap);
+    return owner ? m.raw_bytes + m.compressed_bytes : m.total_bytes;
+}
+
 static void hy4_graph_free(ds4_hy4_graph *g) {
+    // Either graph may outlive the other. The survivor frees the scratch.
+    if (g->peer) {
+        g->peer->peer = NULL;
+        g->peer->borrowed = false;
+        g->borrowed = true;
+    }
     for (unsigned i = 0; i < HY4_LAYERS; i++) {
         ds4_hy4_cache *c = &g->layer[i];
         ds4_gpu_tensor_free(c->latent);

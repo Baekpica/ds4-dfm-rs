@@ -1121,12 +1121,15 @@ fn quote_native_rows(
             0
         }
     } else if caps.family == ModelFamily::Hy4 {
-        // Media prep prices actual frame geometry before decoding. Banks and
-        // a lazy serial graph can coexist, so reserve that graph at startup.
+        // Hy4.1 media runs after the text banks drain and borrows their scratch.
         if (host.vision || facts.vision_loaded) && quote_batch_alloc(req, caps, facts) {
-            let release = crate::hy4::Release::of(caps.variant);
-            let (kv, scratch) = crate::hy4::serving_bytes(ctx, native, release);
-            kv + scratch
+            if caps.variant == Variant::Hy41FlashVq {
+                per_bank
+            } else {
+                let release = crate::hy4::Release::of(caps.variant);
+                let (kv, scratch) = crate::hy4::serving_bytes(ctx, native, release);
+                kv + scratch
+            }
         } else {
             0
         }
@@ -6230,9 +6233,12 @@ mod tests {
         assert_eq!(wide.effective.native_chunk, Some(4096));
         assert_eq!(wide.effective.sched_chunk, 4096);
 
+        let budget = wide.quote.unwrap();
+        assert_eq!(budget.media_reserve, budget.per_bank);
+
         // One byte short for two banks with the wide workspace. A fixed
         // width keeps both banks by halving the chunk.
-        let limit = wide.quote.unwrap().total - 1;
+        let limit = budget.total - 1;
         let small = quote(&req, limit);
         assert!(!small.has_errors(), "{:?}", small.issues);
         assert_eq!(small.effective.max_seqs, 2);
