@@ -1118,6 +1118,15 @@ gate-ernie55: tests/test_ernie55_routes tests/test_ernie55_group tests/test_erni
 	cargo test -p ds4-server --test parse ernie
 	cargo test -p ds4-server --test grouped_output ernie
 
+# Ling-3.3: sparse attention, drafter, tower and residual passes against plain
+# evaluations, then the host's release, media, prompt and draft policy.
+.PHONY: gate-ling33
+gate-ling33: test-ling33-csa test-ling33-draft test-ling32-vit tests/test_ling31_residual tests/test_glm_vq_q4f8 tests/test_glm_vq_verify
+	./tests/test_ling31_residual
+	./tests/test_glm_vq_q4f8
+	./tests/test_glm_vq_verify
+	cargo test -p ds4-core --lib ling3
+
 # INTELLECT-4: expert kernels against F32, then the host's vocabulary,
 # prompt, tensor type and output protocol.
 .PHONY: gate-intellect4
