@@ -446,6 +446,7 @@ typedef struct {
  * compares 2x their sum against MemAvailable. */
 uint64_t ds4_bridge_v41_prefill_bytes(ds4_bridge_model *m, int n_prompt);
 uint64_t ds4_bridge_v41_images_bytes(const ds4_bridge_v41_images *images);
+int ds4_bridge_v41_trim_vision(void);
 /* The golden gate's tower entry (the engine's v41_vision_run,
  * core_v41_vision.c:116-131, called by core_v41_vision_gate.c:80):
  * has_vision is the gate's upfront check (:45); vision_run returns malloc'd

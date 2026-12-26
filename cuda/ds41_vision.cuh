@@ -41,6 +41,28 @@ extern "C" int ds4_gpu_v41_rms_norm_dev_tensor(ds4_gpu_tensor *out, const ds4_gp
 /* ---- the ten new primitives (cuda_v41_vision.inc.cu) ---- */
 static v41_scratch g_vis_qkv16, g_vis_s, g_vis_p;
 
+static int v41_clear_vision(v41_scratch *dense) {
+    if (ds4_capture_active() || !cuda_ok(cudaDeviceSynchronize(), "vision completion")) { return 0; }
+    v41_scratch *slots[] = {&g_vis_qkv16, &g_vis_s, &g_vis_p, dense};
+    bool ok = true, released = false;
+    for (v41_scratch *s : slots) {
+        if (!s) { continue; }
+        if (!s->p) { s->cap = 0; continue; }
+        if (!cuda_ok(cudaFree(s->p), "vision scratch free")) { ok = false; continue; }
+        *s = {};
+        released = true;
+    }
+    // Invalidate captured pointers even on a partial release (cuda_v41_1.inc.cu:66-118).
+    if (released) { g_v41_scratch_gen++; }
+    return ok;
+}
+
+extern "C" int ds4_v41_trim_vision(void) {
+    if (!g_vis_qkv16.p && !g_vis_s.p && !g_vis_p.p) { return 0; }
+    // V4.1 also uses the dense BF16 slot in the language model.
+    return v41_clear_vision(nullptr);
+}
+
 /* x[i] = bf16(x[i] + bias[i % dim]) — the official Linear's bias, rounded to
  * bf16 in the same step (cuda_v41_vision.inc.cu:12). */
 __global__ static void v41_vision_bias_add_kernel(float *x, const float *b, uint64_t n, uint32_t dim) {

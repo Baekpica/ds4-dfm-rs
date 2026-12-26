@@ -14,6 +14,8 @@ typedef struct {
     int glm53_stream, vocab, mimo2_media, mtp_ready, dspark_ready;
     ds4_weights weights;
     struct { void *gemma4_mtp; } mtp_weights;
+    struct { ds4_gpu_tensor *head; } hy4_draft;
+    ds4_gpu_tensor *hy4_books[42];
     ds4_model model, mtp_model, dspark_model, vision_model, audio_model;
     void *directional_steering_dirs, *directional_steering_file;
 } ds4_engine;

@@ -802,6 +802,13 @@ int ds4_v41_generate_argmax(void *engine, const int *prompt, int n_prompt, int n
         }
         st.vimg = NULL;
         if (!ok || aborted) break;
+        /* Port lifetime change at core_v41_api.c:192. The last forward has
+         * synchronized. Both checkpoints need sig_of alone. */
+        if (imgs && imgs->embd) {
+            ds4_gpu_tensor_free(imgs->embd);
+            imgs->embd = NULL;
+            imgs->encoded = 0;
+        }
         /* Decode mutates the ring, the remainder rows and the group counts, so
          * the checkpoint is taken here (core_v41_api.c:192), after a clean
          * prefill and before the first token.  An identical prompt just

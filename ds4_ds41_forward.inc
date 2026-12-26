@@ -212,7 +212,7 @@ typedef ds41_engram_feed v41_engram_feed;
  * amp*, samp/spec_q, eg_* counters, eshard/ejob (host pread is outside),
  * n_direct*. */
 /* One image's preprocessing + span (core_v41_vision.c / core_v41_api.h).  The
- * patches are host memory, freed after the tower forward; row0 is the first
+ * patches are borrowed from the host for the run. row0 is the first
  * embed row in the request's embd; sig is fnv1a64 over the image bytes (the KV
  * identity). */
 /* The per-layer image-row router bias (uploaded by the vision file, included
