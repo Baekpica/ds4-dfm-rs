@@ -1151,6 +1151,8 @@ uint64_t ds4_bridge_v41_images_bytes(const ds4_bridge_v41_images *images) {
     return bytes;
 }
 
+int ds4_bridge_v41_trim_vision(void) { return ds4_v41_trim_vision(); }
+
 /* The golden gate's tower entry (core_v41_vision_gate.c:45/80): has_vision is
  * the loaded tower's presence; vision_run is one patch set through the tower,
  * rows malloc'd native-side (see ds4_bridge.h). */

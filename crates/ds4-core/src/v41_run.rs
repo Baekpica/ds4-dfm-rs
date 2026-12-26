@@ -1556,15 +1556,39 @@ enum EngramMode {
 /// Linux MemAvailable in MB (the engine's mem_available_mb,
 /// server_sched_v41.c:22-29); None when /proc/meminfo cannot be read, which
 /// leaves the admission open.  A negative value is not possible here.
-fn mem_available_mb() -> Option<i64> {
+fn mem_available_mb() -> Option<u64> {
     let text = std::fs::read_to_string("/proc/meminfo").ok()?;
     for line in text.lines() {
         if let Some(rest) = line.strip_prefix("MemAvailable:") {
-            let kb: i64 = rest.split_whitespace().next()?.parse().ok()?;
+            let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
             return Some(kb / 1024);
         }
     }
     None
+}
+
+// Keep the engine's 2x margin (server_sched_v41.c:58). On a shortfall the
+// port can shed idle tower buffers once. Only a fresh reading can admit.
+fn admit_prefill(
+    peak_mb: u64,
+    mut available: impl FnMut() -> Option<u64>,
+    trim_vision: impl FnOnce() -> bool,
+) -> Result<()> {
+    let required = 2 * peak_mb;
+    let Some(mut avail_mb) = available().filter(|&mb| mb < required) else {
+        return Ok(());
+    };
+    if trim_vision() {
+        let before = avail_mb;
+        avail_mb = available().unwrap_or(before);
+        eprintln!("[v41] trimmed vision scratch, MemAvailable {before} -> {avail_mb} MiB");
+        if avail_mb >= required {
+            return Ok(());
+        }
+    }
+    Err(asset_error(format!(
+        "prefill needs {peak_mb} MB peak (admission 2x), only {avail_mb} MB available"
+    )))
 }
 
 #[derive(Clone)]
@@ -1931,21 +1955,13 @@ impl Model {
         } else {
             &bridge_images
         };
-        // The serving admission (server_sched_v41.c:58): start the prefill only
-        // when MemAvailable covers twice its peak (the engine's margin for
-        // backend scratch and the index draft's transient); otherwise refuse
-        // this request rather than risk an OOM.
         {
             let peak = unsafe { ds4_bridge_v41_prefill_bytes(self.raw_ptr(), prompt.len() as i32) }
                 + unsafe { ds4_bridge_v41_images_bytes(images_ptr) };
-            let peak_mb = peak >> 20;
-            if let Some(avail_mb) = mem_available_mb() {
-                if avail_mb >= 0 && (avail_mb as u64) < 2u64 * peak_mb {
-                    return Err(asset_error(&format!(
-                        "prefill needs {peak_mb} MB peak (admission 2x), only {avail_mb} MB available"
-                    )));
-                }
-            }
+            // The serial worker is between runs, before any new tower work.
+            admit_prefill(peak >> 20, mem_available_mb, || unsafe {
+                ds4_sys::ds4_bridge_v41_trim_vision() != 0
+            })?;
         }
         let rc = unsafe {
             ds4_bridge_v41_generate(
@@ -2078,6 +2094,20 @@ impl Model {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefill_vision_pressure() {
+        for mb in [None, Some(200), Some(201)] {
+            admit_prefill(100, || mb, || panic!("unexpected trim")).unwrap();
+        }
+        assert!(admit_prefill(100, || Some(199), || false).is_err());
+        for after in [None, Some(199), Some(200)] {
+            let mut readings = [Some(150), after].into_iter();
+            let result = admit_prefill(100, || readings.next().unwrap(), || true);
+            assert_eq!(result.is_ok(), after == Some(200));
+            assert_eq!(readings.len(), 0);
+        }
+    }
 
     static CACHE_TEST_LOCK: Mutex<()> = Mutex::new(());
 

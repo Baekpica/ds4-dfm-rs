@@ -10,6 +10,16 @@ Time image preprocessing, the vision tower, projected-row prefill and first toke
 
 ## Validated and rejected techniques
 
+When a serial forward consumes projected rows only during prefill, free them
+after the last synchronized chunk. Keep media signatures through both KV
+checkpoints. V4.1 releases 132.3 MiB for seven 968-row images before decode.
+Keep reusable tower scratch warm until admission would refuse a request.
+Recheck available memory after releasing the vision-only slots. Exclude
+the dense BF16 workspace shared with the language model. See the
+[lifetime test](../../../tests/test_ds41_generate_boundary.c),
+[CUDA release](../../../cuda/ds41_vision.cuh) and
+[1214 logits and memory measurements](../../evidence/experiments/ds41-vision-memory-2026-12-26.md).
+
 For a Pixtral tower with a 2 × 2 patch merger, each 28-pixel image cell
 holds four 14-pixel patches. Index the underlying patch plane with the
 14-pixel grid stride. Check rectangular images, row separators and alpha

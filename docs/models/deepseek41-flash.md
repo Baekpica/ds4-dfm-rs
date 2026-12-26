@@ -232,6 +232,13 @@ unchanged; no tower weights or image embeddings are retained between requests.
 This remains prompt-end checkpoint reuse; it does not add arbitrary partial
 rollback, concurrent banks, or snapshots.
 
+The last synchronized prefill releases the image embedding tensor. KV
+checkpoints keep the image signatures. If a later text or image request
+falls short of the 2× prefill budget, the serial worker can release idle
+vision QKV and attention buffers and check Linux `MemAvailable` once more.
+The next image encode rebuilds those buffers. The first image still needs
+the full [prefill budget](../evidence/experiments/ds41-vision-memory-2026-12-26.md).
+
 Live on the Spark, 2026-10-14 (`ds4-server` sha256 `090490ac516dba0f1f9cce306`…,
 built from `6e660b0`): a tool-role message carrying a block-array image answers
 200 and the tower reads it -- `vision tower: 1 image(s) 3.18s`, `image 0: 56x28

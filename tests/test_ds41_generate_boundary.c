@@ -54,6 +54,8 @@ static uint32_t g_run_np;   /* the prompt length of the run in flight (the graph
 static uint32_t g_snap_past, g_alloc_cap, g_peak_block;
 static uint32_t g_vision_first;
 static int g_vision_calls;
+static struct ds4_v41_images *g_images;
+static int g_vision_saved;
 typedef struct { int unused; } v41_sched;
 
 static void *xmalloc(size_t bytes) { return malloc(bytes); }
@@ -118,6 +120,7 @@ static void v41_state_free(ds4_v41_state *st) {
 #include "ds41_boundary_alloc.inc"
 static bool v41_forward_body(ds4_engine *e, ds4_v41_state *st) {
     if (g_emitted >= g_expected) { return false; }
+    if (st->vrows_on && !st->vimg->embd) { return false; }
     g_body_calls++;
     if (st->n > g_peak_block) { g_peak_block = st->n; }
     for (uint32_t i = 0; i < st->logits->bytes / 4u; i++) {
@@ -132,6 +135,7 @@ static bool v41_vision_encode(ds4_engine *e, struct ds4_v41_images *imgs, uint32
     g_vision_first = first_row;
     g_vision_calls++;
     imgs->row_base = first_row;
+    imgs->embd = ds4_gpu_tensor_alloc((imgs->n_rows - first_row) * DS4_N_EMBD * sizeof(float));
     imgs->encoded = 1;
     return true;
 }
@@ -152,7 +156,11 @@ static void v41_sched_cost(v41_sched *cal, uint32_t n, double ms) {}
 static void v41_sched_draft_cost(v41_sched *cal, double ms) {}
 static void v41_sched_observe(v41_sched *cal, const float *conf, bool accepted) {}
 static uint32_t v41_kvreuse_restore(ds4_v41_state *st, const int *ids, uint32_t n, const uint64_t *sig) { return 0; }
-static void v41_kvreuse_save(ds4_v41_state *st, const int *ids, uint32_t n, const uint64_t *sig) {}
+static void v41_kvreuse_save(ds4_v41_state *st, const int *ids, uint32_t n, const uint64_t *sig) {
+    if (g_images) {
+        g_vision_saved = !st->vimg && !g_images->embd && !g_images->encoded && sig == g_images->sig_of;
+    }
+}
 /* The post-generation checkpoint's ids: what the run appended and what the
  * save was handed.  The two must be the state's own advance -- a step that
  * commits a position without appending shows up as a short buffer, and the
@@ -263,12 +271,39 @@ static int vision_suffix(void) {
     ok = ok && v41_forward(&engine, &st, ids, 1u) && g_vision_calls == 1 && st.himg[6] == 0;
 
     /* The diagnostic control retains the original full-tower work. */
+    ds4_gpu_tensor_free(images.embd);
     st.n_past = 3u; images.encoded = 0; g_vision_calls = 0;
     setenv("DS41_VISION_REENCODE", "1", 1);
     ok = ok && v41_forward(&engine, &st, ids, 1u) && g_vision_calls == 1 && g_vision_first == 0u;
     unsetenv("DS41_VISION_REENCODE");
+    ds4_gpu_tensor_free(images.embd);
     v41_state_free(&st);
     printf("vision suffix dispatch and row mapping: %s\n", ok ? "PASS" : "FAIL");
+    return !ok;
+}
+
+static int cancel_prefill(void *ud, const char *phase, int done, int total) { return 1; }
+
+static int vision_lifetime(void) {
+    ds4_engine engine = {0};
+    const int ids[] = {1, 1};
+    int32_t rows[] = {0, -1};
+    uint64_t sig[] = {17, 0};
+    struct ds4_v41_images images = {.np = 2, .n_rows = 1, .row_of = rows, .sig_of = sig};
+    g_ds4_v41.ctx = 16;
+    g_expected = 2; g_emitted = 0; g_vision_calls = 0;
+    g_images = &images;
+    g_v41_progress = cancel_prefill;
+    int rc = ds4_v41_generate_argmax(&engine, ids, 2, 2, 0, 0, &images, NULL, emit, NULL);
+    bool ok = rc != 0 && !g_vision_saved && !g_emitted && images.embd;
+    ds4_gpu_tensor_free(images.embd);
+    images.embd = NULL; images.encoded = 0;
+    g_v41_progress = NULL;
+    rc = ds4_v41_generate_argmax(&engine, ids, 2, 2, 0, 0, &images, NULL, emit, NULL);
+    ok = ok && !rc && g_vision_saved && g_emitted == 2 && g_vision_calls == 2 && sig[0] == 17;
+    ds4_gpu_tensor_free(images.embd);
+    g_images = NULL;
+    printf("vision lifetime at abort and checkpoint: %s\n", ok ? "PASS" : "FAIL");
     return !ok;
 }
 
@@ -276,6 +311,7 @@ int main(void) {
     const uint32_t prompts[] = {1u, 2u, 5u, 6u};
     const int outputs[] = {1, 16};
     int failures = vision_suffix(), cases = 1;
+    failures += vision_lifetime(); cases++;
     for (uint32_t p = 0; p < 4u; p++) {
         for (uint32_t n = 0; n < 2u; n++) {
             for (int spec = 0; spec <= 1; spec++) {

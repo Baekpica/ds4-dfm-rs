@@ -253,7 +253,7 @@ static bool v41_vis_bias_vl_upload(ds4_engine *e) {
  * each followed by image_newline, then image_end (official
  * merge_image_embeddings; core_v41_vision.c:149-178). Skip complete images
  * before the first consumed row. This changes no per-image arithmetic and
- * keeps no embeddings resident beyond the request. */
+ * keeps no embeddings resident beyond a successful prefill. */
 bool v41_vision_encode(ds4_engine *e, struct ds4_v41_images *imgs, uint32_t first_row) {
     if (!imgs || imgs->encoded) return true;
     uint32_t first = 0;

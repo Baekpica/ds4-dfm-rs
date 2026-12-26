@@ -13,6 +13,20 @@ from test_ds41_model_lifetime import function_body
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def check_scratch(output):
+    vision = (ROOT / "cuda/ds41_vision.cuh").read_text()
+    minimax = (ROOT / "ds4_minimax_gpu.cuh").read_text()
+    (output / "scratch.inc").write_text(
+        function_body(vision, "v41_clear_vision")
+        + function_body(vision, "ds4_v41_trim_vision")
+        + function_body(minimax, "ds4_gpu_minimax_vit_clear"))
+    binary = output / "scratch"
+    command = shlex.split(os.environ.get("CXX", "c++")) + [
+        "-std=c++17", "-I", str(output), "tests/test_ds41_vision_scratch.cpp", "-o", str(binary)]
+    subprocess.run(command, cwd=ROOT, check=True)
+    subprocess.run([str(binary)], check=True)
+
+
 def main():
     source = (ROOT / "ds4_ds41_vision.inc").read_text()
     stage = function_body(source, "v41_vis_stage")
@@ -38,6 +52,7 @@ static bool test_stage(const ds4_model *vm, const ds4_tensor *t,
           f"stage_api={'original-3arg' if old_api else 'staged-4arg'}", flush=True)
     with tempfile.TemporaryDirectory(prefix="ds41-vision-stage-") as temp:
         output = Path(temp)
+        check_scratch(output)
         header = output / "vision.inc"
         header.write_text(body)
         binary = output / "stage"

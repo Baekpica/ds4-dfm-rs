@@ -130,6 +130,8 @@ void ds4_v41_images_free(struct ds4_v41_images *S);
 /* The prefill's extra peak for the serving admission account, mirroring the
  * engine's ds4_v41_images_bytes (core_v41_vision.c:229-241). */
 uint64_t ds4_v41_images_bytes(const struct ds4_v41_images *S);
+/* Between runs only. Returns 1 on a successful release of idle vision scratch. */
+int ds4_v41_trim_vision(void);
 
 /* The loaded tower's presence (the engine's ds4_engine_v41_has_vision,
  * core_v41_vision.c:181): vis_layers is set only by v41_load_vision_metadata
