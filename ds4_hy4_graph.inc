@@ -286,7 +286,8 @@ static bool hy4_run_index(ds4_hy4_graph *g, const ds4_model *m, const ds4_layer_
            (hy4_mm(g->index_q, m, l->indexer_attn_q_b, g->qa, n) &&
             ds4_gpu_hy4_rope(g->index_q, g->positions, n, 16, 128, 64, 1e7f) &&
             hy4_mm(g->index_w, m, l->indexer_proj, g->norm, n) &&
-            ds4_gpu_hy4_index(g->groups, g->tile, g->best, g->index_q, g->index_w, c, pos, n));
+            ds4_gpu_hy4_index(g->groups, g->tile, g->best, g->index_q, g->index_w, c, pos, n,
+                              hy41() ? DS4_HY41_VQ : DS4_HY4_MXQ));
 }
 
 static bool hy4_gate_out(ds4_hy4_graph *g, const ds4_model *m, const ds4_tensor *w, uint32_t n, uint32_t width) {

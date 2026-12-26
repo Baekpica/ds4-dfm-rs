@@ -141,8 +141,8 @@ static void attention(bool fp8, unsigned heads, unsigned pos, bool draft, unsign
         ds4_gpu_tensor_free(t);
     }
 }
-static void index_top() {
-    constexpr unsigned n = 19, pos = 4087, count = (pos + n - 1) / 4;
+static void index_top(unsigned n, unsigned pos) {
+    const unsigned count = (pos + n - 1) / 4;
     auto *q = tensor(n * 16 * 128 * 4), *w = tensor(n * 16 * 4), *tile = tensor(n * 1024 * 4);
     auto *ids = tensor(n * 512 * 4), *best = tensor(n * 512 * 4);
     ds4_hy4_cache cache = {};
@@ -161,7 +161,7 @@ static void index_top() {
     upload(q, queries);
     upload(w, weights);
     upload(cache.groups, keys);
-    check(ds4_gpu_hy4_index(ids, tile, best, q, w, &cache, pos, n), "pooled index");
+    check(ds4_gpu_hy4_index(ids, tile, best, q, w, &cache, pos, n, DS4_HY41_VQ), "pooled index");
     std::vector<int> selected(n * 512);
     check(ds4_gpu_tensor_read(ids, 0, selected.data(), selected.size() * 4), "read index");
     for (unsigned i = 0; i < n; ++i) {
@@ -684,7 +684,8 @@ int main() {
     // The rows check maps a host weight buffer; copy it like a resident model.
     setenv("DS4_CUDA_COPY_MODEL", "1", 1);
     check(ds4_gpu_init(), "CUDA initialization");
-    index_top();
+    index_top(19, 4087);
+    index_top(1025, 8191);
     verify_rows();
     bf16_router();
     q8_heads();

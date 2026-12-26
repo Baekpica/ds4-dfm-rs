@@ -1265,6 +1265,12 @@ __global__ void __launch_bounds__(GLMVQ_IDX_THREADS) index_mma(float *tile, cons
     glmvq_index_tile<bf16, true>(tile, q, w, groups + (uint64_t)first * 128, count, rows, pos, first);
 }
 
+__global__ void __launch_bounds__(GLMVQ_IDW_THREADS, 1) index_walk(float *tile, const float *q,
+        const float *w, const bf16 *groups, unsigned count, unsigned rows, unsigned pos, unsigned first) {
+    glmvq_walk_rows<true>(tile, q, w, groups + (uint64_t)first * 128, count, rows, pos,
+                          1024 / GLMVQ_IDW_POOLS, first);
+}
+
 __global__ void index_merge(int *ids, float *best, const float *tile, unsigned first) {
     using Sort = cub::BlockRadixSort<float, 128, 12, int>;
     __shared__ typename Sort::TempStorage scratch;
@@ -1500,18 +1506,28 @@ extern "C" int ds4_gpu_hy4_pool(ds4_hy4_cache *c, const ds4_gpu_tensor *v, const
 }
 extern "C" int ds4_gpu_hy4_index(ds4_gpu_tensor *ids, ds4_gpu_tensor *tile, ds4_gpu_tensor *best,
                                  const ds4_gpu_tensor *q, const ds4_gpu_tensor *w, const ds4_hy4_cache *c,
-                                 uint32_t pos, uint32_t rows) {
+                                 uint32_t pos, uint32_t rows, ds4_hy4_family family) {
     constexpr unsigned smem = (GLMVQ_IDX_ROWS * 16 + GLMVQ_IDX_POOLS) * GLMVQ_IDX_PITCH *
                               sizeof(hy4::bf16) + GLMVQ_IDX_ROWS * 16 * sizeof(float);
     static const bool supported = cudaFuncSetAttribute(hy4::index_mma, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                                        smem) == cudaSuccess;
     const char *env = getenv("DS4_HY4_INDEX_MMA");
     const bool mma = supported && rows >= 16 && !(env && strcmp(env, "0") == 0);
+    // A CTA walks all eight pool tiles with the same queries. Short
+    // batches need the older grid to fill the SMs.
+    static const bool walk_smem = g_cuda_sm121 &&
+        cudaFuncSetAttribute(hy4::index_walk, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                             GLMVQ_IDW_SMEM) == cudaSuccess;
+    const char *hint = getenv("DS4_HY41_INDEX_WALK");
+    const bool walk = g_cuda_sm121 && family == DS4_HY41_VQ && rows >= 512 && walk_smem &&
+                      (!hint || strcmp(hint, "0"));
+    const dim3 grid = walk ? dim3((rows + GLMVQ_IDW_ROWS - 1) / GLMVQ_IDW_ROWS)
+                           : dim3(1024 / GLMVQ_IDX_POOLS, (rows + GLMVQ_IDX_ROWS - 1) / GLMVQ_IDX_ROWS);
+    const auto score = walk ? hy4::index_walk : hy4::index_mma;
     const uint32_t groups = (pos + rows - 1) / 4;
     for (uint32_t first = 0; first < groups; first += 1024) {
         if (mma) {
-            const dim3 grid(1024 / GLMVQ_IDX_POOLS, (rows + GLMVQ_IDX_ROWS - 1) / GLMVQ_IDX_ROWS);
-            hy4::index_mma<<<grid, GLMVQ_IDX_THREADS, smem, ds4_current_stream()>>>(
+            score<<<grid, GLMVQ_IDX_THREADS, walk ? GLMVQ_IDW_SMEM : smem, ds4_current_stream()>>>(
                 (float *)tile->ptr, (const float *)q->ptr, (const float *)w->ptr,
                 (const hy4::bf16 *)c->groups->ptr, std::min(1024u, groups - first), rows, pos, first);
         } else {

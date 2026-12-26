@@ -453,3 +453,33 @@ Paired distance and top-1 changes stayed within the control on both. The signed 
 At 524,288 context the text bank plus a separate idle media history cut the automatic cap to 1,024 even before engine open. Forcing the 170-copy layout admitted a 4K bank at preflight but the opened plan rejected the extra history (`quote_overflow`). Try the same cap with one serial graph first when automatic width allows it. An explicit bank count or partial lane still takes precedence. `hy41_fits_chunk_before_banks` covers both choices.
 
 With a single serial graph and all 377 copies, `57ffd36986fb` fit 4K at 524,288 context and matched the answers from the 20-request media check. It reused 7,989 tokens on continuation and 17 on the Korean prompt. The lane reported exact reuse. Minimum host availability was 6.04 GiB and minimum sampled CUDA free was 4.90 GiB. Full PSI peaked at 1.08% and busy clocks held 2,184–2,190 MHz. This check allocates the history and exercises the modalities with short prompts.
+
+## Long history on GB10
+
+With one history and a 4K cap, 20 requests adding about 64K tokens took 1,212.5 tok/s near the start and 620.9 tok/s near the native limit. The workspace fits, but processing a fixed amount of new text still gets slower as the twelve IndexPool layers search more keys.
+
+In the [64K trace](#fitting-native-history), a 4K slice ending at 8K took 2,975.51 ms. The last slice took 3,196.54 ms. Scoring grew from 19.58 to 163.11 ms and top-511 selection from 8.73 to 71.15 ms. These explain 206 ms of the 221 ms increase. The largest fixed cost, HSS4, took 14.42 s in the full prefill.
+
+### Matched runs
+
+Use the same release and host as above, with the fitted memory changes through `ec2700fa`. All four settings run on one build per instrument type. A disables the three new paths. B enables the score walk, C adds insertion and D adds wide selection for decode. New paths require Hy4.1 on sm_121. Start a fresh process for each setting, one at a time. Use Q8_0 DFly2.1 at depth two, full Q8 copies and the 4,096-row default.
+
+```sh
+./ds4-bench --cuda -m "$model" --mtp "$model/common/dfly21-q8_0.gguf" --mtp-draft 2 \
+  --prompt-file speed-bench/promessi_sposi.txt --ctx-start 131072 --ctx-max 163840 \
+  --step-incr 4096 --gen-tokens 32 --dump-frontier-logits-dir "$out" --csv "$out/bench.csv"
+```
+
+Prefill 128K once, then eight 4K appends. Save and restore the prefix outside the timers. Divide tokens by summed time per phase. Time 32 generated tokens at each of nine frontiers. Nsight Systems with CUDA and NVTX on `ds4-bench-perf` (SHA-256 prefix `1ae16e5d0ab6`) measures device time separately. The first append in this description begins after 131,072 tokens.
+
+### Reuse IndexPool queries
+
+On A, index scoring took 5.391 s of a 102.801 s cold prefill and 370.08 ms per 4K append. Each 1,024-group slice performs 17.18 GFLOP for 4,096 queries, 16 heads and 128 dimensions. The BF16 floor is 159 µs at 107.8 TFLOP/s. The old kernel stages each query eight times and reads each key for every four queries.
+
+Use the GLM query walk with Hy4 head count, scales and complete-group cutoff. Each block holds 16 queries across eight 128-key tiles with two shared buffers (68 KiB). Mask every tail element in the fixed-width slice before the merge. Keep the old grid below 512 queries. At 128 rows the walk lost 25.56 → 43.77 µs. At 256 rows it barely won 46.27 → 43.99 µs. At 512 rows the same synthetic slice fell from 87.86 to 46.55 µs.
+
+Isolated Nsight Compute, detailed set, clocks and cache uncontrolled by the profiler, one synthetic full slice at 4K. Time fell from 855.17 to 473.44 µs. L1 throughput fell from 35.19% to 14.85% of peak. Tensor utilization reached 33.8%, limited in part by eight active warps per SM. The 154-register walk did not spill. No additional global workspace. Random scores and selected groups matched on partial slices and the 1,025-row `index_top` test checks the causal edge. The shared GLM test passed.
+
+With B the 128K score time fell to 3.007 s. The 4K appends averaged 208.19 ms for scoring. Set `DS4_HY41_INDEX_WALK=0` for the four-query grid.
+
+Uninstrumented reverse and forward runs on `ds4-bench` (`156ea4c2f09e`). A → B, 128K prefill 1,276.31 → 1,302.16 and 1,276.32 → 1,301.87 tok/s. Appends 1,147.30 → 1,194.20 and 1,146.77 → 1,194.44. Decode 18.941 → 18.931 and 18.941 → 18.924. Frontier logits, IDs and draft cycles matched.
