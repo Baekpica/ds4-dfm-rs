@@ -57,7 +57,9 @@ At 4,096 context `ds4 --serving-check` passed 11 items with the Q8_0 drafter and
 
 ## Performance
 
-Each row uses one process for 32 incremental frontiers from 2K to 64K. Each point adds 2,048 new tokens in one chunk and generates 128 greedy tokens.
+At the 4,096-row default, 32 full prompts from 2K to 64K averaged **1,347.2 prefill and 21.32 decode tok/s** with Q8_0 DFly2.1. In a separate server run, 320 growing prompts reached 1,048,320 tokens with 319 exact reuse hits. New text in the final 20 requests ran at 832.4 tok/s, up from 620.9 before the [index changes](../knowledge/attention/dsa.md). Minimum host availability was 4.84 GiB with a 4 GiB floor. [Both curves and limits](../benchmarks/hy41-vq-spark-64k-2026-12-26/README.md)
+
+The earlier 2K-cap sweep added 2,048 new tokens at each of 32 frontiers and generated 128 greedy tokens.
 
 | Configuration | Prefill tok/s | Decode tok/s | Tokens per verify |
 |---|---:|---:|---:|

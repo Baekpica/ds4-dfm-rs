@@ -2,6 +2,8 @@
 
 The [original port](hy41-flash-gb10.md) reached 1,107.99 prefill and 19.82 decode tok/s with DFly2.1. Its 32-point sweep is a different workload from the short comparisons below.
 
+The follow-up measures [32 cold prompts and a 320-turn history](../../../benchmarks/hy41-vq-spark-64k-2026-12-26/README.md) with the [fitted 4K cap](#fitting-the-single-user-default) and [long-context kernels](#long-history-on-gb10). The first campaign below used 2K appends.
+
 ## End-to-end results
 
 Compare the same release before and after the twelve changes. Run order was optimized with DFly2.1, original with DFly2.1, original plain, optimized plain. Each row used one fresh process, 2,048 new tokens and 128 greedy outputs at each of 32 points from 2K to 64K. All rates are means of the per-point rates in tok/s, with the full range. The original executable was saved before editing. The optimized build used NVCC split compilation. Both use the same architecture, optimization flags and math mode. No profiler ran in these four processes.
@@ -506,7 +508,7 @@ Synthetic replay of 262,144 groups, CUDA events per layer. One row took 3,738 �
 
 Nsight Systems over nine 32-token generations. C issued 85,740 score kernels and as many sorts. D issued 2,328 score kernels and 13,968 selection and ordering kernels. Average GPU time for these kernels per generation fell from 165.78 to 69.34 ms. This excludes the scratch clears. Measured decode wall time fell from 1,850.91 to 1,755.19 ms including clears.
 
-C → D without profiling, 18.896 → 20.104 and 18.988 → 20.237 decode tok/s. Combined prefill changed by +0.01% and +0.16%. The two uninstrumented passes used opposite orders. All 12 processes agreed on all nine 120,832-way finite frontier logits, generated token IDs and draft cycles. Busy clocks held 2,177–2,190 MHz. Minimum host availability was 6.25 GiB with profiling and 7.52 GiB without. Full PSI stayed at zero. Decode was slower under tracing, especially with many short launches. Use the uninstrumented rates for comparisons.
+C → D without profiling, 18.896 → 20.104 and 18.988 → 20.237 decode tok/s. Combined prefill changed by +0.01% and +0.16%. The two uninstrumented passes used opposite orders. All 12 processes agreed on all nine vectors of 120,832 finite frontier logits, generated token IDs and draft cycles. Busy clocks held 2,177–2,190 MHz. Minimum host availability was 6.25 GiB with profiling and 7.52 GiB without. Full PSI stayed at zero. Decode was slower under tracing, especially with many short launches. Use the uninstrumented rates for comparisons.
 
 | Run | Setting | Cold 128K | 4K appends | All prefill | Decode |
 |---|---|---:|---:|---:|---:|
@@ -522,3 +524,30 @@ C → D without profiling, 18.896 → 20.104 and 18.988 → 20.237 decode tok/s.
 | forward | B | 1301.87 | 1194.44 | 1278.86 | 18.924 |
 | forward | C | 1304.43 | 1201.73 | 1282.51 | 18.988 |
 | forward | D | 1306.94 | 1202.02 | 1284.52 | 20.237 |
+
+## Single-history server results
+
+[Per-turn rates and guard measurements](../../../benchmarks/hy41-vq-spark-64k-2026-12-26/README.md#growing-one-history) · [Nine-frontier CLI samples](../../../benchmarks/hy41-vq-spark-64k-2026-12-26/index.csv)
+
+At a 4K cap with one 1M history and the same 170 aligned copies on both builds, all 320 requests completed and every response matched. Total new-token throughput gained 19.1% (825.3 → 983.3 tok/s). The benefit rose with history length. In the final 20 turns after 960K, 1K appends gained 578.0 → 757.5, 2K gained 602.6 → 804.5, 4K gained 632.1 → 849.1 and 5K gained 622.4 → 835.6 tok/s. These four groups exclude the final shortened append. Last-request TTFT fell from 6.93 to 5.25 s. The 128-token decode went from 19.7 to 25.3 tok/s on that request.
+
+For these 1M runs we matched the external reserve and trip to the [server default](../../../../crates/ds4-core/src/serving.rs) of 4 GiB. The [dedicated resident guard example](../../../serving/host-memory-guard.md) uses 2 GiB. Minimum logged host availability was 4.84 GiB on the optimized server, 0.84 GiB above the server floor. The device reading after requests bottomed at 3.88 GiB. No admission failure, guard trip or census fault. The original [cold retrieval](hy41-flash-gb10.md) used a different layout.
+
+### Repository context in chat
+
+First nonempty content over local streaming chat, temperature zero, reasoning off, 16-token limit. Two fresh servers at `20424ba2`, context 131,072, one bank, automatic reuse, empty 2 GiB disk KV and Q8_0 DFly2.1 depth two. Run the 2K override first and then the 4K default. Both used the same three request bodies. Answers, token usage and cache hits matched with no fallback.
+
+| Request | Prompt | Reused | Answer | 2K cap | 4K cap |
+|---|---:|---:|---:|---:|---:|
+| Ask for Hy4.1's standalone cap | 65,609 | 0 | 4096 | 53.410 s | 48.837 s |
+| Same request | 65,609 | 65,608 | 4096 | 0.112 s | 0.114 s |
+| Ask for Hy4 MXQ's cap | 65,637 | 65,611 | 2048 | 0.266 s | 0.269 s |
+
+The repository input took the first 65,536 release tokens from `AGENTS.md`, `CONTRIBUTING.md`, `docs/architecture/runtime.md`, `crates/ds4-core/src/hy4.rs`, `ds4_hy4_bind.inc`, `crates/ds4-core/src/serving.rs` and `crates/ds4-core/src/serving_host.rs` at `da480a66`. Prefix each file with a third-level heading containing its path and append a newline. SHA-256 `070a1a6f4dd47c8402026b8404537e1173f7c0eaba82875d676e136dab5a1f29`. Busy clocks were 2,177–2,190 MHz, full PSI zero and minimum availability 10.15 and 9.13 GiB. This is one matched pair. The cap matters when processing the initial instructions. The follow-up only processed 26 new tokens.
+
+## Follow-up checks
+
+- On the same release at `20424ba2`, `make gate-hy4` passed CUDA arithmetic, ten Rust tests and nine grouped-output tests. The larger index fixture first exposed a stale map in the test. Both the verify and router fixtures had the same address and size (9,437,184 bytes). This failed even with all new kernels off. Keeping the first mapping alive made the check pass with the new paths and in two runs with all three disabled. The CUDA map cache is unchanged.
+- `make test-glm-vq-index-walk`, the three ignored Hy4 release tests and `hy41_serial_q8_budget` with the native server passed. The generated serving matrix matched. `make ci-lint` passed with existing warnings. `make ci-rust` passed 2,317 tests with 60 ignored.
+- Repeat the 8,192-context serving check above with the final CLI (`922ff68c0150`). All 11 items passed at a 4,096 split, including disk, snapshot, two banks and greedy and sampled target replay. Continuation had one near tie in 17 rows. Minimum host availability was 7.48 GiB and full PSI zero. This does not raise the declared qualification limits.
+- The [cold sweep](../../../benchmarks/hy41-vq-spark-64k-2026-12-26/run-1.csv) verified 32 exact token counts and prompt hashes, zero reused tokens, 128 outputs each, no fallbacks and no census faults. The [paired cap test](../../../benchmarks/hy41-vq-spark-64k-2026-12-26/chunk.csv) includes inputs smaller than either cap.

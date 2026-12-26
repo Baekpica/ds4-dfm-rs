@@ -42,7 +42,7 @@ A mixed CPU/GPU expert pool must remove missed routes from the GPU worklist. Dup
 
 Four real expert rows take 0.429–0.501 ms versus 1.36–1.39 ms. [Xing narrow decode](../../evidence/campaigns/2026-12/xing41-optimization.md#narrow-decode)
 
-Hy4.1 HSS4 with top-16 routing over 512 experts averages one 64-pair tile per expert at 2,048 rows. Doubling the chunk gained 8.5% on cold 16K prefill for about 2.0 GiB less headroom. The first choice matched but subsequent tokens changed. Use the fitted 4,096-row cap on Hy4.1. Measure full prompts or sufficiently large appends. Adding 2,048 tokens to a cached prefix never fills a 4K chunk. `hy41_fits_chunk_before_banks` checks auto and fixed bank budgets. [Paired runs and KL](../../evidence/campaigns/2026-12/hy41-optimization.md#chunk-size)
+Hy4.1 HSS4 with top-16 routing over 512 experts averages one 64-pair tile per expert at 2,048 rows. Doubling the chunk gained 8.5% on cold 16K prefill. The [smaller workspace](../../evidence/campaigns/2026-12/hy41-optimization.md#reusing-attention-storage-in-the-ffn) now costs 1.09 GiB extra at 4K. The first choice matched but subsequent tokens changed. Use the fitted 4,096-row cap on Hy4.1. Measure full prompts or sufficiently large appends. Adding 2,048 tokens to a cached prefix never fills a 4K chunk. `hy41_fits_chunk_before_banks` checks auto and fixed bank budgets. [Paired runs and KL](../../evidence/campaigns/2026-12/hy41-optimization.md#chunk-size)
 
 For wide Xing workspaces, raising chunk 4,096 to 8,192 cost 2.83 GiB for 1.3–1.7% more long-context throughput. [Xing campaign](../../evidence/campaigns/2026-12/xing41-optimization.md#default-prefill-chunk)
 
