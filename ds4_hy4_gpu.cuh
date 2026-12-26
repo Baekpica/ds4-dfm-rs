@@ -1580,6 +1580,23 @@ __global__ static void hy4_vision_pos(float *x, const __nv_bfloat16 *table, uint
         x[row * 1152 + d] = hy4::bf(x[row * 1152 + d] + hy4::bf(fmaf(y - y0, bottom - top, top)));
     }
 }
+// SigLIP2 has the same 16 x 72 full-frame attention as Ling-3.2. Its idle
+// FFN buffer holds all three BF16 planes until the output projection.
+extern "C" int ds4_gpu_hy4_vision_attn(ds4_gpu_tensor *out, const ds4_gpu_tensor *qkv, ds4_gpu_tensor *mid,
+                                        uint32_t rows) {
+    const uint64_t plane = (uint64_t)rows * L32_VIT_WIDTH;
+    if (!rows || rows > 16384 || !out || !qkv || out->bytes < plane * sizeof(float) ||
+        qkv->bytes < 3 * plane * sizeof(float)) {
+        return 0;
+    }
+    if (!g_cuda_sm121 || !mid || mid->bytes < 3 * plane * sizeof(hy4::bf16)) {
+        return ds4_gpu_v41_dense_attn_tensor(out, qkv, rows, 16, 72);
+    }
+    auto *q = (hy4::bf16 *)mid->ptr;
+    return cuda_ok(l32_vit_flash((float *)out->ptr, (const float *)qkv->ptr, q, q + plane, rows, 0, rows,
+                                 ds4_current_stream()), "Hy4.1 vision attention");
+}
+
 extern "C" int ds4_gpu_hy4_vision_pos(ds4_gpu_tensor *x, const ds4_gpu_tensor *table, uint32_t gh,
                                       uint32_t gw) {
     if (!gh || !gw || (uint64_t)gh * gw > 16384 || !x || !table) {

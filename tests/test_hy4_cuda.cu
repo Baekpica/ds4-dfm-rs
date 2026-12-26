@@ -573,6 +573,28 @@ static void engram_bf16() {
     ds4_gpu_tensor_free(records);
     ds4_gpu_tensor_free(out);
 }
+// A non-tile-aligned frame, including the last head and query.
+static void visual_attention() {
+    constexpr unsigned n = 1040, width = 16 * 72, count = n * width;
+    std::vector<float> x(3 * count), got(count), ref(count);
+    for (unsigned i = 0; i < x.size(); i++) {
+        x[i] = float(int((i * 2654435761u) % 401) - 200) / 128.f;
+    }
+    auto *qkv = tensor(x.size() * 4), *out = tensor(count * 4), *mid = tensor(3 * count * 2);
+    upload(qkv, x);
+    check(ds4_gpu_hy4_vision_attn(out, qkv, nullptr, n) &&
+              ds4_gpu_tensor_read(out, 0, ref.data(), count * 4) &&
+              ds4_gpu_hy4_vision_attn(out, qkv, mid, n) &&
+              ds4_gpu_tensor_read(out, 0, got.data(), count * 4), "vision attention");
+    double diff = 0, norm = 0;
+    for (unsigned i = 0; i < count; i++) {
+        diff += (got[i] - ref[i]) * (got[i] - ref[i]);
+        norm += ref[i] * ref[i];
+    }
+    check(norm > 0 && std::sqrt(diff / norm) < 0.01, "vision QKV planes and tail");
+    for (auto *p : {qkv, out, mid}) { ds4_gpu_tensor_free(p); }
+}
+
 // One readback must retain the ID and include both ends of the confidence head.
 static void draft_confidence() {
     constexpr unsigned hidden = 3072, rank = 128;
@@ -673,6 +695,7 @@ int main() {
     engram_bf16();
     logit_correction();
     draft_confidence();
+    visual_attention();
     for (unsigned rows : {16u, 4u}) {
         attention(false, 64, 536, false, rows);
         for (bool fp8 : {false, true}) {

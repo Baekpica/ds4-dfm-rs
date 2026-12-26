@@ -247,3 +247,32 @@ A separate diagnostic link captured every projected plane and 120,832 finite log
 | Red → blue MP4 | 969.4, 957.0 | 894.5, 911.2 | -6.3% |
 | Invoice | 2768.6, 2739.3 | 2721.2, 2738.4 | -0.9% |
 | Final text | 215.0, 215.7 | 213.7, 213.8 | -0.7% |
+
+## Large-frame attention
+
+On a 1,024² image the original SigLIP2 path spent 611 ms in GPU kernels before text embedding, including 201 ms in 216 softmax launches. Both the dense path and Ling-3.2's tiled kernel accept one 16-head, 72-channel segment with interleaved QKV. Reuse the latter's BF16 pack and online attention on GB10. The 4,304-wide F32 FFN scratch can already hold all 3 × 1,152 BF16 elements per patch.
+
+An isolated replay of one 4,096-patch segment with synthetic BF16 values widened to F32 measured 17.23 → 1.83 ms per layer by CUDA events. The QK and PV products alone cost at least 0.72 ms at 107.8 TFLOP/s. NCU put one dense softmax stripe at 897 µs, 16% SM throughput. The full fused attention kernel used 170 registers, 54% SM throughput and 12% occupancy. Its output differs because it rounds the online probability tiles and changes the reduction order. Relative RMS against dense was 0.00311. `visual_attention` in `tests/test_hy4_cuda` exercises a 1,040-patch tail against dense.
+
+### Image logits
+
+Compare all first-token distributions on the same 14 prompts. The existing 2,048 → 128 row prefill change gives the noise control. An unrestricted flash trial retained every top choice but shifted the temporal question and the two-image prompt more than the control. Those 280- and 560-patch frames saved just 0.074 and 0.24 ms per layer. Keep dense attention below 1,024 patches.
+
+| Variant | Mean KL from dense | Maximum KL | Top-1 changes |
+|---|---:|---:|---:|
+| Prefill control | 0.008061 | 0.080702 | 0 |
+| Flash at all widths | 0.024259 | 0.179149 | 0 |
+| Flash from 1,024 patches | 0.000000635 | 0.00000762 | 0 |
+
+Most prompts strongly favor one token. This is a focused regression gate. The separate encoder trace for the 6,144-patch invoice fell from 1,390 to 430 ms with the retained media changes.
+
+| Request | B ms | C ms | Median change |
+|---|---:|---:|---:|
+| Text, 2,238 tokens | 2106.8, 2100.9 | 2111.7, 2099.2 | +0.1% |
+| Gold | 1728.9, 1737.9 | 1321.8, 1287.5 | -24.7% |
+| Purple | 1652.4, 1670.3 | 1247.6, 1235.8 | -25.3% |
+| Screen | 1336.4, 1324.8 | 1109.4, 1120.6 | -16.2% |
+| Changed screen | 1330.3, 1326.4 | 1104.9, 1113.9 | -16.5% |
+| Invoice | 2721.2, 2738.4 | 1775.6, 1767.6 | -35.1% |
+| Earth | 704.0, 711.1 | 682.2, 693.7 | -2.8% |
+| Final text | 213.7, 213.8 | 215.7, 215.5 | +0.9% |
