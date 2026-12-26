@@ -176,7 +176,8 @@ static void index_top() {
 // results bit for bit, from F32 or BF16 input rows.
 static void verify_rows() {
     constexpr unsigned in = 3072, outs = 1536;
-    std::vector<__nv_bfloat16> w((size_t)in * outs);
+    // The next map has the same size. Keep this address distinct for the CUDA map cache.
+    static std::vector<__nv_bfloat16> w((size_t)in * outs);
     for (size_t i = 0; i < w.size(); i++) {
         w[i] = __float2bfloat16(float(int(i * 2654435761u % 2001) - 1000) / 1024.f);
     }
