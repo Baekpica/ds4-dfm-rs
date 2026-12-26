@@ -409,7 +409,10 @@ static void hss_experts() {
         }
         return acc;
     };
+    const uint32_t input_seed = seed;
+    std::vector<__nv_bfloat16> first;
     for (unsigned n : {1u, 3u, 70u}) {
+        seed = input_seed;
         const unsigned rows = n * used;
         std::vector<float> x((size_t)n * dim);
         std::vector<int> route(rows);
@@ -428,6 +431,12 @@ static void hss_experts() {
               "HSS4 experts");
         std::vector<__nv_bfloat16> got((size_t)rows * dim);
         check(ds4_gpu_tensor_read(gate, 0, got.data(), got.size() * 2), "read HSS4 rows");
+        // Changing the number of tiles must not change the first token's 16 expert rows.
+        if (n == 1) {
+            first.assign(got.begin(), got.begin() + used * dim);
+        } else {
+            check(!std::memcmp(first.data(), got.data(), first.size() * sizeof(first[0])), "HSS4 tile boundaries");
+        }
         // Every row of the narrow widths, a sample of the wide one.
         for (unsigned i = 0; i < rows; i += n > 3 ? 37 : 1) {
             const std::vector<double> in(x.begin() + (size_t)(i / used) * dim, x.begin() + (size_t)(i / used + 1) * dim);

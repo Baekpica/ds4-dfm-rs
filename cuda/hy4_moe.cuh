@@ -324,10 +324,12 @@ __device__ __forceinline__ void hy4m_hss_produce(const uint8_t *weight, const __
     asm volatile("cp.async.wait_all;" ::: "memory");
 }
 
-template <uint32_t BYTES, hy4m_out OUT>
+template <uint32_t BYTES, hy4m_out OUT, uint32_t DIM = 0>
 __global__ void __launch_bounds__(HY4M_THREADS, 1) hy4m_gemm(const uint8_t *weight, const uint8_t *weight2,
         const __half *xh, const uint32_t *src, const float *scale, void *out, const uint32_t *sorted,
         const uint4 *items, const uint32_t *item_count, uint32_t M, uint32_t K, const uint32_t *tables) {
+    // Fold the HSS4 plane strides and prefetch divisions for the square expert.
+    if constexpr (DIM) { M = K = DIM; }
     constexpr uint32_t STAGES = hy4m_stages(BYTES, OUT), NT = HY4M_NT, CONSUMERS = HY4M_CONSUMERS, PRODUCERS = HY4M_PRODUCERS;
     constexpr bool Q5 = BYTES == HY4M_Q5;
     extern __shared__ __align__(16) uint8_t hy4m_shared[];

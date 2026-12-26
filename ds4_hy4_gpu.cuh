@@ -464,15 +464,16 @@ extern "C" int ds4_gpu_hy4_experts(ds4_gpu_tensor *gate, ds4_gpu_tensor *up, ds4
     }
     using kernel = void (*)(const uint8_t *, const uint8_t *, const __half *, const uint32_t *, const float *, void *,
                             const uint32_t *, const uint4 *, const uint32_t *, uint32_t, uint32_t, const uint32_t *);
-    enum { HSS_KERNELS = 2 };
-    static const kernel kernels[3][3] = {
+    enum { HSS_DYNAMIC = 2, HSS_FIXED, TYPES };
+    static const kernel kernels[TYPES][3] = {
         {hy4m_gemm<HY4M_Q4, HY4M_F32>, hy4m_gemm<HY4M_Q4, HY4M_BF16>, hy4m_gemm<HY4M_Q4, HY4M_GLU>},
         {hy4m_gemm<HY4M_Q5, HY4M_F32>, hy4m_gemm<HY4M_Q5, HY4M_BF16>, hy4m_gemm<HY4M_Q5, HY4M_GLU>},
-        {hy4m_gemm<HY4M_HSS, HY4M_F32>, hy4m_gemm<HY4M_HSS, HY4M_BF16>, hy4m_gemm<HY4M_HSS, HY4M_GLU>}};
+        {hy4m_gemm<HY4M_HSS, HY4M_F32>, hy4m_gemm<HY4M_HSS, HY4M_BF16>, hy4m_gemm<HY4M_HSS, HY4M_GLU>},
+        {hy4m_gemm<HY4M_HSS, HY4M_F32, DIM>, hy4m_gemm<HY4M_HSS, HY4M_BF16, DIM>, hy4m_gemm<HY4M_HSS, HY4M_GLU, DIM>}};
     static const bool ready = [] {
-        for (uint32_t t = 0; t < 3; t++) {
+        for (uint32_t t = 0; t < TYPES; t++) {
             for (uint32_t o = 0; o < 3; o++) {
-                const uint32_t smem = hy4m_smem(t == HSS_KERNELS ? HY4M_HSS : HY4M_Q4, (hy4m_out)o);
+                const uint32_t smem = hy4m_smem(t >= HSS_DYNAMIC ? HY4M_HSS : HY4M_Q4, (hy4m_out)o);
                 if (cudaFuncSetAttribute(kernels[t][o], cudaFuncAttributeMaxDynamicSharedMemorySize, smem) !=
                     cudaSuccess) {
                     return false;
@@ -519,9 +520,11 @@ extern "C" int ds4_gpu_hy4_experts(ds4_gpu_tensor *gate, ds4_gpu_tensor *up, ds4
     hy4m_items<<<EXPERTS, 128, 0, st>>>(items, n_items, bounds, DIM / HY4M_BM);
     glmvq_q4p_prep<float><<<tokens, GLMVQ_Q4P_PREP, 0, st>>>((const float *)x->ptr, xh, xscale, DIM);
     hy4m_rows<<<(rows + 255) / 256, 256, 0, st>>>(src, scale, sorted, xscale, rows, USED);
+    static const char *fixed = getenv("DS4_HY41_HSS_FIXED");
+    const uint32_t hss_kernel = fixed && !strcmp(fixed, "0") ? HSS_DYNAMIC : HSS_FIXED;
     auto gemm = [&](uint32_t i, hy4m_out out_mode, const __half *in, const uint32_t *in_src, const float *in_scale,
                     void *out, const uint4 *list, const uint32_t *n) {
-        kernels[hss ? HSS_KERNELS : w->type[i] == Q5_K][out_mode]<<<
+        kernels[hss ? hss_kernel : w->type[i] == Q5_K][out_mode]<<<
             sms, HY4M_THREADS, hy4m_smem(hss ? HY4M_HSS : HY4M_Q4, out_mode), st>>>(
             weight[i], weight[1], in, in_src, in_scale, out, sorted, list, n, DIM, DIM,
             hss ? tables + i * (HY4M_HSS_TABLE / sizeof(uint32_t)) : nullptr);
