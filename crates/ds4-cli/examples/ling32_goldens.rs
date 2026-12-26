@@ -1,13 +1,16 @@
-//! Ling-3.2 VQ against the release converter's logit goldens: each case's
-//! exact prefix ids (and media frames) in, the trunk's next-token logits out,
-//! compared with the packed model's BF16 reference forward (hvq-topk.json).
+//! Ling-3.2 and 3.3 VQ against the release converter's logit goldens: each
+//! case's exact prefix ids (and media frames) in, the trunk's next-token logits
+//! out, compared with the packed model's reference forward (hvq-topk.json).
 //! A BF16 reference and this engine differ by arithmetic noise, so the gate is
 //! a top-k overlap and a logit band, not identity.
 //! With the vision goldens, the frames' patch rows and the processor's prompt
 //! expansion must also match exactly.
 //! Usage: ling32_goldens MODEL GOLDEN_DIR [VISION_GOLDENS]
+//!        ling32_goldens MODEL ROWS.safetensors SUITE INPUTS.safetensors [LAST_ROW]
 //! (GOLDEN_DIR: manifest.json, inputs.safetensors, hvq-topk.json, frames/;
-//! VISION_GOLDENS: goldens.safetensors beside goldens.json)
+//! VISION_GOLDENS: goldens.safetensors beside goldens.json; ROWS: SUITE.rows,
+//! .top_ids, .top_logits and .logsumexp of one text row, INPUTS: its
+//! SUITE.input_ids. The session grows through the rows in order.)
 use ds4_core::ling32_media::{self, Norm, Visual, PATCH_VALUES};
 use ds4_core::{Backend, Model, ModelFamily, TokenBuffer};
 use serde_json::{json, Value};
@@ -21,6 +24,8 @@ const TOP: usize = 20;
 // switch moves those logits by up to 2.7; the golden gap is 1.25.
 const MIN_OVERLAP: usize = 15;
 const LOGIT_BAND: f32 = 2.0;
+// Mean KL a long row's prefixes may differ by.
+const ROW_KL: f64 = 0.1;
 
 type Tensors = HashMap<String, (String, Vec<usize>, Vec<u8>)>;
 
@@ -248,6 +253,116 @@ fn vision_checks(model: &Model, path: &Path) -> Result<bool, Box<dyn std::error:
     Ok(pass)
 }
 
+/// One reference position: its best ids with their logits, and the log partition.
+struct Golden {
+    ids: Vec<usize>,
+    logits: Vec<f32>,
+    logsumexp: f64,
+}
+
+/// One comparison: within the bands, the same best id, the golden ids' KL.
+struct Score {
+    pass: bool,
+    top1: bool,
+    kl: f64,
+}
+
+fn compare(name: &str, logits: &[f32], want: &Golden) -> Score {
+    let ours = top(logits, TOP);
+    let overlap = want.ids.iter().filter(|id| ours.contains(id)).count();
+    let gap = want
+        .ids
+        .iter()
+        .zip(&want.logits)
+        .map(|(&id, &l)| (logits[id] - l).abs())
+        .fold(0f32, f32::max);
+    // Log-partition shift: the softmax is invariant to it, a real
+    // arithmetic gap is not.
+    let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+    let lse = max
+        + logits
+            .iter()
+            .map(|&v| (v as f64 - max).exp())
+            .sum::<f64>()
+            .ln();
+    // The golden ids' share of KL(reference | engine).
+    let kl: f64 = want
+        .ids
+        .iter()
+        .zip(&want.logits)
+        .map(|(&id, &l)| {
+            let (p, q) = (l as f64 - want.logsumexp, logits[id] as f64 - lse);
+            p.exp() * (p - q)
+        })
+        .sum();
+    let pass = overlap >= MIN_OVERLAP && gap <= LOGIT_BAND;
+    println!(
+        "{}",
+        json!({"case": name, "pass": pass, "overlap": overlap, "max_logit_gap": gap,
+            "top1": ours[0] == want.ids[0], "kl_top20": kl, "logsumexp": [lse, want.logsumexp],
+            "golden": want.ids.iter().zip(&want.logits)
+                .map(|(&id, &l)| (id, l, logits[id])).collect::<Vec<_>>(),
+            "ours": ours.iter().map(|&i| (i, logits[i])).collect::<Vec<_>>()})
+    );
+    Score {
+        pass,
+        top1: ours[0] == want.ids[0],
+        kl,
+    }
+}
+
+fn f32s(t: &Tensors, name: &str) -> Result<Vec<f32>, Box<dyn std::error::Error>> {
+    let (_, b) = bytes(t, name, "F32")?;
+    Ok(b.chunks_exact(4)
+        .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+        .collect())
+}
+
+/// Goldens after chosen rows of one long text row. The logit band catches ids
+/// no sampler would reach, so the rows pass on their mean KL and best ids; a
+/// chunk of 2,048 rows instead of 4,096 moves single rows by up to 0.15.
+fn row_checks(model: &Model, args: &[String]) -> Result<bool, Box<dyn std::error::Error>> {
+    let (golden, suite) = (safetensors(Path::new(&args[1]))?, &args[2]);
+    let ids = i32s(
+        &safetensors(Path::new(&args[3]))?,
+        &format!("{suite}.input_ids"),
+    )?;
+    let last = args
+        .get(4)
+        .map_or(Ok(ids.len() - 1), |v| v.parse::<usize>())?;
+    let rows = i32s(&golden, &format!("{suite}.rows"))?;
+    let top_ids = i32s(&golden, &format!("{suite}.top_ids"))?;
+    let top_logits = f32s(&golden, &format!("{suite}.top_logits"))?;
+    let logsumexp = f32s(&golden, &format!("{suite}.logsumexp"))?;
+    let context = (last + 1).min(ids.len());
+    let mut session = model.session(context as i32)?;
+    let (mut count, mut same, mut kl) = (0usize, 0usize, 0f64);
+    for (i, &row) in rows.iter().enumerate().filter(|(_, &r)| r as usize <= last) {
+        let started = std::time::Instant::now();
+        session.sync(&TokenBuffer::from_tokens(ids[..=row as usize].to_vec()))?;
+        let logits = session.copy_logits(model.vocab().n_vocab() as usize)?;
+        let want = Golden {
+            ids: top_ids[i * TOP..][..TOP]
+                .iter()
+                .map(|&v| v as usize)
+                .collect(),
+            logits: top_logits[i * TOP..][..TOP].to_vec(),
+            logsumexp: logsumexp[i] as f64,
+        };
+        let score = compare(&format!("{suite}.{row}"), &logits, &want);
+        count += 1;
+        same += usize::from(score.top1);
+        kl += score.kl;
+        eprintln!("{suite}.{row}: {:.1} s", started.elapsed().as_secs_f64());
+    }
+    let mean = kl / count.max(1) as f64;
+    println!(
+        "{}",
+        json!({"rows": count, "top1": same, "mean_kl_top20": mean})
+    );
+    Ok(count > 0 && same * 10 >= count * 9 && mean <= ROW_KL)
+}
+
 fn top(logits: &[f32], k: usize) -> Vec<usize> {
     let mut ids: Vec<usize> = (0..logits.len()).collect();
     ids.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]));
@@ -257,8 +372,16 @@ fn top(logits: &[f32], k: usize) -> Vec<usize> {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    if args.len() != 2 && args.len() != 3 {
+    if !(2..=5).contains(&args.len()) {
         return Err("usage: ling32_goldens MODEL GOLDEN_DIR [VISION_GOLDENS]".into());
+    }
+    if args.len() > 3 {
+        let model = Model::open(&args[0], Backend::Cuda, 8, true)?;
+        if !row_checks(&model, &args)? {
+            return Err("golden comparison failed".into());
+        }
+        println!("LING32_GOLDENS_PASS");
+        return Ok(());
     }
     let dir = Path::new(&args[1]);
     let manifest: Value = serde_json::from_slice(&std::fs::read(dir.join("manifest.json"))?)?;
@@ -278,6 +401,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             case["suite"].as_str().unwrap_or(""),
             case["case"].as_str().unwrap_or(""),
         );
+        let want = &golden["cases"][name]["trunk"];
+        if want.is_null() {
+            println!("{}", json!({"case": name, "skipped": "no golden"}));
+            continue;
+        }
         let ids = TokenBuffer::from_tokens(i32s(&inputs, &format!("{suite}.input_ids"))?);
         let mut visuals = Vec::new();
         for media in case["media"].as_array().into_iter().flatten() {
@@ -289,52 +417,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 video.then(|| vec![0.0; shape[0].div_ceil(2)]),
             ));
         }
-        let mut session = model.session(CONTEXT)?;
+        let mut session = model.session(CONTEXT.max(ids.as_slice().len() as i32))?;
         if visuals.is_empty() {
             session.sync(&ids)?;
         } else {
             session.sync_ling32_media(&ids, &visuals.iter().collect::<Vec<_>>())?;
         }
         let logits = session.copy_logits(vocab)?;
-        let ours = top(&logits, TOP);
-        let want = &golden["cases"][name]["trunk"];
-        let want_ids: Vec<usize> = want["top_ids"]
+        let ids: Vec<usize> = want["top_ids"]
             .as_array()
             .ok_or("golden top_ids")?
             .iter()
             .map(|v| v.as_u64().unwrap_or(0) as usize)
             .collect();
-        let want_logits: Vec<f32> = want["top_logits"]
+        let top_logits: Vec<f32> = want["top_logits"]
             .as_array()
             .ok_or("golden top_logits")?
             .iter()
             .map(|v| v.as_f64().unwrap_or(0.0) as f32)
             .collect();
-        let overlap = want_ids.iter().filter(|id| ours.contains(id)).count();
-        let gap = want_ids
-            .iter()
-            .zip(&want_logits)
-            .map(|(&id, &l)| (logits[id] - l).abs())
-            .fold(0f32, f32::max);
-        // Log-partition shift: the softmax is invariant to it, a real
-        // arithmetic gap is not.
-        let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
-        let lse = max
-            + logits
-                .iter()
-                .map(|&v| (v as f64 - max).exp())
-                .sum::<f64>()
-                .ln();
-        let pass = overlap >= MIN_OVERLAP && gap <= LOGIT_BAND;
-        failed |= !pass;
-        println!(
-            "{}",
-            json!({"case": name, "pass": pass, "overlap": overlap, "max_logit_gap": gap,
-                "logsumexp": [lse, want["logsumexp"]],
-                "golden": want_ids.iter().zip(&want_logits)
-                    .map(|(&id, &l)| (id, l, logits[id])).collect::<Vec<_>>(),
-                "ours": ours.iter().map(|&i| (i, logits[i])).collect::<Vec<_>>()})
-        );
+        let want = Golden {
+            ids,
+            logits: top_logits,
+            logsumexp: want["logsumexp"].as_f64().ok_or("golden logsumexp")?,
+        };
+        failed |= !compare(name, &logits, &want).pass;
     }
     if failed {
         return Err("golden comparison failed".into());
