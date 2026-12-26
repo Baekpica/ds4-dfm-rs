@@ -483,3 +483,15 @@ Isolated Nsight Compute, detailed set, clocks and cache uncontrolled by the prof
 With B the 128K score time fell to 3.007 s. The 4K appends averaged 208.19 ms for scoring. Set `DS4_HY41_INDEX_WALK=0` for the four-query grid.
 
 Uninstrumented reverse and forward runs on `ds4-bench` (`156ea4c2f09e`). A → B, 128K prefill 1,276.31 → 1,302.16 and 1,276.32 → 1,301.87 tok/s. Appends 1,147.30 → 1,194.20 and 1,146.77 → 1,194.44. Decode 18.941 → 18.931 and 18.941 → 18.924. Frontier logits, IDs and draft cycles matched.
+
+### Update a short list of winners
+
+On B the sort took 2.373 s of the 100.662 s cold prefill and 164.35 ms per 4K append. A block sorted 1,535 candidates plus padding even if no group could beat the current 511th score. Isolated NCU on the initial sort took 376 µs for 4K queries at 69% L1 throughput. Reading 1,024 scores and writing 511 pairs per row already costs about 140 µs at 240 GB/s if it reaches DRAM. Later slices can avoid writes.
+
+From 16,384 previous groups and 512 queries, compact strict improvements over the current cutoff. If none, keep the row. Up to 32, rank against the sorted row by binary search and among the newcomers by score and group ID. Shift older entries once. Above that count, fall back to stable radix sort with the row untouched. On ties, older groups win. This uses 272 extra bytes of shared storage per block. `DS4_HY41_INDEX_INSERT=0` always sorts.
+
+In an isolated sweep at 4K rows with random synthetic keys, score and selection per layer fell from 48.39 to 42.08 ms at 65,536 groups and 200.28 to 155.25 ms at 262,144. Real keys can put more winners in a single slice. `index_top` tests an empty update, ties across slices, the 32-winner boundary, overflow and a partial final slice. The separate replay matched IDs and scores with 0, 1, 31, 32, 33, 128 and 1,024 strict improvements.
+
+Under Nsight Systems on C, sort and insertion together took 2.278 s on cold 128K and 140.97 ms per following 4K append (−14.2%). Only the second half of the cold prompt can take the new path.
+
+In the same reverse and forward order, B → C raised 128K prefill from 1,302.16 to 1,305.06 and 1,301.87 to 1,304.43 tok/s. Appends 1,194.20 → 1,202.45 and 1,194.44 → 1,201.73. Decode 18.931 → 18.896 and 18.924 → 18.988. Frontier logits, IDs and draft cycles matched.

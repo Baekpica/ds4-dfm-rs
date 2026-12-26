@@ -141,7 +141,8 @@ static void attention(bool fp8, unsigned heads, unsigned pos, bool draft, unsign
         ds4_gpu_tensor_free(t);
     }
 }
-static void index_top(unsigned n, unsigned pos) {
+// The last slice adds tied winners one at a time, crossing the insertion limit.
+static void index_top(unsigned n, unsigned pos, unsigned ties = 0) {
     const unsigned count = (pos + n - 1) / 4;
     auto *q = tensor(n * 16 * 128 * 4), *w = tensor(n * 16 * 4), *tile = tensor(n * 1024 * 4);
     auto *ids = tensor(n * 512 * 4), *best = tensor(n * 512 * 4);
@@ -150,6 +151,10 @@ static void index_top(unsigned n, unsigned pos) {
     std::vector<__nv_bfloat16> keys(count * 128);
     std::vector<float> queries(n * 16 * 128), weights(n * 16, 1.f);
     for (unsigned j = 0; j < count; ++j) {
+        if (ties) {
+            keys[j * 128] = __float2bfloat16(j >= ties ? 2 : 1);
+            continue;
+        }
         keys[j * 128] = __float2bfloat16(j / 128);
         keys[j * 128 + 1] = __float2bfloat16(j % 128);
     }
@@ -165,8 +170,11 @@ static void index_top(unsigned n, unsigned pos) {
     std::vector<int> selected(n * 512);
     check(ds4_gpu_tensor_read(ids, 0, selected.data(), selected.size() * 4), "read index");
     for (unsigned i = 0; i < n; ++i) {
+        const unsigned visible = (pos + i) / 4;
+        const unsigned winners = visible - ties;
         for (unsigned j = 0; j < 511; ++j) {
-            check(selected[i * 512 + j] == int((pos + i) / 4 - j - 1), "top 511 complete groups");
+            const unsigned expected = ties ? (j < winners ? ties + j : j - winners) : visible - j - 1;
+            check(selected[i * 512 + j] == int(expected), "top 511 complete groups");
         }
     }
     for (auto *t : {q, w, tile, ids, best, cache.groups}) { ds4_gpu_tensor_free(t); }
@@ -686,6 +694,7 @@ int main() {
     check(ds4_gpu_init(), "CUDA initialization");
     index_top(19, 4087);
     index_top(1025, 8191);
+    index_top(1025, 4 * 16384, 16384);
     verify_rows();
     bf16_router();
     q8_heads();

@@ -84,6 +84,7 @@ The [Hy4 switches](hy4-flash-mxq.md) apply. `DS4_HY4_FP16_MOE=0` and the MMQ exp
 
 - `DS4_HY41_Q8_PREFILL=1` keeps aligned Q8 copies for 170 dense prefill matrices. The CUDA server selects this for a local serial history under [memory pressure](../evidence/campaigns/2026-12/hy41-optimization.md#fitting-native-history). Set it to `0` for all 377 or use `DS4_CUDA_NO_Q8_ALIGNED=1` for none.
 - `DS4_HY41_INDEX_WALK=0` disables query reuse at 512 or more rows. [GB10](../evidence/campaigns/2026-12/hy41-optimization.md#reuse-indexpool-queries)
+- `DS4_HY41_INDEX_INSERT=0` always sorts 1,024 new groups, even when at most 32 can enter the top 511. [GB10](../evidence/campaigns/2026-12/hy41-optimization.md#update-a-short-list-of-winners)
 - `DS4_HY41_HSS_FIXED=0` restores runtime HSS4 strides. [Measurements](../evidence/campaigns/2026-12/hy41-optimization.md)
 - `DS4_HY41_HSS_PREFETCH=0` disables HSS4 activation lookahead from 64 rows.
 - `DS4_HY41_GATE_OUT=0` restores the float intermediate for [Q8 output projections](../knowledge/kernels/fused-dequant.md).
