@@ -454,6 +454,24 @@ static bool hy4_read_engram(ds4_hy4_graph *g, const ds4_engine *e, const int *pr
     return e->hy4.rows(e->hy4.user, prev, np, tokens, n, first, layers, g->host_records, bytes) &&
            ds4_gpu_tensor_write(g->records, first * stride, g->host_records, bytes);
 }
+// Queue only the requested BF16 rows. The gather still validates every ID.
+static void hy4_hint_embeddings(const uint8_t *emb, const int *tokens, uint32_t n) {
+#if defined(__linux__) && defined(MADV_WILLNEED)
+    const char *hint = getenv("DS4_HY41_EMBED_READAHEAD");
+    if (hint && !strcmp(hint, "0")) { return; }
+    const long page = sysconf(_SC_PAGESIZE);
+    if (page <= 0) { return; }
+
+    const size_t stride = HY4_HIDDEN * sizeof(uint16_t);
+    for (uint32_t i = 0; i < n; i++) {
+        if ((uint32_t)tokens[i] >= 120832) { continue; }
+        const uintptr_t row = (uintptr_t)emb + (size_t)tokens[i] * stride;
+        const size_t skip = row % (size_t)page;
+        (void)madvise((void *)(row - skip), skip + stride, MADV_WILLNEED);
+    }
+#endif
+}
+
 static bool hy4_forward(ds4_hy4_graph *g, const ds4_engine *e, const int *prev, unsigned np,
                         const int *tokens, uint32_t n, uint32_t pos, bool head) {
     if (!g->ready || g->failed || !n || n > g->cap || pos != g->position || n > g->context - pos ||
@@ -467,6 +485,9 @@ static bool hy4_forward(ds4_hy4_graph *g, const ds4_engine *e, const int *prev, 
     // A decode or verify step starts idle: layer 0 hides the first table.
     const bool staged = !g->prefill_queued && (!layer_reads || strcmp(layer_reads, "0") != 0);
     const uint8_t *emb = m->map + w->token_embd->abs_offset;
+    if (hy41() && n >= HY4_WIDE_ROWS) {
+        hy4_hint_embeddings(emb, tokens, n);
+    }
     if (!staged && !hy4_read_engram(g, e, prev, np, tokens, n, 0, 4)) {
         return false;
     }

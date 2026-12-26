@@ -64,3 +64,36 @@ Binary `71f49ea5f3d2`, A sets `DS4_HY41_GATE_OUT=0`.
 Median prefill +1.86%, appends +1.59%, plain decode −0.08%, steady decode +0.03%. Clocks 2,184–2,190 MHz, peak 62.74 °C, minimum available 11.46 GiB, full PSI 0.00%. `gate_output` in `tests/test_hy4_cuda` compares a 65-row projection with the two-stage result, including reuse of the original input. All measured frontier logits, IDs and cycles matched.
 
 In the next trace 42 gate calls took 48.92 ms (−33.8%) and the 41 MMQ consumers took 105.34 ms (previously 108.70).
+
+## Cold input and first response
+
+At `42816eff`, 213.05 ms of the 1,856.63 ms cold 2K range preceded the embed kernel. That interval includes lazy graph setup. Another 98.16 ms preceded the first Engram unpack. The BF16 embedding sits in a separate host mapping. Gathering 6,144-byte rows synchronously exposed serial file faults.
+
+On the same machine a host-only replay used the release tokenizer and the first 8,192 corpus IDs, evicting just the embedding file before each run. The first 2,048 IDs touched 901 distinct rows. The gather incurred 646 major faults, 154.72–182.41 ms. Issuing page-aligned Linux `MADV_WILLNEED` for just the selected rows before copying took 5.60–5.66 ms including hints, with no major faults and identical bytes. This does not prefetch Engram or pin embeddings. Tiny batches below 64 skip the syscalls.
+
+Binary `de252349b0b6`, A sets `DS4_HY41_EMBED_READAHEAD=0`.
+
+| Run | Prefill A | Prefill B | First 2K A | First 2K B | Decode A | Decode B |
+|---|---:|---:|---:|---:|---:|---:|
+| AB | 1146.55 | 1204.09 | 1100.78 | 1212.20 | 17.865 | 17.765 |
+| BA | 1144.18 | 1204.54 | 1104.12 | 1213.65 | 17.763 | 17.863 |
+
+Prefill +5.15%, first 2K +10.02%, appends +3.60%. Plain decode 17.814 both ways. All logits, IDs and cycles matched. Peak 62.36 °C, clocks 2,184–2,190 MHz, minimum available 11.70 GiB, full PSI 0.00%.
+
+### HTTP
+
+Fresh `44d51c92b1d2` servers, one serial lane, 16,384 configured context, 2K chunks, automatic prefix reuse, empty 2 GiB disk KV and Q8_0 DFly2.1 depth two. Local streaming chat, temperature zero, reasoning off. Measure from request send to the first nonempty content delta. This excludes server startup and includes queueing, rendering, sampling and streaming. The benchmark CSV's first decode step measures a different interval.
+
+Cold prompt SHA-256 `60f77547915c59871dc1cb859e7d4ef2763c5338a4f80ab771adb0eb0c6665b1` (request body). It asks for 6 × 7 following the first 6,800 characters of the corpus. Repeat it, append the answer and ask to add five, then ask two unrelated geography questions.
+
+| Request | Input / reused | Answer | A ms (AB, BA) | B ms (AB, BA) |
+|---|---:|---|---:|---:|
+| Cold | 2238 / 0 | 42 | 2301.8, 2287.7 | 2097.7, 2091.2 |
+| Resend | 2238 / 2237 | 42 | 70.8, 70.7 | 70.0, 70.8 |
+| Follow-up | 2261 / 2239 | 47 | 191.4, 187.5 | 187.1, 189.2 |
+| New prompt | 33 / 0 | Paris | 223.3, 216.9 | 216.5, 219.5 |
+| Korean | 44 / 0 | 서울 | 237.4, 235.5 | 233.1, 241.8 |
+
+Cold median 2,294.73 → 2,094.44 ms (−8.7%). The other requests add fewer than 64 rows and serve as controls. Request hashes, content, usage and cached counts agreed. Peak 59.74 °C, minimum available 10.12 GiB, full PSI 0.00%.
+
+The retained 2K trace took 1,692.72 ms. The gap before embed fell to 45.41 ms. The first Engram gap remained 99.63 ms.

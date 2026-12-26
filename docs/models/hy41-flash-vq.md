@@ -75,6 +75,7 @@ The [Hy4 switches](hy4-flash-mxq.md) apply. `DS4_HY4_FP16_MOE=0` and the MMQ exp
 - `DS4_HY41_HSS_FIXED=0` restores runtime HSS4 strides. [Measurements](../evidence/campaigns/2026-12/hy41-optimization.md)
 - `DS4_HY41_HSS_PREFETCH=0` disables HSS4 activation lookahead from 64 rows.
 - `DS4_HY41_GATE_OUT=0` restores the float intermediate for [Q8 output projections](../knowledge/kernels/fused-dequant.md).
+- `DS4_HY41_EMBED_READAHEAD=0` disables Linux page hints for embedding gathers of at least 64 rows.
 
 ## Limits
 
