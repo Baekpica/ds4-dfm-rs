@@ -39,6 +39,9 @@ const LAYOUT_GLM_VQ: u32 = u32::from_le_bytes(*b"GVQ1");
 const LAYOUT_GLM_VQ_MTP: u32 = u32::from_le_bytes(*b"GVM1");
 const LAYOUT_LING31: u32 = u32::from_le_bytes(*b"LG31");
 const LAYOUT_LING31_FP8: u32 = u32::from_le_bytes(*b"LG3F");
+// Ling-3.3: FP8 rows with CSA index keys and, from a drafting session (word
+// 8), the DSpark context whose first row is word 12.
+const LAYOUT_LING33: u32 = u32::from_le_bytes(*b"LG33");
 const LAYOUT_BEAM: u32 = u32::from_le_bytes(*b"BEM1");
 const LAYOUT_MINIMAX: u32 = u32::from_le_bytes(*b"MMX1");
 const LAYOUT_MINIMAX_DRAFT: u32 = u32::from_le_bytes(*b"MMX2");
@@ -78,6 +81,7 @@ pub enum PayloadLayout {
     Glm53,
     Glm53Vq,
     Ling31Vq,
+    Ling33Vq,
     BeamVq,
     MinimaxVq,
     Axk2Vq,
@@ -111,6 +115,7 @@ impl PayloadLayout {
             | LAYOUT_GLM_MTP_EXPANDED => Self::Glm53,
             LAYOUT_GLM_VQ | LAYOUT_GLM_VQ_MTP => Self::Glm53Vq,
             LAYOUT_LING31 | LAYOUT_LING31_FP8 => Self::Ling31Vq,
+            LAYOUT_LING33 => Self::Ling33Vq,
             LAYOUT_BEAM => Self::BeamVq,
             LAYOUT_MINIMAX | LAYOUT_MINIMAX_DRAFT => Self::MinimaxVq,
             LAYOUT_AXK2 => Self::Axk2Vq,
@@ -142,7 +147,7 @@ impl PayloadLayout {
             Self::Naive => ModelFamily::NaiveN05,
             Self::Glm53 => ModelFamily::Glm53,
             Self::Glm53Vq => ModelFamily::Glm53Vq,
-            Self::Ling31Vq => ModelFamily::Ling31Vq,
+            Self::Ling31Vq | Self::Ling33Vq => ModelFamily::Ling31Vq,
             Self::BeamVq => ModelFamily::BeamVq,
             Self::MinimaxVq => ModelFamily::MinimaxVq,
             Self::Axk2Vq => ModelFamily::Axk2Vq,
@@ -170,6 +175,7 @@ impl PayloadLayout {
                         | Self::Glm53
                         | Self::Glm53Vq
                         | Self::Ling31Vq
+                        | Self::Ling33Vq
                         | Self::BeamVq
                         | Self::MinimaxVq
                         | Self::Axk2Vq
@@ -387,6 +393,12 @@ fn validate_layout(p: &HostPrefix) -> Result<(), PayloadError> {
         | PayloadLayout::K2hVq => {
             if p.fields[12] != p.fields[7] {
                 return Err(err("session payload token count does not match live rows"));
+            }
+        }
+        // Word 12: the first of the draft context's rows.
+        PayloadLayout::Ling33Vq => {
+            if p.fields[8] > 1 || p.fields[12] > p.fields[7] {
+                return Err(err("invalid Ling-3.3 session payload"));
             }
         }
         PayloadLayout::NemochonkVq => {
@@ -998,6 +1010,37 @@ mod tests {
         assert!(parse_prefix(&bad.encode()).is_err());
         assert!(host.apply_payload(&bad).is_err());
         assert_eq!(host.tokens(), &[7, 8, 9]);
+    }
+
+    // Ling-3.3 has one rope table up to 1M, so a snapshot moves between
+    // contexts, and between sessions that draft and that do not.
+    #[test]
+    fn ling33_prefix_identity() {
+        let tag = u32::from_le_bytes(*b"LG33");
+        let mut prefix = HostPrefix {
+            fields: [
+                MAGIC, VERSION, 1048576, 4096, 72, tag, 289177600, 3, 1, 576, 9, 157184, 0,
+            ],
+            tokens: vec![7, 8, 9],
+        };
+        assert_eq!(prefix.layout(), PayloadLayout::Ling33Vq);
+        let read = |p: &HostPrefix| {
+            let bytes = p.encode();
+            let len = bytes.len() as u64;
+            read_prefix_range(
+                &mut Cursor::new(&bytes),
+                0,
+                len,
+                ModelFamily::Ling31Vq,
+                262144,
+            )
+        };
+        assert_eq!(read(&prefix).unwrap().tokens, [7, 8, 9]);
+        prefix.fields[12] = 4;
+        assert!(read(&prefix).is_err());
+        prefix.fields[12] = 0;
+        prefix.fields[8] = 2;
+        assert!(read(&prefix).is_err());
     }
 
     #[test]

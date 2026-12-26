@@ -226,9 +226,9 @@ pub fn syntax_for_model_id(model_id: i32) -> ModelSyntax {
         // input renders through the official Jinja template only.
         9 | 24 => ModelSyntax::Inkling,
         10 => ModelSyntax::Step37,
-        // 18, 29: Ling-3.1 and Ling-3.2 keep Bailing V3's template, tool
+        // 18, 29, 34: Ling-3.1, 3.2 and 3.3 keep Bailing V3's template, tool
         // markers and parser.
-        11 | 18 | 29 => ModelSyntax::Ling3Vl,
+        11 | 18 | 29 | 34 => ModelSyntax::Ling3Vl,
         // 22: MiMo VQ keeps MiMo's template, tool markers and media.
         12 | 22 => ModelSyntax::Mimo2,
         14 => ModelSyntax::Qwen35,

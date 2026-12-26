@@ -6,7 +6,7 @@ use std::fmt::Write as _;
 
 // Only catalog membership is listed here. Every capability and bound comes
 // from the same policy used by admission and ds4-perf serving-controls.
-const VARIANTS: [Variant; 33] = [
+const VARIANTS: [Variant; 34] = [
     Variant::Flash,
     Variant::Intellect4,
     Variant::Pro,
@@ -28,6 +28,7 @@ const VARIANTS: [Variant; 33] = [
     Variant::IQuestQ1,
     Variant::Ling31FlashVq,
     Variant::Ling32FlashVq,
+    Variant::Ling33FlashVq,
     Variant::BeamVq,
     Variant::MinimaxVq,
     Variant::Axk2Vq,

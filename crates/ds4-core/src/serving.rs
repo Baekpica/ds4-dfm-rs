@@ -26,6 +26,8 @@ const GLM_CTX_MAX: u32 = 1_048_576;
 /// Larger contexts select YaRN factor 4 (official SGLang recipe) up to 1M.
 pub(crate) const LING31_NATIVE_CTX: u32 = 262_144;
 const LING31_CTX_MAX: u32 = 4 * LING31_NATIVE_CTX;
+/// Ling-3.3's max_position_embeddings (rope_scaling null).
+const LING33_CTX_MAX: u32 = 1_048_576;
 /// Beam's max_position_embeddings: NoPE full layers, no RoPE scaling.
 const BEAM_CTX_MAX: u32 = 1_048_576;
 /// MiniMax-M3.1's max_position_embeddings (rope_scaling null).
@@ -672,6 +674,7 @@ pub fn parse_disk_space(raw: &str) -> Result<u64, String> {
 /// keeps the host default.
 pub fn native_ctx_default(caps: ServingCaps) -> Option<u32> {
     match caps.family {
+        ModelFamily::Ling31Vq if caps.variant == Variant::Ling33FlashVq => caps.ctx_max,
         // YaRN rotates every cached key differently: opt in with --ctx.
         ModelFamily::Ling31Vq => Some(LING31_NATIVE_CTX),
         ModelFamily::Glm53Vq
@@ -971,6 +974,29 @@ pub fn serving_caps(family: ModelFamily, variant: Variant) -> ServingCaps {
             qualified_ctx: Some(65536),
             qualified_banks: Some(2),
             qualified_prompt: Some(6300),
+            media_serial: true,
+        },
+        // Ling-3.3's native 1M context leaves room for one session, so text,
+        // media and DSpark share the serial lane; banks are opt-in.
+        ModelFamily::Ling31Vq if variant == Variant::Ling33FlashVq => ServingCaps {
+            family,
+            variant,
+            banks: BankLane::OptIn,
+            bank_support: Support::Present,
+            reuse: ReuseKind::Partial,
+            reuse_support: Support::Present,
+            disk: Support::Present,
+            snapshot: Support::Present,
+            mtp: MtpKind::Embedded,
+            mtp_support: Support::Present,
+            spec_lane: SpecLane::Serial,
+            // A one-token draft is the open's default with MTP off.
+            spec_draft_min: 2,
+            host: HostNeed::Cuda,
+            ctx_max: Some(LING33_CTX_MAX),
+            qualified_ctx: None,
+            qualified_banks: None,
+            qualified_prompt: None,
             media_serial: true,
         },
         // GLM VQ's surface: banks own KDA state and latent rows over shared
@@ -1914,6 +1940,7 @@ impl ServingCaps {
             Variant::Glm53FlashVq => "GLM-5.3-Flash-VQ",
             Variant::Ling31FlashVq => "ling31_vq",
             Variant::Ling32FlashVq => "ling32_vq",
+            Variant::Ling33FlashVq => "ling33_vq",
             Variant::BeamVq => "beam_vq",
             Variant::MinimaxVq => "minimax_m3_vq",
             Variant::Xing41PreviewVq => "xing41_vq",

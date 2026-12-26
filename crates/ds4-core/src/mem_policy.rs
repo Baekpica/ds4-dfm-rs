@@ -33,7 +33,8 @@ const STATIC_BATCH_HEADROOM_MB: u64 = 6144;
 const BURST_MB: u64 = 2048;
 /// Ling-3.1 preallocates its graphs; first requests grew 0.41-0.48 GiB.
 const LING31_BURST_MB: u64 = 640;
-/// Ling-3.2's first 1M serial request grew 0.92 GiB past its graph.
+/// Ling-3.2's first 1M serial request grew 0.92 GiB past its graph; 3.3 runs
+/// the same kernels and adds its own.
 const LING32_BURST_MB: u64 = 1024;
 
 /// `floor_gb` and `budget_mb` are the host's flags when it has them.
@@ -67,7 +68,7 @@ pub(crate) fn resolve(
         policy.batch_fit_headroom = STATIC_BATCH_HEADROOM_MB << MIB_SHIFT;
     } else {
         let burst = match (family, variant) {
-            (_, Variant::Ling32FlashVq) => LING32_BURST_MB,
+            (_, Variant::Ling32FlashVq | Variant::Ling33FlashVq) => LING32_BURST_MB,
             (ModelFamily::Ling31Vq, _) => LING31_BURST_MB,
             _ => BURST_MB,
         };
@@ -159,7 +160,9 @@ mod tests {
             (2 << 30, 640 << 20)
         );
         assert_eq!(ling.budget_bytes, 110_000 << 20);
-        let ling32 = resolve(ModelFamily::Ling31Vq, Variant::Ling32FlashVq, None, None);
-        assert_eq!(ling32.batch_fit_burst, 1024 << 20);
+        for variant in [Variant::Ling32FlashVq, Variant::Ling33FlashVq] {
+            let policy = resolve(ModelFamily::Ling31Vq, variant, None, None);
+            assert_eq!(policy.batch_fit_burst, 1024 << 20);
+        }
     }
 }

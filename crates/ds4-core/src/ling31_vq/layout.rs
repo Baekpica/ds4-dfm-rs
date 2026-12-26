@@ -4,8 +4,11 @@
 //! MTP block; its tensors are present together or not at all. The v2
 //! recipe's Q8_0 embedding and Q4_K KDA f/g (super::recipe_types) are the
 //! alternate types; their FP8 scales exist only beside FP8 weights.
+//!
+//! Ling-3.3 has no layer 72: CSA layers carry `w_kc`/`w_vc` and an indexer in
+//! place of `kv_b_proj`, and the optional tensors are its DSpark drafter.
 use super::{BF16, CODEBOOK, F32, FP8, Q4_K, Q8_0, SCALE_BLOCK, VECTOR, VQ};
-use crate::{LayoutSpec, TypeClass};
+use crate::{LayoutSpec, TypeClass, Variant};
 
 pub(super) const EMBED: u64 = 4096;
 pub(super) const VOCAB: u64 = 157_184;
@@ -25,6 +28,15 @@ const KV_RANK: u64 = 512;
 const ROPE: u64 = 64;
 const NOPE: u64 = 128;
 const VALUE: u64 = 128;
+/// CSA indexer: 32 heads of 128 over keys pooled from four rows.
+const INDEX_HEADS: u64 = 32;
+const INDEX_HEAD: u64 = 128;
+const INDEX_POOL: u64 = 4;
+/// DSpark: three blocks of 128 experts over the target's tapped layers.
+pub(super) const DRAFT_LAYERS: u32 = 3;
+const DRAFT_EXPERTS: u64 = 128;
+const DRAFT_TAPS: u64 = 3;
+const MARKOV_RANK: u64 = 256;
 /// RECIPE.md: these trunk layers and MTP use K8192; the rest K4096.
 const K8192_LAYERS: [u32; 9] = [4, 5, 6, 9, 12, 43, 57, 58, MTP];
 
@@ -45,7 +57,7 @@ fn tensor(out: &mut Vec<LayoutSpec>, il: u32, name: String, typ: u32, shape: &[u
     for (i, &n) in shape.iter().rev().enumerate() {
         dim[i] = n;
     }
-    let class = if il == MTP {
+    let class = if il >= TRUNK {
         TypeClass::OptionalExact(typ)
     } else {
         TypeClass::Exact(typ)
@@ -106,7 +118,7 @@ fn mlp(out: &mut Vec<LayoutSpec>, il: u32, prefix: &str, typ: u32, hidden: u64) 
     matrix(out, il, &format!("{prefix}.down_proj"), typ, EMBED, hidden);
 }
 
-fn attention(out: &mut Vec<LayoutSpec>, il: u32, a: &str) {
+fn attention(out: &mut Vec<LayoutSpec>, variant: Variant, il: u32, a: &str) {
     if !is_mla(il) {
         for role in ["q", "k", "v"] {
             matrix(out, il, &format!("{a}.{role}_proj"), Q4_K, KDA_WIDTH, EMBED);
@@ -154,14 +166,18 @@ fn attention(out: &mut Vec<LayoutSpec>, il: u32, a: &str) {
         KV_RANK + ROPE,
         EMBED,
     );
-    matrix(
-        out,
-        il,
-        &format!("{a}.kv_b_proj"),
-        FP8,
-        HEADS * (NOPE + VALUE),
-        KV_RANK,
-    );
+    if variant == Variant::Ling33FlashVq {
+        sparse(out, il, a);
+    } else {
+        matrix(
+            out,
+            il,
+            &format!("{a}.kv_b_proj"),
+            FP8,
+            HEADS * (NOPE + VALUE),
+            KV_RANK,
+        );
+    }
     matrix(out, il, &format!("{a}.dense"), proj, EMBED, HEADS * VALUE);
     matrix(out, il, &format!("{a}.g_proj"), gate, HEADS, EMBED);
     tensor(
@@ -180,12 +196,33 @@ fn attention(out: &mut Vec<LayoutSpec>, il: u32, a: &str) {
     );
 }
 
-fn layer(out: &mut Vec<LayoutSpec>, il: u32) {
+/// CSA: the per-head key and value maps and the indexer that picks 4-row blocks.
+fn sparse(out: &mut Vec<LayoutSpec>, il: u32, a: &str) {
+    let x = format!("{a}.indexer");
+    for (name, shape) in [
+        (format!("{a}.w_kc"), vec![HEADS, NOPE, KV_RANK]),
+        (format!("{a}.w_vc"), vec![HEADS, KV_RANK, VALUE]),
+        (
+            format!("{x}.wq_b.weight"),
+            vec![INDEX_HEADS * INDEX_HEAD, Q_RANK],
+        ),
+        (format!("{x}.wk.weight"), vec![INDEX_HEAD, EMBED]),
+        (format!("{x}.wk_gate.weight"), vec![INDEX_HEAD, EMBED]),
+        (format!("{x}.wk_gate_ape"), vec![INDEX_POOL, INDEX_HEAD]),
+        (format!("{x}.k_norm.weight"), vec![INDEX_HEAD]),
+        (format!("{x}.k_norm.bias"), vec![INDEX_HEAD]),
+        (format!("{x}.weights_proj.weight"), vec![INDEX_HEADS, EMBED]),
+    ] {
+        tensor(out, il, name, BF16, &shape);
+    }
+}
+
+fn layer(out: &mut Vec<LayoutSpec>, variant: Variant, il: u32) {
     let p = format!("model.layers.{il}");
     for name in ["input_layernorm", "post_attention_layernorm"] {
         tensor(out, il, format!("{p}.{name}.weight"), BF16, &[EMBED]);
     }
-    attention(out, il, &format!("{p}.attention"));
+    attention(out, variant, il, &format!("{p}.attention"));
     if il < LEADING_DENSE {
         mlp(out, il, &format!("{p}.mlp"), Q4_K, DENSE_FFN);
         return;
@@ -219,13 +256,86 @@ fn layer(out: &mut Vec<LayoutSpec>, il: u32) {
     }
 }
 
-pub(super) fn layouts() -> Vec<LayoutSpec> {
+/// Ling-3.3's DSpark drafter, optional as a whole like the MTP block. Block
+/// `b`'s experts are layer `TRUNK + b` in the release.
+fn drafter(out: &mut Vec<LayoutSpec>) {
+    let il = TRUNK;
+    matrix(
+        out,
+        il,
+        "dspark.target_proj",
+        Q8_0,
+        EMBED,
+        DRAFT_TAPS * EMBED,
+    );
+    for name in ["target_norm", "final_layernorm"] {
+        tensor(out, il, format!("dspark.{name}.weight"), BF16, &[EMBED]);
+    }
+    let head = "dspark.markov_head";
+    matrix(
+        out,
+        il,
+        &format!("{head}.markov_w1"),
+        BF16,
+        VOCAB,
+        MARKOV_RANK,
+    );
+    matrix(
+        out,
+        il,
+        &format!("{head}.markov_w2"),
+        Q8_0,
+        VOCAB,
+        MARKOV_RANK,
+    );
+    let confidence = "dspark.confidence_head.proj";
+    matrix(out, il, confidence, BF16, 1, EMBED + MARKOV_RANK);
+    tensor(out, il, format!("{confidence}.bias"), BF16, &[1]);
+
+    for b in 0..DRAFT_LAYERS {
+        let p = format!("dspark.layers.{b}");
+        for (name, width) in [
+            ("input_layernorm", EMBED),
+            ("post_attention_layernorm", EMBED),
+            ("attention.q_a_layernorm", Q_RANK),
+            ("attention.kv_a_layernorm", KV_RANK),
+        ] {
+            tensor(out, il, format!("{p}.{name}.weight"), BF16, &[width]);
+        }
+        for (name, typ, rows, cols) in [
+            ("attention.q_a_proj", Q8_0, Q_RANK, EMBED),
+            ("attention.q_b_proj", Q8_0, HEADS * (NOPE + ROPE), Q_RANK),
+            ("attention.kv_a_proj_with_mqa", Q8_0, KV_RANK + ROPE, EMBED),
+            ("attention.kv_b_proj", BF16, HEADS * (NOPE + VALUE), KV_RANK),
+            ("attention.dense", Q8_0, EMBED, HEADS * VALUE),
+            ("attention.g_proj", BF16, HEADS, EMBED),
+            ("mlp.gate", BF16, DRAFT_EXPERTS, EMBED),
+        ] {
+            matrix(out, il, &format!("{p}.{name}"), typ, rows, cols);
+        }
+        let bias = format!("{p}.mlp.gate.expert_bias");
+        tensor(out, il, bias, F32, &[DRAFT_EXPERTS]);
+        mlp(out, il, &format!("{p}.mlp.shared_experts"), Q8_0, FFN);
+        for expert in 0..DRAFT_EXPERTS {
+            mlp(out, il, &format!("{p}.mlp.experts.{expert}"), VQ, FFN);
+        }
+        let book = format!("{p}.mlp.vq_codebook");
+        tensor(out, il, book, CODEBOOK, &[4096, u64::from(VECTOR)]);
+    }
+}
+
+pub(super) fn layouts(variant: Variant) -> Vec<LayoutSpec> {
     let mut out = Vec::new();
     native(&mut out, "model.word_embeddings", BF16, Q8_0, VOCAB, EMBED);
     matrix(&mut out, 0, "lm_head", Q4_K, VOCAB, EMBED);
     tensor(&mut out, 0, "model.norm.weight".into(), BF16, &[EMBED]);
-    for il in 0..=MTP {
-        layer(&mut out, il);
+    for il in 0..TRUNK {
+        layer(&mut out, variant, il);
+    }
+    if variant == Variant::Ling33FlashVq {
+        drafter(&mut out);
+    } else {
+        layer(&mut out, variant, MTP);
     }
     out
 }

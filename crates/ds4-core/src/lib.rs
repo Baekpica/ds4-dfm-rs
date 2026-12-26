@@ -352,6 +352,8 @@ impl Default for OpenTuning {
 /// Validate common draft controls before metadata validation or GPU allocation.
 /// Native L31_MTP_DRAFTS: each draft adds one 276 MiB KDA journal slot.
 const LING31_MTP_DRAFTS: i32 = 3;
+/// Ling-3.3's DSpark block proposes five tokens (DS4_L33_BLOCK).
+const LING33_DSPARK_DRAFTS: i32 = 5;
 /// Native G4_MTP_DRAFTS: the Gemma-4 drafter's four layers, up to six draft
 /// steps (`G4_MTP_DRAFTS` in ds4_gemma4_plan.h; the checkpoint's
 /// num_assistant_tokens is 6).
@@ -377,12 +379,22 @@ struct Inkling2Spans {
 }
 
 /// `check_mtp_draft` for a known artifact: Hy4-flash's DFly2 has five slots
-/// where Hy4.1-flash's DFly2.1 has seven.
+/// where Hy4.1-flash's DFly2.1 has seven, and Ling-3.1 and 3.2 draft with
+/// their MTP block where 3.3 has DSpark.
 pub fn check_draft(variant: Variant, family: ModelFamily, draft: i32) -> Result<()> {
     if variant == Variant::Hy4FlashMxq && draft > 5 {
         return Err(Error {
             code: 1,
             message: "Hy4 DFly2 provides five proposals per block".into(),
+        });
+    }
+    if family == ModelFamily::Ling31Vq
+        && variant != Variant::Ling33FlashVq
+        && draft > LING31_MTP_DRAFTS
+    {
+        return Err(Error {
+            code: 1,
+            message: "Ling-3.1 and 3.2 accept at most three recursive draft tokens".into(),
         });
     }
     check_mtp_draft(family, draft)
@@ -405,8 +417,8 @@ pub fn check_mtp_draft(family: ModelFamily, draft: i32) -> Result<()> {
         && draft > glm_mtp::DRAFT_MAX
     {
         "GLM-5.3 accepts at most three recursive draft tokens"
-    } else if family == ModelFamily::Ling31Vq && draft > LING31_MTP_DRAFTS {
-        "Ling-3.1 accepts at most three recursive draft tokens"
+    } else if family == ModelFamily::Ling31Vq && draft > LING33_DSPARK_DRAFTS {
+        "Ling-3.3 DSpark proposes at most five tokens per block"
     } else if family == ModelFamily::Gemma4Vq && draft > GEMMA4_MTP_DRAFTS {
         "Gemma-4 accepts at most six recursive draft tokens"
     } else if family == ModelFamily::MinimaxVq && draft > MINIMAX_MTP_DRAFTS {
@@ -2304,15 +2316,15 @@ impl Model {
             tuning.vision_path =
                 minimax_vq::vision_path(Path::new(path)).map(|p| p.to_string_lossy().into_owned());
         }
-        // So does Ling-3.2 (read only while media encodes), at contexts that
-        // serve media.
-        let ling32_media = tuning.serving_budget.as_ref().map_or(true, |req| {
+        // So do Ling-3.2 and 3.3 (read only while media encodes), at contexts
+        // that serve media.
+        let ling_media = tuning.serving_budget.as_ref().map_or(true, |req| {
             serving::serves_media(
                 serving_caps(identified.shape.family, identified.shape.variant),
                 req.ctx,
             )
         });
-        if identified.shape.variant == Variant::Ling32FlashVq && ling32_media {
+        if ling32_media::serves(identified.shape.variant as i32) && ling_media {
             tuning.vision_path = ling31_vq::vision_part(Path::new(path))
                 .map_err(|e| Error {
                     code: 1,

@@ -1330,7 +1330,7 @@ fn serial_media(model_id: i32, needs: u32) -> bool {
         || (needs & NEED_IMAGE != 0
             && (syntax_for_model_id(model_id) == ModelSyntax::Mimo2
                 || model_id == ds4_core::Variant::Glm53FlashVq as i32
-                || model_id == ds4_core::Variant::Ling32FlashVq as i32))
+                || ds4_core::ling32_media::serves(model_id)))
 }
 
 fn route_for_model(

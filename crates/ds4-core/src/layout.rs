@@ -3814,7 +3814,7 @@ pub fn expected_layouts(shape: &Shape) -> Vec<LayoutSpec> {
         ModelFamily::NaiveN05 => crate::naive::layouts(),
         ModelFamily::Glm53 => expected_glm53(shape),
         ModelFamily::Glm53Vq => crate::glm_vq::layouts(),
-        ModelFamily::Ling31Vq => crate::ling31_vq::layouts(),
+        ModelFamily::Ling31Vq => crate::ling31_vq::layouts(shape.variant),
         ModelFamily::BeamVq => crate::beam_vq::layouts(),
         ModelFamily::MinimaxVq => crate::minimax_vq::layouts(),
         ModelFamily::Inkling2Vq => crate::inkling2_vq::layouts(),

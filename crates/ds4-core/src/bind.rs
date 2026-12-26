@@ -999,7 +999,9 @@ pub fn bind_names(shape: &Shape) -> Vec<BindName> {
     }
     match shape.family {
         ModelFamily::Glm53Vq => return layout_names(crate::glm_vq::layouts()),
-        ModelFamily::Ling31Vq => return layout_names(crate::ling31_vq::layouts()),
+        ModelFamily::Ling31Vq => {
+            return layout_names(crate::ling31_vq::layouts(shape.variant));
+        }
         ModelFamily::BeamVq => return layout_names(crate::beam_vq::layouts()),
         ModelFamily::MinimaxVq => return layout_names(crate::minimax_vq::layouts()),
         ModelFamily::Inkling2Vq => return layout_names(crate::inkling2_vq::layouts()),

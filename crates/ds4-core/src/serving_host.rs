@@ -126,6 +126,18 @@ const LING31_MMA_ITEM_BYTES: u64 = 20;
 // beam_w items: 128-token runs of one expert matrix, 32 bytes each.
 const LING31_WS_TOKENS: u64 = 128;
 const LING31_WS_ITEM_BYTES: u64 = 32;
+// ds4_ling33.h: a CSA layer's index key per four rows, and the F32 operands
+// (128 raw, 128 gate) of its 16 newest rows in the session state.
+const LING33_POOL: u64 = 4;
+const LING33_KEY_BYTES: u64 = 128 * SIZEOF_U16;
+const LING33_RECENT_BYTES: u64 = 16 * 256 * SIZEOF_F32;
+// DSpark: tapped layers and drafter blocks (three each), tapped rows, context
+// ring rows, verify rows, and the union expert pass's scratch (0.9 MiB).
+const LING33_DRAFT_LAYERS: u64 = 3;
+const LING33_TAP_ROWS: u64 = 2048;
+const LING33_RING_ROWS: u64 = 2064;
+const LING33_VERIFY_ROWS: u64 = 6;
+const LING33_UNION_BYTES: u64 = MIB;
 // Beam's 1M bank fits beside the 91.6 GiB trunk at 2,048-row chunks
 // (BEAM_PREFILL_DEFAULT, ds4_beam_bind.inc); 4,096 rows need ~1.4 GiB more.
 const BEAM_PREFILL_CHUNK_ENV: &str = "DS4_BEAM_PREFILL_CHUNK";
@@ -582,7 +594,8 @@ fn quote_native_rows(
         (ModelFamily::Ling31Vq, Some(s)) => {
             // Graph 0 owns scratch, controls and the MTP journal/verify rows;
             // each bank adds its state pool, latent rows, logits and history.
-            let drafts = if req.mtp_mode == MtpMode::On {
+            let dspark = s.variant == Variant::Ling33FlashVq;
+            let drafts = if req.mtp_mode == MtpMode::On && !dspark {
                 u64::from(draft.clamp(1, LING31_MTP_DRAFTS as i32) as u32)
             } else {
                 0
@@ -597,7 +610,9 @@ fn quote_native_rows(
             let staging = u64::from(native) * u64::from(s.n_embd) * SIZEOF_F32;
             let scratch =
                 ling31_workspace_bytes(s, u64::from(native)) + ling31_control_bytes(s) + staging;
-            let mtp = if drafts > 0 {
+            let mtp = if dspark && req.mtp_mode == MtpMode::On {
+                ling33_draft_bytes(s, u64::from(native))
+            } else if drafts > 0 {
                 drafts * state
                     + (LING31_MTP_ROWS + 2) * u64::from(s.n_embd) * SIZEOF_F32
                     + LING31_MTP_ROWS * logits
@@ -1139,7 +1154,7 @@ fn quote_native_rows(
         } else {
             0
         }
-    } else if caps.variant == Variant::Ling32FlashVq {
+    } else if crate::ling32_media::serves(caps.variant as i32) {
         if host.vision || facts.vision_loaded {
             // Beside a live bank lane the serial graph borrows graph 0's
             // workspace and adds one bank (ds4_ling31_batch.inc).
@@ -1148,7 +1163,7 @@ fn quote_native_rows(
             } else {
                 0
             };
-            ling32_media_bytes(ctx) + serial
+            ling32_media_bytes(caps.variant, ctx) + serial
         } else {
             0
         }
@@ -1443,7 +1458,9 @@ pub fn attach_host_quote(
         // media reserve.
         (Variant::Inkling2SmallVq, Some(path)) => crate::inkling2_vq::has_vision(path).then_some(0),
         // Ling-3.2 maps its CLIP part while media encodes.
-        (Variant::Ling32FlashVq, Some(path)) if crate::serving::serves_media(caps, req.ctx) => {
+        (Variant::Ling32FlashVq | Variant::Ling33FlashVq, Some(path))
+            if crate::serving::serves_media(caps, req.ctx) =>
+        {
             crate::ling31_vq::part_bytes(path, crate::Ling31Feature::Vision).ok()
         }
         _ => None,
@@ -2420,7 +2437,7 @@ fn ling_media_bytes(s: Shape, ctx: u64) -> u64 {
 // C `ling32_media_bytes`: the tower's scratch for its largest frame pair (a
 // one-frame clip at 2304 x 4096, its MLP in 4,096-patch chunks), then the F32
 // feature rows and the host's packed frame pairs at the request row limit.
-fn ling32_media_bytes(ctx: u64) -> u64 {
+fn ling32_media_bytes(variant: Variant, ctx: u64) -> u64 {
     const PATCHES: u64 = 36_864;
     const FF_ROWS: u64 = 4_096;
     const WIDTH: u64 = 4096;
@@ -2428,7 +2445,7 @@ fn ling32_media_bytes(ctx: u64) -> u64 {
     let tower = PATCHES * (2 * frame + 6 * ling3vl::VISION_EMBED + 12)
         + FF_ROWS * ling3vl::VISION_FF
         + PATCHES / 4 * WIDTH;
-    let rows = ctx.min(u64::from(crate::ling32_media::MEDIA_ROWS));
+    let rows = ctx.min(u64::from(crate::ling32_media::Limits::of(variant).rows));
     (tower + rows * WIDTH + rows * 4 * 2 * frame) * SIZEOF_F32
 }
 
@@ -3372,9 +3389,18 @@ fn glm_mtp_bytes(s: Shape, ctx: u64, kind: GlmGraph) -> u64 {
 // C ling31_state_bytes: every KDA tile and convolution tail plus the carried
 // hidden row; one per bank, checkpoint slot and MTP journal slot.
 fn ling31_state_bytes(s: Shape) -> u64 {
+    let recent = if s.variant == Variant::Ling33FlashVq {
+        u64::from(s.n_full_attn_count) * LING33_RECENT_BYTES
+    } else {
+        0
+    };
+    ling31_kda_layers(s) * ling31_tile_bytes(s) + u64::from(s.n_embd) * SIZEOF_F32 + recent
+}
+
+// C ling31_kda_state_bytes: one layer's tile and three convolution tails.
+fn ling31_tile_bytes(s: Shape) -> u64 {
     let dim = u64::from(s.n_head) * u64::from(s.n_kda_head_dim);
-    let tile = (dim * u64::from(s.n_kda_head_dim) + 3 * dim * u64::from(s.n_ssm_conv)) * SIZEOF_F32;
-    ling31_kda_layers(s) * tile + u64::from(s.n_embd) * SIZEOF_F32
+    (dim * u64::from(s.n_kda_head_dim) + 3 * dim * u64::from(s.n_ssm_conv)) * SIZEOF_F32
 }
 
 // C ling31_latent_mode: FP8 latent rows unless DS4_LING31_LATENT=bf16|sim or
@@ -3387,6 +3413,7 @@ fn ling31_latent_fp8() -> bool {
 
 // C ling31_latent_bytes: one MLA layer's rows. FP8: 512 E4M3 bytes and an
 // exponent per row; BF16: 512 values. Rope keys stay BF16 either way.
+// Ling-3.3 adds a BF16 index key per four rows.
 fn ling31_latent_bytes(s: Shape, ctx: u64) -> u64 {
     let lora = u64::from(s.n_kv_lora);
     let latent = if ling31_latent_fp8() {
@@ -3394,7 +3421,31 @@ fn ling31_latent_bytes(s: Shape, ctx: u64) -> u64 {
     } else {
         ctx * lora * SIZEOF_U16
     };
-    latent + ctx * u64::from(s.n_rot) * SIZEOF_U16
+    let keys = if s.variant == Variant::Ling33FlashVq {
+        ctx.div_ceil(LING33_POOL) * LING33_KEY_BYTES
+    } else {
+        0
+    };
+    latent + ctx * u64::from(s.n_rot) * SIZEOF_U16 + keys
+}
+
+// C ling33_draft_bytes: what DSpark adds to a graph of `rows` rows. Tapped
+// hidden rows, each block's context ring and latent maps, a second recurrent
+// state with the verify's raw KDA rows (q, k, v, forget, beta), its logits.
+fn ling33_draft_bytes(s: Shape, rows: u64) -> u64 {
+    let heads = u64::from(s.n_head);
+    let dim = heads * u64::from(s.n_kda_head_dim);
+    let lora = u64::from(s.n_kv_lora);
+    let nope = u64::from(s.n_key_mla - s.n_rot);
+    let taps = rows.min(LING33_TAP_ROWS) * LING33_DRAFT_LAYERS * u64::from(s.n_embd) * SIZEOF_U16;
+    let ring = LING33_RING_ROWS * (lora + u64::from(s.n_rot)) * SIZEOF_U16;
+    let maps = lora * SIZEOF_F32 + 2 * heads * lora * nope * SIZEOF_U16;
+    let kept = ling31_kda_layers(s) * LING33_VERIFY_ROWS * (4 * dim + heads) * SIZEOF_F32;
+    taps + LING33_DRAFT_LAYERS * (ring + maps)
+        + ling31_kda_layers(s) * ling31_tile_bytes(s)
+        + kept
+        + LING33_VERIFY_ROWS * u64::from(s.n_vocab) * SIZEOF_F32
+        + LING33_UNION_BYTES
 }
 
 // 72 trunk blocks: 9 MLA at (il + 1) % 8 == 0, the rest KDA.
@@ -3411,7 +3462,7 @@ fn ling31_control_bytes(s: Shape) -> u64 {
     let nope = u64::from(s.n_key_mla - s.n_rot);
     let kda = (3 * dim * u64::from(s.n_ssm_conv) + heads + dim) * SIZEOF_F32;
     let mla = lora * SIZEOF_F32 + 2 * heads * lora * nope * SIZEOF_U16;
-    ling31_kda_layers(s) * kda + (u64::from(s.n_full_attn_count) + 1) * mla
+    ling31_kda_layers(s) * kda + u64::from(s.n_full_attn_count + s.n_nextn_predict) * mla
 }
 
 // C ling31_workspace_bytes on the CUDA kernels: logits, the L31_ROW_BUFFERS
@@ -3946,14 +3997,15 @@ fn quote_fit_headroom(req: &ServingRequest, caps: ServingCaps, facts: &EngineFac
     if std::env::var(FIT_DERIVED_ENV).as_deref() == Ok("0") {
         return (FIT_STATIC_MB * MIB).max(serial);
     }
-    let burst =
-        env_nonnegative_mb(FIT_BURST_ENV).unwrap_or(if caps.variant == Variant::Ling32FlashVq {
+    let burst = env_nonnegative_mb(FIT_BURST_ENV).unwrap_or(
+        if crate::ling32_media::serves(caps.variant as i32) {
             LING32_FIT_BURST_MB
         } else if caps.family == ModelFamily::Ling31Vq {
             LING31_FIT_BURST_MB
         } else {
             FIT_BURST_MB
-        });
+        },
+    );
     req.mem_floor_gb
         .saturating_mul(GIB)
         .saturating_add(burst.saturating_mul(MIB))
@@ -4980,6 +5032,34 @@ mod tests {
         assert_eq!(k2h_workspace_bytes(4096), 1_478_571_520);
         assert_eq!(k2h_workspace_bytes(2048), 760_980_992);
         assert_eq!(k2h_workspace_bytes(1), 43_681_760);
+    }
+
+    #[test]
+    fn ling33_quote_adds_the_index() {
+        // Per CSA layer: a 256-byte key per four rows, 16 KiB of operands in
+        // the state; no control set for an MTP block.
+        let _latent = EnvGuard::unset(LING31_LATENT_ENV);
+        let _flash = EnvGuard::unset(LING31_FLASH_ENV);
+        let (old, new) = (SHAPE_LING31_VQ, crate::shape::SHAPE_LING33_VQ);
+        assert_eq!(
+            ling31_latent_bytes(new, 1 << 20) - ling31_latent_bytes(old, 1 << 20),
+            64 << 20
+        );
+        assert_eq!(ling31_state_bytes(old), 289_030_144);
+        assert_eq!(ling31_state_bytes(new), 289_030_144 + 9 * 16_384);
+        assert_eq!(
+            ling31_control_bytes(old) - ling31_control_bytes(new),
+            16 * MIB + 2048
+        );
+        assert_eq!(
+            ling31_workspace_bytes(old, 4096),
+            ling31_workspace_bytes(new, 4096)
+        );
+        // Taps 48 MiB, rings 6.8, maps 48, the second state 275.6, its rows
+        // 47.3, logits 3.6, union scratch 1.
+        let draft = ling33_draft_bytes(new, 4096);
+        assert_eq!(draft, ling33_draft_bytes(new, 2048));
+        assert!((draft as f64 / MIB as f64 - 430.3).abs() < 0.1, "{draft}");
     }
 
     #[test]

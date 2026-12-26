@@ -42,6 +42,7 @@ The request's effective and qualified plan remains authoritative.
 | IQuest-Q1 | persistent / qualified | partial / qualified | qualified | qualified | Embedded / serial + bank / unverified |
 | Ling-3.1-flash-VQ | persistent / qualified | partial / qualified | qualified | qualified | Embedded / serial + bank / unverified |
 | Ling-3.2-flash-VQ | persistent / qualified | partial / qualified | qualified | qualified | Embedded / serial + bank / unverified |
+| Ling-3.3-flash-VQ | opt_in / unverified | partial / unverified | unverified | unverified | Embedded / serial / unverified |
 | Beam-1.0-501B-A23B-VQ | persistent / qualified | partial / qualified | qualified | qualified | Sidecar / serial / unverified |
 | MiniMax-M3.1-Flash-VQ | persistent / qualified | partial / qualified | qualified | qualified | Embedded / serial / unverified |
 | A.X-K2-VQ | persistent / qualified | partial / qualified | qualified | qualified | None / none / none |
@@ -84,6 +85,7 @@ not mean unlimited capacity. Qualified columns retain their workload scope.
 | IQuest-Q1 | 524288 | — | — | — | `DS4_IQUEST_PREFILL_CHUNK` |
 | Ling-3.1-flash-VQ | 1048576 | — | — | — | `DS4_LING31_PREFILL_CHUNK` |
 | Ling-3.2-flash-VQ | 1048576 | — | — | — | `DS4_LING31_PREFILL_CHUNK` |
+| Ling-3.3-flash-VQ | 1048576 | — | — | — | `DS4_LING31_PREFILL_CHUNK` |
 | Beam-1.0-501B-A23B-VQ | 1048576 | — | — | — | `DS4_BEAM_PREFILL_CHUNK` |
 | MiniMax-M3.1-Flash-VQ | 1048576 | — | — | — | `DS4_MINIMAX_PREFILL_CHUNK` |
 | A.X-K2-VQ | 262144 | — | — | — | `DS4_AXK2_PREFILL_CHUNK` |

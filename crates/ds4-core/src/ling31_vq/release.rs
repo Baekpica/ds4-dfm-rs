@@ -1,7 +1,8 @@
 //! `release.json` selects independent GGUF parts (not numbered splits) by
-//! feature before anything maps them: trunk always, `mtp` only on request,
-//! so MTP-off serving maps no layer-72 bytes. Native maps the returned
-//! page-aligned shard plan; offsets stay file-backed.
+//! feature before anything maps them: trunk always, `mtp` (Ling-3.3:
+//! `drafter`) only on request, so MTP-off serving maps no layer-72 bytes.
+//! Ling-3.3 also names a 12-bit alternate for each 13-bit expert part. Native
+//! maps the returned page-aligned shard plan; offsets stay file-backed.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
@@ -16,8 +17,9 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use super::{
-    all12, fail, fp8_finite, identity, part_recipe_ok, q4_scales_finite, q8_scale_finite, Result,
-    ALIGN, FORMAT_VERSION, FP8, Q4_BYTES, Q4_K, Q8_0, Q8_BYTES, VARIANT, VARIANT_32,
+    all12, book_layer, draft_role, embedding_part, fail, fp8_finite, has_vision, identity,
+    part_recipe_ok, q4_scales_finite, q8_scale_finite, Result, ALIGN, DRAFTERS_33, FORMAT_VERSION,
+    FP8, PROFILE_ENV, Q4_BYTES, Q4_K, Q8_0, Q8_BYTES, RECIPE_33, VARIANT, VARIANT_32, VARIANT_33,
 };
 use crate::gguf::{GgufError, GgufFile};
 use crate::mapped::page_size;
@@ -26,18 +28,36 @@ use crate::tensors::{ShardPlan, TensorError, TensorInventory};
 const MAX_METADATA: u64 = 64 * 1024 * 1024;
 const RELEASE: &str = "release.json";
 const FILES: &str = "files.json";
+/// The directory of Ling-3.3's 12-bit alternates.
+const ALTERNATES: &str = "alt-r12";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Role {
     Trunk,
+    /// The draft parts: Ling-3.1/3.2's MTP block, Ling-3.3's DSpark drafter.
     Mtp,
     Embedding,
-    /// Ling-3.2's CLIP mmproj: listed and hashed with the release, opened by
-    /// the vision reader, never part of the language inventory.
+    /// The CLIP mmproj: listed and hashed with the release, opened by the
+    /// vision reader, never part of the language inventory.
     Vision,
 }
 
-/// `release.json` features. MTP adds the role=mtp parts to the trunk;
-/// Vision names Ling-3.2's CLIP part alone (`vision_part`).
+/// The expert parts a Ling-3.3 session maps (`DS4_LING33_PROFILE`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Profile {
+    Default,
+    All12,
+}
+
+fn profile() -> Result<Profile> {
+    match std::env::var(PROFILE_ENV).as_deref() {
+        Err(_) | Ok("") | Ok("default") => Ok(Profile::Default),
+        Ok("all12") => Ok(Profile::All12),
+        Ok(_) => Err(fail("DS4_LING33_PROFILE is default or all12")),
+    }
+}
+
+/// `release.json` features. MTP adds the draft parts to the trunk;
+/// Vision names the CLIP part alone (`vision_part`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Feature {
     Trunk,
@@ -151,7 +171,7 @@ pub(super) fn is_release(root: &Path) -> bool {
     };
     json(&bytes).is_ok_and(|v| {
         let format = v.get("format").and_then(Value::as_str).map(str::as_bytes);
-        matches!(format, Some(VARIANT) | Some(VARIANT_32))
+        matches!(format, Some(VARIANT) | Some(VARIANT_32) | Some(VARIANT_33))
     })
 }
 
@@ -170,11 +190,30 @@ struct Part {
     entry: Value,
     recipe: String,
     source: String,
+    /// Replaces a 13-bit part in the all12 profile.
+    alternate: bool,
+}
+
+/// `expert_profiles.all12.replace`: each 13-bit part and its 12-bit alternate.
+fn alternates(release: &Value) -> Result<HashMap<String, String>> {
+    let replace = release
+        .pointer("/expert_profiles/all12/replace")
+        .and_then(Value::as_object)
+        .ok_or(fail("missing expert profile"))?;
+    let mut out = HashMap::new();
+    for (part, alternate) in replace {
+        filename(part)?;
+        if alternate.as_str() != Some(&format!("{ALTERNATES}/{part}")) {
+            return Err(fail("alternate part path"));
+        }
+        out.insert(part.clone(), format!("{ALTERNATES}/{part}"));
+    }
+    Ok(out)
 }
 
 /// The verified release entrypoint and the parts the feature selects, in
 /// manifest order (trunk first, as published).
-fn parts(root: &Path, feature: Feature) -> Result<Vec<Part>> {
+fn parts(root: &Path, feature: Feature, profile: Profile) -> Result<Vec<Part>> {
     let index = file_index(root)?;
     let bytes = json_bytes(&root.join(RELEASE))?;
     check_file(
@@ -195,17 +234,32 @@ fn parts(root: &Path, feature: Feature) -> Result<Vec<Part>> {
     {
         return Err(fail("release format/recipe/source revision"));
     }
+    let source = text(&release, "source_revision")?;
+    let (swaps, drafter) = if recipe == RECIPE_33 {
+        let revision = text(&release, "drafter_revision")?;
+        if !DRAFTERS_33.contains(&revision) {
+            return Err(fail("drafter revision"));
+        }
+        (alternates(&release)?, revision)
+    } else {
+        (HashMap::new(), source)
+    };
     let mut names = HashSet::new();
     let mut selected = Vec::new();
     let (mut trunk, mut mtp) = (false, false);
     for entry in array(&release, "parts")? {
         let name = text(entry, "path")?;
-        filename(name)?;
+        let replaces = entry.get("replaces").and_then(Value::as_str);
+        match replaces {
+            Some(part) if swaps.get(part).is_some_and(|a| a == name) => {}
+            Some(_) => return Err(fail("undeclared alternate part")),
+            None => filename(name)?,
+        }
         let role = match text(entry, "role")? {
             "trunk" => Role::Trunk,
-            "mtp" => Role::Mtp,
-            "embedding" if all12(recipe) => Role::Embedding,
-            "vision" if recipe == super::RECIPE_32 => Role::Vision,
+            role if role == draft_role(recipe) => Role::Mtp,
+            "embedding" if embedding_part(recipe) => Role::Embedding,
+            "vision" if has_vision(recipe) => Role::Vision,
             _ => return Err(fail("unknown part role")),
         };
         let listed = index
@@ -214,7 +268,7 @@ fn parts(root: &Path, feature: Feature) -> Result<Vec<Part>> {
         if !name.ends_with(".gguf")
             || !names.insert(name.to_owned())
             || entry.get("required").and_then(Value::as_bool)
-                != Some(!matches!(role, Role::Mtp | Role::Vision))
+                != Some(!matches!(role, Role::Mtp | Role::Vision) && replaces.is_none())
             || listed.get("sha256") != entry.get("sha256")
             || listed.get("bytes") != entry.get("bytes")
         {
@@ -228,13 +282,19 @@ fn parts(root: &Path, feature: Feature) -> Result<Vec<Part>> {
             Role::Mtp => feature == Feature::Mtp,
             Role::Trunk | Role::Embedding => feature != Feature::Vision,
         };
-        if wanted {
+        // One expert part per layer: the 13-bit fit or its alternate.
+        let served = match profile {
+            Profile::Default => replaces.is_none(),
+            Profile::All12 => !swaps.contains_key(name),
+        };
+        if wanted && served {
             selected.push(Part {
                 name: name.to_owned(),
                 role,
                 entry: entry.clone(),
                 recipe: text(&release, "recipe_id")?.to_owned(),
-                source: text(&release, "source_revision")?.to_owned(),
+                source: if role == Role::Mtp { drafter } else { source }.to_owned(),
+                alternate: replaces.is_some(),
             });
         }
     }
@@ -258,7 +318,7 @@ fn parts(root: &Path, feature: Feature) -> Result<Vec<Part>> {
             return Err(fail("unexpected GGUF part"));
         }
     }
-    if all12(recipe) {
+    if embedding_part(recipe) {
         if selected
             .iter()
             .filter(|p| p.role == Role::Embedding)
@@ -277,10 +337,10 @@ fn parts(root: &Path, feature: Feature) -> Result<Vec<Part>> {
 /// for a release without one. The vision reader validates its tensors.
 pub(super) fn vision_part(root: &Path) -> Result<Option<PathBuf>> {
     let bytes = json_bytes(&root.join(RELEASE))?;
-    if text(&json(&bytes)?, "recipe_id")?.as_bytes() != super::RECIPE_32 {
+    if !has_vision(text(&json(&bytes)?, "recipe_id")?.as_bytes()) {
         return Ok(None);
     }
-    let part = parts(root, Feature::Vision)?.remove(0);
+    let part = parts(root, Feature::Vision, profile()?)?.remove(0);
     let path = root.join(&part.name);
     let file = crate::mapped::MappedFile::open_ro(&path).map_err(GgufError::Io)?;
     if number(&part.entry, "bytes")? != file.as_slice().len() as u64 {
@@ -294,17 +354,17 @@ pub(super) fn vision_part(root: &Path) -> Result<Option<PathBuf>> {
 }
 
 pub(super) fn first_part(root: &Path) -> Result<PathBuf> {
-    Ok(root.join(&parts(root, Feature::Trunk)?[0].name))
+    Ok(root.join(&parts(root, Feature::Trunk, profile()?)?[0].name))
 }
 
 pub(super) fn part_count(root: &Path, feature: Feature) -> Result<u32> {
-    Ok(parts(root, feature)?.len() as u32)
+    Ok(parts(root, feature, profile()?)?.len() as u32)
 }
 
-/// Device-resident bytes of the selected parts, excluding the 1019 SSD
+/// Device-resident bytes of the selected parts, excluding the SSD
 /// embedding. Hashes are checked when the release opens, not here.
 pub(super) fn part_bytes(root: &Path, feature: Feature) -> Result<u64> {
-    parts(root, feature)?
+    parts(root, feature, profile()?)?
         .iter()
         .filter(|p| p.role != Role::Embedding)
         .try_fold(0u64, |total, part| {
@@ -323,9 +383,18 @@ const SETTLED: Duration = Duration::from_secs(2);
 type Stamp = Vec<(OsString, u64, SystemTime)>;
 
 /// Inventories already verified in this process, keyed by directory,
-/// feature and the size/mtime of every entry. Each load path (validation,
-/// binding, serving identity) reopens the directory; one check is enough.
-static VERIFIED: Mutex<Vec<(PathBuf, Feature, Stamp, TensorInventory)>> = Mutex::new(Vec::new());
+/// feature, profile and the size/mtime of every entry. Each load path
+/// (validation, binding, serving identity) reopens the directory; one check
+/// is enough.
+struct Verified {
+    root: PathBuf,
+    feature: Feature,
+    profile: Profile,
+    stamp: Stamp,
+    inventory: TensorInventory,
+}
+
+static VERIFIED: Mutex<Vec<Verified>> = Mutex::new(Vec::new());
 
 fn settled(stamp: &Stamp) -> bool {
     let Some(limit) = SystemTime::now().checked_sub(SETTLED) else {
@@ -336,7 +405,13 @@ fn settled(stamp: &Stamp) -> bool {
 
 fn stamp(root: &Path) -> Result<Stamp> {
     let mut entries = Vec::new();
-    for entry in std::fs::read_dir(root).map_err(GgufError::Io)? {
+    let alternates = std::fs::read_dir(root.join(ALTERNATES))
+        .into_iter()
+        .flatten();
+    for entry in std::fs::read_dir(root)
+        .map_err(GgufError::Io)?
+        .chain(alternates)
+    {
         let entry = entry.map_err(GgufError::Io)?;
         let meta = entry.metadata().map_err(GgufError::Io)?;
         entries.push((
@@ -351,27 +426,69 @@ fn stamp(root: &Path) -> Result<Stamp> {
 
 pub(super) fn open_dir(root: &Path, feature: Feature) -> Result<TensorInventory> {
     let key = root.canonicalize().map_err(GgufError::Io)?;
-    let before = stamp(root)?;
+    let (before, profile) = (stamp(root)?, profile()?);
     let known = VERIFIED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .iter()
-        .find(|(k, f, s, _)| *k == key && *f == feature && *s == before)
-        .map(|(_, _, _, inventory)| inventory.clone());
+        .find(|v| {
+            v.root == key && v.feature == feature && v.profile == profile && v.stamp == before
+        })
+        .map(|v| v.inventory.clone());
     if let Some(inventory) = known {
         return Ok(inventory);
     }
-    let inventory = verify_dir(root, feature)?;
+    let inventory = verify_dir(root, feature, profile)?;
     // A part rewritten during verification must not be cached as verified.
     if settled(&before) && stamp(root)? == before {
-        VERIFIED.lock().unwrap_or_else(|e| e.into_inner()).push((
-            key,
-            feature,
-            before,
-            inventory.clone(),
-        ));
+        VERIFIED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(Verified {
+                root: key,
+                feature,
+                profile,
+                stamp: before,
+                inventory: inventory.clone(),
+            });
     }
     Ok(inventory)
+}
+
+/// recipe.json, the part's release entry and its codebooks give each expert
+/// layer the same number of codewords.
+fn check_allocation(recipe: &Value, part: &Part, inv: &TensorInventory) -> Result<()> {
+    let mixed = part.recipe.as_bytes() == RECIPE_33;
+    let owner = match part.role {
+        Role::Mtp if mixed => &recipe["drafter"],
+        _ => recipe,
+    };
+    if text(recipe, "recipe_id")? != part.recipe || text(owner, "source_revision")? != part.source {
+        return Err(fail("recipe identity mismatch"));
+    }
+    let allocation = owner
+        .get("layer_k")
+        .and_then(Value::as_object)
+        .ok_or(fail("missing precision allocation"))?;
+    let words = |layer: u32| allocation.get(&layer.to_string()).and_then(Value::as_u64);
+    if all12(part.recipe.as_bytes())
+        && (allocation.len() != 69 || (4..73).any(|i| words(i) != Some(4096)))
+    {
+        return Err(fail("invalid all-12-bit precision allocation"));
+    }
+    for tensor in inv.tensors.iter().filter(|t| t.typ == super::CODEBOOK) {
+        let layer = book_layer(&tensor.name).ok_or(fail("codebook name"))?;
+        let stored = tensor.dim[1];
+        // An alternate stands in for a layer the recipe fits with 13 bits.
+        let expected = if part.alternate { 4096 } else { stored };
+        let listed = !mixed
+            || (number(&part.entry, "layer")? == u64::from(layer)
+                && 1u64.checked_shl(number(&part.entry, "index_bits")? as u32) == Some(stored));
+        if stored != expected || !listed || (!part.alternate && words(layer) != Some(stored)) {
+            return Err(fail("stored codebook differs from selected allocation"));
+        }
+    }
+    Ok(())
 }
 
 /// Hash and parse one part with part-relative offsets.
@@ -381,7 +498,7 @@ fn verify_part(root: &Path, part: &Part) -> Result<(PathBuf, u64, TensorInventor
     random_access(g.as_bytes());
     let role: &[u8] = match part.role {
         Role::Trunk => b"trunk",
-        Role::Mtp => b"mtp",
+        Role::Mtp => draft_role(part.recipe.as_bytes()).as_bytes(),
         Role::Embedding => b"embedding",
         Role::Vision => return Err(fail("vision part in the language inventory")),
     };
@@ -395,38 +512,14 @@ fn verify_part(root: &Path, part: &Part) -> Result<(PathBuf, u64, TensorInventor
         return Err(fail("part role/source revision/recipe mismatch"));
     }
     let inv = super::streamed(|| TensorInventory::from_file(&path, &g))?;
-    if all12(part.recipe.as_bytes()) {
+    if embedding_part(part.recipe.as_bytes()) {
         let embedding = inv.tensors.len() == 1 && inv.tensors[0].name == super::EMBEDDING;
         if (part.role == Role::Embedding) != embedding
             || inv.tensors.iter().any(|t| t.name == super::EMBEDDING) != embedding
         {
             return Err(fail("embedding tensor outside its part"));
         }
-        let recipe = json(&asset(root, "recipe.json")?)?;
-        if text(&recipe, "recipe_id")? != part.recipe
-            || text(&recipe, "source_revision")? != part.source
-        {
-            return Err(fail("recipe identity mismatch"));
-        }
-        let allocation = recipe
-            .get("layer_k")
-            .and_then(Value::as_object)
-            .ok_or(fail("missing precision allocation"))?;
-        if allocation.len() != 69
-            || (4..73).any(|i| allocation.get(&i.to_string()).and_then(Value::as_u64) != Some(4096))
-        {
-            return Err(fail("invalid all-12-bit precision allocation"));
-        }
-        for tensor in inv.tensors.iter().filter(|t| t.typ == super::CODEBOOK) {
-            let layer = tensor
-                .name
-                .strip_prefix("model.layers.")
-                .and_then(|n| n.strip_suffix(".mlp.vq_codebook"))
-                .ok_or(fail("codebook name"))?;
-            if allocation.get(layer).and_then(Value::as_u64) != Some(tensor.dim[1]) {
-                return Err(fail("stored codebook differs from selected allocation"));
-            }
-        }
+        check_allocation(&json(&asset(root, "recipe.json")?)?, part, &inv)?;
     }
     if inv.shards.len() != 1 || inv.alignment != ALIGN {
         return Err(fail("part is not one aligned GGUF"));
@@ -629,8 +722,8 @@ fn drop_cache(path: &Path) {
 #[cfg(not(target_os = "linux"))]
 fn drop_cache(_: &Path) {}
 
-fn verify_dir(root: &Path, feature: Feature) -> Result<TensorInventory> {
-    let parts = parts(root, feature)?;
+fn verify_dir(root: &Path, feature: Feature, profile: Profile) -> Result<TensorInventory> {
+    let parts = parts(root, feature, profile)?;
     let page = page_size();
     let mut result = TensorInventory {
         shards: Vec::new(),
@@ -699,6 +792,107 @@ fn verify_dir(root: &Path, feature: Feature) -> Result<TensorInventory> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    /// The JSON half of a small Ling-3.3 release: a 12-bit layer, a 13-bit
+    /// layer with its alternate, a drafter layer, the embedding and vision.
+    struct Release(PathBuf);
+
+    impl Release {
+        fn new(name: &str, edit: impl FnOnce(&mut Value)) -> Self {
+            let part = |path: &str, role: &str, required: bool| {
+                json!({"path": path, "role": role, "required": required,
+                    "bytes": 1, "sha256": "0".repeat(64)})
+            };
+            let mut alternate = part("alt-r12/b.gguf", "trunk", false);
+            alternate["replaces"] = json!("b.gguf");
+            let mut release = json!({
+                "format": "ling33-vq8", "format_version": 1, "entrypoint": RELEASE,
+                "recipe_id": std::str::from_utf8(RECIPE_33).unwrap(),
+                "source_revision": super::super::SOURCE_33,
+                "drafter_revision": DRAFTERS_33[0],
+                "expert_profiles": {"all12": {"replace": {"b.gguf": "alt-r12/b.gguf"}}},
+                "parts": [
+                    part("a.gguf", "trunk", true),
+                    part("b.gguf", "trunk", true),
+                    alternate,
+                    part("e.gguf", "embedding", true),
+                    part("d.gguf", "drafter", false),
+                    part("v.gguf", "vision", false),
+                ],
+            });
+            edit(&mut release);
+            let root = std::env::temp_dir().join(format!("ds4-{name}-{}", std::process::id()));
+            std::fs::create_dir_all(&root).unwrap();
+            let bytes = release.to_string();
+            let digest = Sha256::digest(bytes.as_bytes());
+            let digest: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+            let mut files = release["parts"].as_array().unwrap().clone();
+            files.push(json!({"path": RELEASE, "bytes": bytes.len(), "sha256": digest}));
+            std::fs::write(root.join(RELEASE), &bytes).unwrap();
+            std::fs::write(root.join(FILES), json!({"files": files}).to_string()).unwrap();
+            Self(root)
+        }
+
+        fn names(&self, feature: Feature, profile: Profile) -> Result<Vec<String>> {
+            Ok(parts(&self.0, feature, profile)?
+                .into_iter()
+                .map(|p| p.name)
+                .collect())
+        }
+    }
+
+    impl Drop for Release {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    // The profile swaps a 13-bit part for its alternate, the draft feature
+    // adds the drafter, and the host-read embedding stays last.
+    #[test]
+    fn ling33_features_and_profiles() {
+        let release = Release::new("ling33-parts", |_| {});
+        assert!(is_release(&release.0));
+        for (feature, profile, want) in [
+            (
+                Feature::Trunk,
+                Profile::Default,
+                &["a.gguf", "b.gguf", "e.gguf"][..],
+            ),
+            (
+                Feature::Trunk,
+                Profile::All12,
+                &["a.gguf", "alt-r12/b.gguf", "e.gguf"],
+            ),
+            (
+                Feature::Mtp,
+                Profile::Default,
+                &["a.gguf", "b.gguf", "d.gguf", "e.gguf"],
+            ),
+            (Feature::Vision, Profile::Default, &["v.gguf"]),
+        ] {
+            assert_eq!(release.names(feature, profile).unwrap(), want);
+        }
+    }
+
+    #[test]
+    fn ling33_refuses_undeclared_parts() {
+        let edits: [(&str, fn(&mut Value)); 5] = [
+            ("revision", |r| r["drafter_revision"] = json!("209b980d")),
+            ("role", |r| r["parts"][4]["role"] = json!("mtp")),
+            ("swap", |r| r["parts"][2]["replaces"] = json!("a.gguf")),
+            ("escape", |r| r["parts"][2]["replaces"] = Value::Null),
+            ("path", |r| {
+                r["expert_profiles"]["all12"]["replace"]["b.gguf"] = json!("other/b.gguf");
+            }),
+        ];
+        for (name, edit) in edits {
+            let release = Release::new(&format!("ling33-{name}"), edit);
+            let result = release.names(Feature::Trunk, Profile::Default);
+            assert!(result.is_err(), "accepted {name}");
+        }
+    }
 
     // Two Q4_K spans of three blocks; any chunking must find a NaN scale,
     // including one whose four bytes straddle a chunk boundary.

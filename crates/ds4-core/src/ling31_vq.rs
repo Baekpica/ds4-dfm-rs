@@ -55,6 +55,18 @@ const VARIANT_32: &[u8] = b"ling32-vq8";
 const SOURCE_MODEL_32: &[u8] = b"bailing_moe_v3_vl";
 const RECIPE_32: &[u8] = b"ling32-hvq8-all12-q4k-visbf16-embssd-v1";
 const SOURCE_32: &str = "e3042e5f03c61d012b1574a0956bb03b16f464fc";
+/// Ling-3.3-flash: CSA attention, no MTP block, 12- or 13-bit experts per
+/// layer and a bundled DSpark drafter (release role `drafter`).
+const ARCH_33: &[u8] = b"ling33_vq";
+const VARIANT_33: &[u8] = b"ling33-vq8";
+const RECIPE_33: &[u8] = b"ling33-hvq8-r12x60-r13x8-q4k-dspark3-visbf16-embssd-v1";
+const SOURCE_33: &str = "dc830a57e4d00d675978946b7a48f33115a6af6c";
+/// Revisions of inclusionAI/Ling-3.3-flash-dspark a release's drafter parts
+/// may come from. The trunk does not depend on which one.
+const DRAFTERS_33: [&str; 1] = ["5f452e1905d30e78829b2fb0b3bdd9ad461c80db"];
+/// `default` (13-bit books on the layers the release lists) or `all12`,
+/// which maps the 12-bit alternates of those layers and frees 0.94 GiB.
+const PROFILE_ENV: &str = "DS4_LING33_PROFILE";
 const EMBEDDING: &str = "model.word_embeddings.weight";
 const ALIGN: u64 = 128;
 const HEADER: u64 = 128;
@@ -99,7 +111,7 @@ fn recipe_types(recipe: &[u8]) -> Option<(u32, u32, u32)> {
     match recipe {
         RECIPE => Some((BF16, FP8, FP8)),
         RECIPE_V2 => Some((Q8_0, Q4_K, Q4_K)),
-        RECIPE_1019 | RECIPE_32 => Some((BF16, Q4_K, Q4_K)),
+        RECIPE_1019 | RECIPE_32 | RECIPE_33 => Some((BF16, Q4_K, Q4_K)),
         _ => None,
     }
 }
@@ -109,13 +121,33 @@ fn identity(recipe: &[u8]) -> Option<(&'static [u8], &'static [u8], &'static [u8
     match recipe {
         RECIPE | RECIPE_V2 | RECIPE_1019 => Some((ARCH, VARIANT, SOURCE_MODEL)),
         RECIPE_32 => Some((ARCH_32, VARIANT_32, SOURCE_MODEL_32)),
+        RECIPE_33 => Some((ARCH_33, VARIANT_33, SOURCE_MODEL_32)),
         _ => None,
     }
 }
 
-/// Recipes with K4096 books in every layer and a host-read BF16 embedding part.
+/// Recipes with K4096 books in every layer.
 pub(super) fn all12(recipe: &[u8]) -> bool {
     matches!(recipe, RECIPE_1019 | RECIPE_32)
+}
+
+/// Recipes with a host-read BF16 embedding part.
+pub(super) fn embedding_part(recipe: &[u8]) -> bool {
+    all12(recipe) || recipe == RECIPE_33
+}
+
+/// Recipes with a CLIP vision part.
+pub(super) fn has_vision(recipe: &[u8]) -> bool {
+    matches!(recipe, RECIPE_32 | RECIPE_33)
+}
+
+/// The GGUF role of the optional draft parts.
+pub(super) fn draft_role(recipe: &[u8]) -> &'static str {
+    if recipe == RECIPE_33 {
+        "drafter"
+    } else {
+        "mtp"
+    }
 }
 
 /// A release recipe and the recipes its parts may carry: the v2 trunk part
@@ -129,6 +161,7 @@ fn source_revision(recipe: &[u8]) -> Option<&'static str> {
         RECIPE | RECIPE_V2 => Some("a4ccd6b45c002ddb236f9cb77d52cc427482bf19"),
         RECIPE_1019 => Some(SOURCE_1019),
         RECIPE_32 => Some(SOURCE_32),
+        RECIPE_33 => Some(SOURCE_33),
         _ => None,
     }
 }
@@ -163,8 +196,8 @@ pub(super) fn identify(
     model::identify(path)
 }
 
-pub(super) fn layouts() -> Vec<crate::LayoutSpec> {
-    layout::layouts()
+pub(super) fn layouts(variant: crate::Variant) -> Vec<crate::LayoutSpec> {
+    layout::layouts(variant)
 }
 
 pub(super) fn asset(root: &std::path::Path, name: &str) -> Result<Vec<u8>> {
@@ -183,7 +216,7 @@ pub(super) fn feature(draft: i32) -> Feature {
     }
 }
 
-/// Ling-3.2's verified CLIP part; None for the text-only releases.
+/// The release's verified CLIP part; None for the text-only releases.
 pub(super) fn vision_part(root: &std::path::Path) -> Result<Option<std::path::PathBuf>> {
     release::vision_part(root)
 }
@@ -197,13 +230,14 @@ pub(super) fn metadata(root: &std::path::Path) -> Result<GgufFile> {
 }
 
 pub(super) fn validate_inventory(
+    shape: crate::Shape,
     inventory: &crate::TensorInventory,
 ) -> std::result::Result<(), crate::ValidateError> {
-    let plan = crate::BindPlan::resolve(crate::shape::SHAPE_LING31_VQ, inventory);
+    let plan = crate::BindPlan::resolve(shape, inventory);
     let found = plan.slots.iter().filter(|s| s.tensor.is_some()).count();
-    // The optional MTP block arrives whole (both mtp parts) or not at all;
+    // The optional MTP or DSpark parts arrive together or not at all;
     // FP8 scales are optional on their own (layout::native).
-    let block: HashSet<String> = layouts()
+    let block: HashSet<String> = layouts(shape.variant)
         .into_iter()
         .filter(|s| matches!(s.class, crate::TypeClass::OptionalExact(_)))
         .map(|s| s.name)
@@ -436,18 +470,17 @@ fn validate_native(g: &GgufFile, tensors: &[TensorInfo]) -> Result<()> {
 }
 
 fn part_metadata(g: &GgufFile) -> Result<()> {
-    let Some((arch, variant, source)) = g.get_string("ling_vq.recipe_id").and_then(identity) else {
+    let recipe = g.get_string("ling_vq.recipe_id").unwrap_or_default();
+    let Some((arch, variant, source)) = identity(recipe) else {
         return Err(fail("unsupported format/version/recipe/alignment"));
     };
+    let role = g.get_string("ling_vq.part_role").unwrap_or_default();
     if g.get_string("general.architecture") != Some(arch)
         || g.alignment != ALIGN
         || g.get_u32("ling_vq.format_version") != Some(FORMAT_VERSION)
         || g.get_string("ling_vq.variant") != Some(variant)
         || g.get_string("ling_vq.source_model_type") != Some(source)
-        || !matches!(
-            g.get_string("ling_vq.part_role"),
-            Some(b"trunk") | Some(b"mtp") | Some(b"embedding")
-        )
+        || !(matches!(role, b"trunk" | b"embedding") || role == draft_role(recipe).as_bytes())
         || g.split_count() > 1
     {
         return Err(fail("unsupported format/version/recipe/alignment"));
@@ -463,13 +496,13 @@ fn part_metadata(g: &GgufFile) -> Result<()> {
 }
 
 /// Whether this part opts into the Ling validator (and out of GLM's).
-/// Ling-3.2's vision part is a plain CLIP file that the release hashes whole.
+/// A vision part is a plain CLIP file that the release hashes whole.
 pub(super) fn requested(g: &GgufFile) -> bool {
     let arch = g.get_string("general.architecture");
     if arch == Some(b"clip") {
         return false;
     }
-    matches!(arch, Some(ARCH) | Some(ARCH_32))
+    matches!(arch, Some(ARCH) | Some(ARCH_32) | Some(ARCH_33))
         || g.kv_entries()
             .iter()
             .any(|e| g.key_bytes(e).starts_with(b"ling_vq."))
@@ -566,18 +599,22 @@ pub(super) fn validate_part(
 fn validate_recipe(g: &GgufFile, tensors: &[TensorInfo]) -> Result<()> {
     let recipe = g.get_string("ling_vq.recipe_id").unwrap_or_default();
     if g.get_string("ling_vq.part_role") == Some(b"embedding")
-        && (!all12(recipe) || tensors.len() != 1 || tensors[0].name != EMBEDDING)
+        && (!embedding_part(recipe) || tensors.len() != 1 || tensors[0].name != EMBEDDING)
     {
         return Err(fail("embedding part contract"));
     }
     for tensor in tensors.iter().filter(|t| t.typ == CODEBOOK) {
-        let layer = tensor
-            .name
-            .strip_prefix("model.layers.")
-            .and_then(|n| n.strip_suffix(".mlp.vq_codebook"))
-            .and_then(|n| n.parse::<u32>().ok())
-            .ok_or(fail("codebook layer"))?;
-        let expected = if all12(recipe) {
+        let layer = book_layer(&tensor.name).ok_or(fail("codebook layer"))?;
+        let expected = if recipe == RECIPE_33 {
+            // Each expert part names its layer and width; release.json pins both.
+            if g.get_u32("ling_vq.layer") != Some(layer) {
+                return Err(fail("codebook layer"));
+            }
+            match g.get_u32("ling_vq.index_bits") {
+                Some(bits @ 12..=13) => 1 << bits,
+                _ => return Err(fail("codebook precision differs from recipe")),
+            }
+        } else if all12(recipe) {
             4096
         } else {
             layout::codewords(layer)
@@ -585,7 +622,12 @@ fn validate_recipe(g: &GgufFile, tensors: &[TensorInfo]) -> Result<()> {
         if tensor.dim[1] != expected {
             return Err(fail("codebook precision differs from recipe"));
         }
-        if !(4..=72).contains(&layer) {
+        let last = if recipe == RECIPE_33 {
+            layout::TRUNK + layout::DRAFT_LAYERS - 1
+        } else {
+            layout::MTP
+        };
+        if !(4..=last).contains(&layer) {
             return Err(fail("unsupported codebook precision"));
         }
     }
@@ -593,6 +635,15 @@ fn validate_recipe(g: &GgufFile, tensors: &[TensorInfo]) -> Result<()> {
         g.get_string("ling_vq.recipe_id").unwrap_or_default(),
         tensors,
     )
+}
+
+/// The expert layer a codebook serves; DSpark block `b` is `TRUNK + b`.
+pub(super) fn book_layer(name: &str) -> Option<u32> {
+    let name = name.strip_suffix(".mlp.vq_codebook")?;
+    if let Some(block) = name.strip_prefix("dspark.layers.") {
+        return Some(layout::TRUNK + block.parse::<u32>().ok()?);
+    }
+    name.strip_prefix("model.layers.")?.parse().ok()
 }
 
 fn recipe_tensor_types(recipe: &[u8], tensors: &[TensorInfo]) -> Result<()> {
@@ -698,9 +749,29 @@ mod tests {
             identity(RECIPE_32),
             Some((ARCH_32, VARIANT_32, SOURCE_MODEL_32))
         );
+        assert_eq!(
+            identity(RECIPE_33),
+            Some((ARCH_33, VARIANT_33, SOURCE_MODEL_32))
+        );
         assert_eq!(identity(b"ling32-unknown"), None);
         assert!(all12(RECIPE_32) && all12(RECIPE_1019) && !all12(RECIPE_V2));
         assert_eq!(recipe_types(RECIPE_32), recipe_types(RECIPE_1019));
         assert_eq!(source_revision(RECIPE_32), Some(SOURCE_32));
+    }
+
+    // Ling-3.3 mixes 12- and 13-bit layers, so it is no all-12 recipe, and
+    // its draft parts are a DSpark drafter numbered after the trunk.
+    #[test]
+    fn ling33_recipe_roles() {
+        assert!(!all12(RECIPE_33) && embedding_part(RECIPE_33) && has_vision(RECIPE_33));
+        assert!(embedding_part(RECIPE_1019) && !has_vision(RECIPE_1019));
+        assert_eq!(
+            (draft_role(RECIPE_33), draft_role(RECIPE_32)),
+            ("drafter", "mtp")
+        );
+        assert_eq!(book_layer("model.layers.27.mlp.vq_codebook"), Some(27));
+        assert_eq!(book_layer("dspark.layers.2.mlp.vq_codebook"), Some(74));
+        assert_eq!(book_layer("dspark.target_proj.weight"), None);
+        assert!(!part_recipe_ok(RECIPE_33, RECIPE_32));
     }
 }
