@@ -145,6 +145,7 @@ static bool l33_ring_store(ds4_ling31_graph *g, uint32_t b, const ds4_gpu_tensor
  * taps. Leaves cur and norm for the head. */
 static bool l33_context(ds4_ling31_graph *g, const ds4_model *m, const ds4_weights *w, uint32_t rows, uint32_t pos) {
     if (!g->dspark.gpu) { return true; }
+    g->dspark.drafted = 0u;
     const uint32_t n = ling33_tap_rows(rows), width = DS4_L33_TAPS * L31_EMBD;
     const uint32_t tile = (uint32_t)(ds4_gpu_tensor_bytes(g->k) / (width * sizeof(float)));
     const uint32_t project = ling31_index(m, w->ling33->target_proj);
@@ -206,9 +207,10 @@ static bool l33_draft_layer(ds4_ling31_graph *g, const ds4_model *m, const ds4_w
 
 /* Greedy proposals for rows pos + 1 .. pos + 5 after `anchor` at `pos`. The
  * block always runs its five rows: they attend each other. */
-static bool l33_propose(ds4_ling31_graph *g, const ds4_model *m, const ds4_weights *w, int anchor, uint32_t pos,
-        int32_t tokens[DS4_L33_BLOCK]) {
-    const ds4_l33_dspark *d = &g->dspark;
+static bool l33_propose(ds4_ling31_graph *g, const ds4_model *m, const ds4_weights *w, int anchor, uint32_t pos) {
+    ds4_l33_dspark *d = &g->dspark;
+    if (d->drafted == pos && d->anchor == anchor) { return true; }
+    d->drafted = 0u;
     int block[DS4_L33_BLOCK] = {anchor};
     for (uint32_t i = 1; i < DS4_L33_BLOCK; i++) { block[i] = DS4_L33_MASK; }
     const uint32_t held = pos > d->low ? pos - d->low : 0u, keep = held < DS4_L33_WINDOW ? held : DS4_L33_WINDOW;
@@ -219,11 +221,21 @@ static bool l33_propose(ds4_ling31_graph *g, const ds4_model *m, const ds4_weigh
         if (!l33_draft_layer(g, m, w, b, pos, keep, next)) { return false; }
     }
     l33_ring_mark(g, pos, DS4_L33_BLOCK);
+    const ds4_l33_chain chain = {ling31_index(m, w->ling33->markov_w1), ling31_index(m, w->ling33->markov_w2),
+        ling31_index(m, w->ling33->confidence), ling31_index(m, w->ling33->confidence_bias), g->cur};
     if (!l31_logits(g, m, w, d->logits, g->norm, DS4_L33_BLOCK) ||
-        !ds4_gpu_l33_markov(g->gvq, tokens, d->logits, g->f, ling31_index(m, w->ling33->markov_w1),
-            ling31_index(m, w->ling33->markov_w2), DS4_N_VOCAB, DS4_L33_BLOCK, anchor)) { return false; }
+        !ds4_gpu_l33_markov(g->gvq, d->proposed, d->confidence, d->logits, g->f, &chain, DS4_N_VOCAB, DS4_L33_BLOCK, anchor)) {
+        return false;
+    }
     for (uint32_t i = 0; i < DS4_L33_BLOCK; i++) {
-        if (tokens[i] < 0 || (uint32_t)tokens[i] >= DS4_N_VOCAB) { return false; }
+        if (d->proposed[i] < 0 || (uint32_t)d->proposed[i] >= DS4_N_VOCAB || !isfinite(d->confidence[i])) { return false; }
+    }
+    d->anchor = anchor;
+    d->drafted = pos;
+    if (getenv("DS4_MTP_SPEC_LOG")) {
+        fprintf(stderr, "ds4: Ling-3.3 DSpark at %u after %d:", pos, anchor);
+        for (uint32_t i = 0; i < DS4_L33_BLOCK; i++) { fprintf(stderr, " %d (%.3f)", d->proposed[i], d->confidence[i]); }
+        fprintf(stderr, "\n");
     }
     return true;
 }

@@ -103,9 +103,15 @@ int ds4_gpu_l33_tap(ds4_gpu_tensor *taps, const ds4_gpu_tensor *cur, ds4_gvq_row
     uint32_t first, uint32_t rows);
 int ds4_gpu_l33_widen(ds4_gpu_tensor *out, const ds4_gpu_tensor *in, uint64_t skip, uint64_t count);
 /* Greedy chain over `rows` rows of base logits: row k adds the Markov bias of
- * the token before it (row 0: `anchor`). Reads the proposals back. */
-int ds4_gpu_l33_markov(ds4_gvq_ctx *ctx, int32_t *tokens, const ds4_gpu_tensor *logits, ds4_gpu_tensor *scratch,
-    uint32_t w1, uint32_t w2, uint32_t vocab, uint32_t rows, int32_t anchor);
+ * the token before it (row 0: `anchor`). Reads back the proposals and, for
+ * each, the probability the drafter gives it once those before it held. */
+typedef struct {
+    uint32_t w1, w2;              /* Markov embedding [vocab][256] and head */
+    uint32_t confidence, bias;    /* W [1][4096 + 256] and b over [hidden ; w1 row] */
+    const ds4_gpu_tensor *hidden; /* the block's F32 rows before the final norm */
+} ds4_l33_chain;
+int ds4_gpu_l33_markov(ds4_gvq_ctx *ctx, int32_t *tokens, float *confidence, const ds4_gpu_tensor *logits,
+    ds4_gpu_tensor *scratch, const ds4_l33_chain *chain, uint32_t vocab, uint32_t rows, int32_t anchor);
 
 /* One KDA layer over 1-6 rows from state `from` into `to` (each a layer's
  * span of the state pool). */

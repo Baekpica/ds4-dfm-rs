@@ -86,6 +86,11 @@ typedef struct {
     ds4_gpu_tensor *other[4][LING31_LAYERS]; // tile and tails of the state that is not live
     uint32_t low, high;                      // context rows held: [low, high)
     bool verify, swapped;                    // inside a verify pass; the twin is live
+    /* Proposals after `anchor` at row `drafted` (0: none) for the next trial. */
+    int32_t proposed[DS4_L33_BLOCK];
+    float confidence[DS4_L33_BLOCK];
+    int anchor;
+    uint32_t drafted;
 } ds4_l33_dspark;
 
 typedef struct {

@@ -313,4 +313,21 @@ __global__ void l33_markov_row(float *row, const __nv_bfloat16 *w1, const int32_
     row[threadIdx.x] = __bfloat162float(w1[(uint64_t)*previous * DS4_L33_MARKOV + threadIdx.x]);
 }
 
+/* sigmoid(W [h ; w1[previous]] + b) of one block row, h before the final norm:
+ * the chance that the row's proposal is the target's token. */
+__global__ void l33_confidence(float *out, const float *hidden, const __nv_bfloat16 *w1, const int32_t *previous,
+        const __nv_bfloat16 *weight, const __nv_bfloat16 *bias) {
+    constexpr uint32_t H = DS4_L31_HIDDEN, T = DS4_L33_MARKOV;
+    __shared__ float part[T / 32];
+    const uint32_t row = blockIdx.x, t = threadIdx.x;
+    float sum = __bfloat162float(w1[(uint64_t)previous[row] * T + t]) * __bfloat162float(weight[H + t]);
+    for (uint32_t i = t; i < H; i += T) { sum = fmaf(hidden[(uint64_t)row * H + i], __bfloat162float(weight[i]), sum); }
+    for (uint32_t s = 16; s; s >>= 1) { sum += __shfl_xor_sync(0xffffffffu, sum, s); }
+    if (!(t & 31u)) { part[t / 32] = sum; }
+    __syncthreads();
+    if (t) { return; }
+    for (uint32_t i = 1; i < T / 32; i++) { sum += part[i]; }
+    out[row] = 1.0f / (1.0f + expf(-sum - __bfloat162float(*bias)));
+}
+
 #endif

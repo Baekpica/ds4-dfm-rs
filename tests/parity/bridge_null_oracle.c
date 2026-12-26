@@ -243,6 +243,9 @@ int main(void) {
     if (ds4_bridge_ling31_commit(NULL, 1, err, sizeof(err)) == 0) {
         fail("Ling-3.1 commit NULL session");
     }
+    if (ds4_bridge_ling33_propose(NULL, 1, NULL, 5, err, sizeof(err)) != -1) {
+        fail("Ling-3.3 proposal NULL session");
+    }
     if (ds4_bridge_mimo2_trial(NULL, 1, 4, NULL, NULL, 4, err, sizeof(err)) != -1) {
         fail("MiMo trial NULL session");
     }

@@ -314,6 +314,11 @@ int ds4_session_ling31_commit(ds4_session *s, int keep, char *err, size_t len) {
     (void)s; (void)keep; (void)err; (void)len;
     STUB("ds4_session_ling31_commit");
 }
+
+int ds4_session_ling33_propose(ds4_session *s, int first, float *confidence, int cap, char *err, size_t len) {
+    (void)s; (void)first; (void)confidence; (void)cap; (void)err; (void)len;
+    STUB("ds4_session_ling33_propose");
+}
 int ds4_session_hy4_trial(ds4_session *s, int first, int max_tokens,
                           int *tokens, int *target, int cap, char *err, size_t len) {
     (void)s; (void)first; (void)max_tokens; (void)tokens; (void)target; (void)cap;

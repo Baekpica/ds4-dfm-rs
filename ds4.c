@@ -5868,7 +5868,7 @@ typedef struct {
 
 /* Ling-3.3 DSpark outside its three blocks (weights.layer[72..74]). */
 typedef struct {
-    ds4_tensor *target_proj, *target_norm, *final_norm, *markov_w1, *markov_w2;
+    ds4_tensor *target_proj, *target_norm, *final_norm, *markov_w1, *markov_w2, *confidence, *confidence_bias;
 } ds4_ling33_drafter;
 
 typedef struct {

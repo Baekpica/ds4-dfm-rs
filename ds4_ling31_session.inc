@@ -221,22 +221,53 @@ static int ling31_session_eval(ds4_session *s, int token, char *err, size_t errl
 }
 
 #ifndef __APPLE__
-/* MTP trial: recursive drafts from the last hidden row, then one batched
- * verify of first + drafts. The caller commits the matching prefix. */
-int ds4_session_ling31_trial(ds4_session *s, int first, int max_tokens,
-        int *tokens, int *target, int capacity, char *err, size_t errlen) {
-    if (!ds4_session_is_ling31(s) || !tokens || !target || capacity < 1 ||
-        first < 0 || (uint32_t)first >= DS4_N_VOCAB) {
+// Drafting starts from a committed frontier: 1 ready, 0 no drafts, -1 broken.
+static int ling31_trial_ready(ds4_session *s, int first, char *err, size_t errlen) {
+    if (!ds4_session_is_ling31(s) || first < 0 || (uint32_t)first >= DS4_N_VOCAB) {
         payload_set_err(err, errlen, "invalid Ling-3.1 MTP trial");
         return -1;
     }
-    ds4_ling31_graph *g = &s->ling31_graph;
-    if (max_tokens < 2 || !s->ling31_graph_ready || !g->mtp_drafts) { return 0; }
+    const ds4_ling31_graph *g = &s->ling31_graph;
+    if (!s->ling31_graph_ready || !g->mtp_drafts) { return 0; }
     if (!s->checkpoint_valid || g->failed || g->mtp_n || !g->position ||
         g->position != (uint32_t)s->checkpoint.len || (!g->dspark.gpu && g->mtp_len != g->position - 1u)) {
         payload_set_err(err, errlen, "Ling-3.1 MTP needs a committed checkpoint");
         return -1;
     }
+    return 1;
+}
+
+/* DSpark's proposals after `first` for the next trial: the probability of each
+ * once those before it held. The host picks how many the trial verifies. */
+int ds4_session_ling33_propose(ds4_session *s, int first, float *confidence, int capacity, char *err, size_t errlen) {
+    const int ready = ling31_trial_ready(s, first, err, errlen);
+    ds4_ling31_graph *g = &s->ling31_graph;
+    if (ready < 1 || !g->dspark.gpu || g->position + 1u >= g->ctx_cap) { return ready < 0 ? -1 : 0; }
+    if (!confidence || capacity < 1) {
+        payload_set_err(err, errlen, "invalid Ling-3.3 proposal buffer");
+        return -1;
+    }
+    if (!l33_propose(g, &s->engine->model, &s->engine->weights, first, g->position)) {
+        ling31_session_fail(s, err, errlen);
+        return -1;
+    }
+    uint32_t n = g->mtp_drafts;
+    if (n > (uint32_t)capacity) { n = (uint32_t)capacity; }
+    memcpy(confidence, g->dspark.confidence, (size_t)n * sizeof(*confidence));
+    return (int)n;
+}
+
+/* MTP trial: recursive drafts from the last hidden row, then one batched
+ * verify of first + drafts. The caller commits the matching prefix. */
+int ds4_session_ling31_trial(ds4_session *s, int first, int max_tokens,
+        int *tokens, int *target, int capacity, char *err, size_t errlen) {
+    if (!tokens || !target || capacity < 1) {
+        payload_set_err(err, errlen, "invalid Ling-3.1 MTP trial");
+        return -1;
+    }
+    const int ready = max_tokens < 2 ? 0 : ling31_trial_ready(s, first, err, errlen);
+    if (ready < 1) { return ready; }
+    ds4_ling31_graph *g = &s->ling31_graph;
     uint32_t n = (uint32_t)max_tokens;
     if (n > (uint32_t)capacity) { n = (uint32_t)capacity; }
     if (n > g->mtp_drafts + 1u) { n = g->mtp_drafts + 1u; }
@@ -247,16 +278,11 @@ int ds4_session_ling31_trial(ds4_session *s, int first, int max_tokens,
     const uint32_t start = g->position;
     g->mtp_trial[0] = first;
     if (g->dspark.gpu) {
-        int32_t proposed[DS4_L33_BLOCK];
-        if (!l33_propose(g, m, w, first, start, proposed)) {
+        if (!l33_propose(g, m, w, first, start)) {
             ling31_session_fail(s, err, errlen);
             return -1;
         }
-        for (uint32_t i = 1; i < n; i++) { g->mtp_trial[i] = proposed[i - 1u]; }
-        if (getenv("DS4_MTP_SPEC_LOG")) {
-            fprintf(stderr, "ds4: Ling-3.3 DSpark at %u after %d: %d %d %d %d %d\n", start, first, proposed[0], proposed[1],
-                proposed[2], proposed[3], proposed[4]);
-        }
+        for (uint32_t i = 1; i < n; i++) { g->mtp_trial[i] = g->dspark.proposed[i - 1u]; }
     }
     for (uint32_t i = 0; !g->dspark.gpu && i + 1u < n; i++) {
         const ds4_gpu_tensor *hidden = i ? g->mtp_hidden : g->last_hidden;
@@ -305,6 +331,11 @@ int ds4_session_ling31_commit(ds4_session *s, int keep, char *err, size_t errlen
     return 0;
 }
 #else
+int ds4_session_ling33_propose(ds4_session *s, int first, float *confidence, int capacity, char *err, size_t errlen) {
+    (void)s; (void)first; (void)confidence; (void)capacity;
+    payload_set_err(err, errlen, "Ling-3.3 DSpark requires CUDA");
+    return -1;
+}
 int ds4_session_ling31_trial(ds4_session *s, int first, int max_tokens,
         int *tokens, int *target, int capacity, char *err, size_t errlen) {
     (void)s; (void)first; (void)max_tokens; (void)tokens; (void)target; (void)capacity;

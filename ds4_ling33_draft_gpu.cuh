@@ -191,15 +191,19 @@ extern "C" int ds4_gpu_l33_widen(ds4_gpu_tensor *out, const ds4_gpu_tensor *in, 
     return cuda_ok(cudaGetLastError(), "Ling-3.3 widened rows");
 }
 
-extern "C" int ds4_gpu_l33_markov(ds4_gvq_ctx *ctx, int32_t *tokens, const ds4_gpu_tensor *logits, ds4_gpu_tensor *scratch,
-        uint32_t w1, uint32_t w2, uint32_t vocab, uint32_t rows, int32_t anchor) {
+extern "C" int ds4_gpu_l33_markov(ds4_gvq_ctx *ctx, int32_t *tokens, float *confidence, const ds4_gpu_tensor *logits,
+        ds4_gpu_tensor *scratch, const ds4_l33_chain *w, uint32_t vocab, uint32_t rows, int32_t anchor) {
+    constexpr uint64_t H = DS4_L31_HIDDEN;
+    if (!tokens || !confidence || !w || !rows || rows > DS4_L33_BLOCK) { return 0; }
     uint32_t height = 0, width = 0;
-    const auto *embed = (const __nv_bfloat16 *)gvq_weight(ctx, w1, GVQ_TYPE_BF16, (uint64_t)vocab * DS4_L33_MARKOV);
-    const auto *head = (const uint8_t *)l33_q8_weight(ctx, w2, &height, &width);
-    // Scratch: a step's logits, the embedding row, then the token chain.
-    if (!tokens || !embed || !head || height != vocab || width != DS4_L33_MARKOV || (uintptr_t)head % 16 || !rows ||
+    const auto *embed = (const __nv_bfloat16 *)gvq_weight(ctx, w->w1, GVQ_TYPE_BF16, (uint64_t)vocab * DS4_L33_MARKOV);
+    const auto *head = (const uint8_t *)l33_q8_weight(ctx, w->w2, &height, &width);
+    const auto *cw = (const __nv_bfloat16 *)gvq_weight(ctx, w->confidence, GVQ_TYPE_BF16, H + DS4_L33_MARKOV);
+    const auto *cb = (const __nv_bfloat16 *)gvq_weight(ctx, w->bias, GVQ_TYPE_BF16, 1);
+    // Scratch: a step's logits, the embedding row, the token chain, the confidences.
+    if (!embed || !head || !cw || !cb || height != vocab || width != DS4_L33_MARKOV || (uintptr_t)head % 16 ||
         anchor < 0 || (uint32_t)anchor >= vocab || !gvq_floats(logits, (uint64_t)rows * vocab) ||
-        !gvq_floats(scratch, (uint64_t)vocab + DS4_L33_MARKOV + rows + 1)) { return 0; }
+        !gvq_floats(w->hidden, rows * H) || !gvq_floats(scratch, (uint64_t)vocab + DS4_L33_MARKOV + 2 * rows + 1)) { return 0; }
     const cudaStream_t stream = ds4_current_stream();
     float *step = (float *)scratch->ptr, *row = step + vocab;
     int32_t *chain = (int32_t *)(row + DS4_L33_MARKOV);
@@ -210,9 +214,10 @@ extern "C" int ds4_gpu_l33_markov(ds4_gvq_ctx *ctx, int32_t *tokens, const ds4_g
             stream>>>(step, (const float *)logits->ptr + (uint64_t)i * vocab, row, head, (int)vocab);
         argmax_rows_kernel<<<1, 1024, 0, stream>>>(chain + i + 1, step, vocab, 1);
     }
-    return cuda_ok(cudaGetLastError(), "Ling-3.3 Markov chain") &&
-        cuda_ok(cudaMemcpyAsync(tokens, chain + 1, rows * sizeof(int32_t), cudaMemcpyDeviceToHost, stream), "Ling-3.3 proposals") &&
-        cuda_ok(cudaStreamSynchronize(stream), "Ling-3.3 proposals");
+    l33_confidence<<<rows, DS4_L33_MARKOV, 0, stream>>>((float *)(chain + 1 + rows), (const float *)w->hidden->ptr, embed, chain, cw, cb);
+    return cuda_ok(cudaGetLastError(), "Ling-3.3 Markov chain") && cuda_ok(cudaStreamSynchronize(stream), "Ling-3.3 proposals") &&
+        cuda_ok(cudaMemcpy(tokens, chain + 1, rows * sizeof(int32_t), cudaMemcpyDeviceToHost), "Ling-3.3 proposals") &&
+        cuda_ok(cudaMemcpy(confidence, chain + 1 + rows, rows * sizeof(float), cudaMemcpyDeviceToHost), "Ling-3.3 confidence");
 }
 
 extern "C" int ds4_gpu_l33_kda(ds4_gpu_tensor *out, const ds4_gpu_tensor *from, ds4_gpu_tensor *to, const ds4_l33_kda *in,

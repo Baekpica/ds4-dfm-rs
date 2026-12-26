@@ -4422,11 +4422,13 @@ impl Session<'_> {
             self.host.generation = self.native_generation();
             return Err(fail(rc, &err));
         }
-        // The DSpark gate's measured rates belong to the runtime, not to the
-        // restored tokens.
+        // What drafting measured belongs to the runtime, not to the restored
+        // tokens.
         let gate = std::mem::take(&mut self.host.dspark_gate);
+        let depth = std::mem::take(&mut self.host.draft_depth);
         self.host = saved.clone();
         self.host.dspark_gate = gate;
+        self.host.draft_depth = depth;
         self.host.generation = self.native_generation();
         Ok(())
     }
@@ -5305,6 +5307,18 @@ mod tests {
         _max: i32,
         _tokens: *mut i32,
         _target: *mut i32,
+        _cap: i32,
+        _err: *mut c_char,
+        _errlen: usize,
+    ) -> i32 {
+        0
+    }
+
+    #[no_mangle]
+    extern "C" fn ds4_bridge_ling33_propose(
+        _s: *mut ds4_bridge_session,
+        _first: i32,
+        _confidence: *mut f32,
         _cap: i32,
         _err: *mut c_char,
         _errlen: usize,

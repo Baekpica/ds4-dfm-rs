@@ -1556,6 +1556,9 @@ int ds4_session_glm53_commit(ds4_session *s, int keep, char *err, size_t errlen)
 int ds4_session_ling31_trial(ds4_session *s, int first, int max_tokens,
                              int *tokens, int *target, int cap, char *err, size_t errlen);
 int ds4_session_ling31_commit(ds4_session *s, int keep, char *err, size_t errlen);
+/* Ling-3.3's drafter proposes before a trial: the probability of each proposal
+ * once those before it held. Returns their count, 0 without a drafter. */
+int ds4_session_ling33_propose(ds4_session *s, int first, float *confidence, int capacity, char *err, size_t errlen);
 /* dots3 uses the same four-row native trial/host acceptance contract.
  * A failed device operation invalidates the native generation. */
 int ds4_session_dots3_trial(ds4_session *s, int first, int max_tokens,

@@ -835,6 +835,15 @@ extern "C" {
         errlen: usize,
     ) -> c_int;
 
+    pub fn ds4_bridge_ling33_propose(
+        s: *mut ds4_bridge_session,
+        first: i32,
+        confidence: *mut f32,
+        cap: i32,
+        err: *mut c_char,
+        errlen: usize,
+    ) -> c_int;
+
     pub fn ds4_bridge_inkling_commit(
         s: *mut ds4_bridge_session,
         keep: i32,

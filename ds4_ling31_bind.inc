@@ -176,6 +176,8 @@ static void ling33_bind_drafter(ds4_weights *w, const ds4_model *m) {
     w->ling33->final_norm = ling33_draft_tensor(m, "final_layernorm.weight", BF16, 1, HIDDEN, 0);
     w->ling33->markov_w1 = ling33_draft_tensor(m, "markov_head.markov_w1.weight", BF16, 2, DS4_L33_MARKOV, DS4_N_VOCAB);
     w->ling33->markov_w2 = ling33_draft_tensor(m, "markov_head.markov_w2.weight", Q8, 2, DS4_L33_MARKOV, DS4_N_VOCAB);
+    w->ling33->confidence = ling33_draft_tensor(m, "confidence_head.proj.weight", BF16, 2, HIDDEN + DS4_L33_MARKOV, 1);
+    w->ling33->confidence_bias = ling33_draft_tensor(m, "confidence_head.proj.bias", BF16, 1, 1, 0);
     for (uint32_t b = 0; b < DS4_L33_DRAFT_LAYERS; b++) {
         ds4_layer_weights *l = &w->layer[LING31_LAYERS + b];
         ds4_ling31_experts *e = &w->ling31[LING31_LAYERS + b];
