@@ -403,3 +403,11 @@ Fresh one-bank servers at 16K context, automatic prefix reuse, 2 GiB disk cache,
 | Shared `d214a176f9a2` | 5.942, 5.959 | 0.771, 0.785 | 11.458, 11.422 | 8.08, 8.34 | 0%, 0% |
 
 All 20 request hashes, responses, usage and cache counts matched. Busy SM clocks were 2,177–2,190 MHz. The first run stalled under memory pressure. The repeat did not, so the repeatable benefit is the free memory. No kernel arithmetic changed.
+
+## Reusing attention storage in the FFN
+
+On top of `138ebc32`, Hy4.1 reuses three dead attention buffers per graph. The attention gate can reuse the absorbed query after V projection. Dense and shared FFNs need at most 13,824 floats per row. HSS4 needs 24,576 half values, so either fits in the 16,384-float Q buffer. The gate and up projections fit in the two 32,768-float attention buffers. The Q8 verify head still sees its original 24,576-float capacity. MXQ's F32 intermediate does not fit. It retains separate allocations.
+
+This saves 90,112 floats per row, or 1.375 GiB at 4K. The 4K scratch quote fell from 3.55 to 2.18 GiB. In the same 20-request test, `cb878fac6a37` matched both shared runs on every response and cache count. First text took 5.944 s, first image 0.781 s and all media 11.415 s. Minimum available rose to 9.50 GiB. Busy clocks were 2,184–2,190 MHz and full PSI was zero. This changes storage only.
+
+The synthetic 118 GiB case in `hy41_fits_chunk_before_banks` went from a 2K quote to 4K. A real 1M boot with Q8 copies still refused its first 7,987-token request after opening at 2K. Without the copies, a 4K server passed the first request, repeat, continuation and two fresh prompts with 8.40 GiB available at minimum. Both used Q8_0 DFly2.1 depth two and a 2 GiB disk cache. A quote alone cannot qualify the configuration.

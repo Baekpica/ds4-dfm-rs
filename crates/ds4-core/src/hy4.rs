@@ -261,13 +261,17 @@ pub(crate) fn serving_bytes(ctx: u64, rows: u32, release: Release) -> (u64, u64)
     let sparse = ctx * sparse_row + ctx.div_ceil(4) * 256 + tail * 259 * 4;
     let kv = 12 * sparse + 30 * window * 1152 + seeds * (3072 + 5 * 511) * 4;
     let hidden = 3072;
-    let ff = 16 * 1536;
+    // Hy4.1 reuses attention buffers for its output gate and FFN.
+    let extra = match release {
+        Release::Hy4 => 64 * 256 + 3 * 16 * 1536,
+        Release::Hy41 => 0,
+    };
     let float_cols = 4 * hidden
         + 8
         + 4
         + 3 * hidden
         + 1024
-        + 2 * 64 * 256
+        + 64 * 256
         + 576
         + 2 * 64 * 512
         + 3 * 128
@@ -280,7 +284,7 @@ pub(crate) fn serving_bytes(ctx: u64, rows: u32, release: Release) -> (u64, u64)
         + 16
         + 16
         + 1536
-        + 3 * ff
+        + extra
         + hidden;
     // BF16 embedding rows and the BF16 copy of the norm beside the F32 buffers.
     let device = 2 * 2 * hidden + 4 * 16 * record + 4 * 4 + float_cols * 4 + 64 * 512 * 2;

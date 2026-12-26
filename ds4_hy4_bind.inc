@@ -164,7 +164,7 @@ static void hy4_bind(ds4_weights *w, const ds4_model *m) {
 }
 
 /* Same schema prices and allocates scratch, independent of context length. */
-#define HY4_BUFFERS(X) \
+#define HY4_MAIN(X) \
     X(streams, 12288, float) \
     X(embed, 3072, uint16_t) \
     X(records, hy4_engram_bytes() * 4, uint8_t) \
@@ -179,7 +179,6 @@ static void hy4_bind(ds4_weights *w, const ds4_model *m) {
     X(qa, 1024, float) \
     X(q, 64 * 256, float) \
     X(kv, 576, float) \
-    X(attn_gate, 64 * 256, float) \
     X(absorbed, 64 * 512, float) \
     X(attended, 64 * 512, float) \
     X(packed, 64 * 512, uint16_t) \
@@ -195,10 +194,13 @@ static void hy4_bind(ds4_weights *w, const ds4_model *m) {
     X(experts, 16, int32_t) \
     X(weights, 16, float) \
     X(latent, 1536, float) \
+    X(shared, 3072, float)
+
+#define HY4_PHASE(X) \
+    X(attn_gate, 64 * 256, float) \
     X(ff_gate, 16 * 1536, float) \
     X(ff_up, 16 * 1536, float) \
-    X(ff_mid, 16 * 1536, float) \
-    X(shared, 3072, float)
+    X(ff_mid, 16 * 1536, float)
 
 // Match the Rust defaults for standalone sessions. The server publishes its fitted cap.
 static uint32_t hy4_prefill_cap(uint32_t ctx) {
@@ -236,7 +238,8 @@ static ds4_context_memory hy4_memory(uint32_t ctx, uint32_t cap) {
     m.compressed_bytes +=
         (uint64_t)12 * (((uint64_t)ctx + 3) / 4 * 256 + (uint64_t)hy4_recent(ctx, cap) * 259 * 4);
 #define HY4_PRICE(field, cols, type) m.scratch_bytes += (uint64_t)cap * (cols) * sizeof(type);
-    HY4_BUFFERS(HY4_PRICE)
+    HY4_MAIN(HY4_PRICE)
+    if (!hy41()) { HY4_PHASE(HY4_PRICE) }
 #undef HY4_PRICE
     m.raw_bytes += (1 + hy4_block()) * HY4_SEED_BYTES;
     m.scratch_bytes += (uint64_t)hy4_logit_rows() * 120832 * sizeof(float);

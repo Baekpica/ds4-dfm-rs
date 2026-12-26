@@ -6251,6 +6251,16 @@ mod tests {
         req.max_seqs = MaxSeqs::Fixed(1);
         assert_eq!(quote(&req, limit).effective.native_chunk, Some(4096));
 
+        // A native history, aligned Q8 weights and DFly fit the 4K workspace.
+        req.ctx = 1_048_576;
+        req.max_seqs = MaxSeqs::Auto;
+        let native = quote(&req, 118 * GIB);
+        assert!(!native.has_errors(), "{:?}", native.issues);
+        assert_eq!(native.effective.native_chunk, Some(4096));
+        assert_eq!(native.effective.max_seqs, 1);
+
+        req.ctx = 65_536;
+        req.max_seqs = MaxSeqs::Fixed(1);
         let _pin = EnvGuard::set("DS4_HY4_PREFILL_CHUNK", "1024");
         assert_eq!(quote(&req, limit).effective.native_chunk, Some(1024));
         req.native_chunk = Some(2048);
