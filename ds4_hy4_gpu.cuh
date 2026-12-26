@@ -186,6 +186,37 @@ __global__ void gate_q8(float *q, const float *gate, uint8_t *out, unsigned widt
         ((float *)block)[(col % 128) / 32] = 1.0f / d_inv;
     }
 }
+// A few rows of RMSNorm. Load once and finish the 256-way sum inside the first warp.
+template <unsigned WIDTH>
+__global__ void small_norm(float *out, const float *x, const float *w) {
+    constexpr unsigned items = WIDTH / 256;
+    const unsigned base = blockIdx.x * WIDTH, t = threadIdx.x;
+    float v[items], sq = 0;
+    #pragma unroll
+    for (unsigned i = 0; i < items; i++) {
+        v[i] = x[base + t + i * 256];
+        sq += v[i] * v[i];
+    }
+    __shared__ float partial[256];
+    partial[t] = sq;
+    __syncthreads();
+    if (t < 128) { partial[t] += partial[t + 128]; }
+    __syncthreads();
+    if (t < 64) { partial[t] += partial[t + 64]; }
+    __syncthreads();
+    if (t < 32) {
+        float sum = partial[t] + partial[t + 32];
+        for (int d = 16; d; d >>= 1) { sum += __shfl_down_sync(0xffffffffu, sum, d); }
+        if (!t) { partial[0] = rsqrtf(sum / WIDTH + 1e-5f); }
+    }
+    __syncthreads();
+    #pragma unroll
+    for (unsigned i = 0; i < items; i++) {
+        const unsigned d = t + i * 256;
+        out[base + d] = bf(v[i] * partial[0] * w[d]);
+    }
+}
+
 // One block for each pre/post coefficient. Unroll the four 3072-wide streams.
 __global__ void mix_row(float *mix, const float *streams, const float *fn) {
     constexpr uint32_t width = 4 * 3072;
@@ -331,6 +362,14 @@ extern "C" const float *ds4_gpu_hy4_weight(const void *map, uint64_t size, uint6
 extern "C" int ds4_gpu_hy4_embed(ds4_gpu_tensor *s, const ds4_gpu_tensor *x, uint32_t n) {
     hy4::embed<<<dim3(4, n), 256, 0, ds4_current_stream()>>>((float *)s->ptr, (const hy4::bf16 *)x->ptr);
     return cuda_ok(cudaGetLastError(), "Hy4 embedding");
+}
+extern "C" int ds4_gpu_hy4_norm(ds4_gpu_tensor *out, const ds4_gpu_tensor *x, const float *w, uint32_t width,
+                                uint32_t n) {
+    if (!w || (width != 3072 && width != 1024) || !n || n > 4) { return 0; }
+    cuda_norm_q8_invalidate(out->ptr);
+    auto kernel = width == 3072 ? hy4::small_norm<3072> : hy4::small_norm<1024>;
+    kernel<<<n, 256, 0, ds4_current_stream()>>>((float *)out->ptr, (const float *)x->ptr, w);
+    return cuda_ok(cudaGetLastError(), "Hy4.1 narrow RMSNorm");
 }
 extern "C" int ds4_gpu_hy4_mix(ds4_gpu_tensor *mix, ds4_gpu_tensor *streams, const ds4_gpu_tensor *branch,
                                const ds4_gpu_tensor *post, const float *fn) {

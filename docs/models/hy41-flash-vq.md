@@ -77,6 +77,7 @@ The [Hy4 switches](hy4-flash-mxq.md) apply. `DS4_HY4_FP16_MOE=0` and the MMQ exp
 - `DS4_HY41_GATE_OUT=0` restores the float intermediate for [Q8 output projections](../knowledge/kernels/fused-dequant.md).
 - `DS4_HY41_EMBED_READAHEAD=0` disables Linux page hints for embedding gathers of at least 64 rows.
 - `DS4_HY41_HC_ROW=0` restores the single-row warp mix. The [block reduction](../knowledge/kernels/hyper-connections.md) changes F32 rounding.
+- `DS4_HY41_NORM=0` disables the single-load RMSNorm at one to four rows.
 
 ## Limits
 

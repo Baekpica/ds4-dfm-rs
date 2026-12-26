@@ -302,6 +302,29 @@ static void q8_heads() {
     }
 }
 
+// The narrow norm must also work in place on verifier rows.
+static void narrow_norm() {
+    for (unsigned width : {1024u, 3072u}) {
+        std::vector<float> w(width), x(width * 4), got(x.size()), ref(x.size());
+        for (unsigned i = 0; i < width; i++) { w[i] = float(3 + i % 29) / 16; }
+        for (unsigned i = 0; i < x.size(); i++) { x[i] = float(int(i * 997 % 601) - 300) / 101; }
+        check(ds4_gpu_set_model_map(w.data(), w.size() * 4), "norm map");
+        const float *weight = ds4_gpu_hy4_weight(w.data(), w.size() * 4, 0, w.size() * 4);
+        auto *q = tensor(x.size() * 4), *out = tensor(x.size() * 4);
+        for (unsigned rows : {1u, 3u, 4u}) {
+            const size_t bytes = rows * width * 4;
+            upload(q, x);
+            check(ds4_gpu_motif3_rms_norm_round_bf16_rows_tensor(out, q, w.data(), w.size() * 4, 0, width, rows,
+                                                                  1e-5f) &&
+                  ds4_gpu_hy4_norm(q, q, weight, width, rows) &&
+                  ds4_gpu_tensor_read(q, 0, got.data(), bytes) && ds4_gpu_tensor_read(out, 0, ref.data(), bytes) &&
+                  !std::memcmp(ref.data(), got.data(), bytes), "in-place narrow norm");
+        }
+        ds4_gpu_tensor_free(q);
+        ds4_gpu_tensor_free(out);
+    }
+}
+
 // One decode row, both before and after a residual. Check all four streams.
 static void hc_row() {
     constexpr unsigned width = 3072, size = 4 * width;
@@ -622,6 +645,7 @@ int main() {
     q8_wide();
     gate_output();
     hc_row();
+    narrow_norm();
     hss_experts();
     engram_bf16();
     logit_correction();

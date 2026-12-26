@@ -177,6 +177,12 @@ static const float *hy4_weight(const ds4_model *m, const ds4_tensor *w) {
 }
 static bool hy4_norm(ds4_gpu_tensor *out, const ds4_model *m, const ds4_tensor *w, const ds4_gpu_tensor *x,
                      uint32_t n) {
+    if (hy41() && n <= 4 && (w->dim[0] == 3072 || w->dim[0] == 1024)) {
+        const char *fast = getenv("DS4_HY41_NORM");
+        if (!fast || strcmp(fast, "0")) {
+            return ds4_gpu_hy4_norm(out, x, hy4_weight(m, w), (uint32_t)w->dim[0], n);
+        }
+    }
     return ds4_gpu_motif3_rms_norm_round_bf16_rows_tensor(out, x, m->map, m->size, w->abs_offset,
                                                           (uint32_t)w->dim[0], n, 1e-5f);
 }

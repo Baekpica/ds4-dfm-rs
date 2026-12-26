@@ -129,3 +129,29 @@ Binary `4836bb332427`, same four frontiers, **64** greedy tokens each. A sets `D
 Median plain decode +2.03%, prefill −0.32% with mixed signs. The generation prefixes matched for 12, 19, 10 and 20 tokens respectively before diverging with the changed reduction. All prefill logits matched. The two B runs generated identical IDs to each other but differed by 2.2% in rate. Busy clocks 2,184–2,190 MHz, peak 65.04 °C, minimum available 11.62 GiB, full PSI 0.00%. The variation is unresolved. Both pairs improved.
 
 A separate fresh pair timed only `ds4_bridge_eval` in the teacher harness with a monotonic clock. All 387 input IDs were checked in order. Rates rose 18.29 → 18.86 tok/s (+3.10%). By sequence, 18.19 → 18.73, 18.34 → 18.91 and 18.35 → 18.94. Both NLL and top-1 results reproduced.
+
+## Narrow RMSNorm
+
+At `ea3770ae` a 2K prompt followed by 24 tokens spent 40.13 ms in 5,352 rounded RMS norms. In a second 2K trace with 36 tokens and Q8_0 DFly2.1 depth two, 6,221 norms took 47.50 ms across 25 trials. Both paths frequently normalize one to four rows. The 3,072-wide single-row case moves just 36 KiB of useful data, 0.15 µs at 240 GB/s, but has only one block to hide latency.
+
+`small_norm` holds each thread's inputs across the reduction and uses warp shuffles for the last five steps. The 256-way sum, epsilon and BF16 rounding stay in place. On isolated synthetic inputs, NCU reported 15.14 → 9.79 µs at width 3,072 (18 → 40 registers) and 7.68 → 5.98 at 1,024 (18 → 24). CUDA events gave these medians over five samples.
+
+| Width | One row, µs | Three rows, µs |
+|---|---:|---:|
+| 3,072 | 5.55 → 3.43 | 5.60 → 3.46 |
+| 1,024 | 2.73 → 1.94 | 2.77 → 2.01 |
+
+In the next plain trace the new kernel took 15.58 ms for 2,532 launches in 12 tokens. The other widths took 0.28 ms. Together 1.32 ms/token, down from 1.67. `narrow_norm` in `tests/test_hy4_cuda` checks in-place output against the old kernel at one, three and four rows.
+
+### Two successive decode changes
+
+One binary `d386902eb87d`, 2K–8K, 64 tokens per frontier. Run A, B, C, C, B, A for plain then DFly2.1 depth two. A disables both changes, B enables just RMSNorm, C also enables the head tile below. Compare B against A with head tiles fixed. A sets `DS4_HY41_NORM=0`. The small-row path is inactive for these prefill widths.
+
+| Run | Prefill A | Prefill B | Decode A | Decode B |
+|---|---:|---:|---:|---:|
+| Plain AB | 1207.42 | 1210.04 | 18.515 | 18.683 |
+| Plain BA | 1207.07 | 1203.63 | 18.553 | 18.685 |
+| DFly AB | 1209.59 | 1210.29 | 17.968 | 18.030 |
+| DFly BA | 1208.95 | 1207.06 | 17.943 | 17.980 |
+
+Median decode +0.81% plain and +0.28% drafted. Prefill −0.03% and −0.05%. Frontier logits, IDs and cycles all matched. The drafted runs needed 173 trials for 256 tokens (109 singles, 45 doubles, 19 triples). Low acceptance here makes drafting slower than plain. Across all 12 runs, busy clocks 2,184–2,190 MHz, peak 67.10 °C, at least 10.34 GiB available, full PSI 0.00%.
