@@ -104,7 +104,7 @@ typedef struct {
      * bit-identical) and SSD embedding row prefetch (DS4_LING31_EMBED_PREFETCH=0,
      * bit-identical). Latent rows are FP8 (ling31_latent_mode). */
     bool vision_prefetch; // Pending until the first media request.
-    bool fused, qkv_bf16, flash, pipe, split_rope, flat_k, router_tf32, q4_many, norm_bf16, residual_bf16, embed_prefetch;
+    bool fused, qkv_bf16, flash, pipe, split_rope, flat_k, router_tf32, q4_many, norm_bf16, residual_bf16, fold, embed_prefetch;
     ds4_l31_latent latent_mode;
     ds4_ling_route route_mode;
     uint64_t workspace_bytes, state_bytes, control_bytes, kv_bytes;
@@ -446,6 +446,8 @@ static bool ling31_graph_alloc(ds4_ling31_graph *g, const ds4_model *m, const ds
     g->q4_many = !(many && !strcmp(many, "0"));
     g->norm_bf16 = !(norm16 && !strcmp(norm16, "0"));
     g->residual_bf16 = !(residual16 && !strcmp(residual16, "0"));
+    const char *fold = getenv("DS4_LING33_FOLD");
+    g->fold = !(fold && !strcmp(fold, "0"));
     const char *vision = getenv("DS4_LING32_VIT_PREFETCH");
     g->vision_prefetch = ling31_since_32() && !(vision && !strcmp(vision, "0"));
     g->embed_prefetch = !(prefetch && !strcmp(prefetch, "0"));
@@ -544,10 +546,10 @@ static bool l31_residual(ds4_gpu_tensor *cur, const ds4_gpu_tensor *branch, uint
 // The residual, then the next RMS norm of cur into norm: one pass that
 // matches the three kernels bit for bit.
 static bool l31_residual_norm(ds4_ling31_graph *g, const ds4_model *m, const ds4_gpu_tensor *branch,
-        const ds4_tensor *w, uint32_t rows, ds4_gvq_rows norm_rows, ds4_l31_residual mode) {
+        ds4_gvq_rows branch_rows, const ds4_tensor *w, uint32_t rows, ds4_gvq_rows norm_rows, ds4_l31_residual mode) {
     if (g->fused) {
-        return ds4_gpu_l31_residual_rms(g->gvq, g->cur, branch, g->norm, norm_rows, mode, ling31_index(m, w), rows,
-            L31_EMBD, DS4_RMS_EPS) != 0;
+        return ds4_gpu_l31_residual_rms(g->gvq, g->cur, branch, branch_rows, g->norm, norm_rows, mode, ling31_index(m, w),
+            rows, L31_EMBD, DS4_RMS_EPS) != 0;
     }
     return l31_residual(g->cur, branch, rows) && l31_norm(g, m, g->norm, g->cur, w, rows, L31_EMBD);
 }
@@ -559,8 +561,11 @@ static bool l31_residual_norm(ds4_ling31_graph *g, const ds4_model *m, const ds4
 static bool l33_kda_verify(ds4_ling31_graph *g, const ds4_model *m, const ds4_layer_weights *l, uint32_t il, uint32_t rows);
 static bool l33_tap(ds4_ling31_graph *g, uint32_t il, uint32_t rows, ds4_gvq_rows cur_rows);
 
+// `out_rows`: F32 rows, or BF16 ones where the caller asks and the output projection writes them.
 static bool l31_kda(ds4_ling31_graph *g, const ds4_model *m, const ds4_layer_weights *l,
-        uint32_t il, uint32_t rows, ds4_gvq_rows in_rows) {
+        uint32_t il, uint32_t rows, ds4_gvq_rows in_rows, ds4_gvq_rows *out_rows) {
+    const ds4_gvq_rows wanted = *out_rows;
+    *out_rows = DS4_GVQ_ROWS_F32;
     if (g->dspark.verify) { return in_rows == DS4_GVQ_ROWS_F32 && l33_kda_verify(g, m, l, il, rows); }
     const bool gate_q4 = l->kda_g_a->type == DS4_TENSOR_Q4_K, decay_q4 = l->kda_f_a->type == DS4_TENSOR_Q4_K;
     // With both Q4_K, the decay joins the group too: one prepared input per layer.
@@ -604,6 +609,10 @@ static bool l31_kda(ds4_ling31_graph *g, const ds4_model *m, const ds4_layer_wei
             rows, L31_HEADS, DS4_KDA_GATE_CLAMP_MIN, DS4_RMS_EPS, heads);
         if (done <= 0) { return false; }
         if (heads == DS4_GVQ_ROWS_F32) { return l31_mm(g, m, g->attn_out, l->kda_output, g->heads, rows, DS4_GVQ_BF16); }
+        if (wanted == DS4_GVQ_ROWS_BF16 && ds4_gpu_gvq_linear_rows_bf16(g->gvq, g->attn_out, output, g->heads, heads, rows)) {
+            *out_rows = DS4_GVQ_ROWS_BF16;
+            return true;
+        }
         const bool ok = ds4_gpu_gvq_linear_rows(g->gvq, g->attn_out, output, g->heads, heads, rows) != 0;
         if (!ok) { fprintf(stderr, "ds4: Ling-3.1 KDA output projection failed (rows=%u)\n", rows); }
         return ok;
@@ -771,10 +780,13 @@ static bool l31_mla(ds4_ling31_graph *g, const ds4_model *m, const ds4_layer_wei
 
 // SwiGLU MLP (dense FFN or shared expert): fused Q4_K gate/up at decode and
 // verify widths, separate projections otherwise. `mid` follows `gate`.
+// `out_rows` as l31_kda's.
 static bool l31_mlp(ds4_ling31_graph *g, const ds4_model *m, ds4_gpu_tensor *out,
         const ds4_tensor *gate, const ds4_tensor *up, const ds4_tensor *down,
-        uint32_t rows, float clamp, ds4_gvq_rows in_rows) {
+        uint32_t rows, float clamp, ds4_gvq_rows in_rows, ds4_gvq_rows *out_rows) {
     const uint32_t width = (uint32_t)gate->dim[1];
+    const ds4_gvq_rows wanted = *out_rows;
+    *out_rows = DS4_GVQ_ROWS_F32;
     if (in_rows == DS4_GVQ_ROWS_F32 &&
         ds4_gpu_l31_gate_up(g->gvq, g->f, ling31_index(m, gate), ling31_index(m, up), g->norm, rows, clamp)) {
         return l31_mm(g, m, out, down, g->f, rows, DS4_GVQ_BF16);
@@ -786,7 +798,10 @@ static bool l31_mlp(ds4_ling31_graph *g, const ds4_model *m, ds4_gpu_tensor *out
         ? ds4_gpu_gvq_linear_many_rows(g->gvq, outs, index, 2u, g->norm, rows, DS4_GVQ_ROWS_F32) != 0
         : l31_mm_many(g, m, outs, ws, 2u, g->norm, rows);
     if (!projected) { return false; }
-    if (ds4_gpu_l31_mlp(g->gvq, out, ling31_index(m, down), g->k, g->v, rows, clamp)) { return true; }
+    if (ds4_gpu_l31_mlp(g->gvq, out, wanted, ling31_index(m, down), g->k, g->v, rows, clamp)) {
+        *out_rows = wanted;
+        return true;
+    }
     return ds4_gpu_l31_swiglu(g->f, g->k, g->v, rows, width, clamp, DS4_GVQ_ROWS_F32) &&
         l31_mm(g, m, out, down, g->f, rows, DS4_GVQ_BF16);
 }
@@ -804,12 +819,16 @@ static ds4_gvq_rows l31_ffn_rows(ds4_ling31_graph *g, const ds4_model *m, const 
         ds4_gpu_gvq_bf16_input(g->gvq, up, rows) ? DS4_GVQ_ROWS_BF16 : DS4_GVQ_ROWS_F32;
 }
 
+/* FFN output rows in ffn_out as `out_rows` says, or, where a `sink` is given
+ * and the chunk can take it, straight into the residual and the next norm. */
 static bool l31_ffn(ds4_ling31_graph *g, const ds4_model *m, const ds4_weights *w,
-        uint32_t il, uint32_t rows, ds4_gvq_rows in_rows) {
+        uint32_t il, uint32_t rows, ds4_gvq_rows in_rows, const ds4_l31_moe_sink *sink, ds4_gvq_rows *out_rows, bool *sunk) {
     const ds4_layer_weights *l = &w->layer[il];
     if (il < LING31_DENSE) {
-        return l31_mlp(g, m, g->ffn_out, l->ffn_gate, l->ffn_up, l->ffn_down, rows, INFINITY, in_rows);
+        return l31_mlp(g, m, g->ffn_out, l->ffn_gate, l->ffn_up, l->ffn_down, rows, INFINITY, in_rows, out_rows);
     }
+    *out_rows = DS4_GVQ_ROWS_F32;
+    ds4_gvq_rows shared = sink && ds4_gpu_l31_moe_sinks(g->moe, rows) ? DS4_GVQ_ROWS_BF16 : DS4_GVQ_ROWS_F32;
     // FP32 router logits (BF16 weights widened), grouped sigmoid top-8; the
     // shared expert runs first so the routed reduce adds it in its pass.
     // norm rows are BF16 values, so prefill takes TF32 tensor cores (4096
@@ -819,13 +838,17 @@ static bool l31_ffn(ds4_ling31_graph *g, const ds4_model *m, const ds4_weights *
     const bool logits = in_rows == DS4_GVQ_ROWS_BF16
         ? ds4_gpu_gvq_linear_rows_f32(g->gvq, g->router, router, g->norm, rows) != 0
         : l31_mm(g, m, g->router, l->ffn_gate_inp, g->norm, rows, g->router_tf32 ? DS4_GVQ_TF32 : DS4_GVQ_F32);
-    return logits &&
-        ds4_gpu_l31_router(g->selected, g->route_weights, g->router, m->map, m->size,
-            l->ffn_exp_probs_b->abs_offset, rows, DS4_EXPERT_WEIGHT_SCALE, g->route_mode) &&
-        l31_mlp(g, m, g->attn_out, l->ffn_gate_shexp, l->ffn_up_shexp, l->ffn_down_shexp, rows,
-            ling31_clamp(il, true), in_rows) &&
-        ds4_gpu_l31_moe(g->moe, g->ffn_out, g->norm, in_rows, g->selected, g->route_weights, g->matrices[il],
-            rows, ling31_clamp(il, false), g->attn_out);
+    if (!logits ||
+        !ds4_gpu_l31_router(g->selected, g->route_weights, g->router, m->map, m->size,
+            l->ffn_exp_probs_b->abs_offset, rows, DS4_EXPERT_WEIGHT_SCALE, g->route_mode) ||
+        !l31_mlp(g, m, g->attn_out, l->ffn_gate_shexp, l->ffn_up_shexp, l->ffn_down_shexp, rows,
+            ling31_clamp(il, true), in_rows, &shared)) { return false; }
+    *sunk = shared == DS4_GVQ_ROWS_BF16;
+    return *sunk
+        ? ds4_gpu_l31_moe_residual(g->moe, sink, g->norm, in_rows, g->selected, g->route_weights, g->matrices[il],
+            rows, ling31_clamp(il, false), g->attn_out) != 0
+        : ds4_gpu_l31_moe(g->moe, g->ffn_out, g->norm, in_rows, g->selected, g->route_weights, g->matrices[il],
+            rows, ling31_clamp(il, false), g->attn_out) != 0;
 }
 
 /* Prefill attention input of layer il as BF16 rows when its projections
@@ -859,13 +882,20 @@ static bool l31_block(ds4_ling31_graph *g, const ds4_model *m, const ds4_weights
     const ds4_gvq_rows ffn_rows = l31_ffn_rows(g, m, l, il, rows);
     const ds4_l31_residual after = residual == DS4_L31_RES_F32 ? DS4_L31_RES_F32 : DS4_L31_RES_BF16;
     const ds4_gvq_rows next_rows = next ? l31_attn_rows(g, m, &w->layer[il + 1u], il + 1u, rows) : DS4_GVQ_ROWS_F32;
+    // Branch rows between a chunk's kernels are BF16 where both sides take
+    // them, and a routed FFN joins its residual (DS4_LING33_FOLD=0: F32 rows).
+    const bool fold = residual != DS4_L31_RES_F32 && next && g->fold;
+    const ds4_l31_moe_sink sink = {g->cur, g->norm, next_rows, next ? ling31_index(m, next) : 0u, DS4_RMS_EPS};
+    ds4_gvq_rows attn_out = fold ? DS4_GVQ_ROWS_BF16 : DS4_GVQ_ROWS_F32, ffn_out = attn_out;
+    bool sunk = false;
+    if (ds4_ling31_layer_is_mla(il)) { attn_out = DS4_GVQ_ROWS_F32; }
     const bool ok = (ds4_ling31_layer_is_mla(il) ? l31_mla(g, m, l, il, rows, pos, attn_rows)
-                                                 : l31_kda(g, m, l, il, rows, attn_rows)) &&
-        l31_residual_norm(g, m, g->attn_out, l->ffn_norm, rows, ffn_rows, residual) &&
-        l31_ffn(g, m, w, il, rows, ffn_rows) &&
-        (next ? l31_residual_norm(g, m, g->ffn_out, next, rows, next_rows, after)
+                                                 : l31_kda(g, m, l, il, rows, attn_rows, &attn_out)) &&
+        l31_residual_norm(g, m, g->attn_out, attn_out, l->ffn_norm, rows, ffn_rows, residual) &&
+        l31_ffn(g, m, w, il, rows, ffn_rows, fold ? &sink : NULL, &ffn_out, &sunk) &&
+        (sunk || (next ? l31_residual_norm(g, m, g->ffn_out, ffn_out, next, rows, next_rows, after)
               : residual == DS4_L31_RES_F32 ? l31_residual(g->cur, g->ffn_out, rows)
-              : ds4_gpu_l31_residual_unpack(g->cur, g->ffn_out, rows, L31_EMBD) != 0);
+              : ds4_gpu_l31_residual_unpack(g->cur, g->ffn_out, rows, L31_EMBD) != 0));
     if (!ok) { fprintf(stderr, "ds4: Ling-3.1 layer %u failed (rows=%u pos=%u)\n", il, rows, pos); }
     return ok;
 }

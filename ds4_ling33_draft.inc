@@ -194,7 +194,7 @@ static bool l33_draft_layer(ds4_ling31_graph *g, const ds4_model *m, const ds4_w
         ds4_gpu_l31_value(g->heads, g->latent_out, d->v_b[b], N) &&
         ds4_gpu_step37_gate(g->heads, g->head_gate, L31_HEADS, N) &&
         ds4_gpu_l33_q8(g->gvq, &g->attn_out, &dense, 1u, g->heads, N) &&
-        l31_residual_norm(g, m, g->attn_out, l->ffn_norm, N, DS4_GVQ_ROWS_F32, DS4_L31_RES_F32) &&
+        l31_residual_norm(g, m, g->attn_out, DS4_GVQ_ROWS_F32, l->ffn_norm, N, DS4_GVQ_ROWS_F32, DS4_L31_RES_F32) &&
         l31_mm(g, m, g->router, l->ffn_gate_inp, g->norm, N, DS4_GVQ_F32) &&
         ds4_gpu_l33_draft_router(g->gvq, g->selected, g->route_weights, g->router, ling31_index(m, l->ffn_exp_probs_b), N,
             DS4_EXPERT_WEIGHT_SCALE) &&
@@ -202,7 +202,7 @@ static bool l33_draft_layer(ds4_ling31_graph *g, const ds4_model *m, const ds4_w
         ds4_gpu_l31_swiglu(g->f, g->k, g->v, N, L31_FF, INFINITY, DS4_GVQ_ROWS_F32) &&
         ds4_gpu_l33_q8(g->gvq, &g->attn_out, &down, 1u, g->f, N) &&
         ds4_gpu_l33_draft_moe(d->gpu, b, g->ffn_out, g->norm, g->selected, g->route_weights, N, g->attn_out) &&
-        l31_residual_norm(g, m, g->ffn_out, next, N, DS4_GVQ_ROWS_F32, DS4_L31_RES_F32);
+        l31_residual_norm(g, m, g->ffn_out, DS4_GVQ_ROWS_F32, next, N, DS4_GVQ_ROWS_F32, DS4_L31_RES_F32);
 }
 
 /* Greedy proposals for rows pos + 1 .. pos + 5 after `anchor` at `pos`. The

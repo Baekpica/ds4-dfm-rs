@@ -2,7 +2,9 @@
  * add_kernel, glmvq_round_rows and glmvq_rms bit for bit, at prefill and
  * decode row counts; BF16 norm rows hold the same values. */
 #include "cuda/l31_residual.cuh"
+#include "cuda/glm_vq_mma.cuh"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <random>
@@ -121,10 +123,80 @@ static bool run(uint32_t rows, uint32_t width, std::mt19937 &rng) {
     return same;
 }
 
+/* The one-pass MoE residual against glmvq_mma_reduce and l31_residual_rms:
+ * the residual bit for bit, the norm within one BF16 step (its squares add in
+ * another order). BF16 branch rows equal F32 rows of the same values. */
+static bool run_moe(uint32_t rows, std::mt19937 &rng) {
+    using bf16 = __nv_bfloat16;
+    constexpr uint32_t W = DS4_L31_HIDDEN, USED = 8;
+    const uint64_t n = (uint64_t)rows * W, pairs = (uint64_t)rows * USED;
+    std::normal_distribution<float> normal(0.0f, 1.0f);
+    std::vector<float> weights(pairs), shared(n);
+    std::vector<bf16> experts(pairs * W), shared16(n), cur(2 * n), weight(W);
+    std::vector<uint32_t> grouped(pairs), order(pairs);
+    for (auto &v : experts) { v = __float2bfloat16_rn(normal(rng)); }
+    for (auto &v : cur) { v = __float2bfloat16_rn(4.0f * normal(rng)); }
+    for (auto &v : weight) { v = __float2bfloat16_rn(1.0f + 0.1f * normal(rng)); }
+    for (auto &v : weights) { v = 0.3f + 0.1f * normal(rng); }
+    for (uint64_t i = 0; i < n; i++) { shared16[i] = __float2bfloat16_rn(normal(rng)); shared[i] = __bfloat162float(shared16[i]); }
+    for (uint64_t i = 0; i < pairs; i++) { grouped[i] = (uint32_t)i; }
+    std::shuffle(grouped.begin(), grouped.end(), rng);
+    std::vector<uint32_t> used(rows, 0);
+    for (uint64_t i = 0; i < pairs; i++) { const uint32_t token = grouped[i] / USED; order[token * USED + used[token]++] = (uint32_t)i; }
+
+    const auto up = [](const auto &v) {
+        auto *p = (std::remove_const_t<std::remove_reference_t<decltype(v[0])>> *)nullptr;
+        if (!check(cudaMalloc(&p, v.size() * sizeof(v[0])), "alloc") ||
+            !check(cudaMemcpy(p, v.data(), v.size() * sizeof(v[0]), cudaMemcpyHostToDevice), "copy")) { exit(2); }
+        return p;
+    };
+    const auto down = [](const auto *p, uint64_t count) {
+        std::vector<std::remove_const_t<std::remove_pointer_t<decltype(p)>>> v(count);
+        if (!check(cudaMemcpy(v.data(), p, count * sizeof(v[0]), cudaMemcpyDeviceToHost), "read")) { exit(2); }
+        return v;
+    };
+    bf16 *d_experts = up(experts), *d_shared16 = up(shared16), *d_weight = up(weight), *d_ref = up(cur), *d_one = up(cur),
+        *d_half = up(cur), *d_norm_ref = up(shared16), *d_norm = up(shared16), *d_branch16 = up(shared16);
+    float *d_weights = up(weights), *d_shared = up(shared), *d_branch = up(shared), *d_norm32 = up(shared);
+    uint32_t *d_grouped = up(grouped), *d_order = up(order);
+    const float eps = 1.0e-6f;
+    glmvq_mma_reduce<bf16, GLMVQ_REDUCE_F32><<<(uint32_t)((n + 255) / 256), 256>>>(d_branch, d_experts, d_weights, d_grouped,
+        d_order, USED, W, n, d_shared);
+    glmvq_convert<<<(uint32_t)((n + 255) / 256), 256>>>((const float *)d_branch, d_branch16, n);
+    l31_residual_rms<bf16, bf16><<<rows, GLMVQ_THREADS>>>((float *)d_ref, d_branch, d_weight, d_norm_ref, W, eps);
+    l31_residual_rms<bf16, bf16, bf16, bf16><<<rows, GLMVQ_THREADS>>>((float *)d_half, d_branch16, d_weight, d_norm, W, eps);
+    if (!check(cudaDeviceSynchronize(), "residual")) { return false; }
+    const auto ref = down(d_ref, 2 * n), norm_ref = down(d_norm_ref, n);
+    bool same = !memcmp(ref.data(), down(d_half, 2 * n).data(), 4 * n) && !memcmp(norm_ref.data(), down(d_norm, n).data(), 2 * n);
+    l31_moe_residual<<<rows, GLMVQ_THREADS>>>((float *)d_one, d_experts, d_weights, d_grouped, d_order, d_shared16, d_weight,
+        d_norm, eps);
+    if (!check(cudaDeviceSynchronize(), "MoE residual")) { return false; }
+    same = same && !memcmp(ref.data(), down(d_one, 2 * n).data(), 4 * n);
+    const auto norm = down(d_norm, n);
+    if (!check(cudaMemcpy(d_one, cur.data(), 4 * n, cudaMemcpyHostToDevice), "copy")) { return false; }
+    l31_moe_residual<<<rows, GLMVQ_THREADS>>>((float *)d_one, d_experts, d_weights, d_grouped, d_order, d_shared16, d_weight,
+        d_norm32, eps);
+    const auto norm32 = down(d_norm32, n);
+    uint64_t moved = 0;
+    for (uint64_t i = 0; i < n; i++) {
+        const int step = (int)__bfloat16_as_ushort(norm[i]) - (int)__bfloat16_as_ushort(norm_ref[i]);
+        moved += step != 0;
+        same = same && step >= -1 && step <= 1 && norm32[i] == __bfloat162float(norm[i]);
+    }
+    same = same && moved * 100 <= n;
+    printf("rows=%u MoE residual %s, %llu of %llu norms one step off\n", rows, same ? "ok" : "DIFFER",
+        (unsigned long long)moved, (unsigned long long)n);
+    for (void *p : {(void *)d_experts, (void *)d_shared16, (void *)d_weight, (void *)d_ref, (void *)d_one, (void *)d_half,
+            (void *)d_norm_ref, (void *)d_norm, (void *)d_branch16, (void *)d_weights, (void *)d_shared, (void *)d_branch,
+            (void *)d_norm32, (void *)d_grouped, (void *)d_order}) { cudaFree(p); }
+    return same;
+}
+
 int main() {
     std::mt19937 rng(31);
     bool ok = true;
     for (uint32_t rows : {1u, 3u, 2048u}) { ok = run(rows, 4096u, rng) && ok; }
     ok = run(65u, 3073u, rng) && ok;
+    ok = run_moe(97u, rng) && ok;
     return ok ? 0 : 1;
 }

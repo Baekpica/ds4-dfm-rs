@@ -51,13 +51,26 @@ void ds4_gpu_l31_moe_free(ds4_l31_moe *moe);
 int ds4_gpu_l31_moe(ds4_l31_moe *moe, ds4_gpu_tensor *out, const ds4_gpu_tensor *input,
     ds4_gvq_rows in_rows, const ds4_gpu_tensor *selected, const ds4_gpu_tensor *weights,
     const uint32_t *matrices, uint32_t rows, float clamp, const ds4_gpu_tensor *shared);
+/* ds4_gpu_l31_moe of a wide chunk straight into the compact BF16 residual
+ * `cur` and the next norm: no rows of its own. `shared` holds BF16 rows and
+ * `weight` indexes the RMS norm. ds4_gpu_l31_moe_sinks: `rows` can take it. */
+typedef struct {
+    ds4_gpu_tensor *cur, *norm;
+    ds4_gvq_rows norm_rows;
+    uint32_t weight;
+    float eps;
+} ds4_l31_moe_sink;
+int ds4_gpu_l31_moe_sinks(const ds4_l31_moe *moe, uint32_t rows);
+int ds4_gpu_l31_moe_residual(ds4_l31_moe *moe, const ds4_l31_moe_sink *sink, const ds4_gpu_tensor *input,
+    ds4_gvq_rows in_rows, const ds4_gpu_tensor *selected, const ds4_gpu_tensor *weights,
+    const uint32_t *matrices, uint32_t rows, float clamp, const ds4_gpu_tensor *shared);
 
 /* SwiGLU and fused Q4_K gate/up (decode/verify widths) in Ling's clamp form. */
 int ds4_gpu_l31_swiglu(ds4_gpu_tensor *out, const ds4_gpu_tensor *gate,
     const ds4_gpu_tensor *up, uint32_t rows, uint32_t width, float limit, ds4_gvq_rows out_rows);
 int ds4_gpu_l31_gate_up(ds4_gvq_ctx *ctx, ds4_gpu_tensor *mid, uint32_t gate, uint32_t up,
     const ds4_gpu_tensor *input, uint32_t rows, float limit);
-int ds4_gpu_l31_mlp(ds4_gvq_ctx *ctx, ds4_gpu_tensor *out, uint32_t down,
+int ds4_gpu_l31_mlp(ds4_gvq_ctx *ctx, ds4_gpu_tensor *out, ds4_gvq_rows out_rows, uint32_t down,
     const ds4_gpu_tensor *gate, const ds4_gpu_tensor *up, uint32_t rows, float limit);
 
 /* BF16 k_b [heads][latent][nope] and v_b [heads][value][latent] from the FP8
@@ -115,7 +128,7 @@ typedef enum {
  * `weight`) as F32 or BF16 rows, bit-identical to the separate add,
  * rounding and RMS kernels. */
 int ds4_gpu_l31_residual_rms(ds4_gvq_ctx *ctx, ds4_gpu_tensor *cur, const ds4_gpu_tensor *branch,
-    ds4_gpu_tensor *norm, ds4_gvq_rows norm_rows, ds4_l31_residual mode,
+    ds4_gvq_rows branch_rows, ds4_gpu_tensor *norm, ds4_gvq_rows norm_rows, ds4_l31_residual mode,
     uint32_t weight, uint32_t rows, uint32_t width, float eps);
 /* Add the last branch to compact cur and restore each original F32 row. */
 int ds4_gpu_l31_residual_unpack(ds4_gpu_tensor *cur, const ds4_gpu_tensor *branch,

@@ -2167,7 +2167,8 @@ test-glm-vq-restore: tests/libglm_vq_test.so
 		{ echo "set GLMVQ_FIXTURES to the immutable golden-fixtures directory" >&2; exit 2; }
 	$(GLMVQ_PYTHON) tests/test_glm_vq_cuda.py --lib tests/libglm_vq_test.so --fixtures "$(GLMVQ_FIXTURES)"
 
-tests/test_ling31_residual: tests/test_ling31_residual.cu cuda/l31_residual.cuh cuda/glm_vq.cuh cuda/glm_vq_ops.cuh
+tests/test_ling31_residual: tests/test_ling31_residual.cu cuda/l31_residual.cuh cuda/glm_vq.cuh cuda/glm_vq_ops.cuh \
+    cuda/glm_vq_mma.cuh ds4_ling31.h
 	$(NVCC) $(NVCCFLAGS) -std=c++17 -I. -o $@ $<
 
 .PHONY: test-ling31-residual

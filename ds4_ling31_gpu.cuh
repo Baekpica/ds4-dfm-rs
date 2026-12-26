@@ -428,9 +428,17 @@ static bool l31_group(ds4_l31_moe *moe, const ds4_gpu_tensor *selected, uint32_t
     return ds4_gpu_tensor_write(ctx->pairs, 0, ctx->grouped.data(), pairs * sizeof(uint32_t)) != 0;
 }
 
+// Where a wide chunk's routed rows go: `out`, or the residual and norm of a sink.
+struct l31_moe_out {
+    float *out;
+    const float *shared;
+    const ds4_l31_moe_sink *sink;
+    const __nv_bfloat16 *shared16;
+};
+
 template <uint32_t BITS, typename T>
-static int l31_mma_run(ds4_l31_moe *moe, float *out, const T *input, const float *weights,
-        const uint32_t *matrices, const uint32_t *offsets, uint32_t rows, float clamp, const float *shared) {
+static int l31_mma_run(ds4_l31_moe *moe, const l31_moe_out &to, const T *input, const float *weights,
+        const uint32_t *matrices, const uint32_t *offsets, uint32_t rows, float clamp) {
     ds4_gvq_ctx *ctx = moe->gvq;
     const uint64_t pairs = (uint64_t)rows * L31_USED, count = (uint64_t)rows * L31_HIDDEN;
     const l31_mma_layout l = l31_mma_plan(rows);
@@ -521,8 +529,19 @@ static int l31_mma_run(ds4_l31_moe *moe, float *out, const T *input, const float
         launch(std::integral_constant<glmvq_mma_stage, GLMVQ_MMA_UP>{}, x8, xs, L31_FFN, L31_HIDDEN, mid8, ms);
         launch(std::integral_constant<glmvq_mma_stage, GLMVQ_MMA_DOWN>{}, mid8, ms, L31_HIDDEN, L31_FFN, nullptr, nullptr);
     }
-    glmvq_mma_reduce<__nv_bfloat16, GLMVQ_REDUCE_F32><<<(count + GLMVQ_THREADS - 1) / GLMVQ_THREADS,
-        GLMVQ_THREADS, 0, stream>>>(out, down, weights, grouped, order, L31_USED, L31_HIDDEN, count, shared);
+    if (const ds4_l31_moe_sink *sink = to.sink) {
+        const auto *w = (const __nv_bfloat16 *)gvq_weight(ctx, sink->weight, GVQ_TYPE_BF16, L31_HIDDEN);
+        if (!w) { return 0; }
+        const auto fold = [&](auto *norm) {
+            l31_moe_residual<<<rows, GLMVQ_THREADS, 0, stream>>>((float *)sink->cur->ptr, down, weights, grouped, order,
+                to.shared16, w, norm, sink->eps);
+        };
+        if (sink->norm_rows == DS4_GVQ_ROWS_BF16) { fold((__nv_bfloat16 *)sink->norm->ptr); }
+        else { fold((float *)sink->norm->ptr); }
+    } else {
+        glmvq_mma_reduce<__nv_bfloat16, GLMVQ_REDUCE_F32><<<(count + GLMVQ_THREADS - 1) / GLMVQ_THREADS,
+            GLMVQ_THREADS, 0, stream>>>(to.out, down, weights, grouped, order, L31_USED, L31_HIDDEN, count, to.shared);
+    }
     moe->mma_calls++;
     return cuda_ok(cudaGetLastError(), "Ling-3.1 FP8 grouped MMA");
 }
@@ -637,16 +656,40 @@ extern "C" int ds4_gpu_l31_moe(ds4_l31_moe *moe, ds4_gpu_tensor *out, const ds4_
     if (!l31_group(moe, selected, rows, offsets.data())) { return 0; }
     auto grouped = [&](auto *x) {
         if (!moe->restore && moe->mma8 && moe->mma) {
-            return bits == 13
-                ? l31_mma_run<13>(moe, (float *)out->ptr, x, (const float *)weights->ptr,
-                    matrices, offsets.data(), rows, clamp, add)
-                : l31_mma_run<12>(moe, (float *)out->ptr, x, (const float *)weights->ptr,
-                    matrices, offsets.data(), rows, clamp, add);
+            const l31_moe_out to = {(float *)out->ptr, add, nullptr, nullptr};
+            const auto run = bits == 13 ? l31_mma_run<13, std::remove_const_t<std::remove_pointer_t<decltype(x)>>>
+                                        : l31_mma_run<12, std::remove_const_t<std::remove_pointer_t<decltype(x)>>>;
+            return run(moe, to, x, (const float *)weights->ptr, matrices, offsets.data(), rows, clamp);
         }
         return l31_restore_run(moe, (float *)out->ptr, x, (const float *)weights->ptr,
             matrices, offsets.data(), rows, clamp, add);
     };
     return bf16 ? grouped((const __nv_bfloat16 *)input->ptr) : grouped((const float *)input->ptr);
+}
+
+extern "C" int ds4_gpu_l31_moe_sinks(const ds4_l31_moe *moe, uint32_t rows) {
+    return moe && !moe->restore && moe->mma8 && moe->mma && rows > DS4_L33_VERIFY && rows <= moe->rows;
+}
+
+extern "C" int ds4_gpu_l31_moe_residual(ds4_l31_moe *moe, const ds4_l31_moe_sink *sink, const ds4_gpu_tensor *input,
+        ds4_gvq_rows in_rows, const ds4_gpu_tensor *selected, const ds4_gpu_tensor *weights,
+        const uint32_t *matrices, uint32_t rows, float clamp, const ds4_gpu_tensor *shared) {
+    const uint64_t pairs = (uint64_t)rows * L31_USED, count = (uint64_t)rows * L31_HIDDEN;
+    const bool bf16 = in_rows == DS4_GVQ_ROWS_BF16;
+    if (!sink || !ds4_gpu_l31_moe_sinks(moe, rows) || !matrices || !selected || !gvq_stream(moe->gvq) ||
+        pairs > selected->bytes / sizeof(int32_t) || !gvq_floats(weights, pairs) ||
+        !gvq_floats(input, bf16 ? count / 2 : count) || !gvq_floats(shared, count / 2) || !gvq_floats(sink->cur, count) ||
+        !gvq_floats(sink->norm, sink->norm_rows == DS4_GVQ_ROWS_BF16 ? count / 2 : count) ||
+        matrices[0] >= moe->gvq->model->source.size() || ds4_capture_active()) { return 0; }
+    std::vector<uint32_t> offsets(L31_EXPERTS + 1);
+    if (!l31_group(moe, selected, rows, offsets.data())) { return 0; }
+    const l31_moe_out to = {nullptr, nullptr, sink, (const __nv_bfloat16 *)shared->ptr};
+    const auto run = [&](const auto *x) {
+        const auto *w = (const float *)weights->ptr;
+        return l31_bits(moe, matrices) == 13 ? l31_mma_run<13>(moe, to, x, w, matrices, offsets.data(), rows, clamp)
+                                             : l31_mma_run<12>(moe, to, x, w, matrices, offsets.data(), rows, clamp);
+    };
+    return bf16 ? run((const __nv_bfloat16 *)input->ptr) : run((const float *)input->ptr);
 }
 
 extern "C" int ds4_gpu_l31_swiglu(ds4_gpu_tensor *out, const ds4_gpu_tensor *gate,
@@ -667,7 +710,7 @@ extern "C" int ds4_gpu_l31_swiglu(ds4_gpu_tensor *out, const ds4_gpu_tensor *gat
 }
 
 // Prepare the down projection without a materialized SwiGLU row.
-extern "C" int ds4_gpu_l31_mlp(ds4_gvq_ctx *ctx, ds4_gpu_tensor *out, uint32_t down,
+extern "C" int ds4_gpu_l31_mlp(ds4_gvq_ctx *ctx, ds4_gpu_tensor *out, ds4_gvq_rows out_rows, uint32_t down,
         const ds4_gpu_tensor *gate, const ds4_gpu_tensor *up, uint32_t rows, float limit) {
     static const bool enabled = !l31_env_off("DS4_LING31_MLP_Q4P");
     if (!enabled || !ctx || !out || !gate || !up || !ctx->direct_q4 || down >= ctx->model->source.size() ||
@@ -675,16 +718,17 @@ extern "C" int ds4_gpu_l31_mlp(ds4_gvq_ctx *ctx, ds4_gpu_tensor *out, uint32_t d
         !gvq_q4p_ready(ctx, &down, 1, up, &out, rows)) { return 0; }
     const glmvq_source &s = ctx->model->source[down];
     if (!gvq_floats(gate, (uint64_t)rows * s.cols) || !gvq_floats(up, (uint64_t)rows * s.cols) ||
-        !gvq_floats(out, (uint64_t)rows * s.rows) ||
+        !gvq_floats(out, (uint64_t)rows * s.rows / (out_rows == DS4_GVQ_ROWS_BF16 ? 2 : 1)) ||
         (uintptr_t)gate->ptr % alignof(float4) || (uintptr_t)up->ptr % alignof(float4) || !gvq_stream(ctx)) {
         return 0;
     }
     const auto in = glmvq_q4p_layout(ctx->scratch->ptr, rows, s.cols);
     l31_swiglu_prepare<<<rows, GLMVQ_Q4P_PREP, 0, ctx->stream>>>((const float *)gate->ptr,
         (const float *)up->ptr, in.xh, in.xscale, s.cols, limit);
+    const auto run = [&](auto *y) { return glmvq_q4p_gemm((const uint8_t *)s.data, in, y, s.rows, s.cols, rows, ctx->stream); };
     return cuda_ok(cudaGetLastError(), "Ling-3.1 SwiGLU input") &&
-        cuda_ok(glmvq_q4p_gemm((const uint8_t *)s.data, in, (float *)out->ptr, s.rows, s.cols, rows,
-            ctx->stream), "Ling-3.1 SwiGLU down");
+        cuda_ok(out_rows == DS4_GVQ_ROWS_BF16 ? run((__nv_bfloat16 *)out->ptr) : run((float *)out->ptr),
+            "Ling-3.1 SwiGLU down");
 }
 
 // One token keeps the SIMT pair below GVQ's row limit (see ds4_gpu_gvq_gate_up).
@@ -920,25 +964,29 @@ extern "C" int ds4_gpu_l31_store_latent(ds4_gpu_tensor *latent, ds4_gpu_tensor *
 }
 
 extern "C" int ds4_gpu_l31_residual_rms(ds4_gvq_ctx *ctx, ds4_gpu_tensor *cur, const ds4_gpu_tensor *branch,
-        ds4_gpu_tensor *norm, ds4_gvq_rows norm_rows, ds4_l31_residual mode,
+        ds4_gvq_rows branch_rows, ds4_gpu_tensor *norm, ds4_gvq_rows norm_rows, ds4_l31_residual mode,
         uint32_t weight, uint32_t rows, uint32_t width, float eps) {
     const uint64_t count = (uint64_t)rows * width;
     const bool bf16 = norm_rows == DS4_GVQ_ROWS_BF16;
     const __nv_bfloat16 *w = (const __nv_bfloat16 *)gvq_weight(ctx, weight, GVQ_TYPE_BF16, width);
     // The block RMS kernel's widths only: one register batch per lane.
     if (!w || !rows || mode < DS4_L31_RES_F32 || mode > DS4_L31_RES_BF16 || width <= GLMVQ_RMS_NARROW || width > GLMVQ_RMS_BATCH * GLMVQ_THREADS ||
-        !gvq_floats(cur, count) || !gvq_floats(branch, count) || !gvq_floats(norm, bf16 ? count / 2 : count)) {
-        return 0;
-    }
-    auto launch = [&](auto *out) {
+        !gvq_floats(cur, count) || !gvq_floats(branch, branch_rows == DS4_GVQ_ROWS_BF16 ? count / 2 : count) ||
+        !gvq_floats(norm, bf16 ? count / 2 : count)) { return 0; }
+    auto launch = [&](auto *out, const auto *add) {
         using N = std::remove_pointer_t<decltype(out)>;
-        auto kernel = mode == DS4_L31_RES_PACK ? l31_residual_rms<N, float, __nv_bfloat16>
-            : mode == DS4_L31_RES_BF16 ? l31_residual_rms<N, __nv_bfloat16> : l31_residual_rms<N>;
+        using B = std::remove_const_t<std::remove_pointer_t<decltype(add)>>;
+        auto kernel = mode == DS4_L31_RES_PACK ? l31_residual_rms<N, float, __nv_bfloat16, B>
+            : mode == DS4_L31_RES_BF16 ? l31_residual_rms<N, __nv_bfloat16, __nv_bfloat16, B> : l31_residual_rms<N, float, float, B>;
         glmvq_launch_kernel(gvq_mode(rows), kernel, rows, GLMVQ_THREADS, 0, ds4_current_stream(),
-            (float *)cur->ptr, (const float *)branch->ptr, w, out, width, eps);
+            (float *)cur->ptr, add, w, out, width, eps);
     };
-    if (bf16) { launch((__nv_bfloat16 *)norm->ptr); }
-    else { launch((float *)norm->ptr); }
+    const auto branched = [&](auto *out) {
+        if (branch_rows == DS4_GVQ_ROWS_BF16) { launch(out, (const __nv_bfloat16 *)branch->ptr); }
+        else { launch(out, (const float *)branch->ptr); }
+    };
+    if (bf16) { branched((__nv_bfloat16 *)norm->ptr); }
+    else { branched((float *)norm->ptr); }
     return cuda_ok(cudaGetLastError(), "Ling-3.1 residual RMS");
 }
 
