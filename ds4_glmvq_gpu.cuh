@@ -806,7 +806,7 @@ static int gvq_q4p_run(ds4_gvq_ctx *ctx, ds4_gpu_tensor *const *outs, const uint
         for (uint32_t c = 0; c < count; c++) {
             const glmvq_source &s = ctx->model->source[weights[c]];
             if (!cuda_ok(glmvq_q4f8_gemm((const uint8_t *)s.data, in, (OUT *)outs[c]->ptr, s.rows, s.cols, rows,
-                    ctx->stream), "Q4 E4M3 prefill")) { return 0; }
+                    ctx->stream, c ? GLMVQ_LAUNCH_PDL : GLMVQ_LAUNCH_PLAIN), "Q4 E4M3 prefill")) { return 0; }
         }
         return 1;
     }

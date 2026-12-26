@@ -131,6 +131,8 @@ __global__ void __launch_bounds__(GLMVQ_Q4P_THREADS, 1) glmvq_q4f8(const uint8_t
         uint32_t tokens) {
     constexpr uint32_t BM = GLMVQ_Q4P_BM, BN = GLMVQ_Q4P_BN, STAGES = GLMVQ_Q4F8_STAGES, WIN = GLMVQ_Q4F8_WINDOW;
     constexpr uint32_t NT = GLMVQ_Q4P_NT, CONSUMERS = GLMVQ_Q4P_CONSUMERS, PRODUCERS = GLMVQ_Q4P_PRODUCERS;
+    // Nothing to wait for: only a product of the same input launches early.
+    glmvq_pdl_open();
     extern __shared__ __align__(16) uint8_t q4f8_shared[];
     uint8_t *ring = q4f8_shared, *mwin = ring + STAGES * GLMVQ_Q4F8_STAGE, *ewin = mwin + 2 * GLMVQ_Q4F8_M;
     uint64_t *full = (uint64_t *)(ewin + 2 * GLMVQ_Q4F8_E), *empty = full + STAGES;
@@ -336,22 +338,20 @@ static cudaError_t glmvq_q4f8_prepare(const glmvq_q4f8_input &in, const T *input
     return cudaGetLastError();
 }
 
+/* GLMVQ_LAUNCH_PDL: the launch before this one is another matrix's product of
+ * the same input, so this one's blocks start on the SMs that the other's last
+ * round leaves idle. The chain ends at a plain launch. */
 template <typename OUT>
 static cudaError_t glmvq_q4f8_gemm(const uint8_t *weight, const glmvq_q4f8_input &in, OUT *out,
-        uint32_t rows, uint32_t cols, uint32_t tokens, cudaStream_t stream) {
+        uint32_t rows, uint32_t cols, uint32_t tokens, cudaStream_t stream, glmvq_launch mode = GLMVQ_LAUNCH_PLAIN) {
     int device = 0, sms = 0;
     if (cudaGetDevice(&device) != cudaSuccess ||
         cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device) != cudaSuccess) { return cudaErrorUnknown; }
     const uint32_t tiles = rows / GLMVQ_Q4P_BM * ((tokens + GLMVQ_Q4P_BN - 1) / GLMVQ_Q4P_BN);
     const uint32_t ctas = min(tiles, (uint32_t)sms);
-    if (tokens % GLMVQ_Q4P_BN) {
-        glmvq_q4f8<true, OUT><<<ctas, GLMVQ_Q4P_THREADS, GLMVQ_Q4F8_SMEM, stream>>>(
-            weight, in.xe, in.xsum, in.xscale, out, rows, cols, tokens);
-    } else {
-        glmvq_q4f8<false, OUT><<<ctas, GLMVQ_Q4P_THREADS, GLMVQ_Q4F8_SMEM, stream>>>(
-            weight, in.xe, in.xsum, in.xscale, out, rows, cols, tokens);
-    }
-    return cudaGetLastError();
+    auto *kernel = tokens % GLMVQ_Q4P_BN ? glmvq_q4f8<true, OUT> : glmvq_q4f8<false, OUT>;
+    return glmvq_launch_kernel(mode, kernel, dim3(ctas), dim3(GLMVQ_Q4P_THREADS), GLMVQ_Q4F8_SMEM, stream,
+        weight, in.xe, in.xsum, in.xscale, out, rows, cols, tokens);
 }
 
 static cudaError_t glmvq_q4f8_init(void) {
