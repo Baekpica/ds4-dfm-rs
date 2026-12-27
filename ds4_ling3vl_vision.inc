@@ -169,9 +169,13 @@ enum { L3V_VIT_LAYERS = 27, L3V_VIT_HIDDEN = 1152, L3V_VIT_FF = 4304,
 static const float L3V_IMAGE_MEAN[3] = {0.48145466f, 0.4578275f, 0.40821073f};
 static const float L3V_IMAGE_STD[3] = {0.26862954f, 0.26130258f, 0.27577711f};
 
+/* Where a step's tensors lie in the file: the writer keeps a block's together. */
+typedef struct { uint64_t first, end; } ds4_ling3vl_vision_range;
+
 typedef struct {
     uint64_t ln1_w, ln1_b, qkv_w, qkv_b, out_w, out_b;
     uint64_t ln2_w, ln2_b, up_w, up_b, down_w, down_b;
+    ds4_ling3vl_vision_range range;
 } ds4_ling3vl_vision_layer;
 
 typedef struct {
@@ -180,21 +184,24 @@ typedef struct {
     const ds4_tensor *mm0, *mm2;
     uint64_t mm0_bias, mm2_bias;
     ds4_ling3vl_vision_layer layer[L3V_VIT_LAYERS];
+    ds4_ling3vl_vision_range patch, merger;
     uint32_t width; /* projector output: Ling-3.0 2560, Ling-3.2 4096 */
     bool bound;
 } ds4_ling3vl_vision_weights;
 
-/* `second` holds the temporal pair's other frame (Ling-3.2 video); without it
- * both Conv3D halves read `patches`, a still image's doubled frame. */
+/* Ling-3.0 uploads normalized patch rows, and a still image's doubled frame
+ * feeds both Conv3D halves from `patches`. Ling-3.2 and 3.3 upload a frame
+ * pair's bytes and look their values up in `table`; their buffers are views
+ * of the caller's memory and, past what it holds, of `slab`. */
 typedef struct {
-    ds4_gpu_tensor *patches, *second, *hidden, *norm, *qkv, *ff, *layer_out, *projected;
+    ds4_gpu_tensor *patches, *bytes_in, *table, *slab, *hidden, *norm, *qkv, *ff, *layer_out, *projected;
     ds4_gpu_tensor *pos_indices, *pos_weights, *height, *width;
     ds4_gpu_tensor *seg_start, *seg_end;
     uint32_t capacity, ff_rows;
     uint64_t bytes;
+    bool read_ahead; // Ling-3.2 on: the CPU reads each block's pages in before the GPU does.
+    bool fused; // Ling-3.2 on: products take the BF16 rows the pass before them wrote.
 } ds4_ling3vl_vision;
-
-typedef enum { L3V_FRAMES_ONE, L3V_FRAMES_PAIR } ds4_l3v_frames;
 
 static const ds4_tensor *ling3vl_vision_tensor(const ds4_model *m,
                                                const char *name, uint32_t type,
@@ -219,6 +226,18 @@ static uint64_t ling3vl_vision_offset(const ds4_model *m, const char *name,
                                       uint32_t type, uint32_t ndim,
                                       const uint64_t *dims) {
     return ling3vl_vision_tensor(m, name, type, ndim, dims)->abs_offset;
+}
+
+static ds4_ling3vl_vision_range ling3vl_vision_span(const ds4_model *m, const char *prefix) {
+    ds4_ling3vl_vision_range range = {UINT64_MAX, 0};
+    const size_t n = strlen(prefix);
+    for (uint64_t i = 0; i < m->n_tensors; i++) {
+        const ds4_tensor *t = &m->tensors[i];
+        if (t->name.len < n || memcmp(t->name.ptr, prefix, n)) { continue; }
+        range.first = t->abs_offset < range.first ? t->abs_offset : range.first;
+        range.end = t->abs_offset + t->bytes > range.end ? t->abs_offset + t->bytes : range.end;
+    }
+    return range;
 }
 
 static void ling3vl_vision_bind_width(ds4_ling3vl_vision_weights *w,
@@ -277,7 +296,11 @@ static void ling3vl_vision_bind_width(ds4_ling3vl_vision_weights *w,
         L3V_VIT_BIND(down_w, "ffn_down.weight", DS4_TENSOR_BF16, 2, down_w);
         L3V_VIT_BIND(down_b, "ffn_down.bias", DS4_TENSOR_F32, 1, vec);
 #undef L3V_VIT_BIND
+        snprintf(name, sizeof(name), "v.blk.%u.", il);
+        l->range = ling3vl_vision_span(m, name);
     }
+    w->patch = ling3vl_vision_span(m, "v.p"); // patch, position and post_ln
+    w->merger = ling3vl_vision_span(m, "mm.");
     w->width = width;
     w->bound = true;
 }
@@ -289,22 +312,20 @@ static void ling3vl_vision_bind(ds4_ling3vl_vision_weights *w,
 
 static void ling3vl_vision_free(ds4_ling3vl_vision *v) {
     if (!v) { return; }
-    ds4_gpu_tensor *all[] = {v->patches, v->second, v->hidden, v->norm, v->qkv, v->ff,
+    ds4_gpu_tensor *all[] = {v->patches, v->bytes_in, v->table, v->hidden, v->norm, v->qkv, v->ff,
                              v->layer_out, v->projected, v->pos_indices,
                              v->pos_weights, v->height, v->width,
-                             v->seg_start, v->seg_end};
+                             v->seg_start, v->seg_end, v->slab};
     for (unsigned i = 0; i < sizeof(all) / sizeof(all[0]); i++) {
         ds4_gpu_tensor_free(all[i]);
     }
     memset(v, 0, sizeof(*v));
 }
 
-static bool ling3vl_vision_alloc_for(ds4_ling3vl_vision *v, uint32_t patches,
-                                     uint32_t width, ds4_l3v_frames frames) {
+static bool ling3vl_vision_alloc(ds4_ling3vl_vision *v, uint32_t patches) {
     memset(v, 0, sizeof(*v));
-    if (!patches || patches % 4u || patches > L3V_VIT_PATCH_LIMIT || !width) { return false; }
-    v->capacity = patches;
-    v->ff_rows = frames == L3V_FRAMES_PAIR && patches > L3V_VIT_FF_ROWS ? L3V_VIT_FF_ROWS : patches;
+    if (!patches || patches % 4u || patches > L3V_VIT_PATCH_LIMIT) { return false; }
+    v->capacity = v->ff_rows = patches;
     const uint64_t p = patches;
 #define L3V_VIT_ALLOC(field, elems) do {                                       \
     const uint64_t nbytes = (uint64_t)(elems) * sizeof(float);                 \
@@ -313,13 +334,12 @@ static bool ling3vl_vision_alloc_for(ds4_ling3vl_vision *v, uint32_t patches,
     v->bytes += nbytes;                                                        \
 } while (0)
     L3V_VIT_ALLOC(patches, p * L3V_VIT_PATCH_DIM);
-    if (frames == L3V_FRAMES_PAIR) { L3V_VIT_ALLOC(second, p * L3V_VIT_PATCH_DIM); }
     L3V_VIT_ALLOC(hidden, p * L3V_VIT_HIDDEN);
     L3V_VIT_ALLOC(norm, p * L3V_VIT_HIDDEN);
     L3V_VIT_ALLOC(qkv, p * 3ull * L3V_VIT_HIDDEN);
-    L3V_VIT_ALLOC(ff, (uint64_t)v->ff_rows * L3V_VIT_FF);
+    L3V_VIT_ALLOC(ff, p * L3V_VIT_FF);
     L3V_VIT_ALLOC(layer_out, p * L3V_VIT_HIDDEN);
-    L3V_VIT_ALLOC(projected, p / 4ull * width);
+    L3V_VIT_ALLOC(projected, p / 4ull * L3V_HIDDEN);
     L3V_VIT_ALLOC(pos_indices, p * 4ull);
     L3V_VIT_ALLOC(pos_weights, p * 4ull);
     L3V_VIT_ALLOC(height, p);
@@ -331,15 +351,77 @@ static bool ling3vl_vision_alloc_for(ds4_ling3vl_vision *v, uint32_t patches,
     return true;
 }
 
-/* Bytes ling3vl_vision_alloc_for takes for a frame pair of `patches`. */
-static uint64_t ling3vl_vision_pair_bytes(uint32_t patches, uint32_t width) {
-    const uint64_t p = patches, ff = p > L3V_VIT_FF_ROWS ? L3V_VIT_FF_ROWS : p;
-    const uint64_t per_patch = 2u * L3V_VIT_PATCH_DIM + 6u * L3V_VIT_HIDDEN + 12u;
-    return (p * per_patch + ff * L3V_VIT_FF + p / 4u * width) * sizeof(float);
+/* One pass per step, or one between products (ling32_vision_blocks). */
+typedef enum { L3V_TOWER_STEPS, L3V_TOWER_FUSED } ds4_l3v_tower;
+
+/* A frame pair of P patches: field and bytes, one schema for the views and
+ * their sum. The MLP and the patch embedding run FF rows at a time, and so
+ * do the fused tower's QKV rows (Q), which hold N bytes a normed value. */
+#define L3V_PAIR_BUFFERS(X, P, FF, Q, N, W) \
+    X(bytes_in, 2u * (P) * L3V_VIT_PATCH_DIM) \
+    X(table, 3u * 256u * sizeof(float)) \
+    X(hidden, (P) * L3V_VIT_HIDDEN * sizeof(float)) \
+    X(norm, (P) * L3V_VIT_HIDDEN * (N)) \
+    X(qkv, (Q) * 3u * L3V_VIT_HIDDEN * sizeof(float)) \
+    X(ff, (FF) * L3V_VIT_FF * sizeof(float)) \
+    X(layer_out, (P) * L3V_VIT_HIDDEN * sizeof(float)) \
+    X(projected, (P) / 4u * (W) * sizeof(float)) \
+    X(pos_indices, (P) * 4u * sizeof(int32_t)) \
+    X(pos_weights, (P) * 4u * sizeof(float)) \
+    X(height, (P) * sizeof(int32_t)) \
+    X(width, (P) * sizeof(int32_t)) \
+    X(seg_start, (P) * sizeof(int32_t)) \
+    X(seg_end, (P) * sizeof(int32_t))
+enum { L3V_PAIR_ALIGN = 256 };
+
+// A buffer of `n` bytes lies in the borrowed slab while it still fits, else in the tower's own memory.
+typedef struct { uint64_t room, at, past; } l3v_place;
+
+static bool l3v_put(l3v_place *place, uint64_t n, uint64_t *offset) {
+    const uint64_t bytes = (n + L3V_PAIR_ALIGN - 1u) / L3V_PAIR_ALIGN * L3V_PAIR_ALIGN;
+    const bool borrowed = bytes <= place->room - place->at;
+    uint64_t *cursor = borrowed ? &place->at : &place->past;
+    *offset = *cursor;
+    *cursor += bytes;
+    return borrowed;
 }
 
-static bool ling3vl_vision_alloc(ds4_ling3vl_vision *v, uint32_t patches) {
-    return ling3vl_vision_alloc_for(v, patches, L3V_HIDDEN, L3V_FRAMES_ONE);
+// What a pair takes beside a slab of `room` bytes.
+static uint64_t ling3vl_pair_extra(uint32_t patches, uint32_t width, ds4_l3v_tower tower, uint64_t room) {
+    const uint64_t p = patches, ff = p > L3V_VIT_FF_ROWS ? L3V_VIT_FF_ROWS : p;
+    const bool fused = tower == L3V_TOWER_FUSED;
+    l3v_place place = {.room = room};
+    uint64_t offset;
+#define L3V_PAIR_PUT(field, n) (void)l3v_put(&place, (n), &offset);
+    L3V_PAIR_BUFFERS(L3V_PAIR_PUT, p, ff, fused ? ff : p, fused ? sizeof(uint16_t) : sizeof(float), width)
+#undef L3V_PAIR_PUT
+    return place.past;
+}
+
+/* The tower for frame pairs up to `patches`. Its buffers borrow `scratch` as
+ * far as they fit: nothing in it survives an encode. */
+static bool ling3vl_vision_pair(ds4_ling3vl_vision *v, uint32_t patches, uint32_t width, ds4_gpu_tensor *scratch,
+                                ds4_l3v_tower tower) {
+    memset(v, 0, sizeof(*v));
+    v->fused = tower == L3V_TOWER_FUSED;
+    if (!patches || patches % 4u || patches > L3V_VIT_PATCH_LIMIT || !width) { return false; }
+    l3v_place place = {.room = scratch ? ds4_gpu_tensor_bytes(scratch) : 0u};
+    const uint64_t p = patches, extra = ling3vl_pair_extra(patches, width, tower, place.room);
+    v->capacity = patches;
+    v->ff_rows = patches > L3V_VIT_FF_ROWS ? L3V_VIT_FF_ROWS : patches;
+    v->slab = extra ? ds4_gpu_tensor_alloc(extra) : NULL;
+    bool ok = !extra || v->slab;
+    uint64_t at = 0;
+#define L3V_PAIR_VIEW(field, n) \
+    if (ok) { \
+        ds4_gpu_tensor *from = l3v_put(&place, (n), &at) ? scratch : v->slab; \
+        ok = (v->field = ds4_gpu_tensor_view(from, at, (n))) != NULL; \
+    }
+    L3V_PAIR_BUFFERS(L3V_PAIR_VIEW, p, (uint64_t)v->ff_rows, v->fused ? (uint64_t)v->ff_rows : p,
+                     v->fused ? sizeof(uint16_t) : sizeof(float), width)
+#undef L3V_PAIR_VIEW
+    if (!ok) { ling3vl_vision_free(v); }
+    return ok;
 }
 
 /* Pack one resized image into 2x2 block-major patches, in the (c, py, px)
@@ -397,6 +479,22 @@ static bool ling3vl_vision_pack(const uint8_t *rgb, uint32_t width,
 }
 
 /* The MLP is per row: it runs over norm -> layer_out in ff_rows chunks. */
+/* Reads a byte of every page of a range the GPU is about to use in place. The
+ * kernel maps file pages ahead, and ages them where memory is short, with
+ * their access flag clear, and the GPU's first read of such a page is a fault
+ * (0.55 s over the tower, against 3-24 ms). Block by block, so a host that
+ * cannot keep the whole tower in its page cache still streams it. */
+static void ling3vl_vision_read(const ds4_ling3vl_vision *v, const ds4_model *m, ds4_ling3vl_vision_range range) {
+#ifndef __APPLE__
+    if (!v->read_ahead) { return; }
+    const uint64_t page = (uint64_t)sysconf(_SC_PAGESIZE), first = range.first / page * page;
+    ds4_gpu_l32_prefetch(m->map + first, range.end - first);
+    for (uint64_t at = first; at < range.end; at += page) { (void)*(volatile const uint8_t *)(m->map + at); }
+#else
+    (void)v; (void)m; (void)range;
+#endif
+}
+
 static bool ling3vl_vision_mlp(ds4_ling3vl_vision *v, const ds4_model *m,
                                const ds4_ling3vl_vision_layer *l, uint32_t p) {
     const uint64_t row = (uint64_t)L3V_VIT_HIDDEN * sizeof(float);
@@ -420,8 +518,8 @@ static bool ling3vl_vision_mlp(ds4_ling3vl_vision *v, const ds4_model *m,
 
 static bool ling3vl_vit_attn(ds4_ling3vl_vision *v, uint32_t rows) {
 #ifndef __APPLE__
-    // Only Ling-3.2 allocates frame pairs. The projector and output buffers are idle here.
-    if (v->second) {
+    // A frame pair. The projector and output buffers are idle here.
+    if (v->bytes_in) {
         return ds4_gpu_l32_vit_attn(v->norm, v->qkv, v->projected, v->layer_out, v->seg_start, v->seg_end, rows);
     }
 #endif
@@ -429,20 +527,121 @@ static bool ling3vl_vit_attn(ds4_ling3vl_vision *v, uint32_t rows) {
                                                   L3V_VIT_HEADS, L3V_VIT_HEAD);
 }
 
+/* Where the patch embedding's second half waits for the sum: the fused
+ * tower's norm rows are BF16. */
+static ds4_gpu_tensor *ling3vl_second_half(const ds4_ling3vl_vision *v) { return v->fused ? v->layer_out : v->norm; }
+
+/* The two Conv3D halves of a frame pair, each frame's bytes normalized a
+ * chunk of rows at a time in the MLP's buffer. */
+static bool ling3vl_pair_embed(ds4_ling3vl_vision *v, const ds4_model *m,
+                               const ds4_ling3vl_vision_weights *w, uint32_t p) {
+#ifndef __APPLE__
+    const uint64_t row = (uint64_t)L3V_VIT_HIDDEN * sizeof(float);
+    for (uint32_t frame = 0; frame < 2u; frame++) {
+        for (uint32_t r = 0; r < p; r += v->ff_rows) {
+            const uint32_t n = p - r < v->ff_rows ? p - r : v->ff_rows;
+            ds4_gpu_tensor *out = ds4_gpu_tensor_view(frame ? ling3vl_second_half(v) : v->hidden, r * row, n * row);
+            const bool ok = out &&
+                ds4_gpu_l32_patches(v->ff, v->bytes_in, v->table, ((uint64_t)frame * p + r) * L3V_VIT_PATCH_DIM, n) &&
+                plain_graph_matmul_tensor(out, m, frame ? w->patch1 : w->patch0, L3V_VIT_PATCH_DIM, L3V_VIT_HIDDEN,
+                                          v->ff, n);
+            ds4_gpu_tensor_free(out);
+            if (!ok) { return false; }
+        }
+    }
+    return true;
+#else
+    (void)v; (void)m; (void)w; (void)p;
+    return false;
+#endif
+}
+
+static bool ling3vl_vision_embed(ds4_ling3vl_vision *v, const ds4_model *m,
+                                 const ds4_ling3vl_vision_weights *w, uint32_t p) {
+    if (v->bytes_in) { return ling3vl_pair_embed(v, m, w, p); }
+    return plain_graph_matmul_tensor(v->hidden, m, w->patch0, L3V_VIT_PATCH_DIM,
+                                     L3V_VIT_HIDDEN, v->patches, p) &&
+        plain_graph_matmul_tensor(v->norm, m, w->patch1, L3V_VIT_PATCH_DIM,
+                                  L3V_VIT_HIDDEN, v->patches, p);
+}
+
+#ifndef __APPLE__
+static int ling32_vision_matmul(ds4_gpu_tensor *out, const ds4_model *m, uint64_t weight, uint64_t in, uint64_t width,
+                                const ds4_gpu_tensor *rows16, uint64_t rows) {
+    return ds4_gpu_matmul_bf16_input_tensor(out, m->map, m->size, weight, in, width, rows16, rows);
+}
+
+/* A block's attention inputs, ff_rows at a time: q into `projected`, k and v
+ * into `layer_out`. */
+static bool ling32_vision_planes(ds4_ling3vl_vision *v, const ds4_model *m, const ds4_ling3vl_vision_layer *l,
+                                 uint32_t p) {
+    const uint64_t in16 = (uint64_t)L3V_VIT_HIDDEN * sizeof(uint16_t);
+    for (uint32_t r = 0; r < p; r += v->ff_rows) {
+        const uint32_t n = p - r < v->ff_rows ? p - r : v->ff_rows;
+        ds4_gpu_tensor *in = ds4_gpu_tensor_view(v->norm, r * in16, n * in16);
+        const bool ok = in &&
+            ling32_vision_matmul(v->qkv, m, l->qkv_w, L3V_VIT_HIDDEN, 3u * L3V_VIT_HIDDEN, in, n) &&
+            ds4_gpu_l32_vit_qkv(v->projected, v->layer_out, v->qkv, m->map, m->size, l->qkv_b, v->height, v->width,
+                                r, n, p, L3V_VIT_ROPE_BASE);
+        ds4_gpu_tensor_free(in);
+        if (!ok) { return false; }
+    }
+    return true;
+}
+
+/* The blocks and the merger with one pass between products. `norm` holds the
+ * next product's BF16 rows, and `qkv`, idle in the MLP, its activations. */
+static bool ling32_vision_blocks(ds4_ling3vl_vision *v, const ds4_model *m, const ds4_ling3vl_vision_weights *w,
+                                 uint32_t p) {
+    const uint32_t merged = p / 4u, width = w->width;
+    const uint64_t in16 = (uint64_t)L3V_VIT_HIDDEN * sizeof(uint16_t), out32 = (uint64_t)L3V_VIT_HIDDEN * sizeof(float);
+    bool ok = ds4_gpu_l32_vit_norm(v->norm, v->hidden, NULL, m->map, m->size, w->layer[0].out_b, w->layer[0].ln1_w,
+                                   w->layer[0].ln1_b, p, L3V_VIT_LN_EPS);
+    for (uint32_t il = 0; ok && il < L3V_VIT_LAYERS; il++) {
+        const ds4_ling3vl_vision_layer *l = &w->layer[il], *next = il + 1u < L3V_VIT_LAYERS ? l + 1 : NULL;
+        ling3vl_vision_read(v, m, l->range);
+        ok = ling32_vision_planes(v, m, l, p) &&
+            ds4_gpu_l32_vit_planes(v->norm, v->projected, v->layer_out, p) &&
+            ling32_vision_matmul(v->layer_out, m, l->out_w, L3V_VIT_HIDDEN, L3V_VIT_HIDDEN, v->norm, p) &&
+            ds4_gpu_l32_vit_norm(v->norm, v->hidden, v->layer_out, m->map, m->size, l->out_b, l->ln2_w, l->ln2_b, p,
+                                 L3V_VIT_LN_EPS);
+        for (uint32_t r = 0; ok && r < p; r += v->ff_rows) {
+            const uint32_t n = p - r < v->ff_rows ? p - r : v->ff_rows;
+            ds4_gpu_tensor *in = ds4_gpu_tensor_view(v->norm, r * in16, n * in16);
+            ds4_gpu_tensor *out = ds4_gpu_tensor_view(v->layer_out, r * out32, n * out32);
+            ok = in && out && ling32_vision_matmul(v->ff, m, l->up_w, L3V_VIT_HIDDEN, L3V_VIT_FF, in, n) &&
+                ds4_gpu_l32_vit_gelu(v->qkv, v->ff, m->map, m->size, l->up_b, n, L3V_VIT_FF, DS4_L32_GELU_TANH) &&
+                ling32_vision_matmul(out, m, l->down_w, L3V_VIT_FF, L3V_VIT_HIDDEN, v->qkv, n);
+            ds4_gpu_tensor_free(in);
+            ds4_gpu_tensor_free(out);
+        }
+        // The next block's first norm, or the merger's.
+        ok = ok && ds4_gpu_l32_vit_norm(v->norm, v->hidden, v->layer_out, m->map, m->size, l->down_b,
+                                        next ? next->ln1_w : w->post_ln_w, next ? next->ln1_b : w->post_ln_b, p,
+                                        L3V_VIT_LN_EPS);
+        if (!ok) { fprintf(stderr, "ds4: Ling vision failed at block %u\n", il); }
+    }
+    ling3vl_vision_read(v, m, w->merger);
+    return ok &&
+        ling32_vision_matmul(v->hidden, m, w->mm0->abs_offset, L3V_VIT_MERGED, width, v->norm, merged) &&
+        ds4_gpu_l32_vit_gelu(v->norm, v->hidden, m->map, m->size, w->mm0_bias, merged, width, DS4_L32_GELU_EXACT) &&
+        ling32_vision_matmul(v->projected, m, w->mm2->abs_offset, width, width, v->norm, merged) &&
+        ds4_gpu_qwen4exp_vision_bias_tensor(v->projected, m->map, m->size, w->mm2_bias, merged, width);
+}
+#endif
+
 static bool ling3vl_vision_forward(ds4_ling3vl_vision *v, const ds4_model *m,
                                    const ds4_ling3vl_vision_weights *w,
                                    uint32_t patches) {
     if (!v || !m || !w || !w->bound || !patches || patches > v->capacity ||
         patches % 4u) { return false; }
     const uint32_t p = patches, merged = patches / 4u, width = w->width;
-    if (!plain_graph_matmul_tensor(v->hidden, m, w->patch0, L3V_VIT_PATCH_DIM,
-                                   L3V_VIT_HIDDEN, v->patches, p) ||
-        !plain_graph_matmul_tensor(v->norm, m, w->patch1, L3V_VIT_PATCH_DIM,
-                                   L3V_VIT_HIDDEN, v->second ? v->second : v->patches, p) ||
+    ling3vl_vision_read(v, m, w->patch);
+    if (!ling3vl_vision_embed(v, m, w, p) ||
         /* A still image duplicates the frame across the temporal axis, so the
          * two Conv3D halves see the same pixels; a video pair feeds each half
          * its own frame. The outputs add. */
-        !ds4_gpu_exaone_add_tensor(v->hidden, v->norm,
+        !ds4_gpu_exaone_add_tensor(v->hidden, ling3vl_second_half(v),
                                    (uint64_t)p * L3V_VIT_HIDDEN) ||
         !ds4_gpu_ling3vl_vision_patch_position(
             v->hidden, m->map, m->size, w->patch_bias, w->position,
@@ -450,8 +649,12 @@ static bool ling3vl_vision_forward(ds4_ling3vl_vision *v, const ds4_model *m,
             L3V_VIT_POSITIONS)) {
         return false;
     }
+#ifndef __APPLE__
+    if (v->fused) { return ling32_vision_blocks(v, m, w, p); }
+#endif
     for (uint32_t il = 0; il < L3V_VIT_LAYERS; il++) {
         const ds4_ling3vl_vision_layer *l = &w->layer[il];
+        ling3vl_vision_read(v, m, l->range);
         const bool ok =
             ds4_gpu_qwen4exp_vision_layernorm_tensor(
                 v->norm, v->hidden, m->map, m->size, l->ln1_w, l->ln1_b, p,
@@ -483,6 +686,7 @@ static bool ling3vl_vision_forward(ds4_ling3vl_vision *v, const ds4_model *m,
     /* The merger norm is per patch; the projection then reads each 2x2 block
      * as one 4608-wide row.  mm.0 already lands in the language width, so the
      * second projection is square. */
+    ling3vl_vision_read(v, m, w->merger);
     return ds4_gpu_qwen4exp_vision_layernorm_tensor(
                v->norm, v->hidden, m->map, m->size, w->post_ln_w, w->post_ln_b,
                p, L3V_VIT_HIDDEN, L3V_VIT_LN_EPS) &&
@@ -498,15 +702,25 @@ static bool ling3vl_vision_forward(ds4_ling3vl_vision *v, const ds4_model *m,
             v->projected, m->map, m->size, w->mm2_bias, merged, width);
 }
 
-/* Ling-3.2: one host-packed frame pair (a still repeats its frame) through
- * the tower into `features` from `row`. Each span is its own attention
- * segment (HF cu_seqlens per temporal patch). */
+// Projected rows as the BF16 values the reference hands its language model.
+static bool ling32_vision_keep(ds4_gpu_tensor *features, uint64_t skip, const ds4_gpu_tensor *projected, uint64_t count) {
+#ifndef __APPLE__
+    return ds4_gpu_l32_narrow(features, skip, projected, count) != 0;
+#else
+    (void)features; (void)skip; (void)projected; (void)count;
+    return false;
+#endif
+}
+
+/* Ling-3.2 and 3.3: one host-packed frame pair (a still repeats its frame)
+ * through the tower into the BF16 `features` from `row`. Each span is its own
+ * attention segment (HF cu_seqlens per temporal patch). */
 static bool ling32_vision_encode(ds4_ling3vl_vision *v, const ds4_model *m,
                                  const ds4_ling3vl_vision_weights *w,
                                  const ds4_ling32_span *span,
                                  ds4_gpu_tensor *features, unsigned row) {
     const uint32_t patches = span->grid_h * span->grid_w;
-    if (!v->second || patches > v->capacity) { return false; }
+    if (!v->bytes_in || patches > v->capacity) { return false; }
     int32_t *indices = xmalloc((size_t)patches * 4u * sizeof(int32_t));
     float *weights = xmalloc((size_t)patches * 4u * sizeof(float));
     int32_t *rows = xmalloc((size_t)patches * sizeof(int32_t));
@@ -514,13 +728,14 @@ static bool ling32_vision_encode(ds4_ling3vl_vision *v, const ds4_model *m,
     int32_t *zero = xcalloc(patches, sizeof(int32_t));
     int32_t *end = xmalloc((size_t)patches * sizeof(int32_t));
     for (uint32_t i = 0; i < patches; i++) { end[i] = (int32_t)patches; }
-    const uint64_t frame = (uint64_t)patches * L3V_VIT_PATCH_DIM * sizeof(float);
+    const uint64_t frame = (uint64_t)patches * L3V_VIT_PATCH_DIM;
     const uint64_t tap = (uint64_t)patches * sizeof(int32_t);
     const bool ok =
         ling3vl_vision_pack(NULL, 0u, span->grid_h, span->grid_w, NULL, indices, weights,
                             rows, cols) &&
-        ds4_gpu_tensor_write(v->patches, 0, span->first, frame) &&
-        ds4_gpu_tensor_write(v->second, 0, span->second ? span->second : span->first, frame) &&
+        ds4_gpu_tensor_write(v->bytes_in, 0, span->first, frame) &&
+        ds4_gpu_tensor_write(v->bytes_in, frame, span->second ? span->second : span->first, frame) &&
+        ds4_gpu_tensor_write(v->table, 0, span->norm, ds4_gpu_tensor_bytes(v->table)) &&
         ds4_gpu_tensor_write(v->pos_indices, 0, indices, 4u * tap) &&
         ds4_gpu_tensor_write(v->pos_weights, 0, weights, (uint64_t)patches * 4u * sizeof(float)) &&
         ds4_gpu_tensor_write(v->height, 0, rows, tap) &&
@@ -528,8 +743,7 @@ static bool ling32_vision_encode(ds4_ling3vl_vision *v, const ds4_model *m,
         ds4_gpu_tensor_write(v->seg_start, 0, zero, tap) &&
         ds4_gpu_tensor_write(v->seg_end, 0, end, tap) &&
         ling3vl_vision_forward(v, m, w, patches) &&
-        ds4_gpu_tensor_copy(features, (uint64_t)row * w->width * sizeof(float), v->projected, 0,
-                            (uint64_t)patches / 4u * w->width * sizeof(float));
+        ling32_vision_keep(features, (uint64_t)row * w->width, v->projected, (uint64_t)patches / 4u * w->width);
     free(indices);
     free(weights);
     free(rows);

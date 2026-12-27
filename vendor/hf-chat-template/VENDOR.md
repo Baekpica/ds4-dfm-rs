@@ -18,6 +18,8 @@ matches Python float spelling. Indentation allocation is capped at 4096.
 `string` filter; K2's official tool schema uses ordinary numeric output.
 It also registers `fromjson` for serialized tool arguments in the unchanged
 Step 3.7 template; malformed JSON aborts rendering.
+Lists gain Python's `index`, which Ling-3.3's template uses to put parallel
+tool results in call order; a missing value aborts rendering.
 The host enables serde_json `float_roundtrip` to preserve parsed float values.
 `arbitrary_precision` preserves tool argument integers. Explicit JSON-to-engine
 conversion avoids serde_json's private number wrapper becoming template text.

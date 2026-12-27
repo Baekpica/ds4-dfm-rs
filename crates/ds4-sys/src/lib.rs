@@ -329,8 +329,10 @@ pub struct ds4_bridge_step37_pixels {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct ds4_bridge_ling32_span {
-    pub first: *const f32,
-    pub second: *const f32,
+    pub first: *const u8,
+    pub second: *const u8,
+    pub norm: *const f32,
+    pub id: u64,
     pub token_offset: u32,
     pub grid_h: u32,
     pub grid_w: u32,
@@ -753,6 +755,7 @@ extern "C" {
         n_tokens: c_int,
         spans: *const ds4_bridge_ling32_span,
         count: u32,
+        kept: *mut u32,
         err: *mut c_char,
         errlen: usize,
     ) -> c_int;
@@ -829,6 +832,15 @@ extern "C" {
     pub fn ds4_bridge_ling31_commit(
         s: *mut ds4_bridge_session,
         keep: i32,
+        err: *mut c_char,
+        errlen: usize,
+    ) -> c_int;
+
+    pub fn ds4_bridge_ling33_propose(
+        s: *mut ds4_bridge_session,
+        first: i32,
+        confidence: *mut f32,
+        cap: i32,
         err: *mut c_char,
         errlen: usize,
     ) -> c_int;

@@ -186,14 +186,17 @@ typedef struct {
     uint32_t token_count;
 } ds4_inkling_audio;
 
-/* Ling-3.2-flash media span: one still image or one video temporal patch.
- * Each frame is grid_h * grid_w normalized 16x16 patch rows, (c, y, x) per
+/* Ling-3.2 and 3.3 media span: one still image or one video temporal patch.
+ * Each frame is grid_h * grid_w rows of 16x16 RGB patch bytes, (c, y, x) per
  * row, in 2x2-block order; `second` is the pair's other frame (NULL: a still
- * repeats `first`). The span covers grid_h * grid_w / 4 placeholders from
- * `token_offset`. */
+ * repeats `first`) and `norm` [3][256] a byte's value per channel. The span
+ * covers grid_h * grid_w / 4 placeholders from `token_offset`; equal `id`s
+ * name equal frames. */
 typedef struct {
-    const float *first;
-    const float *second;
+    const uint8_t *first;
+    const uint8_t *second;
+    const float *norm;
+    uint64_t id;
     uint32_t token_offset;
     uint32_t grid_h;
     uint32_t grid_w;
@@ -1413,10 +1416,11 @@ int ds4_session_sync_glm54(ds4_session *s, const ds4_tokens *prompt,
 int ds4_session_sync_ling3vl(ds4_session *s, const ds4_tokens *prompt,
                              const ds4_ling3vl_image_input *images,
                              uint32_t image_count, char *err, size_t errlen);
-/* Encodes every span inside the session, then prefills from row 0. */
+/* Encodes the spans past the rows the live state keeps (`kept`, optional),
+ * then prefills from there. */
 int ds4_session_sync_ling32(ds4_session *s, const ds4_tokens *prompt,
                             const ds4_ling32_span *spans, uint32_t count,
-                            char *err, size_t errlen);
+                            uint32_t *kept, char *err, size_t errlen);
 /* Crop spans cover every image row. Always refills; retains GPU features for MTP. */
 int ds4_session_sync_step37(ds4_session *s, const ds4_tokens *prompt,
                              const ds4_step37_pixels *crops, uint32_t crop_count,
@@ -1553,6 +1557,9 @@ int ds4_session_glm53_commit(ds4_session *s, int keep, char *err, size_t errlen)
 int ds4_session_ling31_trial(ds4_session *s, int first, int max_tokens,
                              int *tokens, int *target, int cap, char *err, size_t errlen);
 int ds4_session_ling31_commit(ds4_session *s, int keep, char *err, size_t errlen);
+/* Ling-3.3's drafter proposes before a trial: the probability of each proposal
+ * once those before it held. Returns their count, 0 without a drafter. */
+int ds4_session_ling33_propose(ds4_session *s, int first, float *confidence, int capacity, char *err, size_t errlen);
 /* dots3 uses the same four-row native trial/host acceptance contract.
  * A failed device operation invalidates the native generation. */
 int ds4_session_dots3_trial(ds4_session *s, int first, int max_tokens,

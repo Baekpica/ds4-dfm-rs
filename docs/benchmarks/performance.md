@@ -455,6 +455,16 @@ time to first token over six warm requests by 42.9%. Reading weights ahead
 reduced first-image latency by 48.6% with a cold page cache.
 [Round measurements and quality limits](../evidence/campaigns/2026-12/ling32-long-vision.md) · [Earlier 1M runs](../models/ling32-flash-vq.md#1m-context-yarn)
 
+## Ling-3.3-flash VQ
+
+The 12/13-bit hVQ release has a Q4_K body, sparse attention and a DSpark drafter. [Model card](https://huggingface.co/Baekpica/Ling-3.3-flash-VQ-GGUF)
+
+DSpark reached **1,341.8 prefill / 25.85 decode** tok/s over 2K–64K on one DGX Spark, the target alone **1,346.7 / 19.42**, at `c45751be`. These are medians of three fresh run means per mode with 2,048-token incremental prefills and 128 greedy tokens at each frontier. [Measurements and ranges](ling33-flash-vq-spark-64k-2026-12-27/README.md)
+
+![Ling-3.3-flash VQ prefill and decode on one DGX Spark](ling33-flash-vq-spark-64k-2026-12-27/throughput.png)
+
+At 200,000 tokens decode takes 19.21 tok/s with every sparse row resident and 18.08 with 131,072 of them, the rest on the SSD; prefill keeps 1,395–1,399 tok/s. A 1,040,115-token chat prefilled at 1,198 tok/s over HTTP and decoded its next turn at 21.2. [Rounds and output checks](../evidence/campaigns/2026-12/ling33-gb10.md)
+
 ## Beam-1.0 VQ
 
 Beam-1.0-501B-A23B with GVQ1 routed experts (13-bit on layers 3–10, 12-bit

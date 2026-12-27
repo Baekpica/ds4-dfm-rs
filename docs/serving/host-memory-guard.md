@@ -74,6 +74,12 @@ point and frees it makes the kernel compact; three passes with
 `clear_cache` between them raised the total to 115.5 GiB with user rights
 alone. A reboot does the same.
 
+A load that fits can still leave too few blocks for the session. Ling-3.3 at
+1M takes 108.9 GiB for the load and 4.9 GiB for the first requests. With 113.9
+GiB or more in 2 MiB blocks at launch every first request ran at full speed;
+one launch without that check answered two of them after 18 and 78 s instead of
+0.3 and 5.7.
+
 Timestamped JSONL samples and stop events are synced to disk. Stop the
 campaign on any guard failure, inspect the log and remaining PIDs, then
 reclaim page cache only after the affected processes have exited. A

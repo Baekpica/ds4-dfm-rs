@@ -2109,7 +2109,7 @@ pub fn validate_gguf(path: &std::path::Path) -> Result<Shape, ValidateError> {
         let id = crate::ling31_vq::identify(path)?;
         let inventory = TensorInventory::open(path)
             .map_err(|e| ValidateError::TokenKey("Ling-3.1 VQ inventory", e.token()))?;
-        crate::ling31_vq::validate_inventory(&inventory)?;
+        crate::ling31_vq::validate_inventory(id.shape, &inventory)?;
         return Ok(id.shape);
     }
     if path.is_dir() && crate::gemma4_vq::is_release(path) {
@@ -2178,6 +2178,7 @@ pub fn dump_validate(path: &std::path::Path) -> String {
                         Variant::Glm53FlashVq => crate::shape::SHAPE_GLM53_VQ,
                         Variant::Ling31FlashVq => crate::shape::SHAPE_LING31_VQ,
                         Variant::Ling32FlashVq => crate::shape::SHAPE_LING32_VQ,
+                        Variant::Ling33FlashVq => crate::shape::SHAPE_LING33_VQ,
                         Variant::BeamVq => crate::shape::SHAPE_BEAM_VQ,
                         Variant::MinimaxVq => crate::shape::SHAPE_MINIMAX_VQ,
                         Variant::Axk2Vq => crate::shape::SHAPE_AXK2_VQ,

@@ -50,7 +50,7 @@ Compare processor output geometry and positions, projected rows, logits and task
 
 [Qwen attention tests](../../../tests/test_qwen_vision_attention.c) · [MiMo media kernels](../../../cuda/mimo2_media.cuh) · [MiMo window test](../../../tests/mimo2_vision_window.cu) · [Model-free and HTTP evidence](../../benchmarks/mimo2-media-2026-09-26/README.md)
 
-Ling-3.2 feeds a video's two frames of each pair to the two Conv3D halves as one attention segment and doubles a still. Its largest pair (2,304 × 4,096 pixels, 36,864 patches) runs the ViT MLP in 4,096-patch chunks, the tower's scratch is sized per request and freed before the prefill, and media runs on the serial graph beside text banks. A second full-context bank and the tower do not fit beside a 1M bank, so boots above the native context serve text only. [Ling-3.2 contract](../../models/ling32-flash-vq.md#media) · [Tower](../../../ds4_ling3vl_vision.inc)
+Ling-3.2 feeds a video's two frames of each pair to the two Conv3D halves as one attention segment and doubles a still. Its largest pair (2,304 × 4,096 pixels, 36,864 patches) runs the ViT MLP in 4,096-patch chunks, the tower's scratch is sized per request and freed before the prefill, and media runs on the serial graph beside text banks. The media graph borrows the banks' workspace at any request size; when it did so only at the banks' own context, each image added 0.9–2.0 GiB that no quote counted and the server refused later turns. Boots above the native context serve text only. [Ling-3.2 contract](../../models/ling32-flash-vq.md#media) · [Tower](../../../ds4_ling3vl_vision.inc)
 
 A Ling-3.2 frame pair is one dense 16 × 72 segment. The GB10 path packs
 BF16 planes in idle tower buffers and extends the 64-wide Inkling flash
@@ -65,6 +65,25 @@ media use. The first small TTFT fell 48.58%. One whole-file hint missed
 most pages. Recheck the window for other storage and keep pages
 reclaimable. Endpoint logits matched on all 21 pairs including repeats
 and changed pixels. [SSD control and gates](../../evidence/campaigns/2026-12/ling32-long-vision.md#read-ahead-on-first-media-use)
+
+Reading ahead is not enough on a full host. The kernel maps file pages ahead
+with their access flag clear and clears it again when it ages them, and the
+GPU's first read of such a page is a fault: 480–580 ms over a 0.85 GiB tower
+whose products take 36 ms. `MADV_POPULATE_READ` leaves the flag clear. A CPU
+read of one byte per page sets it in 3–24 ms. Ling-3.3 reads each block's range
+just before the block, for every media request; the first token of a 713-token
+image fell from 2.0–2.9 to 0.95 s. Touching the whole file at once instead
+made a server at its cgroup's `memory.high` reclaim pages as fast as it read
+them. The same applies to any tower the GPU reads through the file mapping.
+[States of the mapping](../../evidence/campaigns/2026-12/ling33-gb10.md#images)
+
+Between products, write the next product's BF16 rows. Ling's tower moved 175 KB
+a patch and layer through separate residual, norm, bias, rotary, packing and
+GELU passes, a third of a 10,752-patch encode. Three fused passes move 79 KB
+and save 2.6–4.5% of an image prompt's first-token time. Running the QKV
+product 4,096 patches at a time cut the largest pair's scratch from 1.21 to
+0.71 GiB. [Passes](../../../cuda/l32_vit_rows.cuh) ·
+[Test](../../../tests/test_ling32_vit.cu) · `DS4_LING32_VIT_FUSED=0`
 
 Check how a text model deals M-RoPE axes to rotary pairs. GLM-5.4 gives pairs to time, height and width in turn. With the three sections laid end to end instead, width kept almost no resolution at a theta of 8e6: text and shapes still read well, but a chart's values came back shuffled. `test_glm54_cuda` compares the phases with a plain evaluation. The same tower took 8 s for 5,888 patches until it ran on the flash ViT tile (0.26 s, GLM-5.3 as well). [GLM-5.4](../../evidence/campaigns/2026-12/glm54-gb10.md#images)
 

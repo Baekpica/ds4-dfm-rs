@@ -93,6 +93,26 @@ from 411 to 466 tok/s and 256K → 512K from 306 to 402. Rows whose floor kept
 too few pairs or too many go back to score rows. [Rounds](../../evidence/campaigns/2026-12/glm54-gb10.md#rounds) ·
 [Kernel](../../../cuda/index_floor.cuh) · `DS4_GLM54_FLOOR=0`
 
+Where picks are blocks of rows, let a query's block own its row list. Ling-3.3
+attends 512 blocks of four FP8 rows with 64 heads. Its first tile widened every
+latent to BF16 and fetched block ids and exponents a tile at a time. Putting a
+row's 512 ids and exponents in shared memory first, staging tiles two ahead and
+multiplying the stored bytes on E4M3 MMA took 4,096 rows of a layer from 27.5 to
+11.4 ms and prefill up 6%, at a KL of 0.0091 against 0.0074 for a chunk change.
+[Rounds](../../evidence/campaigns/2026-12/ling33-gb10.md#prefill-rounds) · [Kernel](../../../cuda/l33_fa8.cuh) ·
+[Test](../../../tests/test_ling33_csa.cu) · `DS4_LING33_FA8=0`
+
+A resident ring of the newest rows costs decode the same at any length once the
+context passes it: at 200K tokens Ling-3.3 decodes 18.1 tok/s with 131,072 rows,
+18.3 with 65,536 and 19.2 with all resident. The cost is one readback of the
+picks per sparse layer, not the blocks read. When memory is short, shorten the
+ring before the prefill chunk. When a rewind brings overwritten ring rows back
+from the file, start at the first whole block that the next forward reads there:
+earlier rows share their places with the newest rows kept. Remember that start,
+or a second rewind before any forward trusts rows that nothing restored.
+[Test](../../../tests/test_ling33_kv.c) · [Ring measurements](../../evidence/campaigns/2026-12/ling33-gb10.md#rows-past-the-ring) ·
+[Row tier](../../../ds4_ling33_kv.inc)
+
 Xing’s 64 FP8 index heads rank every causal key including the current position. It has no reserved recent band or attention sinks. Its 32-real-query layer-zero replay at 64K reproduced all 65,536 selected IDs with the shared score kernel. [Xing score and selection](../../evidence/campaigns/2026-12/xing41-gb10.md#sparse-mla-and-index-scoring)
 
 ## Numerical constraints and performance bound

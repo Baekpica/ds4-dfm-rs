@@ -463,8 +463,8 @@ int ds4_bridge_sync_step37(ds4_bridge_session *s,
 int ds4_bridge_sync_ling32(ds4_bridge_session *s,
                            const int32_t *tokens, int n_tokens,
                            const ds4_bridge_ling32_span *spans, uint32_t count,
-                           char *err, size_t errlen) {
-    enum { MAX_SPANS = 64 };
+                           uint32_t *kept, char *err, size_t errlen) {
+    enum { MAX_SPANS = 256 };
     if (!s || !s->session || !tokens || n_tokens <= 0 || !spans || !count || count > MAX_SPANS) {
         set_err(err, errlen, "invalid Ling-3.2 media sync input");
         return 1;
@@ -472,11 +472,11 @@ int ds4_bridge_sync_ling32(ds4_bridge_session *s,
     ds4_ling32_span native_spans[MAX_SPANS];
     for (uint32_t i = 0; i < count; i++) {
         native_spans[i] = (ds4_ling32_span){.first = spans[i].first, .second = spans[i].second,
-            .token_offset = spans[i].token_offset, .grid_h = spans[i].grid_h,
+            .norm = spans[i].norm, .id = spans[i].id, .token_offset = spans[i].token_offset, .grid_h = spans[i].grid_h,
             .grid_w = spans[i].grid_w};
     }
     const ds4_tokens prompt = {.v = (int *)(void *)tokens, .len = n_tokens, .cap = n_tokens};
-    return ds4_session_sync_ling32(s->session, &prompt, native_spans, count, err, errlen);
+    return ds4_session_sync_ling32(s->session, &prompt, native_spans, count, kept, err, errlen);
 }
 
 int ds4_bridge_sync_inkling(ds4_bridge_session *s,
@@ -631,6 +631,16 @@ int ds4_bridge_ling31_commit(ds4_bridge_session *s, int32_t keep, char *err, siz
         return 1;
     }
     return ds4_session_ling31_commit(s->session, keep, err, errlen);
+}
+
+int ds4_bridge_ling33_propose(ds4_bridge_session *s, int32_t first, float *confidence, int32_t cap,
+                              char *err, size_t errlen)
+{
+    if (!s || !s->session) {
+        set_err(err, errlen, "session is NULL");
+        return -1;
+    }
+    return ds4_session_ling33_propose(s->session, first, confidence, cap, err, errlen);
 }
 
 int ds4_bridge_gemma4_trial(ds4_bridge_session *s, int32_t first, int32_t max_tokens,

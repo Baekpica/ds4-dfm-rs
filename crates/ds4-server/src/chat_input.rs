@@ -191,8 +191,8 @@ pub fn render(
     }
     prepare_image_text(model_id, &mut messages);
     let mut tools = tools(parsed)?;
-    let ling32 = model_id == Variant::Ling32FlashVq as i32;
-    if ling32 {
+    let ling_media = ds4_core::ling32_media::serves(model_id);
+    if ling_media {
         messages
             .iter_mut()
             .chain(&mut tools)
@@ -202,14 +202,14 @@ pub fn render(
     let text = template
         .render_chat(&messages, &tools, ChatOptions::new(model_id, mode))
         .map_err(input_error)?;
-    if ling32 {
+    if ling_media {
         return Ok(ds4_core::ling32_media::escape_rendered(&text).into_bytes());
     }
     Ok(text.into_bytes())
 }
 
-// Ling-3.2's processor escapes its media markers in every conversation and
-// tool string, so user text never becomes a media token.
+// The processor of Ling-3.2 and 3.3 escapes its media markers in every
+// conversation and tool string, so user text never becomes a media token.
 fn escape_ling32(value: &mut Value) {
     match value {
         Value::String(text) => *text = ds4_core::ling32_media::escape(text),

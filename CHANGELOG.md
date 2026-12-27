@@ -8,6 +8,20 @@ for exact provenance. Historical entries retain their original scope.
 
 ## Unreleased
 
+- Baekpica added [Ling-3.3-flash VQ](docs/models/ling33-flash-vq.md) to the
+  CUDA hosts: sparse attention over four-row blocks, 12/13-bit hVQ experts,
+  the corrected DSpark drafter, images and video. One session holds the
+  native 1,048,576 tokens with media and drafting on a DGX Spark; rows past
+  the newest 262,144 live on the SSD. 32 frontiers from 2K to 64K gave
+  1,341.8 prefill and 25.85 decode tok/s with DSpark, 19.42 without.
+  A 1,040,115-token chat prefilled at 1,198 tok/s and returned its planted
+  code. The drafter's confidence head picks how many proposals each pass
+  verifies. Image prompts no longer pay page faults on the mapped tower
+  (first token 2.0–2.9 to 0.95 s at 713 tokens). Ling-3.2 shares the kernels:
+  decode with two drafts rose 9%, prefill 4–5%. Its images now run beside a
+  text bank at the native 262,144 tokens and borrow the bank's workspace.
+  [PR #189](https://github.com/Baekpica/ds4-dfm-rs/pull/189) · [Rounds and output checks](docs/evidence/campaigns/2026-12/ling33-gb10.md)
+
 - [Hy4.1-flash VQ](docs/models/hy41-flash-vq.md) now defaults to a 4,096-token
   prefill cap. On GB10 full prompts at 2K–64K averaged 1,347.2 prefill and
   21.32 decode tok/s. With one history growing to 1M, faster index scoring

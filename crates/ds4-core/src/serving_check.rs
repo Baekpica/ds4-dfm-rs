@@ -1238,6 +1238,7 @@ mod tests {
             Variant::Glm53FlashVq,
             Variant::Ling31FlashVq,
             Variant::Ling32FlashVq,
+            Variant::Ling33FlashVq,
             Variant::BeamVq,
             Variant::MinimaxVq,
             Variant::Axk2Vq,
@@ -1272,6 +1273,7 @@ mod tests {
                 | Variant::Glm53FlashVq
                 | Variant::Ling31FlashVq
                 | Variant::Ling32FlashVq
+                | Variant::Ling33FlashVq
                 | Variant::BeamVq
                 | Variant::MinimaxVq
                 | Variant::Axk2Vq

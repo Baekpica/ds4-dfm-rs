@@ -89,7 +89,7 @@ static bool l31_mtp_verify(ds4_ling31_graph *g, const ds4_model *m, const ds4_we
         l31_norm(g, m, rows, g->cur, w->output_norm, n, L31_EMBD) &&
         l31_logits(g, m, w, g->mtp_logits, rows, n) &&
         ds4_gpu_argmax_rows_tensor(g->token, g->mtp_logits, DS4_N_VOCAB, n) &&
-        ds4_gpu_tensor_read(g->token, 0u, target, (uint64_t)n * sizeof(*target)) &&
+        l31_step_read(g->token, 0u, target, (uint64_t)n * sizeof(*target)) &&
         l31_mtp_kv(g, m, w, all, g->mtp_trial, n, pos - 1u);
     ds4_gpu_tensor_free(all);
     ds4_gpu_tensor_free(rows);
@@ -114,7 +114,7 @@ static bool l31_mtp_land(ds4_ling31_graph *g, uint32_t keep, float *logits) {
     }
     if (!ds4_gpu_gvq_copy(g->last_hidden, 0u, g->mtp_rows, keep * bytes, bytes, 1u) ||
         !ds4_gpu_gvq_copy(g->logits, 0u, g->mtp_logits, (keep - 1u) * vocab, vocab, 1u) ||
-        !ds4_gpu_tensor_read(g->mtp_logits, (keep - 1u) * vocab, logits, vocab)) { return false; }
+        !l31_step_read(g->mtp_logits, (keep - 1u) * vocab, logits, vocab)) { return false; }
     g->position = g->mtp_start + keep;
     g->mtp_len = g->position - 1u;
     g->mtp_n = 0u;

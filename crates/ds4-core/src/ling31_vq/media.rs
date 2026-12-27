@@ -1,20 +1,21 @@
-//! Ling-3.2-flash media input, after the official processor (HF
-//! processing_bailingmm2.py, image_processing_bailingmm2.py and
-//! bailingmm_utils(_video).py at the pinned source revision):
+//! Ling-3.2-flash and Ling-3.3-flash media input, after the official
+//! processor (HF processing_bailingmm2.py, image_processing_bailingmm2.py and
+//! bailingmm_utils(_video).py at the pinned source revisions):
 //!
 //! ```text
 //! still  decode -> fetch resize (factor 32, <= 16 MiP) -> processor resize
 //!        (<= 4 MiP), both Pillow bicubic -> one frame, doubled by the tower
-//! video  2 fps, <= 32 frames at linspace indices -> OpenCV INTER_CUBIC to
-//!        max(4718592 / n * 2, 45158) px -> odd counts repeat the last frame
+//! video  2 fps, at most `frames` at linspace indices -> OpenCV INTER_CUBIC to
+//!        max(total / n * 2, 1.05 min) px -> odd counts repeat the last frame
 //! rows   per frame, 16x16 patches in 2x2-block order, (c, y, x) each
 //! ```
 //!
 //! A still and each video frame pair become one run of (H/32)(W/32)
-//! placeholders, one tower call each.
+//! placeholders, one tower call each. The two releases differ in their video
+//! budgets (`Limits`).
 
 use super::{IMAGE_PAD, VIDEO_PAD, VISION_END, VISION_START};
-use crate::vit_image;
+use crate::{vit_image, Variant};
 
 /// `\n`: the processor writes one after every still's `<|vision_end|>`.
 const NEWLINE: i32 = 198;
@@ -22,17 +23,13 @@ const PATCH: u32 = 16;
 const FACTOR: f64 = 32.0;
 /// One frame's patch row: 3 channels x 16 x 16.
 pub const PATCH_VALUES: usize = 3 * (PATCH * PATCH) as usize;
-/// Placeholder rows one request may place (C `L32_MEDIA_ROWS`); the serving
-/// memory quote reserves media work for this many.
-pub const MEDIA_ROWS: u32 = 16_384;
+/// Patches of the largest frame pair the tower takes (C `L3V_VIT_PATCH_LIMIT`).
+const PAIR_PATCHES: f64 = 36_864.0;
 const MAX_RATIO: f64 = 200.0;
 const IMAGE_MIN_PIXELS: f64 = 4_096.0;
 const FETCH_MAX_PIXELS: f64 = 16_777_216.0;
 const IMAGE_MAX_PIXELS: f64 = 4_194_304.0;
-const VIDEO_MIN_PIXELS: f64 = 43_008.0;
-const VIDEO_TOTAL_PIXELS: f64 = 4_718_592.0;
 const VIDEO_FPS: f64 = 2.0;
-const VIDEO_MAX_FRAMES: u64 = 32;
 /// 8K UHD: one decoded RGB still or frame stays under 100 MB.
 const SOURCE_MAX_PIXELS: u64 = 7_680 * 4_320;
 /// ffprobe and ffmpeg read MP4/MOV from stdin and open nothing else.
@@ -55,15 +52,69 @@ const MEAN: [f32; 3] = [0.481_454_66, 0.457_827_5, 0.408_210_73];
 #[allow(clippy::excessive_precision)]
 const STD: [f32; 3] = [0.268_629_54, 0.261_302_58, 0.275_777_11];
 
-/// One still or one video: per frame pair, the first frame's patch rows and
-/// the second's (None: the first repeated).
+/// What one request may place, and the video budgets of a release's processor.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Limits {
+    /// Placeholder rows (C `ling_media_rows`); the serving memory quote
+    /// reserves media work for this many.
+    pub rows: u32,
+    frames: u64,
+    min_pixels: f64,
+    total_pixels: f64,
+}
+
+const LIMITS_32: Limits = Limits {
+    rows: 16_384,
+    frames: 32,
+    min_pixels: 43_008.0,
+    total_pixels: 4_718_592.0,
+};
+
+/// The rows of the largest video: four pairs of the tower's largest frame.
+const LIMITS_33: Limits = Limits {
+    rows: 36_864,
+    frames: 512,
+    min_pixels: 131_072.0,
+    total_pixels: 33_554_432.0,
+};
+
+impl Limits {
+    pub fn of(variant: Variant) -> Self {
+        match variant {
+            Variant::Ling33FlashVq => LIMITS_33,
+            _ => LIMITS_32,
+        }
+    }
+
+    /// The most pixels each of `n` sampled frames keeps. Ling-3.3's budget
+    /// lets a clip of up to seven frames pass the tower's largest pair; such a
+    /// frame is held to it (4,096 x 2,304).
+    fn frame_pixels(&self, n: usize) -> f64 {
+        (self.total_pixels / n as f64 * 2.0)
+            .max((self.min_pixels * 1.05).floor())
+            .min(PAIR_PATCHES * f64::from(PATCH * PATCH))
+    }
+}
+
+/// Whether a model takes this module's prompts: Ling-3.3 kept Ling-3.2's
+/// processor markers and tower.
+pub fn serves(model_id: i32) -> bool {
+    [Variant::Ling32FlashVq, Variant::Ling33FlashVq]
+        .iter()
+        .any(|&v| v as i32 == model_id)
+}
+
+/// One still or one video: per frame pair, the RGB bytes of the first frame's
+/// patch rows and the second's (None: the first repeated).
 #[derive(Clone, Debug)]
 pub struct Visual {
-    pub pairs: Vec<(Vec<f32>, Option<Vec<f32>>)>,
+    pub pairs: Vec<(Vec<u8>, Option<Vec<u8>>)>,
     pub grid_h: u32,
     pub grid_w: u32,
     /// Seconds printed before each pair; empty for a still.
     pub timestamps: Vec<f64>,
+    /// Names the source file: a later prompt with the same media resumes.
+    pub id: u64,
 }
 
 impl Visual {
@@ -85,14 +136,27 @@ pub enum Norm {
     Video,
 }
 
-/// Normalized value of byte `u` in each channel.
-pub fn norm_table(norm: Norm) -> [[f32; 256]; 3] {
-    std::array::from_fn(|c| {
-        std::array::from_fn(|u| match norm {
-            Norm::Image => ((u as f64 * (1.0 / 255.0)) as f32 - MEAN[c]) / STD[c],
-            Norm::Video => (u as f32 * (1.0f64 / 255.0) as f32 - MEAN[c]) / STD[c],
+/// Normalized value of byte `u` in each channel; the tower looks its patch
+/// bytes up in it.
+pub fn norm_table(norm: Norm) -> &'static [[f32; 256]; 3] {
+    static TABLES: std::sync::OnceLock<[[[f32; 256]; 3]; 2]> = std::sync::OnceLock::new();
+    let tables = TABLES.get_or_init(|| {
+        [Norm::Image, Norm::Video].map(|norm| {
+            std::array::from_fn(|c| {
+                std::array::from_fn(|u| match norm {
+                    Norm::Image => ((u as f64 * (1.0 / 255.0)) as f32 - MEAN[c]) / STD[c],
+                    Norm::Video => (u as f32 * (1.0f64 / 255.0) as f32 - MEAN[c]) / STD[c],
+                })
+            })
         })
-    })
+    });
+    &tables[norm as usize]
+}
+
+fn source_id(data: &[u8]) -> u64 {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(data);
+    u64::from_le_bytes(std::array::from_fn(|i| digest[i]))
 }
 
 fn round_by(v: f64) -> f64 {
@@ -157,7 +221,7 @@ fn resized(rgb: vit_image::Rgb, width: u32, height: u32) -> vit_image::Rgb {
 }
 
 /// One frame's rows in 2x2-block order, (c, y, x) per row.
-pub fn pack(rgb: &[u8], height: u32, width: u32, table: &[[f32; 256]; 3]) -> Vec<f32> {
+pub fn pack(rgb: &[u8], height: u32, width: u32) -> Vec<u8> {
     let (gh, gw, w) = (height / PATCH, width / PATCH, width as usize);
     let mut out = Vec::with_capacity((gh * gw) as usize * PATCH_VALUES);
     for by in 0..gh / 2 {
@@ -167,10 +231,10 @@ pub fn pack(rgb: &[u8], height: u32, width: u32, table: &[[f32; 256]; 3]) -> Vec
                     ((2 * by + iy) * PATCH) as usize,
                     ((2 * bx + ix) * PATCH) as usize,
                 );
-                for (c, lut) in table.iter().enumerate() {
+                for c in 0..3 {
                     for y in py..py + PATCH as usize {
                         let line = &rgb[(y * w + px) * 3..(y * w + px + PATCH as usize) * 3];
-                        out.extend(line.chunks_exact(3).map(|p| lut[p[c] as usize]));
+                        out.extend(line.chunks_exact(3).map(|p| p[c]));
                     }
                 }
             }
@@ -198,10 +262,11 @@ pub fn image(data: &[u8]) -> Result<Visual, String> {
     let (h, w) = processor_size(h, w)?;
     let rgb = resized(rgb, w, h);
     Ok(Visual {
-        pairs: vec![(pack(&rgb.data, h, w, &norm_table(Norm::Image)), None)],
+        pairs: vec![(pack(&rgb.data, h, w), None)],
         grid_h: h / PATCH,
         grid_w: w / PATCH,
         timestamps: Vec::new(),
+        id: source_id(data),
     })
 }
 
@@ -273,10 +338,10 @@ fn cv_cubic(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<u8> {
 }
 
 /// Seconds each sampled frame stands for and the source frame indices:
-/// bailingmm_utils_video.py v1 sampling (2 fps, at most 32 frames).
-fn sample(total: u64, duration: f64) -> (Vec<u64>, f64) {
+/// bailingmm_utils_video.py v1 sampling (2 fps, at most `most` frames).
+fn sample(total: u64, duration: f64, most: u64) -> (Vec<u64>, f64) {
     let fps = (total as f64 / duration).clamp(SOURCE_FPS.0, SOURCE_FPS.1);
-    let max_frames = (VIDEO_MAX_FRAMES.min(total) / 2 * 2).max(1);
+    let max_frames = (most.min(total) / 2 * 2).max(1);
     let n = (total as f64 / fps * VIDEO_FPS)
         .max(1.0)
         .min(max_frames as f64)
@@ -302,7 +367,7 @@ fn sample(total: u64, duration: f64) -> (Vec<u64>, f64) {
 /// An MP4/MOV clip: frames sampled, resized with OpenCV's bicubic and
 /// packed in pairs. The bytes stay in memory: a seekable memfd on stdin.
 #[cfg(target_os = "linux")]
-pub fn video(data: &[u8]) -> Result<Visual, String> {
+pub fn video(data: &[u8], limits: Limits) -> Result<Visual, String> {
     use std::io::{Seek, Write};
     use std::os::fd::FromRawFd;
     let fd = unsafe { libc::memfd_create(c"ds4-ling32-video".as_ptr(), libc::MFD_CLOEXEC) };
@@ -314,12 +379,15 @@ pub fn video(data: &[u8]) -> Result<Visual, String> {
         .write_all(data)
         .and_then(|_| input.rewind())
         .map_err(|e| format!("video memfd: {e}"))?;
-    video_file(input)
+    Ok(Visual {
+        id: source_id(data),
+        ..video_file(input, limits)?
+    })
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn video(_: &[u8]) -> Result<Visual, String> {
-    Err("Ling-3.2 video decoding requires Linux".into())
+pub fn video(_: &[u8], _: Limits) -> Result<Visual, String> {
+    Err("Ling video decoding requires Linux".into())
 }
 
 /// Frame count, content duration and size as torchcodec's exact scan reads
@@ -374,7 +442,7 @@ fn probe(input: std::fs::File) -> Result<(u64, f64, u32, u32), String> {
 }
 
 #[cfg(target_os = "linux")]
-fn video_file(mut input: std::fs::File) -> Result<Visual, String> {
+fn video_file(mut input: std::fs::File, limits: Limits) -> Result<Visual, String> {
     use std::io::Seek;
     let (total, duration, sh, sw) = probe(input.try_clone().map_err(|e| e.to_string())?)?;
     // The declared size bounds the decode: one frame here, one in ffmpeg.
@@ -384,10 +452,9 @@ fn video_file(mut input: std::fs::File) -> Result<Visual, String> {
         ));
     }
     input.rewind().map_err(|e| e.to_string())?;
-    let (indices, sampled_fps) = sample(total, duration);
+    let (indices, sampled_fps) = sample(total, duration, limits.frames);
     let n = indices.len();
-    let max_pixels = (VIDEO_TOTAL_PIXELS / n as f64 * 2.0).max((VIDEO_MIN_PIXELS * 1.05).floor());
-    let (th, tw) = fetch_size(sh, sw, VIDEO_MIN_PIXELS, max_pixels)?;
+    let (th, tw) = fetch_size(sh, sw, limits.min_pixels, limits.frame_pixels(n))?;
     let select = indices
         .iter()
         .map(|i| format!("eq(n\\,{i})"))
@@ -411,7 +478,6 @@ fn video_file(mut input: std::fs::File) -> Result<Visual, String> {
         .stderr(std::process::Stdio::null())
         .spawn()
         .map_err(|e| format!("ffmpeg failed to start: {e}"))?;
-    let table = norm_table(Norm::Video);
     let (sw, sh, tw, th) = (sw as usize, sh as usize, tw as usize, th as usize);
     let mut stdout = child.stdout.take().ok_or("ffmpeg has no output")?;
     let mut frame = vec![0u8; sw * sh * 3];
@@ -423,7 +489,7 @@ fn video_file(mut input: std::fs::File) -> Result<Visual, String> {
         } else {
             cv_cubic(&frame, sw, sh, tw, th)
         };
-        frames.push(pack(&pixels, th as u32, tw as u32, &table));
+        frames.push(pack(&pixels, th as u32, tw as u32));
     }
     drop(stdout);
     let _ = child.kill();
@@ -450,6 +516,7 @@ fn video_file(mut input: std::fs::File) -> Result<Visual, String> {
         grid_h: th as u32 / PATCH,
         grid_w: tw as u32 / PATCH,
         timestamps: times.chunks(2).map(|t| (t[0] + t[1]) / 2.0).collect(),
+        id: 0,
     })
 }
 
@@ -552,19 +619,25 @@ pub fn expand(
 /// One placeholder run of an expanded prompt and the frame pair it shows.
 pub struct Run<'a> {
     pub start: u32,
-    pub first: &'a [f32],
-    pub second: Option<&'a [f32]>,
+    pub first: &'a [u8],
+    pub second: Option<&'a [u8]>,
+    pub norm: Norm,
     pub grid_h: u32,
     pub grid_w: u32,
+    /// The source file and the pair's place in it.
+    pub id: u64,
 }
 
 /// Pair each placeholder run of `ids` with the next frame pair in prompt
 /// order: a still takes one run, a video one per pair. Runs, kinds and
 /// frame lengths must agree; the tower reads the frames by grid.
 pub fn runs<'a>(ids: &[i32], visuals: &[&'a Visual]) -> Result<Vec<Run<'a>>, String> {
-    let mut frames = visuals
-        .iter()
-        .flat_map(|v| v.pairs.iter().map(move |pair| (*v, pair)));
+    let mut frames = visuals.iter().flat_map(|v| {
+        v.pairs
+            .iter()
+            .enumerate()
+            .map(move |(k, pair)| (*v, k, pair))
+    });
     let mut out = Vec::new();
     let mut index = 0usize;
     while index < ids.len() {
@@ -577,9 +650,9 @@ pub fn runs<'a>(ids: &[i32], visuals: &[&'a Visual]) -> Result<Vec<Run<'a>>, Str
         while index < ids.len() && ids[index] == pad {
             index += 1;
         }
-        let (visual, (first, second)) = frames.next().ok_or("more media runs than frames")?;
+        let (visual, pair, (first, second)) = frames.next().ok_or("more media runs than frames")?;
         let values = (visual.grid_h * visual.grid_w) as usize * PATCH_VALUES;
-        let fits = |frame: &[f32]| frame.len() == values;
+        let fits = |frame: &[u8]| frame.len() == values;
         if visual.is_video() != (pad == VIDEO_PAD)
             || index - start != visual.pair_tokens() as usize
             || !fits(first)
@@ -591,8 +664,14 @@ pub fn runs<'a>(ids: &[i32], visuals: &[&'a Visual]) -> Result<Vec<Run<'a>>, Str
             start: start as u32,
             first,
             second: second.as_deref(),
+            norm: if visual.is_video() {
+                Norm::Video
+            } else {
+                Norm::Image
+            },
             grid_h: visual.grid_h,
             grid_w: visual.grid_w,
+            id: visual.id.wrapping_add(pair as u64),
         });
     }
     if frames.next().is_some() {
@@ -611,7 +690,7 @@ mod tests {
     const IMAGE_TABLE: &str = "5d23c0b115c373c73875b37dce36aa6a54af484dd4332d5f9d07d6ebecb20900";
     const VIDEO_TABLE: &str = "980e4820bb40b08c7be80427ae1a880d4bb2c459900a07d146fb17284d9af6e5";
 
-    fn digest(table: [[f32; 256]; 3]) -> String {
+    fn digest(table: &[[f32; 256]; 3]) -> String {
         let bytes: Vec<u8> = table
             .iter()
             .flatten()
@@ -691,13 +770,44 @@ mod tests {
             (fps30(7.7), (1080, 1920), 15, (576, 1056)),
             (fps30(0.5), (2304, 4096), 1, (2304, 4096)),
         ] {
-            let (indices, _) = sample(total, duration);
+            let (indices, _) = sample(total, duration, LIMITS_32.frames);
             assert_eq!(indices.len(), n);
-            let max = (VIDEO_TOTAL_PIXELS / n as f64 * 2.0).max((VIDEO_MIN_PIXELS * 1.05).floor());
-            assert_eq!(fetch_size(h, w, VIDEO_MIN_PIXELS, max).unwrap(), size);
+            let max = LIMITS_32.frame_pixels(n);
+            assert_eq!(fetch_size(h, w, LIMITS_32.min_pixels, max).unwrap(), size);
         }
-        let (indices, fps) = sample(300, 10.0);
+        let (indices, fps) = sample(300, 10.0, LIMITS_32.frames);
         assert_eq!((indices[0], indices[19], fps), (0, 299, 2.0));
+    }
+
+    // Ling-3.3's budgets, sizes and rows as its processor computes them.
+    #[test]
+    fn ling33_video_budget_matches() {
+        let at = |s: f64, fps: f64| ((s * fps) as u64, s);
+        for ((total, duration), (h, w), n, size, rows) in [
+            (at(10.0, 30.0), (720, 1280), 20, (704, 1280), 8_800),
+            (at(60.0, 30.0), (1080, 1920), 120, (544, 992), 31_620),
+            (at(300.0, 10.0), (1080, 1920), 512, (256, 480), 30_720),
+            (at(30.0, 30.0), (960, 1920), 60, (736, 1472), 31_740),
+            (at(2.0, 30.0), (2160, 3840), 4, (2176, 3840), 16_320),
+            (at(5.0, 30.0), (64, 64), 10, (384, 384), 720),
+            (at(4.5, 30.0), (2160, 3840), 9, (2048, 3616), 36_160),
+            (at(0.5, 30.0), (2304, 4096), 1, (2304, 4096), 9_216),
+        ] {
+            let (indices, _) = sample(total, duration, LIMITS_33.frames);
+            assert_eq!(indices.len(), n);
+            let got = fetch_size(h, w, LIMITS_33.min_pixels, LIMITS_33.frame_pixels(n)).unwrap();
+            assert_eq!(got, size, "{h}x{w} n={n}");
+            let pairs = n.div_ceil(2) as u32;
+            assert_eq!(pairs * (got.0 / 32) * (got.1 / 32), rows);
+            assert!(rows <= LIMITS_33.rows);
+        }
+        // Past the tower's largest pair, which no odd count can exceed fourfold.
+        let (h, w) = fetch_size(4320, 7680, 131_072.0, LIMITS_33.frame_pixels(3)).unwrap();
+        assert!(h * w / (PATCH * PATCH) <= PAIR_PATCHES as u32);
+        for n in 1..=512usize {
+            let pairs = n.div_ceil(2) as f64;
+            assert!(pairs * LIMITS_33.frame_pixels(n) / 1024.0 <= f64::from(LIMITS_33.rows));
+        }
     }
 
     #[test]
@@ -713,18 +823,20 @@ mod tests {
 
     #[test]
     fn expand_newline_and_times() {
-        let frame = |patches: usize| vec![0.0; patches * PATCH_VALUES];
+        let frame = |patches: usize| vec![0u8; patches * PATCH_VALUES];
         let still = Visual {
             pairs: vec![(frame(8), None)],
             grid_h: 4,
             grid_w: 2,
             timestamps: Vec::new(),
+            id: 5,
         };
         let clip = Visual {
             pairs: vec![(frame(4), Some(frame(4))); 2],
             grid_h: 2,
             grid_w: 2,
             timestamps: vec![0.25, 1.25],
+            id: 9,
         };
         let tokens = [
             1,
@@ -765,6 +877,8 @@ mod tests {
             runs.iter().map(|r| r.start).collect::<Vec<_>>(),
             [2, 10, 14]
         );
+        // Each pair of a clip has its own name.
+        assert_eq!(runs.iter().map(|r| r.id).collect::<Vec<_>>(), [5, 9, 10]);
         assert!(runs[0].second.is_none() && runs[2].second.is_some());
         assert!(super::runs(&out[..12], &[&still, &clip]).is_err());
     }

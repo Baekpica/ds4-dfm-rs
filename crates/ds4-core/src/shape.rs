@@ -151,6 +151,7 @@ pub enum Variant {
     Intellect4 = 31,
     Glm54Vq = 32,
     Hy41FlashVq = 33,
+    Ling33FlashVq = 34,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -409,6 +410,7 @@ pub fn route_architecture(arch: Option<&[u8]>) -> ArchRoute {
         Some(b"iquest_q1") => ArchRoute::Fixed(Variant::IQuestQ1),
         Some(b"ling31_vq") => ArchRoute::Fixed(Variant::Ling31FlashVq),
         Some(b"ling32_vq") => ArchRoute::Fixed(Variant::Ling32FlashVq),
+        Some(b"ling33_vq") => ArchRoute::Fixed(Variant::Ling33FlashVq),
         Some(b"beam_vq") => ArchRoute::Fixed(Variant::BeamVq),
         Some(b"minimax_m3_vq") => ArchRoute::Fixed(Variant::MinimaxVq),
         Some(b"axk2_vq") => ArchRoute::Fixed(Variant::Axk2Vq),
@@ -447,6 +449,7 @@ pub fn shape_for_variant(v: Variant) -> Shape {
         Variant::DeepSeek41Flash => SHAPE_V41_FLASH,
         Variant::Ling31FlashVq => SHAPE_LING31_VQ,
         Variant::Ling32FlashVq => SHAPE_LING32_VQ,
+        Variant::Ling33FlashVq => SHAPE_LING33_VQ,
         Variant::BeamVq => SHAPE_BEAM_VQ,
         Variant::MinimaxVq => SHAPE_MINIMAX_VQ,
         Variant::Axk2Vq => SHAPE_AXK2_VQ,
@@ -1427,6 +1430,19 @@ pub(crate) const SHAPE_LING31_VQ: Shape = Shape {
 pub(crate) const SHAPE_LING32_VQ: Shape = Shape {
     name: "Ling-3.2-flash-VQ",
     variant: Variant::Ling32FlashVq,
+    ..SHAPE_LING31_VQ
+};
+
+// Ling-3.3-flash: Ling-3.2 with compressed sparse attention on the nine
+// attention layers, a trained 1M context and no MTP block. Its bundled DSpark
+// drafter (ling31_vq/layout.rs) is not a trunk layer.
+pub(crate) const SHAPE_LING33_VQ: Shape = Shape {
+    name: "Ling-3.3-flash-VQ",
+    variant: Variant::Ling33FlashVq,
+    n_layer: 72,
+    n_nextn_predict: 0,
+    rope_freq_base: 20_000_000.0,
+    rope_orig_ctx: 1_048_576,
     ..SHAPE_LING31_VQ
 };
 

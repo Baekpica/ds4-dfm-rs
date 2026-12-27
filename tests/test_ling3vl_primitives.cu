@@ -224,6 +224,26 @@ static void mrope(cudaStream_t stream, unsigned ctx, unsigned stride) {
     CUDA(cudaStreamSynchronize(stream));
     CUDA(cudaMemcpy(x.data(), d_x, x.size() * sizeof(float), cudaMemcpyDeviceToHost));
 
+    /* A block per row: the same F32 values, and BF16 ones rounded once. */
+    std::vector<__nv_bfloat16> x16(before.size());
+    for (size_t i = 0; i < x16.size(); i++) { x16[i] = __float2bfloat16_rn(before[i]); }
+    float *d_rows = upload(before.data(), before.size());
+    __nv_bfloat16 *d_x16 = upload(x16.data(), x16.size());
+    ling3vl_mrope_rows<float><<<ROWS, HEADS * HALF, 0, stream>>>(
+        d_rows, d_pos, d_inv, HEADS, STRIDE, OFFSET, HALF, 8u, 8u + 12u, 0u, attn);
+    ling3vl_mrope_rows<__nv_bfloat16><<<ROWS, HEADS * HALF, 0, stream>>>(
+        d_x16, d_pos, d_inv, HEADS, STRIDE, OFFSET, HALF, 8u, 8u + 12u, 0u, attn);
+    CUDA(cudaStreamSynchronize(stream));
+    std::vector<float> rows32(before.size());
+    CUDA(cudaMemcpy(rows32.data(), d_rows, rows32.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    CUDA(cudaMemcpy(x16.data(), d_x16, x16.size() * sizeof(x16[0]), cudaMemcpyDeviceToHost));
+    for (size_t i = 0; i < x.size(); i++) {
+        CHECK(rows32[i] == x[i]);
+        CHECK(__bfloat162float(x16[i]) == __bfloat162float(__float2bfloat16_rn(x[i])));
+    }
+    CUDA(cudaFree(d_x16));
+    CUDA(cudaFree(d_rows));
+
     for (unsigned r = 0; r < ROWS; r++) {
         for (unsigned h = 0; h < HEADS; h++) {
             const size_t base = ((size_t)r * HEADS + h) * STRIDE + OFFSET;

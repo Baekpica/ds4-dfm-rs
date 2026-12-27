@@ -18,6 +18,9 @@ fn root() -> PathBuf {
 // fixture adds the image and video wrappers the server expands.
 fn fixture(variant: Variant) -> Value {
     let text = match variant {
+        Variant::Ling33FlashVq => {
+            include_str!("../../../tests/fixtures/ling33/evaluation-token-ids.json")
+        }
         Variant::Ling32FlashVq => {
             include_str!("../../../tests/fixtures/ling32/evaluation-token-ids.json")
         }
@@ -126,6 +129,32 @@ fn release_32_parts() {
     );
     assert!(mtp.tensors.iter().all(|t| !t.name.starts_with("v.")));
     println!("LING32_RELEASE_PASS parts=72 tensors=107480");
+}
+
+#[test]
+#[ignore = "requires the Ling-3.3 release in DS4_LING31_MODEL; hashes every part, no GPU"]
+fn release_33_parts() {
+    // Set DS4_LING33_PROFILE=all12 to check the 12-bit alternates instead.
+    let root = root();
+    let id = identify_gguf(&root).unwrap();
+    assert_eq!(id.shape.variant, Variant::Ling33FlashVq);
+    assert_eq!((id.shape.n_layer, id.split_count), (72, 70));
+    ds4_core::validate_gguf(&root).unwrap();
+    let draft = TensorInventory::open_ling31(&root, ds4_core::Ling31Feature::Mtp).unwrap();
+    // 1,461 nonexpert tensors, 1,537 per trunk expert layer, 385 per draft
+    // expert layer, 52 other drafter tensors and the embedding.
+    assert_eq!(draft.shards.len(), 74);
+    assert_eq!(draft.tensors.len(), 1461 + 68 * 1537 + 3 * 385 + 52 + 1);
+    let last = draft.tensors.last().unwrap();
+    assert_eq!(last.name, "model.word_embeddings.weight");
+    let wide = draft
+        .tensors
+        .iter()
+        .filter(|t| t.name.ends_with(".mlp.vq_codebook") && t.dim[1] == 8192)
+        .count();
+    let all12 = std::env::var("DS4_LING33_PROFILE").as_deref() == Ok("all12");
+    assert_eq!(wide, if all12 { 0 } else { 8 });
+    println!("LING33_RELEASE_PASS parts=74 wide={wide}");
 }
 
 #[test]

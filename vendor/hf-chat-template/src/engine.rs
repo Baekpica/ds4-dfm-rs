@@ -43,7 +43,7 @@ pub(crate) fn build(source: String, cfg: &EngineConfig) -> Result<Environment<'s
     let _pycompat = cfg.pycompat;
     #[cfg(feature = "pycompat")]
     if _pycompat {
-        env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
+        env.set_unknown_method_callback(python_method);
     }
 
     // raise_exception(msg): abort the render carrying `msg`, marked so we can recover it as a
@@ -102,6 +102,25 @@ pub(crate) fn build(source: String, cfg: &EngineConfig) -> Result<Environment<'s
     env.add_template_owned("chat", source)?;
 
     Ok(env)
+}
+
+/// Python's `list.index`, which Ling-3.3's template orders tool results with,
+/// on top of the pycompat methods.
+#[cfg(feature = "pycompat")]
+fn python_method(
+    state: &minijinja::State,
+    value: &Value,
+    method: &str,
+    args: &[Value],
+) -> Result<Value, Error> {
+    if method != "index" || value.kind() != minijinja::value::ValueKind::Seq {
+        return minijinja_contrib::pycompat::unknown_method_callback(state, value, method, args);
+    }
+    let (what,): (Value,) = minijinja::value::from_args(args)?;
+    let found = value.try_iter()?.position(|item| item == what);
+    found
+        .map(Value::from)
+        .ok_or_else(|| Error::new(ErrorKind::InvalidOperation, "value is not in list"))
 }
 
 /// Rewrite `transformers`' `{% generation %}` / `{% endgeneration %}` block into an unconditional

@@ -83,6 +83,18 @@ int main() {
         CK(cudaMemcpy(xe.data(), in.xe, xe.size(), cudaMemcpyDeviceToHost));
         CK(cudaMemcpy(scale.data(), in.xscale, scale.size() * 4, cudaMemcpyDeviceToHost));
 
+        // Chained products of the same input: the second starts beside the first.
+        float *pair[2];
+        for (float *&p : pair) { CK(cudaMalloc(&p, y.size() * 4)); CK(cudaMemset(p, 0xff, y.size() * 4)); }
+        CK(glmvq_q4f8_gemm(dw, in, pair[0], c.rows, c.cols, c.tokens, 0));
+        CK(glmvq_q4f8_gemm(dw, in, pair[1], c.rows, c.cols, c.tokens, 0, GLMVQ_LAUNCH_PDL));
+        for (float *p : pair) {
+            std::vector<float> chained(y.size());
+            CK(cudaMemcpy(chained.data(), p, y.size() * 4, cudaMemcpyDeviceToHost));
+            if (memcmp(chained.data(), y.data(), y.size() * 4)) { printf("  a chained product differs\n"); failures++; }
+            CK(cudaFree(p));
+        }
+
         // Sampled outputs, every token tail included.
         double err = 0, ref2 = 0, rerr = 0, rref2 = 0;
         for (uint32_t i = 0; i < 2048; i++) {

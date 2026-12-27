@@ -27,9 +27,31 @@ int ds4_gpu_l31_router(ds4_gpu_tensor *ids, ds4_gpu_tensor *weights, const ds4_g
 /* Best-effort read-ahead for the directly mapped vision sidecar. */
 void ds4_gpu_l32_prefetch(const void *map, uint64_t bytes);
 
+/* `rows` F32 patch rows of a frame's bytes from `skip` on, by the channel
+ * table; F32 values as BF16 from `skip` on. */
+int ds4_gpu_l32_patches(ds4_gpu_tensor *out, const ds4_gpu_tensor *bytes, const ds4_gpu_tensor *table, uint64_t skip,
+    uint32_t rows);
+int ds4_gpu_l32_narrow(ds4_gpu_tensor *out, uint64_t skip, const ds4_gpu_tensor *in, uint64_t count);
+
 /* A Ling-3.2 frame pair is one unmasked vision segment. */
 int ds4_gpu_l32_vit_attn(ds4_gpu_tensor *out, const ds4_gpu_tensor *qkv, ds4_gpu_tensor *q,
     ds4_gpu_tensor *kv, const ds4_gpu_tensor *start, const ds4_gpu_tensor *end, uint32_t rows);
+
+/* The tower with one pass between products (cuda/l32_vit_rows.cuh); the
+ * offsets name F32 vectors in the mapped file. Rows out are the next
+ * product's BF16 input. DS4_LING32_VIT_FUSED=0 keeps a pass per step. */
+typedef enum { DS4_L32_GELU_TANH, DS4_L32_GELU_EXACT } ds4_l32_gelu;
+int ds4_gpu_l32_vit_fuses(void);
+/* `x` NULL: `hidden` is normed as it is. */
+int ds4_gpu_l32_vit_norm(ds4_gpu_tensor *out, ds4_gpu_tensor *hidden, const ds4_gpu_tensor *x, const void *map,
+    uint64_t size, uint64_t bias, uint64_t gain, uint64_t shift, uint32_t rows, float eps);
+/* Rows `first`..`first + n` of `rows` into BF16 planes: q, then k and v. */
+int ds4_gpu_l32_vit_qkv(ds4_gpu_tensor *q, ds4_gpu_tensor *kv, const ds4_gpu_tensor *qkv, const void *map,
+    uint64_t size, uint64_t bias, const ds4_gpu_tensor *height, const ds4_gpu_tensor *width, uint32_t first,
+    uint32_t n, uint32_t rows, float base);
+int ds4_gpu_l32_vit_planes(ds4_gpu_tensor *out, const ds4_gpu_tensor *q, const ds4_gpu_tensor *kv, uint32_t rows);
+int ds4_gpu_l32_vit_gelu(ds4_gpu_tensor *out, const ds4_gpu_tensor *x, const void *map, uint64_t size, uint64_t bias,
+    uint32_t rows, uint32_t width, ds4_l32_gelu form);
 
 /* Routed-expert scratch for `rows` (prefill FP8 planes, decode/verify items
  * and the per-layer device routing tables). */
@@ -45,13 +67,26 @@ void ds4_gpu_l31_moe_free(ds4_l31_moe *moe);
 int ds4_gpu_l31_moe(ds4_l31_moe *moe, ds4_gpu_tensor *out, const ds4_gpu_tensor *input,
     ds4_gvq_rows in_rows, const ds4_gpu_tensor *selected, const ds4_gpu_tensor *weights,
     const uint32_t *matrices, uint32_t rows, float clamp, const ds4_gpu_tensor *shared);
+/* ds4_gpu_l31_moe of a wide chunk straight into the compact BF16 residual
+ * `cur` and the next norm: no rows of its own. `shared` holds BF16 rows and
+ * `weight` indexes the RMS norm. ds4_gpu_l31_moe_sinks: `rows` can take it. */
+typedef struct {
+    ds4_gpu_tensor *cur, *norm;
+    ds4_gvq_rows norm_rows;
+    uint32_t weight;
+    float eps;
+} ds4_l31_moe_sink;
+int ds4_gpu_l31_moe_sinks(const ds4_l31_moe *moe, uint32_t rows);
+int ds4_gpu_l31_moe_residual(ds4_l31_moe *moe, const ds4_l31_moe_sink *sink, const ds4_gpu_tensor *input,
+    ds4_gvq_rows in_rows, const ds4_gpu_tensor *selected, const ds4_gpu_tensor *weights,
+    const uint32_t *matrices, uint32_t rows, float clamp, const ds4_gpu_tensor *shared);
 
 /* SwiGLU and fused Q4_K gate/up (decode/verify widths) in Ling's clamp form. */
 int ds4_gpu_l31_swiglu(ds4_gpu_tensor *out, const ds4_gpu_tensor *gate,
     const ds4_gpu_tensor *up, uint32_t rows, uint32_t width, float limit, ds4_gvq_rows out_rows);
 int ds4_gpu_l31_gate_up(ds4_gvq_ctx *ctx, ds4_gpu_tensor *mid, uint32_t gate, uint32_t up,
     const ds4_gpu_tensor *input, uint32_t rows, float limit);
-int ds4_gpu_l31_mlp(ds4_gvq_ctx *ctx, ds4_gpu_tensor *out, uint32_t down,
+int ds4_gpu_l31_mlp(ds4_gvq_ctx *ctx, ds4_gpu_tensor *out, ds4_gvq_rows out_rows, uint32_t down,
     const ds4_gpu_tensor *gate, const ds4_gpu_tensor *up, uint32_t rows, float limit);
 
 /* BF16 k_b [heads][latent][nope] and v_b [heads][value][latent] from the FP8
@@ -109,7 +144,7 @@ typedef enum {
  * `weight`) as F32 or BF16 rows, bit-identical to the separate add,
  * rounding and RMS kernels. */
 int ds4_gpu_l31_residual_rms(ds4_gvq_ctx *ctx, ds4_gpu_tensor *cur, const ds4_gpu_tensor *branch,
-    ds4_gpu_tensor *norm, ds4_gvq_rows norm_rows, ds4_l31_residual mode,
+    ds4_gvq_rows branch_rows, ds4_gpu_tensor *norm, ds4_gvq_rows norm_rows, ds4_l31_residual mode,
     uint32_t weight, uint32_t rows, uint32_t width, float eps);
 /* Add the last branch to compact cur and restore each original F32 row. */
 int ds4_gpu_l31_residual_unpack(ds4_gpu_tensor *cur, const ds4_gpu_tensor *branch,

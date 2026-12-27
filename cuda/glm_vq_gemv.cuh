@@ -12,7 +12,7 @@
  * differs from cuBLAS, and outputs keep their BF16 (or F32) boundary. */
 enum glmvq_dot_math { GLMVQ_DOT_BF16, GLMVQ_DOT_F32 };
 enum { GLMVQ_DOT_WARPS = 8, GLMVQ_DOT_VECTOR = 8, GLMVQ_DOT_SPLIT = 8,
-       GLMVQ_DOT_WIDE_ROWS = 4096, GLMVQ_DOT_SPLIT_COLS = 2048, GLMVQ_DOT_TOKENS = 4 };
+       GLMVQ_DOT_WIDE_ROWS = 4096, GLMVQ_DOT_SPLIT_COLS = 2048, GLMVQ_DOT_TOKENS = 4, GLMVQ_DOT_WIDE_TOKENS = 8 };
 
 __device__ __forceinline__ float glmvq_bf16_lo(uint32_t w) { return __uint_as_float(w << 16); }
 __device__ __forceinline__ float glmvq_bf16_hi(uint32_t w) { return __uint_as_float(w & 0xffff0000u); }
@@ -31,8 +31,8 @@ __device__ __forceinline__ float glmvq_dot8(uint4 w, float4 a, float4 b, float s
 }
 
 // `split` warps share a row (few-row matrices); the partials add in warp order.
-// MTP verify rows (NT up to 4) reuse each weight load; every token keeps the
-// one-token FMA and reduction order.
+// Verify rows (NT up to 4, or 8 where a family asks) reuse each weight load;
+// every token keeps the one-token FMA and reduction order.
 template <glmvq_dot_math MATH, uint32_t NT>
 __global__ void __launch_bounds__(GLMVQ_DOT_WARPS * 32) glmvq_bf16_dot(
         const __nv_bfloat16 *weight, const float *input, float *output,
@@ -95,12 +95,16 @@ static void glmvq_bf16_launch(const void *weight, const float *input, float *out
 static cudaError_t glmvq_bf16_decode(const void *weight, const float *input, float *output,
         uint32_t rows, uint32_t cols, glmvq_dot_math math, cudaStream_t stream, uint32_t tokens = 1,
         glmvq_launch launch = GLMVQ_LAUNCH_PLAIN) {
-    if (!rows || !tokens || tokens > GLMVQ_DOT_TOKENS || !glmvq_bf16_fits(weight, input, output, cols)) {
+    if (!rows || !tokens || tokens > GLMVQ_DOT_WIDE_TOKENS || !glmvq_bf16_fits(weight, input, output, cols)) {
         return cudaErrorInvalidValue;
     }
     // Few long rows split across a block's warps so every SM has work.
     const uint32_t split = rows < GLMVQ_DOT_WIDE_ROWS && cols >= GLMVQ_DOT_SPLIT_COLS ? GLMVQ_DOT_SPLIT : 1;
-    if (math == GLMVQ_DOT_F32 && tokens == 1) {
+    if (tokens > GLMVQ_DOT_TOKENS) {
+        constexpr uint32_t NT = GLMVQ_DOT_WIDE_TOKENS;
+        const auto run = math == GLMVQ_DOT_F32 ? glmvq_bf16_launch<GLMVQ_DOT_F32, NT> : glmvq_bf16_launch<GLMVQ_DOT_BF16, NT>;
+        run(weight, input, output, rows, cols, split, tokens, stream, launch);
+    } else if (math == GLMVQ_DOT_F32 && tokens == 1) {
         glmvq_bf16_launch<GLMVQ_DOT_F32, 1>(weight, input, output, rows, cols, split, tokens, stream, launch);
     } else if (math == GLMVQ_DOT_F32) {
         glmvq_bf16_launch<GLMVQ_DOT_F32, GLMVQ_DOT_TOKENS>(weight, input, output, rows, cols, split, tokens, stream, launch);

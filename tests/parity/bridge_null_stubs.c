@@ -192,8 +192,8 @@ int ds4_session_sync_ling3vl(ds4_session *s, const ds4_tokens *prompt,
 }
 int ds4_session_sync_ling32(ds4_session *s, const ds4_tokens *prompt,
                             const ds4_ling32_span *spans, uint32_t count,
-                            char *err, size_t errlen) {
-    (void)s; (void)prompt; (void)spans; (void)count; (void)err; (void)errlen;
+                            uint32_t *kept, char *err, size_t errlen) {
+    (void)s; (void)prompt; (void)spans; (void)count; (void)kept; (void)err; (void)errlen;
     STUB("ds4_session_sync_ling32");
 }
 int ds4_session_sync_step37(ds4_session *s, const ds4_tokens *prompt,
@@ -313,6 +313,11 @@ int ds4_session_ling31_trial(ds4_session *s, int first, int max_tokens,
 int ds4_session_ling31_commit(ds4_session *s, int keep, char *err, size_t len) {
     (void)s; (void)keep; (void)err; (void)len;
     STUB("ds4_session_ling31_commit");
+}
+
+int ds4_session_ling33_propose(ds4_session *s, int first, float *confidence, int cap, char *err, size_t len) {
+    (void)s; (void)first; (void)confidence; (void)cap; (void)err; (void)len;
+    STUB("ds4_session_ling33_propose");
 }
 int ds4_session_hy4_trial(ds4_session *s, int first, int max_tokens,
                           int *tokens, int *target, int cap, char *err, size_t len) {

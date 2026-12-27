@@ -70,6 +70,7 @@ New families implement step 1 in their trial and call the shared step 2.
 | GLM-5.3, GLM-5.3 VQ | serial, banks | embedded MTP |
 | GLM-5.4 hVQ | serial | embedded MTP, up to 2 drafts, as many as the predictor is sure of |
 | Ling-3.1 VQ | serial, banks | embedded MTP |
+| [Ling-3.3 VQ](../models/ling33-flash-vq.md#dspark) | serial | DSpark, five proposals, as many verified as its confidence head finds worth their row |
 | IQuest-Q1 | serial, banks | embedded MTP |
 | dots3 | serial | embedded MTP |
 | Step-3.7, Inkling | serial (Step also banks) | MTP sidecar |

@@ -166,8 +166,10 @@ typedef struct {
 } ds4_bridge_inkling_audio;
 
 typedef struct {
-    const float *first;  /* borrowed [grid_h*grid_w,768] patch rows */
-    const float *second; /* the pair's other frame; NULL repeats first */
+    const uint8_t *first;  /* borrowed [grid_h*grid_w,768] patch rows of bytes */
+    const uint8_t *second; /* the pair's other frame; NULL repeats first */
+    const float *norm;     /* borrowed [3,256]: the value of a byte per channel */
+    uint64_t id;           /* names the pixels: equal ids, equal frames */
     uint32_t token_offset;
     uint32_t grid_h;
     uint32_t grid_w;
@@ -213,10 +215,11 @@ int ds4_bridge_sync_step37(ds4_bridge_session *s,
                             const int32_t *tokens, int n_tokens,
                             const ds4_bridge_step37_pixels *crops, uint32_t crop_count,
                             char *err, size_t errlen);
+/* `kept` takes the prompt rows the live state still held. */
 int ds4_bridge_sync_ling32(ds4_bridge_session *s,
                            const int32_t *tokens, int n_tokens,
                            const ds4_bridge_ling32_span *spans, uint32_t count,
-                           char *err, size_t errlen);
+                           uint32_t *kept, char *err, size_t errlen);
 int ds4_bridge_sync_inkling(ds4_bridge_session *s,
                              const int32_t *tokens, int n_tokens,
                              const ds4_bridge_inkling_pixels *images, uint32_t image_count,
@@ -240,6 +243,8 @@ int ds4_bridge_ling31_trial(ds4_bridge_session *s, int32_t first, int32_t max_to
                             int32_t *tokens, int32_t *target, int32_t cap,
                             char *err, size_t errlen);
 int ds4_bridge_ling31_commit(ds4_bridge_session *s, int32_t keep, char *err, size_t errlen);
+int ds4_bridge_ling33_propose(ds4_bridge_session *s, int32_t first, float *confidence, int32_t cap,
+                              char *err, size_t errlen);
 int ds4_bridge_gemma4_trial(ds4_bridge_session *s, int32_t first, int32_t max_tokens,
         int32_t *tokens, int32_t *target, int32_t cap, char *err, size_t errlen);
 int ds4_bridge_gemma4_commit(ds4_bridge_session *s, int32_t keep, char *err, size_t errlen);

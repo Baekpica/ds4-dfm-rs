@@ -287,17 +287,19 @@ pub trait DecodeIo {
         }
         Err(GenerateError::Unsupported("audio encoder is not loaded"))
     }
+    /// Every media kind; the prompt rows a live state kept, where the family
+    /// reports them.
     fn sync_mimo_prompt(
         &mut self,
         tokens: &[i32],
         images: &[VisionPromptInput],
         audios: &[AudioPromptInput],
         videos: &[VisionPromptInput],
-    ) -> Result<(), GenerateError> {
+    ) -> Result<i32, GenerateError> {
         if !videos.is_empty() {
             return Err(GenerateError::Unsupported("video input requires MiMo"));
         }
-        self.sync_media_prompt(tokens, images, audios)
+        self.sync_media_prompt(tokens, images, audios).map(|()| 0)
     }
     fn sync(&mut self, tokens: &[i32]) -> Result<(), GenerateError>;
     /// Start this request's reuse trace. A corrective retry re-syncs inside
@@ -1351,9 +1353,9 @@ pub fn generation_blocked(parsed: &ParsedRequest, model_id: i32) -> Option<&'sta
             syntax,
             ModelSyntax::Mimo2 | ModelSyntax::MinimaxVq | ModelSyntax::Hy4
         )
-        && model_id != ds4_core::Variant::Ling32FlashVq as i32
+        && !ds4_core::ling32_media::serves(model_id)
     {
-        return Some("video input requires MiMo, MiniMax, Hy4 or Ling-3.2");
+        return Some("video input requires MiMo, MiniMax, Hy4 or Ling-3.2 and later");
     }
     // Inkling-2 keeps Inkling's syntax but has no audio tower.
     if !parsed.audios.is_empty() && model_id == ds4_core::Variant::Inkling2SmallVq as i32 {
@@ -2268,7 +2270,7 @@ fn prepare_media(
     if syntax_for_model_id(engine.model_id()) == ModelSyntax::MinimaxVq {
         return prepare_minimax(engine, parsed, tokens, None).map_err(PrepareError::generation);
     }
-    if engine.model_id() == ds4_core::Variant::Ling32FlashVq as i32 {
+    if ds4_core::ling32_media::serves(engine.model_id()) {
         return prepare_ling32(engine, parsed, tokens);
     }
     if !parsed.videos.is_empty() {
@@ -2496,18 +2498,23 @@ fn prepare_ling32(
     tokens: Vec<i32>,
 ) -> Result<MediaPrompt, GenerateError> {
     use ds4_core::ling32_media;
-    // The message below states the limit.
-    const _: () = assert!(ling32_media::MEDIA_ROWS == 16_384);
     if !parsed.audios.is_empty() {
         return Err(GenerateError::Unsupported(
-            "audio input is not supported by Ling-3.2",
+            "audio input is not supported by Ling",
         ));
     }
     if !engine.has_vision() {
         return Err(GenerateError::BadRequest(
-            "Ling-3.2 serves images and video at contexts up to 262,144 only",
+            "this boot serves text only: Ling-3.2 takes media at contexts up to 262,144",
         ));
     }
+    let limits = ling32_media::Limits::of(
+        if engine.model_id() == ds4_core::Variant::Ling33FlashVq as i32 {
+            ds4_core::Variant::Ling33FlashVq
+        } else {
+            ds4_core::Variant::Ling32FlashVq
+        },
+    );
     let mut vision = Vec::new();
     for message in &parsed.messages {
         for part in &message.parts {
@@ -2515,7 +2522,7 @@ fn prepare_ling32(
                 continue;
             };
             let visual = if is_video {
-                ling32_media::video(data)
+                ling32_media::video(data, limits)
             } else {
                 ling32_media::image(data)
             }
@@ -2535,9 +2542,9 @@ fn prepare_ling32(
         .iter()
         .map(|v| v.pairs.len() * v.pair_tokens() as usize)
         .sum();
-    if rows > ling32_media::MEDIA_ROWS as usize {
+    if rows > limits.rows as usize {
         return Err(GenerateError::BadRequest(
-            "Ling-3.2 media exceed 16,384 placeholder rows",
+            "media exceed one request's placeholder rows (Ling-3.2: 16,384, Ling-3.3: 36,864)",
         ));
     }
     let tokens = ling32_media::expand(&tokens, &visuals, |text| {
@@ -3002,9 +3009,7 @@ pub(crate) fn generate_terminal_prepared(
     let sync_result = if let Some(rows) = &parsed.prompt_embeds {
         engine.sync_glm_embeddings(&tokens, rows).map(|()| 0)
     } else if !vision.is_empty() || !audios.is_empty() || !videos.is_empty() {
-        engine
-            .sync_mimo_prompt(&tokens, &vision, &audios, &videos)
-            .map(|()| 0)
+        engine.sync_mimo_prompt(&tokens, &vision, &audios, &videos)
     } else if tool_replay {
         engine.sync_tool_replay_prompt(&prompt, &tokens)
     } else {
@@ -5119,6 +5124,7 @@ impl DecodeIo for NativeDecode<'_> {
         audios: &[AudioPromptInput],
     ) -> Result<(), GenerateError> {
         self.sync_mimo_prompt(tokens, images, audios, &[])
+            .map(|_| ())
     }
 
     fn sync_mimo_prompt(
@@ -5127,7 +5133,7 @@ impl DecodeIo for NativeDecode<'_> {
         images: &[VisionPromptInput],
         audios: &[AudioPromptInput],
         videos: &[VisionPromptInput],
-    ) -> Result<(), GenerateError> {
+    ) -> Result<i32, GenerateError> {
         if !videos.is_empty() && syntax_for_model_id(self.model_id()) != ModelSyntax::Mimo2 {
             return Err(GenerateError::Unsupported("video input requires MiMo"));
         }
@@ -5176,22 +5182,27 @@ impl DecodeIo for NativeDecode<'_> {
             .collect::<Vec<_>>();
         let started = Instant::now();
         let session = self.session()?;
+        let mut kept = 0;
         let result = if !hy4.is_empty() {
             session.sync_hy4_media(&tokens, &hy4)
         } else if !minimax.is_empty() {
             session.sync_minimax_media(&tokens, &minimax)
         } else if !ling32.is_empty() {
-            session.sync_ling32_media(&tokens, &ling32)
+            session
+                .sync_ling32_media(&tokens, &ling32)
+                .map(|rows| kept = rows as i32)
         } else if videos_in.is_empty() {
             session.sync_media(&tokens, &images, &audios)
         } else {
             session.sync_mimo(&tokens, &images, &audios, &videos_in, &packed)
         }
         .map_err(|error| GenerateError::Engine(error.to_string()));
-        if result.is_ok() {
-            self.prompt_sync_elapsed = Some(started.elapsed());
+        result?;
+        self.prompt_sync_elapsed = Some(started.elapsed());
+        if kept > 0 {
+            self.reuse = ReuseTaken::Partial;
         }
-        result
+        Ok(kept)
     }
 
     fn native_graph_fit(&self, ctx: i32) -> Option<NativeGraphFit> {

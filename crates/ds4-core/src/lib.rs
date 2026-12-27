@@ -352,6 +352,8 @@ impl Default for OpenTuning {
 /// Validate common draft controls before metadata validation or GPU allocation.
 /// Native L31_MTP_DRAFTS: each draft adds one 276 MiB KDA journal slot.
 const LING31_MTP_DRAFTS: i32 = 3;
+/// Ling-3.3's DSpark block proposes five tokens (DS4_L33_BLOCK).
+const LING33_DSPARK_DRAFTS: i32 = 5;
 /// Native G4_MTP_DRAFTS: the Gemma-4 drafter's four layers, up to six draft
 /// steps (`G4_MTP_DRAFTS` in ds4_gemma4_plan.h; the checkpoint's
 /// num_assistant_tokens is 6).
@@ -377,12 +379,22 @@ struct Inkling2Spans {
 }
 
 /// `check_mtp_draft` for a known artifact: Hy4-flash's DFly2 has five slots
-/// where Hy4.1-flash's DFly2.1 has seven.
+/// where Hy4.1-flash's DFly2.1 has seven, and Ling-3.1 and 3.2 draft with
+/// their MTP block where 3.3 has DSpark.
 pub fn check_draft(variant: Variant, family: ModelFamily, draft: i32) -> Result<()> {
     if variant == Variant::Hy4FlashMxq && draft > 5 {
         return Err(Error {
             code: 1,
             message: "Hy4 DFly2 provides five proposals per block".into(),
+        });
+    }
+    if family == ModelFamily::Ling31Vq
+        && variant != Variant::Ling33FlashVq
+        && draft > LING31_MTP_DRAFTS
+    {
+        return Err(Error {
+            code: 1,
+            message: "Ling-3.1 and 3.2 accept at most three recursive draft tokens".into(),
         });
     }
     check_mtp_draft(family, draft)
@@ -405,8 +417,8 @@ pub fn check_mtp_draft(family: ModelFamily, draft: i32) -> Result<()> {
         && draft > glm_mtp::DRAFT_MAX
     {
         "GLM-5.3 accepts at most three recursive draft tokens"
-    } else if family == ModelFamily::Ling31Vq && draft > LING31_MTP_DRAFTS {
-        "Ling-3.1 accepts at most three recursive draft tokens"
+    } else if family == ModelFamily::Ling31Vq && draft > LING33_DSPARK_DRAFTS {
+        "Ling-3.3 DSpark proposes at most five tokens per block"
     } else if family == ModelFamily::Gemma4Vq && draft > GEMMA4_MTP_DRAFTS {
         "Gemma-4 accepts at most six recursive draft tokens"
     } else if family == ModelFamily::MinimaxVq && draft > MINIMAX_MTP_DRAFTS {
@@ -2304,15 +2316,15 @@ impl Model {
             tuning.vision_path =
                 minimax_vq::vision_path(Path::new(path)).map(|p| p.to_string_lossy().into_owned());
         }
-        // So does Ling-3.2 (read only while media encodes), at contexts that
-        // serve media.
-        let ling32_media = tuning.serving_budget.as_ref().map_or(true, |req| {
+        // So do Ling-3.2 and 3.3 (read only while media encodes), at contexts
+        // that serve media.
+        let ling_media = tuning.serving_budget.as_ref().map_or(true, |req| {
             serving::serves_media(
                 serving_caps(identified.shape.family, identified.shape.variant),
                 req.ctx,
             )
         });
-        if identified.shape.variant == Variant::Ling32FlashVq && ling32_media {
+        if ling32_media::serves(identified.shape.variant as i32) && ling_media {
             tuning.vision_path = ling31_vq::vision_part(Path::new(path))
                 .map_err(|e| Error {
                     code: 1,
@@ -3396,13 +3408,14 @@ impl Session<'_> {
         Ok(())
     }
 
-    /// Ling-3.2 media: every placeholder run of `tokens` (a still, or one
-    /// frame pair of a video) through the tower, then a prefill from row 0.
+    /// Ling-3.2 media: the placeholder runs of `tokens` (a still, or one
+    /// frame pair of a video) past what the live state keeps through the
+    /// tower, then a prefill from there. Returns the rows it kept.
     pub fn sync_ling32_media(
         &mut self,
         tokens: &TokenBuffer,
         visuals: &[&ling32_media::Visual],
-    ) -> Result<()> {
+    ) -> Result<u32> {
         self.check_sync(tokens)?;
         let ids = tokens.as_slice();
         let runs =
@@ -3411,13 +3424,16 @@ impl Session<'_> {
             .iter()
             .map(|run| ds4_sys::ds4_bridge_ling32_span {
                 first: run.first.as_ptr(),
-                second: run.second.map_or(std::ptr::null(), <[f32]>::as_ptr),
+                second: run.second.map_or(std::ptr::null(), <[u8]>::as_ptr),
+                norm: ling32_media::norm_table(run.norm).as_ptr().cast(),
+                id: run.id,
                 token_offset: run.start,
                 grid_h: run.grid_h,
                 grid_w: run.grid_w,
             })
             .collect();
         let mut err = [0u8; 512];
+        let mut kept = 0;
         // The frames stay borrowed until this synchronous encode and refill
         // returns; native keeps only the span geometry.
         let rc = unsafe {
@@ -3427,6 +3443,7 @@ impl Session<'_> {
                 ids.len() as i32,
                 spans.as_ptr(),
                 spans.len() as u32,
+                &mut kept,
                 err.as_mut_ptr().cast(),
                 err.len(),
             )
@@ -3436,7 +3453,7 @@ impl Session<'_> {
             return Err(fail(rc, &err));
         }
         self.host.replace_checkpoint(ids);
-        Ok(())
+        Ok(kept)
     }
 
     fn encode_mimo_vision(
@@ -4408,11 +4425,13 @@ impl Session<'_> {
             self.host.generation = self.native_generation();
             return Err(fail(rc, &err));
         }
-        // The DSpark gate's measured rates belong to the runtime, not to the
-        // restored tokens.
+        // What drafting measured belongs to the runtime, not to the restored
+        // tokens.
         let gate = std::mem::take(&mut self.host.dspark_gate);
+        let depth = std::mem::take(&mut self.host.draft_depth);
         self.host = saved.clone();
         self.host.dspark_gate = gate;
+        self.host.draft_depth = depth;
         self.host.generation = self.native_generation();
         Ok(())
     }
@@ -5291,6 +5310,18 @@ mod tests {
         _max: i32,
         _tokens: *mut i32,
         _target: *mut i32,
+        _cap: i32,
+        _err: *mut c_char,
+        _errlen: usize,
+    ) -> i32 {
+        0
+    }
+
+    #[no_mangle]
+    extern "C" fn ds4_bridge_ling33_propose(
+        _s: *mut ds4_bridge_session,
+        _first: i32,
+        _confidence: *mut f32,
         _cap: i32,
         _err: *mut c_char,
         _errlen: usize,

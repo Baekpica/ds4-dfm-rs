@@ -232,9 +232,11 @@ __global__ void glmvq_kda_prep(float *qn, float *kn, float *vv, float *gl, float
  *           U = T beta V, W = T beta K e^G, T = (I + beta K K^T e^(G_t - G_s))^-1 (strict lower)
  *
  * Arithmetic: q/k/v, beta and the log decay equal the recurrence's bit for
- * bit; k stays F32 (it feeds the state), q is kept as F16. Records are F16
- * except U; the scan rounds the state to F16 per chunk and splits V' into
- * two F16 halves. Every product accumulates in F32. */
+ * bit; k stays F32 (it feeds the state), q is kept as F16. Records are F16;
+ * the scan rounds the state to F16 per chunk and splits V' into two F16
+ * halves. Every product accumulates in F32. The scan runs at DRAM speed, so
+ * a record's size is its time: U in F32 took 12% longer and moved the state
+ * error from 2.9e-4 to 2.1e-4, below the outputs' BF16 rounding (1.4e-3). */
 enum { GLMVQ_KC = 64, GLMVQ_KINPUT = GLMVQ_KC / 4 * 32, GLMVQ_KLOCAL = GLMVQ_KINPUT + 32,
        GLMVQ_KSCAN = 256, GLMVQ_KAROW = GLMVQ_KC + 1,
        GLMVQ_KTILES = (GLMVQ_KC / 4) * (GLMVQ_KC / 4 + 1) / 2, GLMVQ_KSUB = 16 };
@@ -245,8 +247,8 @@ enum : uint32_t {
     GLMVQ_KR_KT = GLMVQ_KR_QT + GLMVQ_KC * GLMVQ_KDA_DIM * 2,  // F16 [k][t] k e^(G_last - G)
     GLMVQ_KR_WN = GLMVQ_KR_KT + GLMVQ_KC * GLMVQ_KDA_DIM * 2,  // F16 [t][k] -W
     GLMVQ_KR_MQ = GLMVQ_KR_WN + GLMVQ_KC * GLMVQ_KDA_DIM * 2,  // F16 [t][s] causal q.k e^(G_t - G_s)
-    GLMVQ_KR_U = GLMVQ_KR_MQ + GLMVQ_KC * GLMVQ_KC * 2,        // F32 [t][v] U
-    GLMVQ_KR_DL = GLMVQ_KR_U + GLMVQ_KC * GLMVQ_KDA_DIM * 4,   // F32 [k] e^G_last
+    GLMVQ_KR_U = GLMVQ_KR_MQ + GLMVQ_KC * GLMVQ_KC * 2,        // F16 [t][v] U
+    GLMVQ_KR_DL = GLMVQ_KR_U + GLMVQ_KC * GLMVQ_KDA_DIM * 2,   // F32 [k] e^G_last
     GLMVQ_KR_BYTES = GLMVQ_KR_DL + GLMVQ_KDA_DIM * 4 };
 
 // q (F16; v as BF16 once q is spent), k and G (F32), A/T and beta: one CTA
@@ -302,6 +304,21 @@ __global__ void __launch_bounds__(THREADS, 1) glmvq_kda_local(uint8_t *records,
     const uint32_t t0 = chunk * C, n = min((uint32_t)C, rows - t0);
     const uint64_t width = (uint64_t)heads * D;
     uint8_t *rec = records + ((uint64_t)chunk * heads + head) * GLMVQ_KR_BYTES;
+
+    // Every row the unit reads leaves DRAM at once: loaded in turn, q, k, v
+    // and the decay each waited for a round trip.
+    if (tid < GLMVQ_KINPUT && lane % (128 / sizeof(Q) / 4) == 0) {
+        const uint64_t pc = (uint64_t)head * D + lane * 4;
+        #pragma unroll
+        for (uint32_t j = 0; j < 4; j++) {
+            const uint32_t at = chunk * C + 4 * warp + j;
+            if (at >= rows) { break; }
+            asm volatile("prefetch.global.L2 [%0];" :: "l"(q_raw + (uint64_t)at * width + pc));
+            asm volatile("prefetch.global.L2 [%0];" :: "l"(k_raw + (uint64_t)at * width + pc));
+            asm volatile("prefetch.global.L2 [%0];" :: "l"(v_raw + (uint64_t)at * width + pc));
+            asm volatile("prefetch.global.L2 [%0];" :: "l"(forget + (uint64_t)at * width + pc));
+        }
+    }
 
     // Inputs as the recurrence computes them. Warp w takes tokens 4w..4w+3 and
     // lane l dims 4l..4l+3: the conv window is 7 raw rows and the recurrence's
@@ -563,15 +580,15 @@ __global__ void __launch_bounds__(THREADS, 1) glmvq_kda_local(uint8_t *records,
             }
         }
         __half *wn = (__half *)(rec + GLMVQ_KR_WN);
-        float *u = (float *)(rec + GLMVQ_KR_U);
+        __half *u = (__half *)(rec + GLMVQ_KR_U);
         #pragma unroll
         for (uint32_t i = 0; i < 4; i++) {
             const uint32_t t = tb + i;
             const bool valid = t < n;
             *(uint2 *)(wn + t * D + db) = valid ? make_uint2(glmvq_h2(-aw[i][0], -aw[i][1]), glmvq_h2(-aw[i][2], -aw[i][3]))
                 : make_uint2(0, 0);
-            *(float4 *)(u + t * D + db) = valid ? make_float4(au[i][0], au[i][1], au[i][2], au[i][3])
-                : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            *(uint2 *)(u + t * D + db) = valid ? make_uint2(glmvq_h2(au[i][0], au[i][1]), glmvq_h2(au[i][2], au[i][3]))
+                : make_uint2(0, 0);
         }
     }
 }
@@ -610,15 +627,15 @@ __global__ void glmvq_kda_tail(float *q_tail, float *k_tail, float *v_tail,
 
 // Shared staging rows are padded by 16 bytes: an 8-row ldmatrix then
 // touches 32 distinct banks (row stride 68 or 36 words).
-enum { GLMVQ_KS_WIDE = GLMVQ_KDA_DIM + 8, GLMVQ_KS_NARROW = GLMVQ_KC + 8, GLMVQ_KS_UROW = GLMVQ_KDA_DIM + 4 };
+enum { GLMVQ_KS_WIDE = GLMVQ_KDA_DIM + 8, GLMVQ_KS_NARROW = GLMVQ_KC + 8 };
 enum : uint32_t {
     GLMVQ_KS_WN = 0,                                            // F16 [t][k]
     GLMVQ_KS_QT = GLMVQ_KS_WN + GLMVQ_KC * GLMVQ_KS_WIDE * 2,   // F16 [t][k]
     GLMVQ_KS_MQ = GLMVQ_KS_QT + GLMVQ_KC * GLMVQ_KS_WIDE * 2,   // F16 [t][s]; output BF16 [t][v] later
     GLMVQ_KS_KT = GLMVQ_KS_MQ + GLMVQ_KC * GLMVQ_KS_NARROW * 2, // F16 [k][t]
     GLMVQ_KS_DL = GLMVQ_KS_KT + GLMVQ_KDA_DIM * GLMVQ_KS_NARROW * 2,
-    GLMVQ_KS_U = GLMVQ_KS_DL + GLMVQ_KDA_DIM * 4,                  // F32 [t][v], rows padded by 4
-    GLMVQ_KSCAN_SMEM = GLMVQ_KS_U + GLMVQ_KC * GLMVQ_KS_UROW * 4 };
+    GLMVQ_KS_U = GLMVQ_KS_DL + GLMVQ_KDA_DIM * 4,                  // F16 [t][v]
+    GLMVQ_KSCAN_SMEM = GLMVQ_KS_U + GLMVQ_KC * GLMVQ_KS_WIDE * 2 };
 static_assert(GLMVQ_KC * GLMVQ_KS_WIDE * 2 <= GLMVQ_KS_DL - GLMVQ_KS_MQ, "output fits the Mq/K^ stage");
 
 __device__ __forceinline__ void glmvq_kda_ldsm(uint32_t *r, const __half *p) {
@@ -660,7 +677,8 @@ __global__ void __launch_bounds__(GLMVQ_KSCAN, 1) glmvq_kda_scan(O *out, float *
     __half *sw = (__half *)(scan_shared + GLMVQ_KS_WN), *sq = (__half *)(scan_shared + GLMVQ_KS_QT);
     __half *sm = (__half *)(scan_shared + GLMVQ_KS_MQ), *sk = (__half *)(scan_shared + GLMVQ_KS_KT);
     __nv_bfloat16 *so = (__nv_bfloat16 *)(scan_shared + GLMVQ_KS_MQ);
-    float *sd = (float *)(scan_shared + GLMVQ_KS_DL), *su = (float *)(scan_shared + GLMVQ_KS_U);
+    float *sd = (float *)(scan_shared + GLMVQ_KS_DL);
+    __half *su = (__half *)(scan_shared + GLMVQ_KS_U);
     const uint32_t head = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const uint32_t g = lane >> 2, q = lane & 3, v0 = warp * 16;
     // ldmatrix x4: lane l addresses row l%8 of matrix l/8, matrices 8 halves apart along k.
@@ -680,12 +698,7 @@ __global__ void __launch_bounds__(GLMVQ_KSCAN, 1) glmvq_kda_scan(O *out, float *
     auto stage_a = [&](const uint8_t *rec) {
         glmvq_kda_stage(sw, (const __half *)(rec + GLMVQ_KR_WN), C, D, W, tid);
         glmvq_kda_stage(sq, (const __half *)(rec + GLMVQ_KR_QT), C, D, W, tid);
-        for (uint32_t i = tid; i < C * D / 4; i += GLMVQ_KSCAN) {
-            const uint32_t t = i / (D / 4), c = i % (D / 4) * 4;
-            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::
-                "r"((uint32_t)__cvta_generic_to_shared(su + t * GLMVQ_KS_UROW + c)),
-                "l"((const float *)(rec + GLMVQ_KR_U) + t * D + c) : "memory");
-        }
+        glmvq_kda_stage(su, (const __half *)(rec + GLMVQ_KR_U), C, D, W, tid);
     };
     stage_a(record(0));
     asm volatile("cp.async.commit_group;" ::: "memory");
@@ -717,8 +730,8 @@ __global__ void __launch_bounds__(GLMVQ_KSCAN, 1) glmvq_kda_scan(O *out, float *
         float vn[8][4], o[8][4];
         #pragma unroll
         for (uint32_t j = 0; j < 8; j++) {
-            const float *u = su + (j * 8 + 2 * q) * GLMVQ_KS_UROW + v0 + g;
-            vn[j][0] = u[0]; vn[j][1] = u[GLMVQ_KS_UROW]; vn[j][2] = u[8]; vn[j][3] = u[GLMVQ_KS_UROW + 8];
+            const __half *u = su + (j * 8 + 2 * q) * W + v0 + g;
+            vn[j][0] = __half2float(u[0]); vn[j][1] = __half2float(u[W]); vn[j][2] = __half2float(u[8]); vn[j][3] = __half2float(u[W + 8]);
             o[j][0] = o[j][1] = o[j][2] = o[j][3] = 0.0f;
         }
         #pragma unroll
