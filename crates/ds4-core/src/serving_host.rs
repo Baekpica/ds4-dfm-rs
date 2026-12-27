@@ -5152,7 +5152,10 @@ mod tests {
         assert_eq!(ling33_ring_rows(new, 1 << 20, None), Some(262_144));
         // A fit shortens it to 65,536 rows, and only where that helps.
         assert_eq!(ling33_shorter_ring(new, 1 << 20, None), Some(131_072));
-        assert_eq!(ling33_shorter_ring(new, 1 << 20, Some(131_072)), Some(65_536));
+        assert_eq!(
+            ling33_shorter_ring(new, 1 << 20, Some(131_072)),
+            Some(65_536)
+        );
         assert_eq!(ling33_shorter_ring(new, 1 << 20, Some(65_536)), None);
         assert_eq!(ling33_shorter_ring(new, 100_000, None), Some(65_536));
         assert_eq!(ling33_shorter_ring(new, 65_536, None), None);

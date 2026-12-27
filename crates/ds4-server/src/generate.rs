@@ -3009,8 +3009,7 @@ pub(crate) fn generate_terminal_prepared(
     let sync_result = if let Some(rows) = &parsed.prompt_embeds {
         engine.sync_glm_embeddings(&tokens, rows).map(|()| 0)
     } else if !vision.is_empty() || !audios.is_empty() || !videos.is_empty() {
-        engine
-            .sync_mimo_prompt(&tokens, &vision, &audios, &videos)
+        engine.sync_mimo_prompt(&tokens, &vision, &audios, &videos)
     } else if tool_replay {
         engine.sync_tool_replay_prompt(&prompt, &tokens)
     } else {

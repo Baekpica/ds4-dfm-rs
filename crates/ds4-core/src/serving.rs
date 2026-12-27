@@ -2157,7 +2157,10 @@ impl ResolvedPlan {
             }
         }
         if let Some(rows) = self.effective.ring_rows {
-            out.push((crate::serving_host::LING33_RING_ENV.into(), rows.to_string()));
+            out.push((
+                crate::serving_host::LING33_RING_ENV.into(),
+                rows.to_string(),
+            ));
         }
         out
     }
