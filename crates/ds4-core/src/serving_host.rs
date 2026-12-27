@@ -265,7 +265,7 @@ const GLMVQ_VERIFY_ROWS: u64 = 4;
 const GLMVQ_FLASH_SPLITS: u64 = 48;
 const GLMVQ_FLASH_ALIGN: u64 = 256;
 // glmvq_kda_local record per (64-token chunk, head).
-const GLMVQ_KDA_RECORD_BYTES: u64 = 3 * 64 * 128 * 2 + 64 * 64 * 2 + 64 * 128 * 4 + 128 * 4;
+const GLMVQ_KDA_RECORD_BYTES: u64 = 4 * 64 * 128 * 2 + 64 * 64 * 2 + 128 * 4;
 const GLM_MTP_ROWS: u64 = 4;
 const GLM_ATTENTION_PERIOD: u32 = 4;
 const GLM_POOL_SIZE: u64 = 4;
@@ -4820,7 +4820,7 @@ mod tests {
         // Native graph logs: workspace GiB per prefill chunk, state and
         // control MiB.
         let s = SHAPE_LING31_VQ;
-        for (rows, gib) in [(1024u64, 0.54), (2048, 1.03), (4096, 2.01)] {
+        for (rows, gib) in [(1024u64, 0.54), (2048, 1.00), (4096, 1.95)] {
             let quoted = ling31_workspace_bytes(s, rows) as f64 / GIB as f64;
             assert!((quoted - gib).abs() < 0.005, "{rows}: {quoted} GiB");
         }
