@@ -431,9 +431,12 @@ static bool ling31_graph_alloc(ds4_ling31_graph *g, const ds4_model *m, const ds
     return true;
 }
 
-// A bank graph: its own state pool and latent rows, everything else borrowed.
-static bool ling31_graph_bank(ds4_ling31_graph *g, const ds4_ling31_graph *owner) {
+// A bank graph: its own state pool and the latent rows of `ctx` tokens, at most
+// the owner's; everything else borrowed.
+static bool ling31_graph_bank(ds4_ling31_graph *g, const ds4_ling31_graph *owner, uint32_t ctx) {
     *g = *owner;
+    g->ctx_cap = ctx;
+    if (g->row_cap > ctx) { g->row_cap = ctx; } // a snapshot's chunk never exceeds its context
     memset(&g->kv, 0, sizeof(g->kv));
     g->borrowed = true;
     memset(&g->media, 0, sizeof(g->media)); // media stays on the serial graph
@@ -1038,8 +1041,8 @@ static bool ling31_forward(ds4_ling31_graph *g, const ds4_model *m, const ds4_we
     return false;
 }
 
-static bool ling31_graph_bank(ds4_ling31_graph *g, const ds4_ling31_graph *owner) {
-    (void)g; (void)owner;
+static bool ling31_graph_bank(ds4_ling31_graph *g, const ds4_ling31_graph *owner, uint32_t ctx) {
+    (void)g; (void)owner; (void)ctx;
     return false;
 }
 

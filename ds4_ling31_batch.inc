@@ -232,7 +232,7 @@ static ds4_ling31_batch_runtime *ling31_batch_create(ds4_engine *e, uint32_t ctx
         return NULL;
     }
     for (uint32_t b = 1; b < max_seq; b++) {
-        if (!ling31_graph_bank(&rt->graph[b], &rt->graph[0])) {
+        if (!ling31_graph_bank(&rt->graph[b], &rt->graph[0], ctx)) {
             ling31_batch_free(rt);
             return NULL;
         }

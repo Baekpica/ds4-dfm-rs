@@ -76960,10 +76960,15 @@ static uint32_t ling31_session_drafts(const ds4_engine *e) {
     return e->mtp_draft_tokens < (int)most ? (uint32_t)e->mtp_draft_tokens : most;
 }
 
-/* The live bank runtime a Ling-3.2 serial graph at `ctx` borrows, if any. */
+/* The live bank runtime a Ling-3.2 serial graph at `ctx` borrows, if any. The
+ * server sizes a media session to its request, so `ctx` may be smaller than the
+ * banks'; the borrowed rope table fits only an equal YaRN factor. */
 static ds4_ling31_batch_runtime *ling31_serial_owner(const ds4_engine *e, uint32_t ctx) {
     ds4_ling31_batch_runtime *rt = g_ling31_live;
-    return rt && rt->ctx_size == ctx && rt->graph[0].mtp_drafts == ling31_session_drafts(e) ? rt : NULL;
+    if (!rt || g_ling31_serial.graph || ctx > rt->ctx_size) { return NULL; }
+    const bool alike = ling31_rope_factor(ctx) == ling31_rope_factor(rt->ctx_size) &&
+        rt->graph[0].mtp_drafts == ling31_session_drafts(e);
+    return alike ? rt : NULL;
 }
 
 static bool ling31_session_fit(const ds4_engine *e, uint32_t ctx, uint32_t cap,
@@ -77534,7 +77539,7 @@ static int ds4_session_alloc_graph(ds4_session *s) {
         const uint64_t before = session_tensors_census_live();
         ds4_gpu_mem_scope_begin(DS4_MEMC_SESSION_TENSORS);
         const bool ok = ling31_session_fit(e, ctx, s->prefill_cap, NULL) && (owner
-            ? ling31_graph_bank(&s->ling31_graph, &owner->graph[0])
+            ? ling31_graph_bank(&s->ling31_graph, &owner->graph[0], ctx)
             : ling31_graph_alloc(&s->ling31_graph, &e->model, &e->weights, ctx, s->prefill_cap, drafts));
         ds4_gpu_mem_scope_end();
         if (!ok) {
