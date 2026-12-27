@@ -34,7 +34,7 @@ call. Its default boot is the earliest one with media, DSpark and 1M together.
 | Check | Result |
 |---|---|
 | Text, photo and video goldens | best token kept; KL 0.010, 0.020, 0.001 |
-| Prefixes of a 1,048,576-token row, twelve up to 1,048,575 | twelve best tokens, mean KL 0.0021 (`b947d502`) |
+| Prefixes of a 1,048,576-token row, twelve up to 1,048,575 | twelve best tokens, mean KL 0.0024, median 0.0002 |
 | 29 prefixes of 2,040–2,056 and 60,339–60,350 tokens | 29 best tokens, median KL 0.019, none past 0.5 |
 | Drafter against its PyTorch forward, two positions | the same five drafts |
 | `ling31_mtp_gate`, 18 prompts, five drafts | 1,007 tokens in 349 calls; worst verify KL 0.173, floor 0.200 |
@@ -141,6 +141,12 @@ file.
 | Ring of 131,072 rows | 1,395 | 18.08 |
 | Ring of 65,536 rows | 1,388 | 18.28 |
 
+A rewind restores ring rows that later ones overwrote. Its first version rounded
+the start down to a block of four and wrote old rows over the newest rows kept,
+which share their places; and two rewinds without a forward between them left
+rows that neither restored. `test_ling33_kv` runs appends, cut verifies and
+rewinds to any row on plain memory and checks every row a forward can read.
+
 The ring's length hardly matters once it is passed. A boot short of memory
 therefore halves the ring before it halves the prefill chunk: 1,024-row chunks
 are 20% slower than 4,096-row ones and 512-row chunks 35%.
@@ -170,7 +176,9 @@ minutes.
 | … and three fused passes a block | 0.92 s | 2.65 s | 4.05 s |
 
 The tower's F32 query, key and value rows now run 4,096 patches at a time: 0.71
-GiB of scratch for the largest frame pair instead of 1.21.
+GiB of scratch for the largest frame pair instead of 1.21. Its buffers lie in the
+prefill's row buffers as far as they fit, all of them with 4,096-row chunks; the
+rest is 0.14 GiB with 2,048-row chunks and 0.42 with 1,024.
 
 ## Default boot
 

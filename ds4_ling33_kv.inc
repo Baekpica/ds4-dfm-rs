@@ -137,7 +137,7 @@ static bool l33_kv_open(l33_kv *kv, uint32_t ctx) {
 }
 
 static void l33_kv_reset(l33_kv *kv) {
-    kv->high = kv->filed = kv->cold = 0u;
+    kv->high = kv->live = kv->filed = kv->cold = 0u;
     kv->cached = false;
 }
 
@@ -302,12 +302,16 @@ static bool l33_stage_blocks(l33_kv *kv, uint32_t a, const ds4_gpu_tensor *picke
 }
 
 /* The newest row is now keep - 1. Ring rows that the dropped ones overwrote
- * come back from the file. */
+ * come back from the file, in whole blocks from the first that the next
+ * forward can read there: rows of an earlier block share their places with
+ * the newest rows kept. */
 static bool l33_kv_rewind(l33_kv *kv, uint32_t keep) {
     if (!kv->ring || keep >= kv->high) { return true; }
-    const uint32_t lost = kv->high > kv->ring ? kv->high - kv->ring : 0u, end = lost < keep ? lost : keep;
-    const uint32_t stop = (end + DS4_L33_POOL - 1u) / DS4_L33_POOL * DS4_L33_POOL;
-    uint32_t row = keep > kv->ring ? (keep - kv->ring) / DS4_L33_POOL * DS4_L33_POOL : 0u;
+    const uint32_t over = kv->high > kv->ring ? kv->high - kv->ring : 0u, lost = over > kv->live ? over : kv->live;
+    const uint32_t end = lost < keep ? lost : keep, stop = (end + DS4_L33_POOL - 1u) / DS4_L33_POOL * DS4_L33_POOL;
+    const uint32_t need = keep + 1u > kv->ring ? keep + 1u - kv->ring : 0u;
+    uint32_t row = (need + DS4_L33_POOL - 1u) / DS4_L33_POOL * DS4_L33_POOL;
+    kv->live = row < lost ? row : lost;
     if (row < stop && !ds4_gpu_synchronize()) { return false; }
     while (row < stop) {
         const uint32_t n = l33_run(kv, row, stop);

@@ -106,7 +106,11 @@ A resident ring of the newest rows costs decode the same at any length once the
 context passes it: at 200K tokens Ling-3.3 decodes 18.1 tok/s with 131,072 rows,
 18.3 with 65,536 and 19.2 with all resident. The cost is one readback of the
 picks per sparse layer, not the blocks read. When memory is short, shorten the
-ring before the prefill chunk. [Ring measurements](../../evidence/campaigns/2026-12/ling33-gb10.md#rows-past-the-ring) ·
+ring before the prefill chunk. When a rewind brings overwritten ring rows back
+from the file, start at the first whole block that the next forward reads there:
+earlier rows share their places with the newest rows kept. Remember that start,
+or a second rewind before any forward trusts rows that nothing restored.
+[Test](../../../tests/test_ling33_kv.c) · [Ring measurements](../../evidence/campaigns/2026-12/ling33-gb10.md#rows-past-the-ring) ·
 [Row tier](../../../ds4_ling33_kv.inc)
 
 Xing’s 64 FP8 index heads rank every causal key including the current position. It has no reserved recent band or attention sinks. Its 32-real-query layer-zero replay at 64K reproduced all 65,536 selected IDs with the shared score kernel. [Xing score and selection](../../evidence/campaigns/2026-12/xing41-gb10.md#sparse-mla-and-index-scoring)
