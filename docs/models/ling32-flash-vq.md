@@ -53,11 +53,10 @@ resumes at the common prefix and encodes only the runs after it
 that each span is exactly its grid of one placeholder kind.
 
 Media runs on the serial graph. Beside text banks it borrows graph 0's
-workspace and adds one bank of rows plus the media reserve
-(`ling32_media_bytes`: the largest pair's tower, 16,384 feature rows and the
-host's packed frames). Above the native context a text session and that
-reserve do not fit together, so a boot past 262,144 serves text only
-(`media_text_only`).
+workspace and adds the rows of its request plus the media reserve
+(`ling32_media_bytes`: 16,384 feature rows, the host's packed frames, and what
+the largest pair's tower needs past the prefill's row buffers). A boot past the
+native 262,144 tokens serves text only (`media_text_only`).
 
 ## Execution on GB10
 
@@ -91,24 +90,21 @@ embedded MTP, qualified by `ds4 --serving-check`
 11.60–12.02 GiB are free on the 121.6 GiB reference host, by boot. Fits keep
 the floor plus a 1 GiB first-request allowance (Ling-3.1: 640 MiB).
 
-Media needs a graph of its own beside a bank lane: one more bank of rows,
-the tower's scratch for the largest pair (1.37 GiB), 16,384 feature rows
-and packed frames (0.63 GiB) and the mapped tower (0.85 GiB). At 262,144
-not even one bank fits beside that, so the default boot serves text and
-media on one serial graph. The boot quote plans banks before the model
-opens; the native fit, which also counts the CUDA runtime, refuses them,
-and the server prints the serial plan it runs.
-The table retains the initial serving measurements with F32 vision
-attention. See [Performance](#performance) for the current GB10 timings.
+Media runs on a graph of its own beside the text banks. It borrows the banks'
+workspace and adds the KDA state and the rows of its request, 16,384 feature
+rows and packed frames (0.22 GiB) and the mapped tower (0.85 GiB). The boot
+quote plans two banks before the model opens; the native fit also counts the
+CUDA runtime, and the server prints the plan it runs. A build of 2026-12-27
+served, on the reference host:
 
 | Command (plus `-m` and the release directory) | What runs | Measured |
 |---|---|---|
-| default (262,144 context) | serial lane, 4,096-row chunks, exact reuse | a 2,048-pixel document (4,126 tokens) in 23.4 s, a 512 × 384 clip (1,229 tokens) in 4.1 s, the largest pair (a 4,096 × 2,304 frame, 9,253 tokens) in 88.9 s, 9,955 text tokens in 10.7 s; 5.7 GiB free after |
-| `--mtp-mode on --mtp-draft 2` | serial lane at 512-row chunks beside the 1.56 GiB MTP block | 1,992 text tokens in 5.3 s, the document in 25.1 s, 9,955 text tokens in 14.5 s |
-| `-c 131072` | serial lane: not even one bank fits beside the media graph | 11.87 GiB free after load |
-| `-c 65536` | two text banks beside the media graph; no checkpoint slot fits, so reuse is exact | 0.20 GiB spare after the fit |
-| `-c 32768` | two text banks, three checkpoint slots, partial reuse | 0.89 GiB spare after the fit |
-| `-c 65536 --mtp-mode on --mtp-draft 2` | serial lane: with the MTP block no bank fits beside the media graph | 10.45 GiB free after load |
+| default (262,144 context) | one text bank with three or four checkpoint slots beside the media graph, 4,096-row chunks | 6,322 text tokens in 4.7 s, the next turn in 0.20 s, a 1,024 × 672 image (713 tokens) in 1.1 s, a 3,840 × 2,520 one (4,007 tokens) in 3.8 s; at least 6.35 GiB available |
+| `--mtp-mode on --mtp-draft 2` | serial lane, 4,096-row chunks | the 713-token image in 1.1 s |
+| `-c 131072` | two text banks, four checkpoint slots | 1.26 GiB spare after the fit |
+| `-c 65536` | two text banks, eight checkpoint slots | 2.49 GiB spare after the fit |
+| `-c 32768` | two text banks, eight checkpoint slots | 2.94 GiB spare after the fit |
+| `-c 65536 --mtp-mode on --mtp-draft 2` | one or two text banks by boot, at most one checkpoint slot | the 4,007-token image in 3.8 s; at least 4.73 GiB available |
 | `-c 1048576` | text only, MTP off | [1M context](#1m-context-yarn) |
 
 ### MTP
@@ -213,8 +209,8 @@ histories, mean target NLL changed from 0.71503 to 0.71390 nats/token and
 
 ## Limits
 
-- At 262,144 and 131,072 media leaves no room for a bank lane (see
-  [Serving](#serving)).
+- Beside media one text bank fits at 262,144 tokens and two at 131,072 (see
+  [Serving](#serving)). An image waits for text answers in progress.
 - GB10 uses [BF16 tensor-core attention](../evidence/campaigns/2026-12/ling32-long-vision.md#tensor-core-vision-attention)
   for each complete frame pair. Attention work grows quadratically with
   patch count. The original 88.9 s largest-pair run used F32 attention.

@@ -195,6 +195,28 @@ GiB of scratch for the largest frame pair instead of 1.21. Its buffers lie in th
 prefill's row buffers as far as they fit, all of them with 4,096-row chunks; the
 rest is 0.14 GiB with 2,048-row chunks and 0.42 with 1,024.
 
+### Beside two banks
+
+A media graph beside live banks was meant to borrow their workspace, but did so
+only at the banks' own context, and the server sizes a media session to its
+request. Each image therefore allocated 0.9–2.0 GiB that the bank fit had not
+counted. The tower's old scratch reserve had hidden this. Without it, Ling-3.2 at
+`-c 65536 --mtp-mode on --mtp-draft 2` fell to 3.61 GiB available, under its 4 GiB
+floor, and answered 503 to a 4,007-token image and to an image's second turn. A
+graph of any size up to the banks' now borrows (`ling31_serial_owner`).
+
+One text stream and an image chat at once, greedy; each answer equals the one
+given alone:
+
+| Server | Banks | Least available |
+|---|---:|---:|
+| Ling-3.2 `-c 65536 --mtp-mode on --mtp-draft 2` | 2 | 4.73 GiB (3.61 before) |
+| Ling-3.2, defaults (262,144 tokens) | 1 | 6.35 GiB (4.22 before) |
+| Ling-3.3 `-c 65536 --max-seqs 2` | 2 | 5.21 GiB |
+| Ling-3.3 `-c 131072 --max-seqs 2 --mem-floor-gb 3` | 2 | 4.98 GiB |
+
+An image that arrives while a bank generates waits for that answer to end.
+
 ## Default boot
 
 The first fits at the default 4 GiB floor ended at 512 or 1,024-row chunks at

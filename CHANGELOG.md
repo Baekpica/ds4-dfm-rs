@@ -18,7 +18,8 @@ for exact provenance. Historical entries retain their original scope.
   code. The drafter's confidence head picks how many proposals each pass
   verifies. Image prompts no longer pay page faults on the mapped tower
   (first token 2.0–2.9 to 0.95 s at 713 tokens). Ling-3.2 shares the kernels:
-  decode with two drafts rose 9%, prefill 4–5%.
+  decode with two drafts rose 9%, prefill 4–5%. Its images now run beside a
+  text bank at the native 262,144 tokens and borrow the bank's workspace.
   [PR #189](https://github.com/Baekpica/ds4-dfm-rs/pull/189) · [Rounds and output checks](docs/evidence/campaigns/2026-12/ling33-gb10.md)
 
 - [Hy4.1-flash VQ](docs/models/hy41-flash-vq.md) now defaults to a 4,096-token
