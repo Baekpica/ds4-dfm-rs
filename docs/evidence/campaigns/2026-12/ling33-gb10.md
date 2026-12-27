@@ -38,7 +38,7 @@ call. Its default boot is the earliest one with media, DSpark and 1M together.
 | 29 prefixes of 2,040–2,056 and 60,339–60,350 tokens | 29 best tokens, median KL 0.019, none past 0.5 |
 | Drafter against its PyTorch forward, two positions | the same five drafts |
 | `ling31_mtp_gate`, 18 prompts, five drafts | 1,007 tokens in 349 calls; worst verify KL 0.173, floor 0.200 |
-| `ds4 --serving-check` | ten of ten items (`1e3ae83e`) |
+| `ds4 --serving-check` | ten of ten items; with the drafter loaded the five session items, two banks do not fit beside it |
 
 One of the 29 prefixes, 2,044 tokens, is unstable: its KL is 0.005 with
 4,096-row chunks and 2.9 with 1,536-row ones on every kernel version. The

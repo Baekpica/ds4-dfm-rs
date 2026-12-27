@@ -95,11 +95,13 @@ ds4-server --cuda -m Ling-3.3-flash-VQ-GGUF --kv-disk-dir ~/.cache/ds4/ling33-kv
 The defaults are the native context, media on the text session, prefix
 reuse and DSpark. Without room for the drafter's 1.9 GiB an automatic boot
 serves without it; `--mtp-mode on` refuses instead. Two text banks are
-opt-in (`--max-seqs 2`) and turn drafting off.
+opt-in (`--max-seqs 2`, up to 131,072 tokens each on the reference host) and
+turn drafting off.
 
-`ds4 --serving-check` passes all ten items on the artifact: identical and
-extended prompts, partial prefixes, disk KV, snapshots, two banks, forks
-and drafting.
+`ds4 --serving-check` passes all ten items on the artifact: rewound, extended
+and shared prefixes, disk KV, snapshots, two banks and forks. With the drafter
+loaded (`--mtp-draft 5`) the five session items pass and two banks do not fit,
+a pair the server never plans.
 
 - **Reuse.** KDA state cannot rewind, so a session keeps two checkpoints of
   276 MiB, at the final chunk's start and at the prompt's end. An edited or
