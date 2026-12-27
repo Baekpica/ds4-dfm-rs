@@ -192,7 +192,7 @@ typedef struct {
 /* Ling-3.0 uploads normalized patch rows, and a still image's doubled frame
  * feeds both Conv3D halves from `patches`. Ling-3.2 and 3.3 upload a frame
  * pair's bytes and look their values up in `table`; their buffers are views
- * of the caller's `slab`, or of their own. */
+ * of the caller's memory and, past what it holds, of `slab`. */
 typedef struct {
     ds4_gpu_tensor *patches, *bytes_in, *table, *slab, *hidden, *norm, *qkv, *ff, *layer_out, *projected;
     ds4_gpu_tensor *pos_indices, *pos_weights, *height, *width;
@@ -374,32 +374,49 @@ typedef enum { L3V_TOWER_STEPS, L3V_TOWER_FUSED } ds4_l3v_tower;
     X(seg_end, (P) * sizeof(int32_t))
 enum { L3V_PAIR_ALIGN = 256 };
 
-static uint64_t ling3vl_pair_bytes(uint32_t patches, uint32_t width, ds4_l3v_tower tower) {
-    const uint64_t p = patches, ff = p > L3V_VIT_FF_ROWS ? L3V_VIT_FF_ROWS : p;
-    const bool fused = tower == L3V_TOWER_FUSED;
-    uint64_t bytes = 0;
-#define L3V_PAIR_SUM(field, n) bytes += ((n) + L3V_PAIR_ALIGN - 1u) / L3V_PAIR_ALIGN * L3V_PAIR_ALIGN;
-    L3V_PAIR_BUFFERS(L3V_PAIR_SUM, p, ff, fused ? ff : p, fused ? sizeof(uint16_t) : sizeof(float), width)
-#undef L3V_PAIR_SUM
-    return bytes;
+// A buffer of `n` bytes lies in the borrowed slab while it still fits, else in the tower's own memory.
+typedef struct { uint64_t room, at, past; } l3v_place;
+
+static bool l3v_put(l3v_place *place, uint64_t n, uint64_t *offset) {
+    const uint64_t bytes = (n + L3V_PAIR_ALIGN - 1u) / L3V_PAIR_ALIGN * L3V_PAIR_ALIGN;
+    const bool borrowed = bytes <= place->room - place->at;
+    uint64_t *cursor = borrowed ? &place->at : &place->past;
+    *offset = *cursor;
+    *cursor += bytes;
+    return borrowed;
 }
 
-/* The tower for frame pairs up to `patches`, in `scratch` when it is large
- * enough: nothing in it survives an encode. */
+// What a pair takes beside a slab of `room` bytes.
+static uint64_t ling3vl_pair_extra(uint32_t patches, uint32_t width, ds4_l3v_tower tower, uint64_t room) {
+    const uint64_t p = patches, ff = p > L3V_VIT_FF_ROWS ? L3V_VIT_FF_ROWS : p;
+    const bool fused = tower == L3V_TOWER_FUSED;
+    l3v_place place = {.room = room};
+    uint64_t offset;
+#define L3V_PAIR_PUT(field, n) (void)l3v_put(&place, (n), &offset);
+    L3V_PAIR_BUFFERS(L3V_PAIR_PUT, p, ff, fused ? ff : p, fused ? sizeof(uint16_t) : sizeof(float), width)
+#undef L3V_PAIR_PUT
+    return place.past;
+}
+
+/* The tower for frame pairs up to `patches`. Its buffers borrow `scratch` as
+ * far as they fit: nothing in it survives an encode. */
 static bool ling3vl_vision_pair(ds4_ling3vl_vision *v, uint32_t patches, uint32_t width, ds4_gpu_tensor *scratch,
                                 ds4_l3v_tower tower) {
     memset(v, 0, sizeof(*v));
     v->fused = tower == L3V_TOWER_FUSED;
     if (!patches || patches % 4u || patches > L3V_VIT_PATCH_LIMIT || !width) { return false; }
-    const uint64_t p = patches, need = ling3vl_pair_bytes(patches, width, tower);
+    l3v_place place = {.room = scratch ? ds4_gpu_tensor_bytes(scratch) : 0u};
+    const uint64_t p = patches, extra = ling3vl_pair_extra(patches, width, tower, place.room);
     v->capacity = patches;
     v->ff_rows = patches > L3V_VIT_FF_ROWS ? L3V_VIT_FF_ROWS : patches;
-    if (!scratch || ds4_gpu_tensor_bytes(scratch) < need) { v->slab = scratch = ds4_gpu_tensor_alloc(need); }
-    bool ok = scratch != NULL;
+    v->slab = extra ? ds4_gpu_tensor_alloc(extra) : NULL;
+    bool ok = !extra || v->slab;
     uint64_t at = 0;
 #define L3V_PAIR_VIEW(field, n) \
-    ok = ok && (v->field = ds4_gpu_tensor_view(scratch, at, (n))) != NULL; \
-    at += ((n) + L3V_PAIR_ALIGN - 1u) / L3V_PAIR_ALIGN * L3V_PAIR_ALIGN;
+    if (ok) { \
+        ds4_gpu_tensor *from = l3v_put(&place, (n), &at) ? scratch : v->slab; \
+        ok = (v->field = ds4_gpu_tensor_view(from, at, (n))) != NULL; \
+    }
     L3V_PAIR_BUFFERS(L3V_PAIR_VIEW, p, (uint64_t)v->ff_rows, v->fused ? (uint64_t)v->ff_rows : p,
                      v->fused ? sizeof(uint16_t) : sizeof(float), width)
 #undef L3V_PAIR_VIEW

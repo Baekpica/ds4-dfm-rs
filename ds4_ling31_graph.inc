@@ -37,9 +37,9 @@ static ds4_l3v_tower ling32_tower(void) { return ds4_gpu_l32_vit_fuses() ? L3V_T
  * and what the largest frame pair needs past the graph's row buffers. */
 static uint64_t ling32_media_bytes(uint32_t ctx) {
     const uint64_t rows = ctx < ling_media_rows() ? ctx : ling_media_rows();
-    const uint64_t tower = ling3vl_pair_bytes(L3V_VIT_PATCH_LIMIT, L31_EMBD, ling32_tower());
     const uint64_t slab = ling31_row_bytes(ling31_prefill_cap(ctx));
-    return rows * (L31_EMBD * sizeof(uint16_t) + 4u * 2u * L3V_VIT_PATCH_DIM) + (tower > slab ? tower - slab : 0u);
+    return rows * (L31_EMBD * sizeof(uint16_t) + 4u * 2u * L3V_VIT_PATCH_DIM) +
+        ling3vl_pair_extra(L3V_VIT_PATCH_LIMIT, L31_EMBD, ling32_tower(), slab);
 }
 
 #include "ds4_ling33_kv.h"

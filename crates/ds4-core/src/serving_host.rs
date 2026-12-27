@@ -2464,19 +2464,45 @@ fn ling_media_bytes(s: Shape, ctx: u64) -> u64 {
 // one-frame clip at 2304 x 4096, its MLP in 4,096-patch chunks) past the row
 // buffers it borrows from the graph.
 fn ling32_media_bytes(s: Shape, ctx: u64, native: u32) -> u64 {
-    const PATCHES: u64 = 36_864;
-    const FF_ROWS: u64 = 4_096;
     let width = u64::from(s.n_embd);
     let frame = u64::from(3 * ling3vl::VISION_PATCH * ling3vl::VISION_PATCH);
-    // GB10's fused tower: BF16 norm rows, and a chunk of QKV rows.
-    let tower = PATCHES * (2 * frame + ling3vl::VISION_EMBED * SIZEOF_U16)
-        + (PATCHES * (2 * ling3vl::VISION_EMBED + 12)
-            + FF_ROWS * (ling3vl::VISION_FF + 3 * ling3vl::VISION_EMBED)
-            + PATCHES / 4 * width)
-            * SIZEOF_F32;
     let rows = ctx.min(u64::from(crate::ling32_media::Limits::of(s.variant).rows));
     rows * (width * SIZEOF_U16 + 4 * 2 * frame)
-        + tower.saturating_sub(ling31_row_bytes(s, u64::from(native)))
+        + ling32_tower_extra(width, frame, ling31_row_bytes(s, u64::from(native)))
+}
+
+// C `ling3vl_pair_extra` for GB10's fused tower (BF16 norm rows, a chunk of
+// QKV rows): each buffer lies in the borrowed row slab while it still fits.
+fn ling32_tower_extra(width: u64, frame: u64, slab: u64) -> u64 {
+    const PATCHES: u64 = 36_864;
+    const FF_ROWS: u64 = 4_096;
+    const ALIGN: u64 = 256;
+    let hidden = PATCHES * ling3vl::VISION_EMBED;
+    let buffers = [
+        2 * PATCHES * frame,
+        3 * 256 * SIZEOF_F32,
+        hidden * SIZEOF_F32,
+        hidden * SIZEOF_U16,
+        FF_ROWS * 3 * ling3vl::VISION_EMBED * SIZEOF_F32,
+        FF_ROWS * ling3vl::VISION_FF * SIZEOF_F32,
+        hidden * SIZEOF_F32,
+        PATCHES / 4 * width * SIZEOF_F32,
+        PATCHES * 4 * SIZEOF_U32,
+        PATCHES * 4 * SIZEOF_F32,
+        PATCHES * SIZEOF_U32,
+        PATCHES * SIZEOF_U32,
+        PATCHES * SIZEOF_U32,
+        PATCHES * SIZEOF_U32,
+    ];
+    let (mut room, mut extra) = (slab, 0);
+    for bytes in buffers {
+        let bytes = bytes.next_multiple_of(ALIGN);
+        match room.checked_sub(bytes) {
+            Some(left) => room = left,
+            None => extra += bytes,
+        }
+    }
+    extra
 }
 
 // Native checkpoints contain only SWA windows; full prefixes stay in the bank.
@@ -5162,11 +5188,13 @@ mod tests {
         assert_eq!(ling33_shorter_ring(old, 1 << 20, None), None);
         let tiered = ling33_tier_bytes(new, 1 << 20, 262_144) as f64 / GIB as f64;
         assert!((tiered - 2.48).abs() < 0.02, "{tiered} GiB");
-        // The largest frame pair takes 0.71 GiB, most of it in the row buffers
-        // of a 2,048-row chunk; feature and frame bytes take 0.49.
+        // The largest frame pair takes 0.71 GiB, all of it in the row buffers
+        // of a 4,096-row chunk; a shorter chunk's hold what fits. Feature and
+        // frame bytes take 0.49.
         let media = |rows| ling32_media_bytes(new, 1 << 20, rows) as f64 / GIB as f64;
         assert!((media(4096) - 0.49).abs() < 0.01, "{}", media(4096));
-        assert!((media(1024) - 0.89).abs() < 0.01, "{}", media(1024));
+        assert!((media(2048) - 0.63).abs() < 0.01, "{}", media(2048));
+        assert!((media(1024) - 0.91).abs() < 0.01, "{}", media(1024));
         // Taps 48 MiB, rings 6.8, maps 48, the second state 275.6, its rows
         // 47.3, logits 3.6, union scratch 1.
         let draft = ling33_draft_bytes(new, 4096);
