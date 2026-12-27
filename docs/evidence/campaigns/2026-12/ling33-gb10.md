@@ -151,6 +151,21 @@ The ring's length hardly matters once it is passed. A boot short of memory
 therefore halves the ring before it halves the prefill chunk: 1,024-row chunks
 are 20% slower than 4,096-row ones and 512-row chunks 35%.
 
+## A full context over HTTP
+
+One server at 1,048,576 tokens with media, DSpark, disk KV, 4,096-row chunks and
+a 131,072-row ring (`--mtp-mode on --mem-floor-gb 3`,
+`DS4_LING33_RING_ROWS=131072`) first answered thirteen chat, tool and image turns.
+Then it got a 1,040,115-token chat: the sweep's novel and this repository's
+documents and sources, with a code planted near token 399,600.
+
+| Turn | Reused | First token | Decode |
+|---|---:|---:|---:|
+| "What is the code?" The code came back exactly | 0 | 868 s, 1,198 tok/s | |
+| The next question, about the novel's first scene | 1,040,128 | 1.12 s | 21.2 tok/s over 188 tokens |
+
+At least 3.32 GiB stayed available.
+
 ## Images
 
 A 713-token image prompt took 2.0–2.9 s to its first token, 1.0–1.1 s of it in

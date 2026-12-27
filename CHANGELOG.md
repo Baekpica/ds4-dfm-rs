@@ -14,7 +14,8 @@ for exact provenance. Historical entries retain their original scope.
   native 1,048,576 tokens with media and drafting on a DGX Spark; rows past
   the newest 262,144 live on the SSD. 32 frontiers from 2K to 64K gave
   1,341.8 prefill and 25.85 decode tok/s with DSpark, 19.42 without.
-  The drafter's confidence head picks how many proposals each pass
+  A 1,040,115-token chat prefilled at 1,198 tok/s and returned its planted
+  code. The drafter's confidence head picks how many proposals each pass
   verifies. Image prompts no longer pay page faults on the mapped tower
   (first token 2.0–2.9 to 0.95 s at 713 tokens). Ling-3.2 shares the kernels:
   decode with two drafts rose 9%, prefill 4–5%.

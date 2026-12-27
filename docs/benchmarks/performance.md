@@ -463,7 +463,7 @@ DSpark reached **1,341.8 prefill / 25.85 decode** tok/s over 2K–64K on one DGX
 
 ![Ling-3.3-flash VQ prefill and decode on one DGX Spark](ling33-flash-vq-spark-64k-2026-12-27/throughput.png)
 
-At 200,000 tokens decode takes 19.21 tok/s with every sparse row resident and 18.08 with 131,072 of them, the rest on the SSD; prefill keeps 1,395–1,399 tok/s. [Rounds and output checks](../evidence/campaigns/2026-12/ling33-gb10.md)
+At 200,000 tokens decode takes 19.21 tok/s with every sparse row resident and 18.08 with 131,072 of them, the rest on the SSD; prefill keeps 1,395–1,399 tok/s. A 1,040,115-token chat prefilled at 1,198 tok/s over HTTP and decoded its next turn at 21.2. [Rounds and output checks](../evidence/campaigns/2026-12/ling33-gb10.md)
 
 ## Beam-1.0 VQ
 

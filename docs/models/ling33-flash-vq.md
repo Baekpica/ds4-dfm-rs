@@ -142,6 +142,10 @@ tokens each, medians of three fresh run means at `c45751be`:
 
 [All frontiers](../benchmarks/ling33-flash-vq-spark-64k-2026-12-27/README.md)
 
+A 1,040,115-token chat over HTTP prefilled at 1,198 tok/s, returned a code
+planted near token 399,600, and answered its next turn after 1.1 s at 21.2
+tok/s. [Session](../evidence/campaigns/2026-12/ling33-gb10.md#a-full-context-over-http)
+
 | First token over HTTP | Time |
 |---|---:|
 | 11,391-token prompt | 9.2 s |
