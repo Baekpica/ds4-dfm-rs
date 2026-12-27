@@ -9,6 +9,7 @@ and [model contracts](../models/README.md) for the artifact and serving defaults
 
 ### 2026-12
 
+- 2026-12-27 · [Ling-3.3-flash VQ on GB10](campaigns/2026-12/ling33-gb10.md) · [Sweep](../benchmarks/ling33-flash-vq-spark-64k-2026-12-27/README.md)
 - 2026-12-26 · [Hy4.1-flash VQ optimization](campaigns/2026-12/hy41-optimization.md)
 - 2026-12-26 · [Hy4.1-flash VQ on GB10](campaigns/2026-12/hy41-flash-gb10.md)
 - 2026-12-25 · [GLM-5.4 hVQ on GB10](campaigns/2026-12/glm54-gb10.md)

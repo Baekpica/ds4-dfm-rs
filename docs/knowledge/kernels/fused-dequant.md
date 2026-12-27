@@ -56,4 +56,20 @@ An E4M3 byte `0x0q` is `q/512` for every nibble, so a masked Q4_K word is an FP8
 
 When a Q4_K copy warp reads one k64 block from many tokens, store both the E4M3 payload and its FP16 sub-block sums contiguously across tokens at each stage. On Ling-3.2 the same-size layout cut global load sectors by 20%, GEMM and pack time by 6.0%, and increased 2K–8K prefill by 2.0% with identical frontier logits. [GB10 measurements and fixture](../../evidence/campaigns/2026-12/ling32-followup.md#stage-contiguous-q4_k-activations)
 
+Products of one prepared input do not depend on each other: launch the later
+ones early and their blocks start on the SMs the last round leaves idle. Five
+8,192 × 4,096 products took 4.8% less time at 256 rows, 13.7% at 512 and 2.2%
+at 4,096, bit for bit. One launch over all five matrices was worse at both ends
+(3.1%, 0.3% slower). End the chain with a plain launch. On Ling-3.3 prefill
+gained 0.6–0.9% and 256-row appends 0.8–1.7%.
+[Rounds](../../evidence/campaigns/2026-12/ling33-gb10.md#prefill-rounds)
+
+For one to eight decode or verify rows from 4,096 columns on, let two
+eight-warp blocks share an SM so that one loads while the other multiplies, and
+put the matrices of one input in one launch: 102 to 76 µs a KDA projection at
+six rows, a six-row Ling-3.3 pass 101.2 to 89.8 ms.
+[Kernel](../../../cuda/glm_vq_q4m.cuh) ·
+[Passes](../../evidence/campaigns/2026-12/ling33-gb10.md#decode-and-verify-rows) ·
+`DS4_LING33_Q4_ROWS=0`
+
 For short Q4_K verify rows of 5 or 6 blocks, stage one complete row with a warp per block. A 16-block row can keep its kernel and halve the dynamic allocation. Ling-3.2's five-block shared-down gained 21.43 → 17.08 µs and its 4K two-draft decode median gained 1.49%, with identical F32 logits and cycles. [GB10 evidence and fixture](../../evidence/campaigns/2026-12/ling32-followup.md#right-sized-q4_k-verification-tiles)

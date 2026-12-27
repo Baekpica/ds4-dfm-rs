@@ -44,13 +44,13 @@ The tower is Ling-3.0-VL's
 ([ds4_ling3vl_vision.inc](../../ds4_ling3vl_vision.inc)) at width 4,096: a
 pair's two frames feed the two Conv3D halves and form one attention segment.
 The largest pair (a one-frame clip doubled at 2,304 × 4,096) has 36,864
-patches and 9,216 rows; its MLP runs in 4,096-patch chunks (634 MB of F32
-otherwise). A media request encodes every run, sized to its largest pair,
-frees the tower's scratch and prefills from row 0
+patches and 9,216 rows; its MLP and QKV rows run in 4,096-patch chunks. The
+tower works in the prefill's row buffers and takes its own memory only where a
+pair needs more than they hold (0.71 GiB at the largest). Each run carries an
+ID of its source, so a prompt that repeats the live media at the same rows
+resumes at the common prefix and encodes only the runs after it
 ([ds4_ling31_session.inc](../../ds4_ling31_session.inc)); native re-checks
-that each span is exactly its grid of one placeholder kind. Placeholders do
-not identify media, so a session holding media keeps no checkpoint and
-rebuilds.
+that each span is exactly its grid of one placeholder kind.
 
 Media runs on the serial graph. Beside text banks it borrows graph 0's
 workspace and adds one bank of rows plus the media reserve
@@ -166,6 +166,11 @@ four-frame clip. On first use, reading the vision weights ahead cut a
 256 × 256 image from 2.499 to 1.285 s with a cold page cache. Storage
 and cache state affect this result. [Measurements and limits](../evidence/campaigns/2026-12/ling32-long-vision.md)
 
+Ling-3.3's shared kernels came on December 27. At 4K–16K, paired with the
+build before them, plain prefill rose from 1,371 to 1,429–1,438 tok/s and
+decode from 18.1–19.2 to 19.6; with two drafts decode rose from 22.76 to 24.75.
+[Comparison and output checks](../evidence/campaigns/2026-12/ling33-gb10.md#ling-32-on-the-shared-kernels)
+
 The December 9 sweep recorded 1,025.5 / 18.58 tok/s with MTP off and
 1,020.8 / 23.49 with two drafts. The follow-up measured each additional change
 against its own control. [Original sweep](../benchmarks/ling32-flash-vq-spark-64k-2026-12-09/README.md) · [Follow-up rounds and numerical gates](../evidence/campaigns/2026-12/ling32-followup.md)
@@ -228,6 +233,8 @@ Ling-3.1's [switches](ling31-flash-vq.md#diagnostic-switches) apply, plus:
 | `DS4_LING32_FLAT_K=0` | Use strided batches for [K expansion](../evidence/campaigns/2026-12/ling32-long-vision.md#single-k-projection) |
 | `DS4_LING32_WIDE_K=0` | Keep the [full-key segment budget](../evidence/campaigns/2026-12/ling32-long-vision.md#wider-key-segments) with compact keys |
 | `DS4_LING32_VIT_FLASH=0` | Restore F32 [vision attention](../evidence/campaigns/2026-12/ling32-long-vision.md#tensor-core-vision-attention) on GB10 |
-| `DS4_LING32_VIT_PREFETCH=0` | Disable [first-use vision read-ahead](../evidence/campaigns/2026-12/ling32-long-vision.md#read-ahead-on-first-media-use) on Linux GB10 |
+| `DS4_LING32_VIT_FUSED=0` | A pass per step in the [vision tower](../evidence/campaigns/2026-12/ling33-gb10.md#images) |
+| `DS4_LING32_VIT_PREFETCH=0` | Leave the tower's page faults to the GPU ([before each block](../evidence/campaigns/2026-12/ling33-gb10.md#images)) |
+| `DS4_LING33_FOLD=0`, `DS4_LING33_Q4_ROWS=0` | Separate residual passes; the earlier one- to eight-row Q4_K kernels |
 | `DS4_LING32_GROUP_ROUTER=0` | Use the serial expert-group selection |
 | `DS4_LING32_Q4_VERIFY=0` | Use the original Q4_K verification tile and shared-memory allocation |

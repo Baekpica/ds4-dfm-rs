@@ -135,6 +135,18 @@ Later campaigns carry their own toolchain and clock records.
   ([1214 record](../evidence/experiments/deepseek41-1214-spark-2026-12-15.md#serving)).
   Without a download the same model served a 66K prefill at PSI 0
   ([1017 record](../evidence/experiments/deepseek41-hvq-evaluation-2026-11-11.md#serving)).
+- **Touch mapped file pages before the GPU reads them.** The kernel maps
+  pages ahead with a clear access flag and clears it again when it ages
+  them; the GPU's first read of each is then a fault. Products over a 0.85
+  GiB mapping took 480–580 ms after `MADV_POPULATE_READ` and 36 ms after a
+  CPU read of one byte a page (3–24 ms). Host-to-device copies from a
+  mapping crawl the same way: PyTorch's `.to("cuda")` moved a mapped
+  safetensors tensor at 4 MB/s until it was cloned first
+  ([Ling-3.3](../evidence/campaigns/2026-12/ling33-gb10.md#images)).
+- **A profiler shares the model's memory limit.** `nsys` inside the guard's
+  scope took a 1M Ling-3.3 server past MemoryHigh, and the profile showed
+  evicted file pages the plain server never pays for. Profile at a shorter
+  context, and compare a surprising trace with an unprofiled run.
 - **Probe a decode access pattern's read-only ceiling.** 240-byte rows per
   warp capped a read-only probe at 191 GB/s; the expert down kernel ran
   within 10% of it, so no prefetch variant could win.
