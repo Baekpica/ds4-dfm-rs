@@ -53,8 +53,9 @@ struct Release {
     uint32_t rnd() { return (seed = seed * 1664525u + 1013904223u) >> 8; }
 
     Release() : span(EXPERTS * 3 * MATRIX), book(3 * WORDS * 4), residual(3 * RESIDUALS * 4) {
-        for (auto &b : book) {
-            b = 0x20 + rnd() % 0x30;
+        // As in the release, a unit follows entries far above the rest. No weight here uses them: word 0.
+        for (size_t i = 0; i < book.size(); i++) {
+            book[i] = i % (WORDS * 4) < 4 ? 0x48 : 0x20 + rnd() % 0x20;
         }
         for (auto &b : residual) {
             b = (0x08 + rnd() % 0x18) | (rnd() & 1 ? 0x80 : 0);
@@ -66,7 +67,7 @@ struct Release {
                 std::memcpy(p + at, &gain, 2);
             }
             for (size_t i = WORD_POS; i < PAYLOAD; i++) {
-                p[i] = (uint8_t)rnd();
+                p[i] = (uint8_t)rnd() | (i % 2 == 0);
             }
         }
     }
@@ -93,6 +94,7 @@ struct Release {
     }
 };
 
+// y[t] = sum of ten experts' rows + sigmoid(gate[t]) * shared[t].
 static void experts(Release &rel) {
     const uint8_t *books[3], *residuals[3];
     for (unsigned k = 0; k < 3; k++) {
@@ -101,52 +103,66 @@ static void experts(Release &rel) {
     }
     auto *tables = ds4_gpu_agnes_books(books, residuals);
     check(tables && ds4_gpu_set_model_map(rel.span.data(), rel.span.size()), "map");
+    // The second call finds packed records.
+    for (int i = 0; i < 2; i++) {
+        check(ds4_gpu_agnes_pack(rel.span.data(), rel.span.size(), 0, rel.span.size()), "pack");
+    }
 
     const uint32_t input_seed = rel.seed;
     std::vector<float> first;
     for (unsigned n : {1u, 2u, 63u, 64u, 70u}) {
         rel.seed = input_seed;
         const unsigned rows = n * USED;
-        std::vector<float> x((size_t)n * HIDDEN), weights(rows);
+        std::vector<float> x((size_t)n * HIDDEN), shared(x.size()), gate(n), weights(rows);
         std::vector<int> route(rows);
-        for (auto &v : x) {
-            v = float(int(rel.rnd() % 4001) - 2000) / 1000.f;
+        for (size_t i = 0; i < x.size(); i++) {
+            x[i] = float(int(rel.rnd() % 4001) - 2000) / 1000.f;
+            shared[i] = float(int(i % 2001) - 1000) / 50.f;
+        }
+        for (unsigned t = 0; t < n; t++) {
+            gate[t] = float(t % 7) - 3.f;
         }
         for (unsigned i = 0; i < rows; i++) {
             route[i] = int((i / USED + i) % EXPERTS);
             weights[i] = 0.02f + 0.01f * float(i % 17);
         }
-        auto *xt = upload(x), *ids = upload(route), *wt = upload(weights);
-        auto *mid = tensor((size_t)rows * FF * 2), *down = tensor((size_t)rows * HIDDEN * 4);
+        auto *xt = upload(x), *ids = upload(route), *wt = upload(weights), *st = upload(shared), *gt = upload(gate);
+        auto *work = tensor((size_t)n * DS4_AGNES_ROWS_BYTES), *out = tensor(x.size() * 4);
         const ds4_agnes_experts w = {0, rel.span.size(), tables};
-        check(ds4_gpu_agnes_experts(down, mid, xt, ids, wt, rel.span.data(), rel.span.size(), &w, n), "experts");
-        std::vector<float> got((size_t)rows * HIDDEN);
-        check(ds4_gpu_tensor_read(down, 0, got.data(), got.size() * 4), "read");
+        check(ds4_gpu_agnes_experts(work, xt, ids, wt, rel.span.data(), &w, n), "experts");
+        check(ds4_gpu_agnes_sum(out, work, st, gt, n), "sum");
+        std::vector<float> got(x.size());
+        check(ds4_gpu_tensor_read(out, 0, got.data(), got.size() * 4), "read");
 
-        // More tiles must not change the first token's rows.
+        // More rows an expert must not change the first token's.
         if (n == 1) {
             first = got;
         } else {
-            check(!std::memcmp(first.data(), got.data(), first.size() * 4), "tile boundaries");
+            check(!std::memcmp(first.data(), got.data(), first.size() * 4), "batch boundaries");
         }
-        for (unsigned i = 0; i < rows; i += n > 2 ? 37 : 1) {
-            const size_t t = i / USED;
+        for (unsigned t = 0; t < n; t += n > 2 ? 23 : 1) {
             const std::vector<double> in(x.begin() + t * HIDDEN, x.begin() + (t + 1) * HIDDEN);
-            std::vector<double> act(FF);
-            for (size_t r = 0; r < FF; r++) {
-                const double g = rel.dot(route[i], 0, r, in);
-                act[r] = g / (1. + std::exp(-g)) * rel.dot(route[i], 1, r, in);
+            std::vector<double> ref(HIDDEN);
+            for (unsigned i = t * USED; i < (t + 1) * USED; i++) {
+                std::vector<double> act(FF);
+                for (size_t r = 0; r < FF; r++) {
+                    const double g = rel.dot(route[i], 0, r, in);
+                    act[r] = g / (1. + std::exp(-g)) * rel.dot(route[i], 1, r, in);
+                }
+                for (size_t r = 0; r < HIDDEN; r++) {
+                    ref[r] += weights[i] * rel.dot(route[i], 2, r, act);
+                }
             }
             double err = 0, norm = 0;
             for (size_t r = 0; r < HIDDEN; r++) {
-                const double ref = weights[i] * rel.dot(route[i], 2, r, act), d = got[(size_t)i * HIDDEN + r] - ref;
-                err += d * d;
-                norm += ref * ref;
+                const double always = shared[t * HIDDEN + r] / (1. + std::exp(-gate[t]));
+                err += std::pow(got[t * HIDDEN + r] - always - ref[r], 2);
+                norm += ref[r] * ref[r];
             }
-            // FP16 weights and operands.
-            check(err <= 1e-5 * norm, "expert = format formula");
+            // S8 weights, inputs and rows: 2.5-2.8 % here.
+            check(err <= 0.04 * 0.04 * norm, "experts = format formula");
         }
-        for (auto *t : {xt, ids, wt, mid, down}) {
+        for (auto *t : {xt, ids, wt, st, gt, work, out}) {
             ds4_gpu_tensor_free(t);
         }
     }

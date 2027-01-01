@@ -2088,10 +2088,10 @@ static uint64_t qwen4exp_graph_bytes_estimate(uint32_t context_cap,
 
     bytes += p * DS4_N_EXPERT * sizeof(float);
     bytes += p * DS4_N_EXPERT_USED * 2u * sizeof(float);
-    bytes += p * DS4_N_EXPERT_USED *
-             (qwen4exp_agnes()
-                  ? DS4_N_FF_EXP * sizeof(uint16_t) + hidden * sizeof(float)
-                  : (3u * DS4_N_FF_EXP + hidden) * sizeof(float));
+    bytes += qwen4exp_agnes()
+                 ? p * DS4_AGNES_ROWS_BYTES
+                 : p * DS4_N_EXPERT_USED * (3u * DS4_N_FF_EXP + hidden) *
+                       sizeof(float);
     bytes += p * (3u * DS4_N_FF_SHEXP + hidden) * sizeof(float);
     return bytes;
 }
@@ -26606,8 +26606,9 @@ static bool qwen4exp_shared_tensor(const ds4_model *m, uint64_t i) {
     return false;
 }
 
-/* Each Agnes block's E4M3 books as the expert kernel's shared tables. */
-static bool qwen4exp_agnes_books(ds4_weights *w, const ds4_model *m) {
+/* Each Agnes block's books as S8 tables, and its resident experts in the
+ * order the expert kernels read. */
+static bool qwen4exp_agnes_bind(ds4_weights *w, const ds4_model *m) {
     static const char *const books[3] = {
         "blk.%u.ffn_gate_exps.ss_book", "blk.%u.ffn_up_exps.ss_book",
         "blk.%u.ffn_down_exps.ss_book"};
@@ -26621,8 +26622,12 @@ static bool qwen4exp_agnes_books(ds4_weights *w, const ds4_model *m) {
             book[p] = tensor_data(m, required_tensorf(m, books[p], il));
             residual[p] = tensor_data(m, required_tensorf(m, residuals[p], il));
         }
+        const ds4_tensor *experts = w->layer[il].agnes_experts;
         w->layer[il].agnes_books = ds4_gpu_agnes_books(book, residual);
-        if (!w->layer[il].agnes_books) { return false; }
+        if (!w->layer[il].agnes_books ||
+            !ds4_gpu_agnes_pack(m->map, m->size, experts->abs_offset, experts->bytes)) {
+            return false;
+        }
     }
     return true;
 }
@@ -26717,15 +26722,15 @@ static bool qwen4exp_moe_ws_alloc(
     QWEN_MOE_ALLOC(router_logits,  (uint64_t)capacity * n_expert, float);
     QWEN_MOE_ALLOC(selected,       rows, int32_t);
     QWEN_MOE_ALLOC(router_weights, rows, float);
-    /* Agnes's fused gate/up writes the FP16 SwiGLU rows alone. */
+    /* Agnes's experts leave S8 rows alone. */
     if (qwen4exp_agnes()) {
-        QWEN_MOE_ALLOC(routed_mid, rows * expert_ff, uint16_t);
+        QWEN_MOE_ALLOC(routed_down, (uint64_t)capacity * DS4_AGNES_ROWS_BYTES, uint8_t);
     } else {
         QWEN_MOE_ALLOC(routed_gate,    rows * expert_ff, float);
         QWEN_MOE_ALLOC(routed_up,      rows * expert_ff, float);
         QWEN_MOE_ALLOC(routed_mid,     rows * expert_ff, float);
+        QWEN_MOE_ALLOC(routed_down,    rows * hidden_size, float);
     }
-    QWEN_MOE_ALLOC(routed_down,    rows * hidden_size, float);
     QWEN_MOE_ALLOC(shared_gate,    (uint64_t)capacity * shared_ff, float);
     QWEN_MOE_ALLOC(shared_up,      (uint64_t)capacity * shared_ff, float);
     QWEN_MOE_ALLOC(shared_mid,     (uint64_t)capacity * shared_ff, float);
@@ -27051,13 +27056,15 @@ static bool qwen4exp_moe_finish(
                 shared_ff, hidden, ws->shared_mid, n_tokens) ||
         !qwen4exp_row_stable_matmul_tensor(
                 ws->router_logits, model, layer->ffn_shexp_gate_inp,
-                hidden, 1u, input, n_tokens) ||
-        !ds4_gpu_qwen4exp_moe_sum_shared_tensor(
-                output, ws->routed_down, ws->shared_out, ws->router_logits,
-                hidden, n_used, n_tokens)) {
+                hidden, 1u, input, n_tokens)) {
         return false;
     }
-    return true;
+    return layer->agnes_experts
+        ? ds4_gpu_agnes_sum(output, ws->routed_down, ws->shared_out,
+                            ws->router_logits, n_tokens) != 0
+        : ds4_gpu_qwen4exp_moe_sum_shared_tensor(
+              output, ws->routed_down, ws->shared_out, ws->router_logits,
+              hidden, n_used, n_tokens) != 0;
 }
 
 /* Router, then the HSS4 experts of every width on one tile kernel. */
@@ -27078,9 +27085,8 @@ static bool qwen4exp_agnes_routed(
                ws->selected, ws->router_weights, ws->router_logits,
                ws->n_expert, ws->n_used, n_tokens) &&
            ds4_gpu_agnes_experts(
-               ws->routed_down, ws->routed_mid, input, ws->selected,
-               ws->router_weights, model->map, model->size, &experts,
-               n_tokens);
+               ws->routed_down, input, ws->selected, ws->router_weights,
+               model->map, &experts, n_tokens);
 }
 
 static bool qwen4exp_moe_forward(
@@ -75995,8 +76001,7 @@ int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt) {
             }
         }
         if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_QWEN4EXP &&
-            (!qwen4exp_engine_open_ple(e, opt->model_path) ||
-             (qwen4exp_agnes() && !qwen4exp_agnes_books(&e->weights, &e->model)))) {
+            !qwen4exp_engine_open_ple(e, opt->model_path)) {
             ds4_engine_close(e);
             *out = NULL;
             return 1;
@@ -76394,6 +76399,12 @@ int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt) {
         }
         if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_HY4 && hy41() && !hy4_books_bind(e)) {
             fprintf(stderr, "ds4: Hy4.1 expert book binding failed\n");
+            ds4_engine_close(e);
+            *out = NULL;
+            return 1;
+        }
+        if (qwen4exp_agnes() && !qwen4exp_agnes_bind(&e->weights, &e->model)) {
+            fprintf(stderr, "ds4: Agnes expert binding failed\n");
             ds4_engine_close(e);
             *out = NULL;
             return 1;

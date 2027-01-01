@@ -1,6 +1,7 @@
 // Agnes-3.1-Pro on the Qwen4Exp graph: FP8 K/V rows and HSS4 version 3 experts.
 #include "ds4_agnes.h"
 #include "cuda/agnes_attn.cuh"
+#include "cuda/agnes_experts.cuh"
 
 enum { AGNES_HEADS = 24, AGNES_KV_HEADS = 2, AGNES_HEAD_DIM = 256, AGNES_KV_DIM = AGNES_KV_HEADS * AGNES_HEAD_DIM };
 
@@ -56,81 +57,144 @@ extern "C" int ds4_gpu_agnes_attention(ds4_gpu_tensor *out, ds4_gpu_tensor *scor
                                rows, selected_cap, kv->cap) == 1;
 }
 
-/* The experts run on the Hy4 tile kernel (cuda/hy4_moe.cuh, HY4M_HSS6): gate
- * and up fuse into the down's FP16 operand, and each down row carries its
- * route weight. */
+/* Routed experts (cuda/agnes_experts.cuh): records packed at load, then gate
+ * and up to S8 features, down to S8 rows, and the rows' sum. */
 
 extern "C" ds4_gpu_tensor *ds4_gpu_agnes_books(const uint8_t *const book[3], const uint8_t *const residual[3]) {
-    return hy4m_books(book, residual, HY4M_HSS6_RES);
+    // Entries become codes n standing for (n + 1/2) units. Clipping the magnitudes at seven tenths of the largest
+    // leaves 1.5-1.8 % of a weight's rms; a unit that reaches all of them leaves 2.0-2.4 %.
+    constexpr float KEEP = 0.7f, CODES = 126.0f;
+    std::vector<uint32_t> table(3 * agx::BOOK + 3);
+    const auto value = [](uint8_t v) { return __half2float(__nv_cvt_fp8_to_halfraw(v, __NV_E4M3)); };
+    const auto most = [&](const uint8_t *v, uint32_t words) {
+        return value(*std::max_element(v, v + 4 * words, [&](uint8_t a, uint8_t b) { return fabsf(value(a)) < fabsf(value(b)); }));
+    };
+    for (uint32_t p = 0; p < 3; p++) {
+        const float rest = fabsf(most(residual[p], agx::RESIDUALS));
+        const float unit = (KEEP * fabsf(most(book[p], agx::WORDS)) + rest) / CODES;
+        const int top = (int)(CODES - floorf(rest / unit));
+        for (uint32_t i = 0; i < agx::BOOK * 4; i++) {
+            const bool main = i < agx::WORDS * 4;
+            const int n = (int)floorf(value(main ? book[p][i] : residual[p][i - agx::WORDS * 4]) / unit);
+            table[p * agx::BOOK + i / 4] += (uint32_t)(main ? std::min(std::max(n, -top - 1), top) + 128 : n + 1) << 8 * (i % 4);
+        }
+        memcpy(&table[3 * agx::BOOK + p], &unit, sizeof(unit));
+    }
+    const uint64_t bytes = table.size() * sizeof(uint32_t);
+    ds4_gpu_tensor *t = ds4_gpu_tensor_alloc(bytes);
+    if (t && !ds4_gpu_tensor_write(t, 0, table.data(), bytes)) {
+        ds4_gpu_tensor_free(t);
+        return NULL;
+    }
+    return t;
 }
 
-extern "C" int ds4_gpu_agnes_experts(ds4_gpu_tensor *down, ds4_gpu_tensor *mid, const ds4_gpu_tensor *x,
-                                     const ds4_gpu_tensor *ids, const ds4_gpu_tensor *weights, const void *map,
-                                     uint64_t size, const ds4_agnes_experts *w, uint32_t tokens) {
-    enum { HIDDEN = HY4M_HSS6_HIDDEN, FF = HY4M_HSS6_FF, EXPERTS = 512, USED = 10 };
-    const hy4m_hss_layout l = hy4m_hss6(FF, HIDDEN);
-    const uint32_t rows = tokens * USED;
+extern "C" int ds4_gpu_agnes_pack(const void *map, uint64_t size, uint64_t offset, uint64_t bytes) {
+    enum { PART = 32 };  // experts copied aside at a time
+    // The release pads the last matrix: a mark there tells packed records from planes.
+    constexpr uint64_t MARK_AT = 2ull * agx::MATRIX + agx::shape<agx::DOWN>::AT_RES +
+                                 (uint64_t)agx::HIDDEN * agx::shape<agx::DOWN>::RES_ROW;
+    constexpr uint64_t MARK = 0x31306b6361706761ull;
+    uint8_t *span = (uint8_t *)cuda_model_range_ptr(map, offset, bytes, "Agnes experts");
+    const uint8_t *file = (const uint8_t *)map;
+    if (!span || (uintptr_t)span % sizeof(uint4) || (span >= file && span < file + size)) {
+        fprintf(stderr, "ds4: Agnes experts need a device copy\n");
+        return 0;
+    }
+    uint64_t mark = 0;
+    if (!cuda_ok(cudaMemcpy(&mark, span + MARK_AT, sizeof(mark), cudaMemcpyDeviceToHost), "Agnes pack mark")) {
+        return 0;
+    }
+    if (mark == MARK) {
+        return 1;
+    }
+    uint8_t *aside = nullptr;
+    if (!cuda_ok(cudaMalloc(&aside, (size_t)PART * agx::EXPERT), "Agnes pack copy")) {
+        return 0;
+    }
+    const cudaStream_t st = ds4_current_stream();
+    for (uint64_t at = 0; at < bytes; at += (uint64_t)PART * agx::EXPERT) {
+        const uint64_t part = std::min(bytes - at, (uint64_t)PART * agx::EXPERT);
+        const uint32_t experts = (uint32_t)((part + agx::EXPERT - 1) / agx::EXPERT);
+        cudaMemcpyAsync(aside, span + at, part, cudaMemcpyDeviceToDevice, st);
+        agx::pack<agx::GLU><<<experts * agx::shape<agx::GLU>::TILES * agx::shape<agx::GLU>::RECORDS, 256, 0, st>>>(span + at, aside);
+        agx::pack<agx::DOWN><<<experts * agx::shape<agx::DOWN>::TILES * agx::shape<agx::DOWN>::RECORDS, 256, 0, st>>>(span + at, aside);
+    }
+    const bool ok = cuda_ok(cudaMemcpyAsync(span + MARK_AT, &MARK, sizeof(MARK), cudaMemcpyHostToDevice, st), "Agnes pack") &&
+                    cuda_ok(cudaStreamSynchronize(st), "Agnes pack");
+    cudaFree(aside);
+    return ok && cuda_ok(cudaGetLastError(), "Agnes pack");
+}
+
+extern "C" int ds4_gpu_agnes_experts(ds4_gpu_tensor *rows, const ds4_gpu_tensor *x, const ds4_gpu_tensor *ids,
+                                     const ds4_gpu_tensor *weights, const void *map, const ds4_agnes_experts *w,
+                                     uint32_t tokens) {
+    using glu = agx::shape<agx::GLU>;
+    const uint32_t pairs = tokens * agx::USED;
     const uint8_t *span = (const uint8_t *)cuda_model_range_ptr(map, w->offset, w->bytes, "Agnes experts");
-    // Rust checked the span's 512 records; the kernel loads aligned words.
-    if (!tokens || !span || (uintptr_t)span % sizeof(uint4) || !w->books || w->books->bytes < 3 * HY4M_HSS6_TABLE ||
-        mid->bytes < (uint64_t)rows * FF * sizeof(__half) || down->bytes < (uint64_t)rows * HIDDEN * sizeof(float)) {
+    if (!tokens || !span || !w->books || w->books->bytes < (3 * agx::BOOK + 3) * sizeof(uint32_t) ||
+        rows->bytes < (uint64_t)tokens * DS4_AGNES_ROWS_BYTES || x->bytes < (uint64_t)tokens * agx::HIDDEN * sizeof(float)) {
         fprintf(stderr, "ds4: Agnes expert span, books or outputs are not bound\n");
         return 0;
     }
-
     static const bool ready = [] {
-        return cudaFuncSetAttribute(hy4m_gemm<HY4M_HSS6, HY4M_GLU>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                    hy4m_smem(HY4M_HSS6, HY4M_GLU)) == cudaSuccess &&
-               cudaFuncSetAttribute(hy4m_gemm<HY4M_HSS6, HY4M_F32>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                    hy4m_smem(HY4M_HSS6, HY4M_F32)) == cudaSuccess;
+        return cudaFuncSetAttribute(agx::project<agx::GLU>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                    sizeof(agx::room<agx::GLU>)) == cudaSuccess &&
+               cudaFuncSetAttribute(agx::project<agx::DOWN>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                    sizeof(agx::room<agx::DOWN>)) == cudaSuccess;
     }();
     int sms = 0;
     if (!ready || cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0) != cudaSuccess) {
         return 0;
     }
 
-    // Work lists: gate/up tiles cover 64 outputs of each, down tiles 128.
-    constexpr uint32_t GLU_TILES = FF / (HY4M_BM / 2), DOWN_TILES = HIDDEN / HY4M_BM;
-    const uint32_t cols = rows / HY4M_BN + EXPERTS;
-    const uint64_t xh_bytes = ((uint64_t)tokens * HIDDEN * sizeof(__half) + 255) / 256 * 256;
-    const uint64_t item_bytes = (uint64_t)(GLU_TILES + DOWN_TILES) * cols * sizeof(uint4);
-    const uint64_t words = (uint64_t)tokens + 3u * EXPERTS + 3 + 5u * (uint64_t)rows;
-    uint8_t *base = (uint8_t *)cuda_tmp_alloc(xh_bytes + item_bytes + words * 4, "Agnes experts");
-    if (!base) {
+    const uint64_t batches = (uint64_t)pairs / agx::COLS + agx::EXPERTS;
+    const uint64_t code_bytes = (uint64_t)tokens * agx::HIDDEN, feature_bytes = (uint64_t)pairs * agx::FF;
+    const uint64_t words = tokens + (uint64_t)pairs * (glu::TILES + 1) + 3 * agx::EXPERTS + 2;
+    uint8_t *codes = (uint8_t *)cuda_tmp_alloc(code_bytes + feature_bytes + 2 * batches * sizeof(agx::batch) + words * 4, "Agnes experts");
+    if (!codes) {
         return 0;
     }
-    __half *xh = (__half *)base;
-    uint4 *glu_items = (uint4 *)(base + xh_bytes), *down_items = glu_items + (uint64_t)GLU_TILES * cols;
-    float *xscale = (float *)(base + xh_bytes + item_bytes);
-    uint32_t *count = (uint32_t *)(xscale + tokens), *bounds = count + EXPERTS, *cursor = bounds + EXPERTS + 1;
-    uint32_t *n_glu = cursor + EXPERTS, *n_down = n_glu + 1, *sorted = n_down + 1, *src = sorted + rows;
-    float *scale = (float *)(src + rows);
-    uint32_t *mid_src = (uint32_t *)(scale + rows);
-    float *mid_scale = (float *)(mid_src + rows);
+    uint8_t *features = codes + code_bytes;
+    agx::batch *near = (agx::batch *)(features + feature_bytes), *spread = near + batches;
+    float *scale = (float *)(spread + batches), *feature_scale = scale + tokens;
+    uint32_t *sorted = (uint32_t *)(feature_scale + (uint64_t)pairs * glu::TILES), *count = sorted + pairs;
+    uint32_t *bounds = count + agx::EXPERTS, *cursor = bounds + agx::EXPERTS + 1, *n = cursor + agx::EXPERTS;
 
     const cudaStream_t st = ds4_current_stream();
     const int32_t *route = (const int32_t *)ids->ptr;
-    if (cudaMemsetAsync(count, 0, EXPERTS * 4, st) != cudaSuccess || cudaMemsetAsync(n_glu, 0, 8, st) != cudaSuccess) {
+    if (cudaMemsetAsync(count, 0, agx::EXPERTS * 4, st) != cudaSuccess) {
         return 0;
     }
-    hy4m_count<<<(rows + 255) / 256, 256, 0, st>>>(count, route, rows);
-    hy4m_scan<<<1, EXPERTS, 0, st>>>(bounds, cursor, count, EXPERTS);
-    hy4m_scatter<<<(rows + 255) / 256, 256, 0, st>>>(sorted, cursor, route, rows);
-    hy4m_items<<<EXPERTS, 128, 0, st>>>(glu_items, n_glu, bounds, GLU_TILES);
-    hy4m_items<<<EXPERTS, 128, 0, st>>>(down_items, n_down, bounds, DOWN_TILES);
-    glmvq_q4p_prep<float><<<tokens, GLMVQ_Q4P_PREP, 0, st>>>((const float *)x->ptr, xh, xscale, HIDDEN);
-    hy4m_rows<<<(rows + 255) / 256, 256, 0, st>>>(src, scale, sorted, xscale, rows, USED);
+    hy4m_count<<<(pairs + 255) / 256, 256, 0, st>>>(count, route, pairs);
+    hy4m_scan<<<1, agx::EXPERTS, 0, st>>>(bounds, cursor, count, agx::EXPERTS);
+    hy4m_scatter<<<(pairs + 255) / 256, 256, 0, st>>>(sorted, cursor, route, pairs);
+    agx::split<<<1, agx::EXPERTS, 0, st>>>(near, spread, n, bounds);
+    agx::encode<<<tokens, agx::HIDDEN / 4, 0, st>>>(codes, scale, (const float *)x->ptr);
 
-    const uint32_t *tables = (const uint32_t *)w->books->ptr;
-    __half *mh = (__half *)mid->ptr;
-    hy4m_gemm<HY4M_HSS6, HY4M_GLU><<<sms, HY4M_THREADS, hy4m_smem(HY4M_HSS6, HY4M_GLU), st>>>(
-        span, nullptr, xh, src, scale, mh, sorted, glu_items, n_glu, FF, HIDDEN, tables);
-    // Undo the weights' 2^6 and the operand's 2^-4.
-    const float fold = ldexpf(1.0f, HY4M_HSS6_SHIFT - GLMVQ_Q4P_SHIFT);
-    hy4m_weighted_rows<<<(rows + 255) / 256, 256, 0, st>>>(mid_src, mid_scale, sorted, (const float *)weights->ptr,
-                                                           rows, fold);
-    hy4m_gemm<HY4M_HSS6, HY4M_F32><<<sms, HY4M_THREADS, hy4m_smem(HY4M_HSS6, HY4M_F32), st>>>(
-        span + 2 * l.matrix, nullptr, mh, mid_src, mid_scale, down->ptr, sorted, down_items, n_down, HIDDEN, FF,
-        tables + 2 * (HY4M_HSS6_TABLE / sizeof(uint32_t)));
+    const uint32_t *books = (const uint32_t *)w->books->ptr;
+    const float *units = (const float *)(books + 3 * agx::BOOK);
+    uint8_t *down = (uint8_t *)rows->ptr;
+    agx::project<agx::GLU><<<sms, agx::THREADS, sizeof(agx::room<agx::GLU>), st>>>(
+        {span, books, units, codes, scale, sorted, near, n, nullptr, features, feature_scale});
+    agx::project<agx::DOWN><<<sms, agx::THREADS, sizeof(agx::room<agx::DOWN>), st>>>(
+        {span, books + 2 * agx::BOOK, units + 2, features, feature_scale, sorted, spread, n, (const float *)weights->ptr,
+         down, (float *)(down + (uint64_t)pairs * agx::HIDDEN)});
     return cuda_ok(cudaGetLastError(), "Agnes experts");
 }
+
+extern "C" int ds4_gpu_agnes_sum(ds4_gpu_tensor *out, const ds4_gpu_tensor *rows, const ds4_gpu_tensor *shared,
+                                 const ds4_gpu_tensor *gate, uint32_t tokens) {
+    enum { THREADS = 128 };
+    const uint64_t bytes = (uint64_t)tokens * agx::HIDDEN * sizeof(float);
+    if (!tokens || out->bytes < bytes || shared->bytes < bytes || gate->bytes < (uint64_t)tokens * sizeof(float) ||
+        rows->bytes < (uint64_t)tokens * DS4_AGNES_ROWS_BYTES) {
+        return 0;
+    }
+    const uint8_t *down = (const uint8_t *)rows->ptr;
+    agx::sum<<<dim3(agx::HIDDEN / 4 / THREADS, tokens), THREADS, 0, ds4_current_stream()>>>(
+        (float *)out->ptr, down, (const float *)(down + (uint64_t)tokens * agx::USED * agx::HIDDEN),
+        (const float *)shared->ptr, (const float *)gate->ptr);
+    return cuda_ok(cudaGetLastError(), "Agnes expert sum");
+}
+static_assert(DS4_AGNES_ROWS_BYTES == agx::USED * (agx::HIDDEN + agx::shape<agx::DOWN>::TILES * sizeof(float)));

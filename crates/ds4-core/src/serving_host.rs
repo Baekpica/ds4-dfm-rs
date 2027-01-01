@@ -53,10 +53,11 @@ const PLE_CACHE_MB_1024: u64 = 1024;
 const QWEN_PREFILL_CHUNK_ENV: &str = "DS4_QWEN_PREFILL_CHUNK";
 // Agnes-3.1-Pro on the Qwen graph: E4M3 K/V bytes with one exponent per row,
 // head and side (F32 when the switch is 0), block scores held for one slice
-// of the chunk, and a fused gate/up that writes FP16 SwiGLU rows alone.
+// of the chunk, and S8 expert rows with an F32 scale per 128 channels.
 const AGNES_FP8_KV_ENV: &str = "DS4_AGNES_FP8_KV";
 const AGNES_KV_EXPONENTS: u64 = 4;
 const AGNES_BLOCK_SCORE_BYTES: u64 = 128 << 20;
+const AGNES_ROW_SCALE_CHANNELS: u64 = 128;
 const STEP_PREFILL_CHUNK_ENV: &str = "DS4_STEP37_PREFILL_CHUNK";
 const INKLING_PREFILL_CHUNK_ENV: &str = "DS4_INKLING_PREFILL_CHUNK";
 const LING_PREFILL_CHUNK_ENV: &str = "DS4_LING3VL_PREFILL_CHUNK";
@@ -2297,15 +2298,14 @@ fn qwen_graph_bytes(shape: Shape, ctx: u32, cap: u32) -> u64 {
             .saturating_mul(2)
             .saturating_mul(SIZEOF_F32),
     );
-    let ff = u64::from(shape.n_ff_exp);
     let routed = if agnes {
-        ff * SIZEOF_U16
+        hidden + hidden / AGNES_ROW_SCALE_CHANNELS * SIZEOF_F32
     } else {
-        ff * 3 * SIZEOF_F32
+        (u64::from(shape.n_ff_exp) * 3 + hidden) * SIZEOF_F32
     };
     bytes = bytes.saturating_add(
         p.saturating_mul(u64::from(shape.n_expert_used))
-            .saturating_mul(routed.saturating_add(hidden.saturating_mul(SIZEOF_F32))),
+            .saturating_mul(routed),
     );
     bytes.saturating_add(
         p.saturating_mul(
