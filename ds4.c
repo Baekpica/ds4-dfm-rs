@@ -26034,7 +26034,6 @@ typedef struct {
     uint32_t token_budget;
     uint32_t selected_cap;
     uint32_t selected_block_cap;
-    uint32_t score_rows;
     ds4_gpu_tensor *index_qk;
     ds4_gpu_tensor *index_query;
     ds4_gpu_tensor *block_scores;
@@ -26240,7 +26239,6 @@ static bool qwen4exp_qsa_ws_alloc(
     ws->selected_cap = token_budget + ratio - 1u;
     ws->selected_block_cap = ws->block_cap < 512u
         ? ws->block_cap : 512u;
-    ws->score_rows = qwen4exp_block_score_rows(capacity, ws->block_cap);
     const uint64_t index_q_dim = (uint64_t)index_heads * index_head_dim;
     const uint64_t index_qk_dim = index_q_dim + index_head_dim;
     const uint64_t q_dim = (uint64_t)heads * head_dim;
@@ -26269,7 +26267,8 @@ static bool qwen4exp_qsa_ws_alloc(
     QWEN_QSA_ALLOC(index_qk, (uint64_t)capacity * index_qk_dim, float);
     QWEN_QSA_ALLOC(index_query, (uint64_t)capacity * index_q_dim, float);
     QWEN_QSA_ALLOC(block_scores,
-                   (uint64_t)ws->score_rows * ws->block_cap, float);
+                   (uint64_t)qwen4exp_block_score_rows(
+                       capacity, ws->block_cap) * ws->block_cap, float);
     QWEN_QSA_ALLOC(selected_blocks,
                    (uint64_t)capacity * ws->selected_block_cap, uint32_t);
     QWEN_QSA_ALLOC(selected_tokens,
@@ -26404,10 +26403,14 @@ static bool qwen4exp_qsa_forward_impl(
                              open_rows * raw_row)) { return false; }
 
     const uint32_t topk_blocks = max_blocks < 512u ? max_blocks : 512u;
-    for (uint32_t r = 0; output_needed && max_blocks != 0u && r < n_tokens;
-         r += ws->score_rows) {
-        const uint32_t rows = n_tokens - r < ws->score_rows
-            ? n_tokens - r : ws->score_rows;
+    /* As many rows at once as block_scores holds; a slice past the first
+     * sees at least 8,192 blocks less one chunk, so 512 always exist. */
+    const uint64_t score_rows = max_blocks == 0u ? 0u
+        : ds4_gpu_tensor_bytes(ws->block_scores) / (max_blocks * sizeof(float));
+    for (uint32_t r = 0, rows; output_needed && max_blocks != 0u && r < n_tokens;
+         r += rows) {
+        rows = n_tokens - r < score_rows ? n_tokens - r : (uint32_t)score_rows;
+        const uint32_t blocks = (pos0 + r + rows) / ws->ratio;
         const uint64_t q_row = (uint64_t)index_q_dim * sizeof(float);
         const uint64_t block_row = (uint64_t)topk_blocks * sizeof(uint32_t);
         ds4_gpu_tensor *query = ds4_gpu_tensor_view(
@@ -26417,11 +26420,11 @@ static bool qwen4exp_qsa_forward_impl(
         const bool ok = query && selected &&
             ds4_gpu_qwen4exp_qsa_block_scores_tensor(
                 ws->block_scores, query, state->pooled_index,
-                rows, pos0 + r, max_blocks, index_heads,
+                rows, pos0 + r, blocks, index_heads,
                 index_head_dim, ws->ratio) &&
             ds4_gpu_indexer_topk_tensor(
                 selected, ws->block_scores,
-                max_blocks, rows, topk_blocks, 0u, UINT32_MAX);
+                blocks, rows, topk_blocks, 0u, UINT32_MAX);
         ds4_gpu_tensor_free(selected);
         ds4_gpu_tensor_free(query);
         if (!ok) { return false; }

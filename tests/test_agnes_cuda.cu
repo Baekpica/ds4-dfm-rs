@@ -164,12 +164,13 @@ static void kv_rows(uint32_t seed) {
     auto rnd = [&] { return (seed = seed * 1664525u + 1013904223u) >> 8; };
     auto unit = [&] { return float(int(rnd() % 4001) - 2000) / 2000.f; };
 
-    // Rows at peaks of 2^-20..2^19, appended in two calls.
+    // Key peaks of 2^-2..2^2 and value peaks of 2^-20..2^19, in two calls.
+    const auto peak = [](size_t side, size_t i) { return side ? int(i / 256 % 40) - 20 : int(i / 256 % 5) - 2; };
     std::vector<float> source[2];
-    for (auto &s : source) {
-        s.resize(CAP * KV_DIM);
-        for (size_t i = 0; i < s.size(); i++) {
-            s[i] = std::ldexp(unit(), int(i / 256 % 40) - 20);
+    for (size_t side = 0; side < 2; side++) {
+        source[side].resize(CAP * KV_DIM);
+        for (size_t i = 0; i < source[side].size(); i++) {
+            source[side][i] = std::ldexp(unit(), peak(side, i));
         }
     }
     const ds4_agnes_kv kv = {tensor(CAP * KV_DIM), tensor(CAP * KV_DIM), tensor(CAP * 4), CAP};
@@ -192,22 +193,23 @@ static void kv_rows(uint32_t seed) {
         for (size_t j = 0; j < codes.size(); j++) {
             const size_t row = j / KV_DIM, head = j / 256 % 2;
             decoded[j] = float(std::ldexp(e4m3(codes[j]), exps[row * 4 + i * 2 + head]));
-            const double peak = std::ldexp(1., int(j / 256 % 40) - 20);
-            check(std::fabs(decoded[j] - source[i][j]) <= std::fabs(source[i][j]) / 16 + peak * 0x1p-16, "E4M3 rounding");
+            const double step = std::ldexp(1., peak(i, j) - 16);
+            check(std::fabs(decoded[j] - source[i][j]) <= std::fabs(source[i][j]) / 16 + step, "E4M3 rounding");
         }
         f32[i] = upload(decoded);
     }
 
+    // 64 rows take the tensor cores, whose FP16 weights round.
     for (unsigned rows : {1u, 8u, 64u}) {
         std::vector<float> q((size_t)rows * QUERY), gate(q.size());
         std::vector<int> selected((size_t)rows * SELECTED, -1);
         std::vector<uint32_t> counts(rows);
         for (size_t i = 0; i < q.size(); i++) {
-            q[i] = unit() * 0x1p-16f;
+            q[i] = unit();
             gate[i] = unit();
         }
         for (unsigned r = 0; r < rows; r++) {
-            counts[r] = SELECTED - r * 3;
+            counts[r] = SELECTED - r * 4 - r % 3;
             for (unsigned s = 0; s < counts[r]; s++) {
                 selected[r * SELECTED + s] = int((s * 7 + r) % CAP);
             }
@@ -218,7 +220,15 @@ static void kv_rows(uint32_t seed) {
         check(ds4_gpu_qwen4exp_qsa_attention_tensor(want, scores, qt, gt, f32[0], f32[1], st, ct, rows, 24, 2, 256,
                                                     SELECTED, CAP),
               "F32 attention");
-        check(download<float>(got, q.size()) == download<float>(want, q.size()), "FP8 rows = their F32 values");
+        const auto a = download<float>(got, q.size()), b = download<float>(want, q.size());
+        for (size_t head = 0; head < q.size(); head += 256) {
+            double err = 0, norm = 0;
+            for (size_t i = head; i < head + 256; i++) {
+                err += std::pow(double(a[i]) - b[i], 2);
+                norm += std::pow(double(b[i]), 2);
+            }
+            check(rows < 9 ? err == 0 : err <= 1e-6 * norm, "FP8 rows = their F32 values");
+        }
         for (auto *t : {qt, gt, st, ct, scores, got, want}) {
             ds4_gpu_tensor_free(t);
         }

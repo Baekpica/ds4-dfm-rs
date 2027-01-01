@@ -1,7 +1,14 @@
 // Agnes-3.1-Pro on the Qwen4Exp graph: FP8 K/V rows and HSS4 version 3 experts.
 #include "ds4_agnes.h"
+#include "cuda/agnes_attn.cuh"
 
 enum { AGNES_HEADS = 24, AGNES_KV_HEADS = 2, AGNES_HEAD_DIM = 256, AGNES_KV_DIM = AGNES_KV_HEADS * AGNES_HEAD_DIM };
+
+// DS4_AGNES_<NAME>=0 keeps the path a switch replaced.
+static bool agnes_on(const char *name) {
+    const char *env = getenv(name);
+    return !(env && !strcmp(env, "0"));
+}
 
 static bool agnes_kv_bound(const ds4_agnes_kv *kv) {
     return kv && kv->k && kv->v && kv->exps && kv->k->bytes >= (uint64_t)kv->cap * AGNES_KV_DIM &&
@@ -33,6 +40,15 @@ extern "C" int ds4_gpu_agnes_attention(ds4_gpu_tensor *out, ds4_gpu_tensor *scor
         counts->bytes < (uint64_t)rows * sizeof(uint32_t) ||
         (scored && scores->bytes < (uint64_t)rows * AGNES_HEADS * selected_cap * sizeof(float))) {
         return 0;
+    }
+    static const bool mma = agnes_on("DS4_AGNES_ATTN_MMA");
+    if (mma && !scored) {
+        agnes_attention_mma<<<(rows * AGNES_KV_HEADS + AGA_WARPS - 1) / AGA_WARPS, AGA_WARPS * 32, 0,
+                              ds4_current_stream()>>>(
+            (float *)out->ptr, (const float *)query->ptr, (const float *)gate->ptr, (const uint8_t *)kv->k->ptr,
+            (const uint8_t *)kv->v->ptr, (const uint32_t *)kv->exps->ptr, (const int32_t *)selected->ptr,
+            (const uint32_t *)counts->ptr, selected_cap, rows);
+        return cuda_ok(cudaGetLastError(), "Agnes attention");
     }
     const int8_t *exps = (const int8_t *)kv->exps->ptr;
     return qsa_attention_gqa12(out, scores, query, gate, qsa_rows_fp8{(const uint8_t *)kv->k->ptr, exps},
