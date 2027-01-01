@@ -640,16 +640,18 @@ extern "C" int ds4_gpu_hy4_experts(ds4_gpu_tensor *gate, ds4_gpu_tensor *up, ds4
     }
     return down == HY4M_BF16 ? DS4_HY4_ROWS_BF16 : DS4_HY4_ROWS_F32;
 }
-extern "C" ds4_gpu_tensor *ds4_gpu_hy4_books(const uint8_t *const book[3], const uint8_t *const residual[3]) {
-    std::vector<uint32_t> table(3 * HY4M_HSS_TABLE / sizeof(uint32_t));
+// Gate, up and down books in hy4m_hss_block's element order; `words` residuals each.
+static ds4_gpu_tensor *hy4m_books(const uint8_t *const book[3], const uint8_t *const residual[3], uint32_t words) {
+    const uint32_t stride = HY4M_HSS_BOOK + 2 * words;
+    std::vector<uint32_t> table(3 * stride);
     auto half = [](uint8_t v) { return (uint32_t)__nv_cvt_fp8_to_halfraw(v, __NV_E4M3).x; };
     for (uint32_t p = 0; p < 3; p++) {
-        uint32_t *t = table.data() + p * (HY4M_HSS_TABLE / sizeof(uint32_t));
+        uint32_t *t = table.data() + p * stride;
         for (uint32_t i = 0; i < HY4M_HSS_BOOK; i++) {
             const uint8_t *c = book[p] + 4 * i;
             t[i] = c[0] | c[2] << 8 | c[1] << 16 | (uint32_t)c[3] << 24;
         }
-        for (uint32_t i = 0; i < HY4M_HSS_RES; i++) {
+        for (uint32_t i = 0; i < words; i++) {
             const uint8_t *r = residual[p] + 4 * i;
             t[HY4M_HSS_BOOK + 2 * i] = half(r[0]) | half(r[2]) << 16;
             t[HY4M_HSS_BOOK + 2 * i + 1] = half(r[1]) | half(r[3]) << 16;
@@ -662,6 +664,9 @@ extern "C" ds4_gpu_tensor *ds4_gpu_hy4_books(const uint8_t *const book[3], const
         return NULL;
     }
     return t;
+}
+extern "C" ds4_gpu_tensor *ds4_gpu_hy4_books(const uint8_t *const book[3], const uint8_t *const residual[3]) {
+    return hy4m_books(book, residual, HY4M_HSS_RES);
 }
 extern "C" int ds4_gpu_hy4_moe_sum(ds4_gpu_tensor *out, const ds4_gpu_tensor *down,
                                    const ds4_gpu_tensor *weights, uint32_t n, ds4_hy4_rows type) {

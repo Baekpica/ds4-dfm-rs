@@ -51,6 +51,12 @@ const PLE_CACHE_MB_ENV: &str = "DS4_QWEN_PLE_CACHE_MB";
 const PLE_CACHE_MB_512: u64 = 512;
 const PLE_CACHE_MB_1024: u64 = 1024;
 const QWEN_PREFILL_CHUNK_ENV: &str = "DS4_QWEN_PREFILL_CHUNK";
+// Agnes-3.1-Pro on the Qwen graph: E4M3 K/V bytes with one exponent per row,
+// head and side (F32 when the switch is 0), block scores held for one slice
+// of the chunk, and a fused gate/up that writes FP16 SwiGLU rows alone.
+const AGNES_FP8_KV_ENV: &str = "DS4_AGNES_FP8_KV";
+const AGNES_KV_EXPONENTS: u64 = 4;
+const AGNES_BLOCK_SCORE_BYTES: u64 = 128 << 20;
 const STEP_PREFILL_CHUNK_ENV: &str = "DS4_STEP37_PREFILL_CHUNK";
 const INKLING_PREFILL_CHUNK_ENV: &str = "DS4_INKLING_PREFILL_CHUNK";
 const LING_PREFILL_CHUNK_ENV: &str = "DS4_LING3VL_PREFILL_CHUNK";
@@ -1678,6 +1684,10 @@ pub fn gguf_span_bytes(path: &Path, split_count: u32) -> u64 {
     if let (false, Ok(bytes)) = (path.is_dir(), crate::hy4::trunk_bytes(path)) {
         return bytes;
     }
+    // So does an Agnes body for its expert parts and vision tower.
+    if let (false, Some(bytes)) = (path.is_dir(), crate::agnes_vq::resident_bytes(path)) {
+        return bytes;
+    }
     if path.is_dir() {
         if crate::hy4::is_release(path) {
             return crate::hy4::trunk_bytes(path).unwrap_or(0);
@@ -2139,6 +2149,27 @@ fn qwen_qsa_score_rows(capacity: u32) -> u32 {
     capacity.min(QWEN_QSA_SCORE_ROWS)
 }
 
+// C `qwen4exp_block_score_rows`.
+fn qwen_block_score_rows(shape: Shape, cap: u32, blocks: u64) -> u64 {
+    let cap = u64::from(cap);
+    if shape.variant != Variant::Agnes31ProVq {
+        return cap;
+    }
+    (AGNES_BLOCK_SCORE_BYTES / (blocks.max(1) * SIZEOF_F32)).clamp(1, cap)
+}
+
+// One token's K and V in a QSA layer, with Agnes's exponents.
+fn qwen_kv_row_bytes(shape: Shape) -> u64 {
+    let values = 2 * u64::from(shape.n_head_kv).saturating_mul(u64::from(shape.n_head_dim));
+    let fp8 = shape.variant == Variant::Agnes31ProVq
+        && std::env::var(AGNES_FP8_KV_ENV).as_deref() != Ok("0");
+    if fp8 {
+        values + AGNES_KV_EXPONENTS
+    } else {
+        values * SIZEOF_F32
+    }
+}
+
 // C `qwen4exp_graph_bytes_estimate`. Each continuous bank owns one copy.
 fn qwen_graph_bytes(shape: Shape, ctx: u32, cap: u32) -> u64 {
     if ctx < 4 || cap == 0 || cap > ctx {
@@ -2231,7 +2262,11 @@ fn qwen_graph_bytes(shape: Shape, ctx: u32, cap: u32) -> u64 {
         )
         .saturating_mul(SIZEOF_F32),
     );
-    bytes = bytes.saturating_add(p.saturating_mul(blocks).saturating_mul(SIZEOF_F32));
+    bytes = bytes.saturating_add(
+        qwen_block_score_rows(shape, cap, blocks)
+            .saturating_mul(blocks)
+            .saturating_mul(SIZEOF_F32),
+    );
     bytes = bytes.saturating_add(p.saturating_mul(selected_blocks).saturating_mul(SIZEOF_U32));
     bytes = bytes.saturating_add(p.saturating_mul(selected_tokens).saturating_mul(SIZEOF_I32));
     bytes = bytes.saturating_add(p.saturating_mul(SIZEOF_U32));
@@ -2241,14 +2276,17 @@ fn qwen_graph_bytes(shape: Shape, ctx: u32, cap: u32) -> u64 {
             .saturating_mul(selected_tokens)
             .saturating_mul(SIZEOF_F32),
     );
+    let agnes = shape.variant == Variant::Agnes31ProVq;
+    // Agnes keeps raw index keys for one chunk and the block left open.
+    let raw_rows = if agnes { p + QWEN_GRAPH_RATIO } else { ctx };
     bytes = bytes.saturating_add(
-        qsa_layers
-            .saturating_mul(
-                ctx.saturating_mul(u64::from(shape.n_indexer_head_dim))
-                    .saturating_add(blocks.saturating_mul(u64::from(shape.n_indexer_head_dim)))
-                    .saturating_add(ctx.saturating_mul(kv).saturating_mul(2)),
-            )
-            .saturating_mul(SIZEOF_F32),
+        qsa_layers.saturating_mul(
+            raw_rows
+                .saturating_add(blocks)
+                .saturating_mul(u64::from(shape.n_indexer_head_dim))
+                .saturating_mul(SIZEOF_F32)
+                .saturating_add(ctx.saturating_mul(qwen_kv_row_bytes(shape))),
+        ),
     );
     bytes = bytes.saturating_add(
         p.saturating_mul(u64::from(shape.n_expert))
@@ -2259,14 +2297,15 @@ fn qwen_graph_bytes(shape: Shape, ctx: u32, cap: u32) -> u64 {
             .saturating_mul(2)
             .saturating_mul(SIZEOF_F32),
     );
+    let ff = u64::from(shape.n_ff_exp);
+    let routed = if agnes {
+        ff * SIZEOF_U16
+    } else {
+        ff * 3 * SIZEOF_F32
+    };
     bytes = bytes.saturating_add(
         p.saturating_mul(u64::from(shape.n_expert_used))
-            .saturating_mul(
-                u64::from(shape.n_ff_exp)
-                    .saturating_mul(3)
-                    .saturating_add(hidden),
-            )
-            .saturating_mul(SIZEOF_F32),
+            .saturating_mul(routed.saturating_add(hidden.saturating_mul(SIZEOF_F32))),
     );
     bytes.saturating_add(
         p.saturating_mul(
@@ -2318,7 +2357,14 @@ fn qwen_checkpoint_slot_bytes(shape: Shape) -> u64 {
         .saturating_mul(QWEN_GDN_HEAD)
         .saturating_mul(SIZEOF_F32);
     let gdn_layers = u64::from(shape.n_layer.saturating_sub(shape.n_full_attn_count));
+    // Agnes also copies each QSA layer's open index block.
+    let open = if shape.variant == Variant::Agnes31ProVq {
+        QWEN_GRAPH_RATIO * u64::from(shape.n_indexer_head_dim) * SIZEOF_F32
+    } else {
+        0
+    };
     ple.saturating_add(gdn_layers.saturating_mul(conv.saturating_add(recurrent)))
+        .saturating_add(u64::from(shape.n_full_attn_count).saturating_mul(open))
 }
 
 fn qwen_checkpoint_pool_bytes(shape: Shape) -> u64 {

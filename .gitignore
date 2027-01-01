@@ -254,6 +254,7 @@ tests/naive_banks
 /tests/hy4_quality
 /tests/ernie55_quality
 /tests/test_hy4_cuda
+/tests/test_agnes_cuda
 /tests/test_ernie55_routes
 /tests/test_ernie55_group
 /tests/test_ernie55_attention

@@ -8,6 +8,7 @@
 //! crate. Application crates (`ds4-cli`, `ds4-server`, …) must not call
 //! `ds4-sys` directly.
 
+mod agnes_vq;
 mod axk2_vq;
 mod batch;
 mod beam_mtp;
@@ -149,6 +150,7 @@ pub use payload::{
     LAYOUT_DOTS3, LAYOUT_EXAONE, LAYOUT_MOTIF3, LAYOUT_QWEN4EXP, LAYOUT_SOLAR,
     MAGIC as PAYLOAD_MAGIC, U32_FIELDS as PAYLOAD_U32_FIELDS, VERSION as PAYLOAD_VERSION,
 };
+pub use ple::default_manifest as qwen_ple_manifest;
 pub use progress::PrefillCheckpoint;
 pub use sample::Sampler;
 pub use serving::{
@@ -2267,7 +2269,10 @@ impl Model {
         };
         let mut ffi_plan = pack_bind_plan(&bind_plan, &inventory)?;
         let mut ffi_bind = pack_host_bind_map(&bind_plan)?;
-        let mapping = if Path::new(path).is_dir() || identified.shape.family == ModelFamily::Hy4 {
+        let mapping = if Path::new(path).is_dir()
+            || identified.shape.family == ModelFamily::Hy4
+            || identified.shape.variant == Variant::Agnes31ProVq
+        {
             ShardMapping::Named
         } else {
             ShardMapping::Legacy

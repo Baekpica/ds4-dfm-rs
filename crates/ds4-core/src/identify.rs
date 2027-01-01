@@ -187,6 +187,10 @@ pub fn identify_file(g: &GgufFile) -> Result<Identified, IdentifyError> {
         ArchRoute::Fixed(crate::Variant::Hy4FlashMxq) if crate::hy4::hy41(g) => {
             crate::shape::SHAPE_HY41
         }
+        // Agnes keeps Qwen3.8's architecture name.
+        ArchRoute::Fixed(crate::Variant::Qwen38FlashNext) if crate::agnes_vq::owns(g) => {
+            crate::shape::SHAPE_AGNES31_PRO_VQ
+        }
         ArchRoute::Fixed(v) => shape_for_variant(v),
         ArchRoute::Unsupported => {
             return Err(IdentifyError::UnsupportedArch(

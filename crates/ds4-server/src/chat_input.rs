@@ -199,8 +199,9 @@ pub fn render(
             .for_each(escape_ling32);
     }
     let mode = chat_mode(parsed.think_mode);
+    let options = ChatOptions::new(model_id, mode).with_name(parsed.effort.name);
     let text = template
-        .render_chat(&messages, &tools, ChatOptions::new(model_id, mode))
+        .render_chat(&messages, &tools, options)
         .map_err(input_error)?;
     if ling_media {
         return Ok(ds4_core::ling32_media::escape_rendered(&text).into_bytes());

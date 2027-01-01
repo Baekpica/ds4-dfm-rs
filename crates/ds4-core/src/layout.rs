@@ -1622,6 +1622,25 @@ fn qwen_qsa(out: &mut Vec<LayoutSpec>, prefix: &str, shape: &Shape) {
     }
 }
 
+/// One HSS4 span of 512 gate/up/down records and the E4M3 books they index.
+fn agnes_experts(out: &mut Vec<LayoutSpec>, prefix: &str, shape: &Shape) {
+    let span = [
+        shape.n_embd as u64,
+        shape.n_ff_exp as u64,
+        3 * shape.n_expert as u64,
+        0,
+    ];
+    let class = TypeClass::Exact(crate::agnes_vq::HSS4);
+    spec(out, format!("{prefix}.ffn_exps.weight"), class, 3, span);
+    for p in ["gate", "up", "down"] {
+        for (book, words) in [("ss_book", 4096), ("ss_residual_book", 64)] {
+            let class = TypeClass::Exact(crate::agnes_vq::BOOK);
+            let name = format!("{prefix}.ffn_{p}_exps.{book}");
+            spec(out, name, class, 2, [4, words, 0, 0]);
+        }
+    }
+}
+
 fn qwen_moe(out: &mut Vec<LayoutSpec>, prefix: &str, shape: &Shape, mtp: bool) {
     let e = shape.n_embd as u64;
     let experts = shape.n_expert as u64;
@@ -1632,6 +1651,10 @@ fn qwen_moe(out: &mut Vec<LayoutSpec>, prefix: &str, shape: &Shape, mtp: bool) {
     } else {
         TypeClass::QwenMatrix
     };
+    let agnes = shape.variant == Variant::Agnes31ProVq;
+    if agnes {
+        agnes_experts(out, prefix, shape);
+    }
     for (suffix, class, ndim, dims) in [
         (
             "ffn_gate_inp.weight",
@@ -1678,6 +1701,9 @@ fn qwen_moe(out: &mut Vec<LayoutSpec>, prefix: &str, shape: &Shape, mtp: bool) {
             [e, 1, 0, 0],
         ),
     ] {
+        if agnes && ndim == 3 {
+            continue;
+        }
         spec(out, format!("{prefix}.{suffix}"), class, ndim, dims);
     }
 }
@@ -1749,6 +1775,12 @@ fn qwen_vision(out: &mut Vec<LayoutSpec>, shape: &Shape) {
     const HIDDEN: u64 = 1152;
     const FF: u64 = 4304;
     const MERGED: u64 = 4 * HIDDEN;
+    // Agnes ships its tower in BF16.
+    let matrix = TypeClass::Exact(if shape.variant == Variant::Agnes31ProVq {
+        T_BF16
+    } else {
+        T_Q8_0
+    });
     spec5(
         out,
         "vision.patch_embed.weight",
@@ -1765,7 +1797,7 @@ fn qwen_vision(out: &mut Vec<LayoutSpec>, shape: &Shape) {
     spec(
         out,
         "vision.position_embd.weight",
-        TypeClass::Exact(T_Q8_0),
+        matrix,
         2,
         [HIDDEN, 2304, 0, 0],
     );
@@ -1785,7 +1817,7 @@ fn qwen_vision(out: &mut Vec<LayoutSpec>, shape: &Shape) {
             ),
             (
                 "vblk.%u.attn_qkv.weight",
-                TypeClass::Exact(T_Q8_0),
+                matrix,
                 2,
                 [HIDDEN, 3 * HIDDEN, 0, 0],
             ),
@@ -1797,7 +1829,7 @@ fn qwen_vision(out: &mut Vec<LayoutSpec>, shape: &Shape) {
             ),
             (
                 "vblk.%u.attn_output.weight",
-                TypeClass::Exact(T_Q8_0),
+                matrix,
                 2,
                 [HIDDEN, HIDDEN, 0, 0],
             ),
@@ -1819,12 +1851,7 @@ fn qwen_vision(out: &mut Vec<LayoutSpec>, shape: &Shape) {
                 1,
                 [HIDDEN, 0, 0, 0],
             ),
-            (
-                "vblk.%u.ffn_up.weight",
-                TypeClass::Exact(T_Q8_0),
-                2,
-                [HIDDEN, FF, 0, 0],
-            ),
+            ("vblk.%u.ffn_up.weight", matrix, 2, [HIDDEN, FF, 0, 0]),
             (
                 "vblk.%u.ffn_up.bias",
                 TypeClass::Exact(T_F32),
@@ -1862,7 +1889,7 @@ fn qwen_vision(out: &mut Vec<LayoutSpec>, shape: &Shape) {
         ),
         (
             "vision.merger.ffn_up.weight",
-            TypeClass::Exact(T_Q8_0),
+            matrix,
             2,
             [MERGED, MERGED, 0, 0],
         ),
@@ -1874,7 +1901,7 @@ fn qwen_vision(out: &mut Vec<LayoutSpec>, shape: &Shape) {
         ),
         (
             "vision.merger.ffn_down.weight",
-            TypeClass::Exact(T_Q8_0),
+            matrix,
             2,
             [MERGED, shape.n_embd as u64, 0, 0],
         ),
@@ -1921,6 +1948,9 @@ fn expected_qwen4exp(shape: &Shape) -> Vec<LayoutSpec> {
         if il == 1 {
             qwen_ple(&mut out, shape);
         }
+    }
+    if shape.n_nextn_predict == 0 {
+        return out;
     }
     for (name, class, ndim, dims) in [
         (

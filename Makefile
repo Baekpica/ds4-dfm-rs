@@ -1136,6 +1136,13 @@ gate-intellect4: test-flash-hvq test-flash-attn test-flash-index test-flash-out 
 	cargo test -p ds4-server --lib intellect4
 	cargo test -p ds4-server --test intellect4_output
 
+# Agnes-3.1-Pro: the HSS4 version 3 experts against FP64, the release reader
+# and the host's prompt bytes and ids.
+.PHONY: gate-agnes
+gate-agnes: tests/test_agnes_cuda
+	./tests/test_agnes_cuda
+	cargo test -p ds4-core --lib agnes
+
 .PHONY: gate-hy4
 gate-hy4: tests/test_hy4_cuda
 	./tests/test_hy4_cuda
@@ -2037,6 +2044,9 @@ tests/inkling2_quality: $(DS4_RS_SOURCES) native/bridge/ds4_bridge.o $(CORE_OBJS
 		$(DS4_RS_LIBS)
 	cp -f "$(DS4_RS_TARGET_DIR)/release/examples/inkling2_quality" $@
 
+tests/test_agnes_cuda: tests/test_agnes_cuda.cu ds4_agnes.h ds4_gpu.h $(DS4_CUDA_CORE_OBJS)
+	$(NVCC) $(NVCCFLAGS) -std=c++17 -I. -o $@ $< $(DS4_CUDA_CORE_OBJS) $(CUDA_LDLIBS)
+
 tests/test_hy4_cuda: tests/test_hy4_cuda.cu ds4_hy4.h ds4_gpu.h $(DS4_CUDA_CORE_OBJS)
 	$(NVCC) $(NVCCFLAGS) -std=c++17 -I. -o $@ $< $(DS4_CUDA_CORE_OBJS) $(CUDA_LDLIBS)
 
@@ -2532,8 +2542,8 @@ INKLING2_NATIVE_DEPS = ds4_inkling2.h ds4_inkling2_bind.inc ds4_inkling2_kv.inc 
 ds4.o ds4_cpu.o: $(INKLING2_NATIVE_DEPS)
 ds4_cuda.o ds4_cuda_range_test.o: ds4_inkling2.h ds4_inkling2_gpu.cuh cuda/inkling2_attn.cuh cuda/inkling2_res.cuh cuda/inkling2_draft.cuh \
 	cuda/inkling2_vit_attn.cuh cuda/beam_mma8w.cuh cuda/glm_vq_decode.cuh cuda/glm_vq_ops.cuh
-ds4.o ds4_cpu.o: ds4_hy4.h ds4_hy4_bind.inc ds4_hy4_vision.inc ds4_hy4_graph.inc ds4_hy4_payload.inc ds4_hy4_session.inc ds4_hy4_draft.inc ds4_hy4_batch.inc ds4_hy4_bank_payload.inc
-ds4_cuda.o ds4_cuda_range_test.o: ds4_hy4.h ds4_hy4_gpu.cuh cuda/hy4_moe.cuh
+ds4.o ds4_cpu.o: ds4_agnes.h ds4_hy4.h ds4_hy4_bind.inc ds4_hy4_vision.inc ds4_hy4_graph.inc ds4_hy4_payload.inc ds4_hy4_session.inc ds4_hy4_draft.inc ds4_hy4_batch.inc ds4_hy4_bank_payload.inc
+ds4_cuda.o ds4_cuda_range_test.o: ds4_hy4.h ds4_hy4_gpu.cuh cuda/hy4_moe.cuh ds4_agnes.h ds4_agnes_gpu.cuh
 
 ds4.o ds4_cpu.o ds4_cuda.o ds4_cuda_range_test.o tests/test_xing41_cuda: native/mapped_rows.h
 ds4.o ds4_cpu.o: ds4_ernie55.h ds4_ernie55_bind.inc ds4_ernie55_graph.inc ds4_ernie55_session.inc ds4_payload_state.inc \
@@ -3039,7 +3049,7 @@ BUILD_PROGRAMS := \
     tests/libglm_vq_decode.so tests/libglm_vq_fp8.so tests/libglm_vq_index.so \
     tests/libglm_vq_linear.so tests/libglm_vq_mma.so tests/libglm_vq_test.so tests/ling31_mtp_gate \
     tests/gemma4_head_rows tests/gemma4_moe_persist tests/gemma4_mtp_gate tests/gemma4_q4_decode \
-    tests/gemma4_ring tests/gemma4_drafter_knob tests/gemma4_q8_down_gate tests/ling31_quality tests/ling32_goldens tests/minimax_quality tests/gemma4_quality tests/hy4_quality tests/ernie55_quality tests/test_hy4_cuda tests/minimax_state tests/minimax_vision tests/axk2_quality tests/k2h_quality tests/mimo2_vq_quality tests/mimo2_ga8 \
+    tests/gemma4_ring tests/gemma4_drafter_knob tests/gemma4_q8_down_gate tests/ling31_quality tests/ling32_goldens tests/minimax_quality tests/gemma4_quality tests/hy4_quality tests/ernie55_quality tests/test_hy4_cuda tests/test_agnes_cuda tests/minimax_state tests/minimax_vision tests/axk2_quality tests/k2h_quality tests/mimo2_vq_quality tests/mimo2_ga8 \
     tests/naive_attention_profile tests/naive_banks tests/naive_bind tests/naive_dense \
     tests/naive_draft_bind tests/naive_draft_graph tests/naive_draft_ops tests/naive_gate \
     tests/naive_graph tests/naive_index_profile tests/naive_index_u2_profile tests/naive_memory \

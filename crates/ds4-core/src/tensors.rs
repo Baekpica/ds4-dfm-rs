@@ -35,6 +35,7 @@ pub enum TensorError {
     NemochonkVq(String),
     Glm54Vq(String),
     Hy4(String),
+    AgnesVq(String),
     Gve8(&'static str),
 }
 
@@ -58,6 +59,7 @@ impl TensorError {
             TensorError::Mimo2Vq(reason) => format!("mimo2-vq {reason}"),
             TensorError::Gemma4Vq(reason) => format!("gemma4-vq {reason}"),
             TensorError::Hy4(reason) => format!("hy4 {reason}"),
+            TensorError::AgnesVq(reason) => format!("agnes-vq {reason}"),
             TensorError::Gve8(reason) => format!("gve8 {reason}"),
             TensorError::Inkling2Vq(reason) => format!("inkling2-vq {reason}"),
             TensorError::Xing41Vq(reason) => format!("xing41-vq {reason}"),
@@ -355,6 +357,8 @@ fn parse_one(
         crate::ernie55_vq::part_layout(g, &mut tensors, data_pos)?;
     } else if g.get_u32("hy41_vq.format_version").is_some() {
         crate::hy4::part_layout(g, &mut tensors, data_pos)?;
+    } else if crate::agnes_vq::is_part(g) {
+        crate::agnes_vq::part_layout(g, &mut tensors, data_pos)?;
     } else if crate::k2h_vq::requested(g) {
         crate::k2h_vq::validate_part(g, &mut tensors, pos, data_pos)?;
     } else if crate::inkling2_vq::requested(g) {
@@ -475,6 +479,9 @@ impl TensorInventory {
         let g = GgufFile::open(path)?;
         if [g.get_string("hy4_mxq.part"), g.get_string("hy41_vq.part")].contains(&Some(b"trunk")) {
             return crate::hy4::inventory(path);
+        }
+        if crate::agnes_vq::owns(&g) {
+            return crate::agnes_vq::inventory(path, &g);
         }
         Self::from_file(path, &g)
     }

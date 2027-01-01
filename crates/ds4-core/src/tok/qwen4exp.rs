@@ -6,6 +6,11 @@ use std::sync::OnceLock;
 use unicode_normalization::UnicodeNormalization;
 
 pub(super) fn enabled(g: &GgufFile) -> Result<bool, TokError> {
+    // Agnes declares `pre = qwen2`; its tokenizer.json has this normalizer and
+    // splitter.
+    if crate::agnes_vq::owns(g) {
+        return Ok(true);
+    }
     if g.get_string("tokenizer.ggml.pre") != Some(b"qwen4exp") {
         return Ok(false);
     }

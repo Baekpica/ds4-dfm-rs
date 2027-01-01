@@ -10720,7 +10720,7 @@ __global__ static void qwen4exp_mrope_first_kernel(
 __global__ static void qwen4exp_qsa_pool_blocks_kernel(
         float *pooled_cache, const float *raw_key_cache, const float *weight,
         const int32_t *positions,
-        uint32_t first_block, uint32_t n_blocks, uint32_t ratio,
+        uint32_t first_block, uint32_t raw_block0, uint32_t n_blocks, uint32_t ratio,
         uint32_t head_dim, uint32_t rotary_dim, qwen4exp_rope_freqs freqs,
         float eps) {
     const uint32_t local_block = blockIdx.x;
@@ -10729,7 +10729,7 @@ __global__ static void qwen4exp_qsa_pool_blocks_kernel(
     const uint32_t block = first_block + local_block;
     float mean = 0.0f;
     for (uint32_t r = 0; r < ratio; r++)
-        mean += raw_key_cache[((uint64_t)block * ratio + r) * head_dim + d];
+        mean += raw_key_cache[((uint64_t)(block - raw_block0) * ratio + r) * head_dim + d];
     mean /= (float)ratio;
     extern __shared__ float shared[];
     float *value = shared;
@@ -10996,6 +10996,69 @@ __global__ static void qwen4exp_qsa_expand_selection_kernel(
     }
 }
 
+/* The QSA kernels read a cached K or V row through one of these views: F32,
+ * or Agnes's E4M3 bytes times 2^e, one exponent per row and KV head. */
+struct qsa_rows_f32 {
+    const float *rows;
+    __device__ __forceinline__ float one(uint32_t token, uint32_t kv, uint32_t d) const {
+        return rows[((uint64_t)token * 2u + kv) * 256u + d];
+    }
+    __device__ __forceinline__ float4 quad(uint32_t token, uint32_t kv, uint32_t c) const {
+        return *(const float4 *)(rows + ((uint64_t)token * 2u + kv) * 256u + c * 4u);
+    }
+};
+
+struct qsa_rows_fp8 {
+    const uint8_t *rows;
+    const int8_t *exps; /* [token][4]: this view's two KV heads at +0 and +1 */
+    __device__ __forceinline__ float scale(uint32_t token, uint32_t kv) const {
+        return __uint_as_float((uint32_t)(127 + (int)exps[(uint64_t)token * 4u + kv]) << 23);
+    }
+    __device__ __forceinline__ float one(uint32_t token, uint32_t kv, uint32_t d) const {
+        const __nv_fp8_storage_t code = rows[((uint64_t)token * 2u + kv) * 256u + d];
+        return __half2float(__half(__nv_cvt_fp8_to_halfraw(code, __NV_E4M3))) * scale(token, kv);
+    }
+    __device__ __forceinline__ float4 quad(uint32_t token, uint32_t kv, uint32_t c) const {
+        const uint32_t w = *(const uint32_t *)(rows + ((uint64_t)token * 2u + kv) * 256u + c * 4u);
+        const __half2_raw lo = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t)w, __NV_E4M3);
+        const __half2_raw hi = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t)(w >> 16), __NV_E4M3);
+        const float2 a = __half22float2(*(const __half2 *)&lo), b = __half22float2(*(const __half2 *)&hi);
+        const float e = scale(token, kv);
+        return make_float4(a.x * e, a.y * e, b.x * e, b.y * e);
+    }
+};
+
+/* One block per (row, KV head): K and V each take the power of two that puts
+ * the row's peak in E4M3's top binade, so a row keeps 2^15 of normal range. */
+__global__ static void __launch_bounds__(256) qsa_store_fp8_kernel(
+        uint8_t *k_cache, uint8_t *v_cache, int8_t *exps, const float *key, const float *value, uint32_t pos0) {
+    const uint32_t d = threadIdx.x, kv = blockIdx.x, row = blockIdx.y;
+    const uint64_t src = ((uint64_t)row * 2u + kv) * 256u + d, dst = ((uint64_t)(pos0 + row) * 2u + kv) * 256u + d;
+    const float x[2] = {key[src], value[src]};
+    __shared__ float peak[2][8];
+#pragma unroll
+    for (uint32_t i = 0; i < 2u; i++) {
+        float m = fabsf(x[i]);
+#pragma unroll
+        for (uint32_t off = 16u; off > 0u; off >>= 1u) { m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, off)); }
+        if (!(d & 31u)) { peak[i][d >> 5u] = m; }
+    }
+    __syncthreads();
+#pragma unroll
+    for (uint32_t i = 0; i < 2u; i++) {
+        float m = 0.0f;
+#pragma unroll
+        for (uint32_t w = 0; w < 8u; w++) { m = fmaxf(m, peak[i][w]); }
+        /* x = code 2^e with the peak's code in [224, 448]. */
+        int e = 0;
+        if (m > 0.0f) { (void)frexpf(m * (1.0f / 448.0f), &e); }
+        e = max(-126, min(e, 127));
+        const __nv_fp8_storage_t code = __nv_cvt_float_to_fp8(ldexpf(x[i], -e), __NV_SATFINITE, __NV_E4M3);
+        (i ? v_cache : k_cache)[dst] = code;
+        if (!d) { exps[(uint64_t)(pos0 + row) * 4u + i * 2u + kv] = (int8_t)e; }
+    }
+}
+
 __global__ static void qwen4exp_qsa_store_kv_kernel(
         float *k_cache, float *v_cache, const float *key, const float *value,
         uint32_t pos0, uint32_t kv_dim, uint64_t count) {
@@ -11059,8 +11122,9 @@ __global__ static void qwen4exp_qsa_attention_scores_kernel(
 /* Qwen's 24-query/2-KV GQA shape shares one key across twelve query heads.
  * Two warps each score six heads without a block barrier or shared-memory
  * reduction. */
+template <typename ROWS>
 __global__ static void qwen4exp_qsa_attention_scores_gqa12_kernel(
-        float *scores, const float *query, const float *k_cache,
+        float *scores, const float *query, ROWS k_cache,
         const int32_t *selected, const uint32_t *counts,
         uint32_t rows, uint32_t selected_cap, uint32_t cache_cap) {
     const uint32_t slot = blockIdx.x;
@@ -11087,12 +11151,10 @@ __global__ static void qwen4exp_qsa_attention_scores_gqa12_kernel(
         }
         return;
     }
-    const float *key = k_cache +
-        (uint64_t)(uint32_t)token * 512u + (uint64_t)kv_head * 256u;
     float key_values[8];
 #pragma unroll
     for (uint32_t i = 0; i < 8u; i++)
-        key_values[i] = key[lane + 32u * i];
+        key_values[i] = k_cache.one((uint32_t)token, kv_head, lane + 32u * i);
     for (uint32_t h = warp; h < 12u; h += 2u) {
         const uint32_t head = kv_head * 12u + h;
         const float *q = query + ((uint64_t)row * 24u + head) * 256u;
@@ -11335,8 +11397,9 @@ static int qsa_split_reduce_disabled(void) {
     return getenv("DS4_QWEN_QSA_NO_SPLIT_REDUCE") != NULL;
 }
 
+template <typename ROWS>
 __global__ static void qwen4exp_qsa_attention_reduce_split_kernel(
-        float *acc, float *stat, const float *scores, const float *v_cache,
+        float *acc, float *stat, const float *scores, ROWS v_cache,
         const int32_t *selected, const uint32_t *counts,
         uint32_t selected_cap, uint32_t n_chunks) {
     const uint32_t chunk = blockIdx.x;
@@ -11396,7 +11459,7 @@ __global__ static void qwen4exp_qsa_attention_reduce_split_kernel(
 #pragma unroll
     for (uint32_t h = 0; h < 12u; h++) value[h] = 0.0f;
     for (uint32_t slot = 0; slot < tile_count; slot++) {
-        const float v = v_cache[((uint64_t)token[slot] * 2u + kv_head) * 256u + d];
+        const float v = v_cache.one(token[slot], kv_head, d);
 #pragma unroll
         for (uint32_t h = 0; h < 12u; h++)
             value[h] += weight[h * QSA_SPLIT_CHUNK + slot] * v;
@@ -28579,6 +28642,7 @@ extern "C" int ds4_gpu_qwen4exp_qsa_pool_blocks_tensor(
         const ds4_gpu_tensor *positions,
         const void *model_map, uint64_t model_size,
         uint64_t norm_weight_offset, uint32_t first_block,
+        uint32_t raw_block0,
         uint32_t n_blocks, uint32_t block_cap, uint32_t ratio,
         uint32_t head_dim, uint32_t rotary_dim, float freq_base,
         float scale_factor, uint32_t n_ctx_orig, float eps) {
@@ -28587,7 +28651,7 @@ extern "C" int ds4_gpu_qwen4exp_qsa_pool_blocks_tensor(
         (head_dim & (head_dim - 1u)) != 0u || rotary_dim == 0u ||
         rotary_dim > head_dim ||
         rotary_dim > QWEN4EXP_QSA_MAX_ROTARY_DIM || (rotary_dim & 1u) ||
-        first_block > block_cap || n_blocks > block_cap - first_block ||
+        first_block > block_cap || raw_block0 > first_block || n_blocks > block_cap - first_block ||
         !isfinite(freq_base) || freq_base <= 0.0f ||
         !isfinite(scale_factor) || scale_factor < 1.0f || n_ctx_orig == 0u ||
         !isfinite(eps) || eps <= 0.0f || norm_weight_offset > model_size) {
@@ -28595,7 +28659,8 @@ extern "C" int ds4_gpu_qwen4exp_qsa_pool_blocks_tensor(
     }
     const uint64_t weight_bytes = (uint64_t)head_dim * sizeof(float);
     const uint64_t pooled_values = (uint64_t)block_cap * head_dim;
-    const uint64_t raw_values = (uint64_t)block_cap * ratio * head_dim;
+    const uint64_t raw_values =
+        (uint64_t)(first_block - raw_block0 + n_blocks) * ratio * head_dim;
     if (weight_bytes > model_size - norm_weight_offset ||
         pooled_values > UINT64_MAX / sizeof(float) ||
         raw_values > UINT64_MAX / sizeof(float) ||
@@ -28617,7 +28682,7 @@ extern "C" int ds4_gpu_qwen4exp_qsa_pool_blocks_tensor(
         ds4_current_stream()>>>(
         (float *)pooled_cache->ptr, (const float *)raw_key_cache->ptr,
         weight, positions ? (const int32_t *)positions->ptr : NULL,
-        first_block, n_blocks, ratio, head_dim, rotary_dim,
+        first_block, raw_block0, n_blocks, ratio, head_dim, rotary_dim,
         freqs, eps);
     return cuda_ok(cudaGetLastError(), "Qwen4Exp QSA pooled blocks launch");
 }
@@ -28793,11 +28858,11 @@ static int qsa_fused_applies(uint32_t rows, uint32_t heads,
 }
 
 
-template<bool Pv6x2>
+template<bool Pv6x2, typename ROWS>
 __global__ static void __launch_bounds__(QSA_FUSED_THREADS, 2)
 qwen4exp_qsa_attention_fused_gqa12_kernel(
         float *out, const float *query, const float *gate,
-        const float *k_cache, const float *v_cache,
+        ROWS k_cache, ROWS v_cache,
         const int32_t *selected, const uint32_t *counts,
         uint32_t selected_cap, uint32_t cache_cap) {
     const uint32_t kv_head = blockIdx.x;
@@ -28857,10 +28922,8 @@ qwen4exp_qsa_attention_fused_gqa12_kernel(
             float4 k = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             if (token != UINT32_MAX) {
-                const uint64_t at =
-                    ((uint64_t)token * 2u + kv_head) * 256u + c * 4u;
-                k = *(const float4 *)(k_cache + at);
-                v = *(const float4 *)(v_cache + at);
+                k = k_cache.quad(token, kv_head, c);
+                v = v_cache.quad(token, kv_head, c);
             }
             *(float4 *)(key_tile + slot * QSA_FUSED_KEY_STRIDE + c * 4u) = k;
             v_regs[i] = v;
@@ -29049,6 +29112,71 @@ qwen4exp_qsa_attention_fused_gqa12_kernel(
     }
 }
 
+/* The 24-query, 2-KV, 256-dim attention of every width over `ROWS`. */
+template <typename ROWS>
+static int qsa_attention_gqa12(
+        ds4_gpu_tensor *out, ds4_gpu_tensor *score_scratch,
+        const ds4_gpu_tensor *query, const ds4_gpu_tensor *gate,
+        ROWS k_cache, ROWS v_cache,
+        const ds4_gpu_tensor *selected, const ds4_gpu_tensor *counts,
+        uint32_t rows, uint32_t selected_cap, uint32_t cache_cap) {
+    if (qsa_fused_applies(rows, 24u, 2u, 256u)) {
+        dim3 fused_grid(2u, rows);
+        if (qsa_fused_pv6x2()) {
+            qwen4exp_qsa_attention_fused_gqa12_kernel<true, ROWS><<<
+                fused_grid, QSA_FUSED_THREADS, 0, ds4_current_stream()>>>(
+                (float *)out->ptr, (const float *)query->ptr,
+                (const float *)gate->ptr, k_cache,
+                v_cache, (const int32_t *)selected->ptr,
+                (const uint32_t *)counts->ptr, selected_cap, cache_cap);
+        } else {
+            qwen4exp_qsa_attention_fused_gqa12_kernel<false, ROWS><<<
+                fused_grid, QSA_FUSED_THREADS, 0, ds4_current_stream()>>>(
+                (float *)out->ptr, (const float *)query->ptr,
+                (const float *)gate->ptr, k_cache,
+                v_cache, (const int32_t *)selected->ptr,
+                (const uint32_t *)counts->ptr, selected_cap, cache_cap);
+        }
+        return cuda_ok(cudaGetLastError(),
+                       "Qwen4Exp QSA fused attention launch");
+    }
+    dim3 score_grid(selected_cap, 2u, rows);
+    qwen4exp_qsa_attention_scores_gqa12_kernel<<<
+        score_grid, 64u, 0, ds4_current_stream()>>>(
+        (float *)score_scratch->ptr, (const float *)query->ptr,
+        k_cache, (const int32_t *)selected->ptr,
+        (const uint32_t *)counts->ptr, rows, selected_cap, cache_cap);
+    if (!cuda_ok(cudaGetLastError(), "Qwen4Exp QSA attention scores launch")) { return 0; }
+
+    const uint32_t n_chunks =
+        (selected_cap + QSA_SPLIT_CHUNK - 1u) / QSA_SPLIT_CHUNK;
+    /* Sized for the row cap once, so the sticky buffer is never grown
+     * (never allocated) by a later, possibly captured, launch. */
+    const uint64_t acc_floats =
+        (uint64_t)QSA_SPLIT_MAX_ROWS * 2u * n_chunks * 12u * 256u;
+    const uint64_t stat_floats =
+        (uint64_t)QSA_SPLIT_MAX_ROWS * 2u * n_chunks * 12u * 2u;
+    float *split = NULL;
+    if (rows <= QSA_SPLIT_MAX_ROWS && !qsa_split_reduce_disabled()) {
+        split = (float *)qsa_split_scratch_ensure(
+            (acc_floats + stat_floats) * sizeof(float));
+    }
+    if (!split) { return -1; }
+    dim3 split_grid(n_chunks, 2u, rows);
+    qwen4exp_qsa_attention_reduce_split_kernel<<<
+        split_grid, 256u, 0, ds4_current_stream()>>>(
+        split, split + acc_floats, (const float *)score_scratch->ptr,
+        v_cache, (const int32_t *)selected->ptr,
+        (const uint32_t *)counts->ptr, selected_cap, n_chunks);
+    if (!cuda_ok(cudaGetLastError(), "Qwen4Exp QSA attention split reduce launch")) { return 0; }
+    dim3 combine_grid(24u, rows);
+    qwen4exp_qsa_attention_combine_split_kernel<<<
+        combine_grid, 256u, 0, ds4_current_stream()>>>(
+        (float *)out->ptr, split, split + acc_floats,
+        (const float *)gate->ptr, n_chunks);
+    return cuda_ok(cudaGetLastError(), "Qwen4Exp QSA attention reduce launch");
+}
+
 extern "C" int ds4_gpu_qwen4exp_qsa_attention_tensor(
         ds4_gpu_tensor *out, ds4_gpu_tensor *score_scratch,
         const ds4_gpu_tensor *query, const ds4_gpu_tensor *gate,
@@ -29083,99 +29211,60 @@ extern "C" int ds4_gpu_qwen4exp_qsa_attention_tensor(
         v_cache->bytes < cache_values * sizeof(float)) {
         return 0;
     }
-    if (fused) {
-        dim3 fused_grid(kv_heads, rows);
-        if (qsa_fused_pv6x2()) {
-            qwen4exp_qsa_attention_fused_gqa12_kernel<true><<<
-                fused_grid, QSA_FUSED_THREADS, 0, ds4_current_stream()>>>(
-                (float *)out->ptr, (const float *)query->ptr,
-                (const float *)gate->ptr, (const float *)k_cache->ptr,
-                (const float *)v_cache->ptr, (const int32_t *)selected->ptr,
-                (const uint32_t *)counts->ptr, selected_cap, cache_cap);
-        } else {
-            qwen4exp_qsa_attention_fused_gqa12_kernel<false><<<
-                fused_grid, QSA_FUSED_THREADS, 0, ds4_current_stream()>>>(
-                (float *)out->ptr, (const float *)query->ptr,
-                (const float *)gate->ptr, (const float *)k_cache->ptr,
-                (const float *)v_cache->ptr, (const int32_t *)selected->ptr,
-                (const uint32_t *)counts->ptr, selected_cap, cache_cap);
-        }
-        return cuda_ok(cudaGetLastError(),
-                       "Qwen4Exp QSA fused attention launch");
-    }
-    if (heads == 24u && kv_heads == 2u && head_dim == 256u) {
-        dim3 score_grid(selected_cap, kv_heads, rows);
-        qwen4exp_qsa_attention_scores_gqa12_kernel<<<
-            score_grid, 64u, 0, ds4_current_stream()>>>(
-            (float *)score_scratch->ptr, (const float *)query->ptr,
-            (const float *)k_cache->ptr, (const int32_t *)selected->ptr,
-            (const uint32_t *)counts->ptr, rows, selected_cap, cache_cap);
-    } else {
-        dim3 score_grid(selected_cap, heads, rows);
-        qwen4exp_qsa_attention_scores_kernel<<<
-            score_grid, head_dim, head_dim * sizeof(float),
-            ds4_current_stream()>>>(
-            (float *)score_scratch->ptr, (const float *)query->ptr,
-            (const float *)k_cache->ptr, (const int32_t *)selected->ptr,
-            (const uint32_t *)counts->ptr, rows, heads, kv_heads,
-            head_dim, selected_cap, cache_cap);
-    }
-    if (!cuda_ok(cudaGetLastError(), "Qwen4Exp QSA attention scores launch"))
-        return 0;
-    if (heads == 24u && kv_heads == 2u && head_dim == 256u) {
-        const uint32_t n_chunks =
-            (selected_cap + QSA_SPLIT_CHUNK - 1u) / QSA_SPLIT_CHUNK;
-        /* Sized for the row cap once, so the sticky buffer is never grown
-         * (never allocated) by a later, possibly captured, launch. */
-        const uint64_t acc_floats =
-            (uint64_t)QSA_SPLIT_MAX_ROWS * 2u * n_chunks * 12u * 256u;
-        const uint64_t stat_floats =
-            (uint64_t)QSA_SPLIT_MAX_ROWS * 2u * n_chunks * 12u * 2u;
-        float *split = NULL;
-        if (rows <= QSA_SPLIT_MAX_ROWS && !qsa_split_reduce_disabled())
-            split = (float *)qsa_split_scratch_ensure(
-                (acc_floats + stat_floats) * sizeof(float));
-        if (split) {
-            dim3 split_grid(n_chunks, kv_heads, rows);
-            qwen4exp_qsa_attention_reduce_split_kernel<<<
-                split_grid, head_dim, 0, ds4_current_stream()>>>(
-                split, split + acc_floats, (const float *)score_scratch->ptr,
-                (const float *)v_cache->ptr, (const int32_t *)selected->ptr,
-                (const uint32_t *)counts->ptr, selected_cap, n_chunks);
-            if (!cuda_ok(cudaGetLastError(),
-                         "Qwen4Exp QSA attention split reduce launch"))
-                return 0;
-            dim3 combine_grid(heads, rows);
-            qwen4exp_qsa_attention_combine_split_kernel<<<
-                combine_grid, head_dim, 0, ds4_current_stream()>>>(
-                (float *)out->ptr, split, split + acc_floats,
-                (const float *)gate->ptr, n_chunks);
-        } else {
-            dim3 reduce_grid(kv_heads, rows);
-            qwen4exp_qsa_attention_reduce_gqa12_kernel<<<
-                reduce_grid, head_dim, 12u * head_dim * sizeof(float),
-                ds4_current_stream()>>>(
-                (float *)out->ptr, (float *)score_scratch->ptr,
-                (const float *)gate->ptr, (const float *)v_cache->ptr,
-                (const int32_t *)selected->ptr,
-                (const uint32_t *)counts->ptr, selected_cap);
-        }
-    } else {
-        qwen4exp_qsa_attention_reduce_kernel<<<
-            rows * heads, head_dim, head_dim * sizeof(float),
+    if (qsa_fused_shape(heads, kv_heads, head_dim)) {
+        const int rc = qsa_attention_gqa12(
+            out, score_scratch, query, gate,
+            qsa_rows_f32{(const float *)k_cache->ptr},
+            qsa_rows_f32{(const float *)v_cache->ptr},
+            selected, counts, rows, selected_cap, cache_cap);
+        if (rc >= 0) { return rc; }
+        /* The scores are in place: fold them without the split scratch. */
+        dim3 reduce_grid(kv_heads, rows);
+        qwen4exp_qsa_attention_reduce_gqa12_kernel<<<
+            reduce_grid, head_dim, 12u * head_dim * sizeof(float),
             ds4_current_stream()>>>(
             (float *)out->ptr, (float *)score_scratch->ptr,
             (const float *)gate->ptr, (const float *)v_cache->ptr,
             (const int32_t *)selected->ptr,
-            (const uint32_t *)counts->ptr, heads, kv_heads, head_dim,
-            selected_cap);
+            (const uint32_t *)counts->ptr, selected_cap);
+        return cuda_ok(cudaGetLastError(), "Qwen4Exp QSA attention reduce launch");
     }
+    dim3 score_grid(selected_cap, heads, rows);
+    qwen4exp_qsa_attention_scores_kernel<<<
+        score_grid, head_dim, head_dim * sizeof(float),
+        ds4_current_stream()>>>(
+        (float *)score_scratch->ptr, (const float *)query->ptr,
+        (const float *)k_cache->ptr, (const int32_t *)selected->ptr,
+        (const uint32_t *)counts->ptr, rows, heads, kv_heads,
+        head_dim, selected_cap, cache_cap);
+    if (!cuda_ok(cudaGetLastError(), "Qwen4Exp QSA attention scores launch"))
+        return 0;
+    qwen4exp_qsa_attention_reduce_kernel<<<
+        rows * heads, head_dim, head_dim * sizeof(float),
+        ds4_current_stream()>>>(
+        (float *)out->ptr, (float *)score_scratch->ptr,
+        (const float *)gate->ptr, (const float *)v_cache->ptr,
+        (const int32_t *)selected->ptr,
+        (const uint32_t *)counts->ptr, heads, kv_heads, head_dim,
+        selected_cap);
     return cuda_ok(cudaGetLastError(), "Qwen4Exp QSA attention reduce launch");
 }
 
+/* Column d of a [rows, dim] position table, Q8_0 or BF16. */
+__device__ __forceinline__ static float vision_position(
+        const cuda_block_q8_0 *table, uint32_t row, uint32_t dim, uint32_t d) {
+    const cuda_block_q8_0 *b = table + (uint64_t)row * (dim / 32u) + d / 32u;
+    return __half2float(*(const __half *)&b->d) * (float)b->qs[d & 31u];
+}
+__device__ __forceinline__ static float vision_position(
+        const __nv_bfloat16 *table, uint32_t row, uint32_t dim, uint32_t d) {
+    return __bfloat162float(table[(uint64_t)row * dim + d]);
+}
+
+template <typename TABLE>
 __global__ static void qwen4exp_vision_patch_position_kernel(
         float *hidden, const float *bias,
-        const cuda_block_q8_0 *position,
+        const TABLE *position,
         const int32_t *indices, const float *weights,
         uint32_t rows, uint32_t dim) {
     const uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -29183,14 +29272,10 @@ __global__ static void qwen4exp_vision_patch_position_kernel(
     if (i >= count) return;
     const uint32_t row = (uint32_t)(i / dim);
     const uint32_t d = (uint32_t)(i - (uint64_t)row * dim);
-    const uint32_t blocks = dim / 32u;
     float p = 0.0f;
     for (uint32_t k = 0; k < 4u; k++) {
         const uint32_t index = (uint32_t)indices[4u * row + k];
-        const cuda_block_q8_0 *b = position +
-            (uint64_t)index * blocks + d / 32u;
-        p += weights[4u * row + k] *
-             __half2float(*(const __half *)&b->d) * (float)b->qs[d & 31u];
+        p += weights[4u * row + k] * vision_position(position, index, dim, d);
     }
     hidden[i] += bias[d] + p;
 }
@@ -29484,14 +29569,18 @@ __global__ static void qwen4exp_vision_attention_tiled_kernel(
 extern "C" int ds4_gpu_qwen4exp_vision_patch_position_tensor(
         ds4_gpu_tensor *hidden, const void *model_map, uint64_t model_size,
         uint64_t patch_bias_offset, uint64_t position_weight_offset,
+        uint32_t position_type,
         const ds4_gpu_tensor *position_indices,
         const ds4_gpu_tensor *position_weights,
         uint32_t rows, uint32_t hidden_dim) {
+    const bool bf16 = position_type == 30u;
     const uint64_t values = (uint64_t)rows * hidden_dim;
     const uint64_t bias_bytes = (uint64_t)hidden_dim * sizeof(float);
-    const uint64_t pos_bytes =
-        (uint64_t)2304u * (hidden_dim / 32u) * sizeof(cuda_block_q8_0);
+    const uint64_t pos_bytes = 2304u *
+        (bf16 ? (uint64_t)hidden_dim * sizeof(__nv_bfloat16)
+              : (uint64_t)(hidden_dim / 32u) * sizeof(cuda_block_q8_0));
     if (!hidden || !model_map || !position_indices || !position_weights ||
+        (!bf16 && position_type != 8u) ||
         rows == 0u || hidden_dim == 0u || hidden_dim % 32u != 0u ||
         values > UINT64_MAX / sizeof(float) ||
         hidden->bytes < values * sizeof(float) ||
@@ -29502,16 +29591,24 @@ extern "C" int ds4_gpu_qwen4exp_vision_patch_position_tensor(
         return 0;
     const float *bias = (const float *)cuda_model_range_ptr(
         model_map, patch_bias_offset, bias_bytes, "Qwen vision patch bias");
-    const cuda_block_q8_0 *position =
-        (const cuda_block_q8_0 *)cuda_model_range_ptr(
-            model_map, position_weight_offset, pos_bytes,
-            "Qwen vision position embedding");
+    const void *position = cuda_model_range_ptr(
+        model_map, position_weight_offset, pos_bytes,
+        "Qwen vision position embedding");
     if (!bias || !position) return 0;
-    qwen4exp_vision_patch_position_kernel<<<
-        (values + 255u) / 256u, 256u, 0, ds4_current_stream()>>>(
-        (float *)hidden->ptr, bias, position,
-        (const int32_t *)position_indices->ptr,
-        (const float *)position_weights->ptr, rows, hidden_dim);
+    const uint32_t blocks = (uint32_t)((values + 255u) / 256u);
+    if (bf16) {
+        qwen4exp_vision_patch_position_kernel<<<
+            blocks, 256u, 0, ds4_current_stream()>>>(
+            (float *)hidden->ptr, bias, (const __nv_bfloat16 *)position,
+            (const int32_t *)position_indices->ptr,
+            (const float *)position_weights->ptr, rows, hidden_dim);
+    } else {
+        qwen4exp_vision_patch_position_kernel<<<
+            blocks, 256u, 0, ds4_current_stream()>>>(
+            (float *)hidden->ptr, bias, (const cuda_block_q8_0 *)position,
+            (const int32_t *)position_indices->ptr,
+            (const float *)position_weights->ptr, rows, hidden_dim);
+    }
     return cuda_ok(cudaGetLastError(), "Qwen vision patch/position launch");
 }
 
@@ -49669,6 +49766,7 @@ static int ds4_gpu_glm53_matmul_bf16(
 #include "ds4_glm54_gpu.cuh"
 #include "ds4_inkling2_gpu.cuh"
 #include "ds4_hy4_gpu.cuh"
+#include "ds4_agnes_gpu.cuh"
 #include "ds4_k2h_gpu.cuh"
 #include "cuda/flash_hvq.cuh"
 #include "cuda/flash_out.cuh"

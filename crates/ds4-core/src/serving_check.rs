@@ -1225,6 +1225,7 @@ mod tests {
             Variant::Kexaone236B,
             Variant::Dots3NotePrev,
             Variant::Qwen38FlashNext,
+            Variant::Agnes31ProVq,
             Variant::Glm53Flash,
             Variant::K2Horizon375B,
             Variant::InklingSmall,
@@ -1260,6 +1261,7 @@ mod tests {
                 | Variant::Kexaone236B
                 | Variant::Dots3NotePrev
                 | Variant::Qwen38FlashNext
+                | Variant::Agnes31ProVq
                 | Variant::Glm53Flash
                 | Variant::K2Horizon375B
                 | Variant::InklingSmall

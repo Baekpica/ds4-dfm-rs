@@ -698,6 +698,8 @@ pub fn native_ctx_default(caps: ServingCaps) -> Option<u32> {
         | ModelFamily::K2hVq => caps.ctx_max,
         ModelFamily::Mimo2 if caps.variant == Variant::Mimo26FlashVq => caps.ctx_max,
         ModelFamily::DeepSeek4 if caps.variant == Variant::Intellect4 => caps.ctx_max,
+        // Agnes applies its YaRN at every length, so cached keys never change.
+        ModelFamily::Qwen4Exp if caps.variant == Variant::Agnes31ProVq => caps.ctx_max,
         _ => None,
     }
 }
@@ -759,6 +761,29 @@ pub fn serving_caps(family: ModelFamily, variant: Variant) -> ServingCaps {
             ctx_max: None,
             qualified_ctx: Some(32768),
             qualified_banks: Some(1),
+            qualified_prompt: None,
+            media_serial: false,
+        };
+    }
+    // Qwen3.8's lanes without a drafter.
+    if variant == Variant::Agnes31ProVq {
+        return ServingCaps {
+            family,
+            variant,
+            banks: BankLane::Persistent,
+            bank_support: Support::Present,
+            reuse: ReuseKind::Partial,
+            reuse_support: Support::Present,
+            disk: Support::Present,
+            snapshot: Support::Present,
+            mtp: MtpKind::None,
+            mtp_support: Support::None,
+            spec_lane: SpecLane::None,
+            spec_draft_min: 1,
+            host: HostNeed::Cuda,
+            ctx_max: Some(crate::agnes_vq::CONTEXT as u32),
+            qualified_ctx: None,
+            qualified_banks: None,
             qualified_prompt: None,
             media_serial: false,
         };
@@ -1954,6 +1979,7 @@ impl ServingCaps {
             Variant::Kexaone236B => "k-exaone",
             Variant::Dots3NotePrev => "dots3-note",
             Variant::Qwen38FlashNext => "qwen4exp",
+            Variant::Agnes31ProVq => "agnes_vq",
             Variant::Glm53Flash => "glm5-next",
             Variant::Glm53FlashVq => "GLM-5.3-Flash-VQ",
             Variant::Ling31FlashVq => "ling31_vq",
