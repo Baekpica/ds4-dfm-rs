@@ -148,9 +148,6 @@ __device__ __forceinline__ void bulk(void *to, const void *from, uint32_t bytes,
     asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];" ::
         "r"(beam_w_smem(to)), "l"(from), "r"(bytes), "r"(beam_w_smem(bar)) : "memory");
 }
-__device__ __forceinline__ void bulk_ahead(const void *from, uint32_t bytes) {
-    asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" :: "l"(from), "r"(bytes));
-}
 __device__ __forceinline__ void init(uint64_t *bar, uint32_t arrivals) {
     asm volatile("mbarrier.init.shared.b64 [%0], %1;" :: "r"(beam_w_smem(bar)), "r"(arrivals) : "memory");
 }

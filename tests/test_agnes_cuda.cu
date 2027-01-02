@@ -526,11 +526,12 @@ static void gated_deltanet(Release &rel) {
     for (auto *t : {state, tail, qt, zt, bt, dt, out}) { ds4_gpu_tensor_free(t); }
 }
 
-// Calls that leave blocks open, of more and fewer rows than split their slots.
-static void sparse_attention(Release &rel, bool image) {
-    enum { CAP = 2600, BLOCKS = CAP / 4, PICKS = 512, INDEX = 640, INDEX_DIM = 128, KV_DIM = 512, DIM = 256, PAIRS = 32, LONE = 1000 };
+// A first call of `most` rows, then some that leave blocks open, of more and fewer rows than split their slots.
+static void sparse_attention(Release &rel, bool image, unsigned most) {
+    enum { PICKS = 512, INDEX = 640, INDEX_DIM = 128, KV_DIM = 512, DIM = 256, PAIRS = 32, LONE = 1000 };
     constexpr double EPS = 1e-6, BASE = 1e4;
-    const unsigned calls[] = {2590, 1, 5, 4};
+    const unsigned calls[] = {most, 1, 5, 4};
+    const int CAP = int(most) + 10, BLOCKS = CAP / 4;
 
     // Every index query points one way, in channels no rotation moves, and so do 512 blocks; the others point away.
     std::vector<int> order(BLOCKS);
@@ -552,16 +553,16 @@ static void sparse_attention(Release &rel, bool image) {
     for (int t = 0; t < CAP; t++) { axes[3 * t] = t, axes[3 * t + 1] = t / 3, axes[3 * t + 2] = t % 7; }
 
     const ds4_agnes_history h = {tensor(CAP * KV_DIM), tensor(CAP * KV_DIM), tensor(CAP * 4), tensor(BLOCKS * INDEX_DIM),
-                                 tensor(BLOCKS * 4), tensor(4 * INDEX_DIM * 4), CAP};
+                                 tensor(BLOCKS * 4), tensor(4 * INDEX_DIM * 4), unsigned(CAP)};
     auto *places = upload(axes);
-    const ds4_agnes_rope rope = {image ? places : nullptr, BASE, 1.f, CAP};
+    const ds4_agnes_rope rope = {image ? places : nullptr, BASE, 1.f, unsigned(CAP)};
     const ds4_agnes_projections p = {upload_bf16(index), upload_bf16(q), upload_bf16(k), upload_bf16(v)};
     auto *out = tensor(ds4_agnes_codes_bytes(OUT, CAP)), *out_of = tensor(ds4_agnes_codes_bytes(OUT, 16));
     unsigned at = 0;
     for (const unsigned rows : calls) {
         const ds4_agnes_run run = {at, rows, at};
         if (at) {                                 // rows that are not kept: of other tokens
-            const ds4_agnes_run gone = {0, std::min(rows + 2, CAP - at), at};
+            const ds4_agnes_run gone = {0, std::min(rows + 2, unsigned(CAP) - at), at};
             check(ds4_gpu_agnes_attend(out_of, &h, &p, rel.span.data(), &rel.norms, &rope, &gone, EPS, DS4_AGNES_LOOK), "rejected rows");
         }
         const bool kept = rows == 5;              // a trial whose rows all are
@@ -714,6 +715,7 @@ static void drafter(Release &rel) {
         for (size_t i = 0; i < ROW; i++) { past[(size_t)t * ROW + i] *= i / KV % 2 ? 4000.f : 1.f; }
     }
     auto *past_at = upload_bf16(past), *ring = tensor(ds4_agnes_draft_kv_bytes(CAP));
+    check(ds4_gpu_tensor_fill_f32(ring, 0.f, ds4_agnes_draft_kv_bytes(CAP) / 4), "clear the ring");
     for (uint32_t t = 0; t < POS; t += CALL) {
         const ds4_agnes_run run = {t, std::min<uint32_t>(CALL, POS - t), t};
         check(ds4_gpu_agnes_remember(ring, past_at, &on, &run), "ring");
@@ -881,8 +883,9 @@ int main() {
     for (const unsigned rows : {1u, 8u, 600u}) { hyper_connections(rel, rows); }
     gates(rel);
     gated_deltanet(rel);
-    sparse_attention(rel, false);
-    sparse_attention(rel, true);
+    sparse_attention(rel, false, 2590);
+    sparse_attention(rel, true, 2590);
+    sparse_attention(rel, false, 17990);          // more blocks than a row keeps scores of
     kv_rows(rel.seed);
     candidates(rel);
     drafter(rel);

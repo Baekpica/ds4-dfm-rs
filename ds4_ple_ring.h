@@ -55,7 +55,8 @@ static bool ple_ring_open(ple_ring *ring, uint32_t depth) {
     const size_t results = p.cq_off.cqes + p.cq_entries * sizeof(struct io_uring_cqe);
     ring->queue_bytes = order > results ? order : results;
     ring->entry_bytes = p.sq_entries * sizeof(struct io_uring_sqe);
-    if (p.features & IORING_FEAT_SINGLE_MMAP) {
+    // Linux 5.6, which brought IORING_OP_READ.
+    if ((p.features & IORING_FEAT_SINGLE_MMAP) && (p.features & IORING_FEAT_RW_CUR_POS)) {
         ring->queues = ple_ring_map(ring->fd, ring->queue_bytes, IORING_OFF_SQ_RING);
         ring->entries = ple_ring_map(ring->fd, ring->entry_bytes, IORING_OFF_SQES);
     }

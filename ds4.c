@@ -2020,9 +2020,6 @@ static uint32_t qwen4exp_qsa_score_rows(uint32_t capacity) {
         ? capacity : QWEN4EXP_QSA_SCORE_ROWS;
 }
 
-/* Exact allocation plan for the correctness-first Qwen serial graph.  Keep
- * this pure so loader tests and the pre-allocation Spark fit gate share one
- * answer even in CPU-only inspection builds. */
 /* Rows whose block scores are held at once. Qwen scores a whole chunk;
  * Agnes's 1M context would make that rows x 250,000 keys, so it takes the
  * chunk in slices of at most this many bytes. */
@@ -2037,7 +2034,7 @@ static uint32_t qwen4exp_block_score_rows(uint32_t capacity, uint32_t blocks) {
 static bool g_agnes_drafting;
 static uint64_t agnes_drafts_bytes(uint32_t cap);
 
-/* The same for Agnes's graph: ds4_agnes_ws, the n-gram block's slice and the
+/* What Agnes's graph allocates: ds4_agnes_ws, the n-gram block's slice and the
  * layers' states. */
 static uint64_t agnes_graph_bytes(uint64_t ctx, uint32_t capacity) {
     enum { RATIO = 4, CONV = 9 };
@@ -2072,6 +2069,9 @@ static uint64_t agnes_graph_bytes(uint64_t ctx, uint32_t capacity) {
     return bytes;
 }
 
+/* Exact allocation plan for the correctness-first Qwen serial graph.  Keep
+ * this pure so loader tests and the pre-allocation Spark fit gate share one
+ * answer even in CPU-only inspection builds. */
 static uint64_t qwen4exp_graph_bytes_estimate(uint32_t context_cap,
                                               uint32_t capacity) {
     if (DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_QWEN4EXP || context_cap < 4u ||
@@ -10467,6 +10467,7 @@ static void weights_bind_glm53(ds4_weights *w, const ds4_model *m) {
         weights_bind_glm53_layer(&w->layer[il], m, il);
 }
 
+#include "ds4_agnes_bind.inc"
 #include "ds4_glmvq_bind.inc"
 #include "ds4_ling31_bind.inc"
 #include "ds4_beam_bind.inc"
@@ -26791,6 +26792,10 @@ static bool qwen4exp_agnes_bind(ds4_weights *w, const ds4_model *m) {
         "blk.%u.ffn_gate_exps.ss_residual_book",
         "blk.%u.ffn_up_exps.ss_residual_book",
         "blk.%u.ffn_down_exps.ss_residual_book"};
+    if (qwen4exp_agnes_graph()) {
+        agnes_page_in(m, w->token_embd);
+        if (!agnes_pack_visits(w, m)) { return false; }
+    }
     for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
         const uint8_t *book[3], *residual[3];
         for (uint32_t p = 0; p < 3u; p++) {
@@ -26805,9 +26810,7 @@ static bool qwen4exp_agnes_bind(ds4_weights *w, const ds4_model *m) {
             return false;
         }
     }
-    if (qwen4exp_agnes_graph()) { agnes_page_in(m, w->token_embd); }
-    return agnes_pack(m, w->output) &&
-           (!qwen4exp_agnes_graph() || agnes_pack_visits(w, m));
+    return agnes_pack(m, w->output);
 }
 
 /* Qwen4Exp keeps its MoE scratch separate from the older plain-residual
@@ -51673,7 +51676,10 @@ static bool qwen_batch_runtime_finish(
     if (qwen4exp_agnes_graph() && rt && bank < rt->max_seq && rt->checkpoint_slab) {
         ds4_qwen_gpu_graph *g = &rt->graph[bank];
         if (row == 0u) {
-            (void)qwen_batch_runtime_capture_checkpoint(rt, bank, pos, false, reserve);
+            // One ahead of the pass, or the last prompt's a few rows before it.
+            const int at = qwen_batch_runtime_capture_checkpoint(rt, bank, pos, false, reserve)
+                ? qwen_batch_runtime_find_checkpoint(rt, bank, pos, UINT32_MAX) : -1;
+            if (at >= 0) { rt->checkpoint[at].prompt = 1u; }
         } else if ((slot = qwen_checkpoint_slot(rt, reserve)) >= 0) {
             const uint64_t at = (uint64_t)slot * rt->checkpoint_slot_bytes;
             g->mark = (ds4_agnes_mark){
@@ -54017,6 +54023,17 @@ static int qwen4exp_payload_save_graph(
     }
     free(buf);
     return rc;
+}
+
+/* A bank's record may go on with the state at its last prompt's end
+ * (qwen_bank_prompt_save): that section's bytes, 0 without one. */
+static uint64_t qwen_record_prompt_bytes(const ds4_qwen_gpu_graph *g, uint64_t payload_bytes,
+                                         uint32_t n_tokens) {
+    const uint64_t state = qwen4exp_payload_state_bytes(g, n_tokens);
+    const uint64_t behind = sizeof(uint32_t) + qwen4exp_recurrent_checkpoint_bytes(g);
+    return qwen4exp_agnes() && state != 0u &&
+           (payload_bytes == state + behind ||
+            payload_bytes == state + agnes_ring_bytes(n_tokens) + behind) ? behind : 0u;
 }
 
 static int qwen4exp_payload_restore_graph(
@@ -58610,6 +58627,8 @@ int ds4_session_load_payload(ds4_session *s, FILE *fp, uint64_t payload_bytes, c
         float *new_logits = xmalloc(
             (size_t)DS4_N_VOCAB * sizeof(*new_logits));
         int *tokens = NULL;
+        // A session has no checkpoints to put a bank's into.
+        if (ds4_session_is_qwen4exp(s)) { remaining -= qwen_record_prompt_bytes(&s->qwen_graph, payload_bytes, h[7]); }
         const int rc = ds4_session_is_glm53(s)
             ? glm53_payload_restore(&s->glm53_graph, fp, &remaining, h,
                   &tokens, new_logits, err, errlen)
@@ -60932,12 +60951,8 @@ static int qwen_cont_bank_restore_payload(
                         "Qwen4Exp bank payload does not fit current token bound");
         return 1;
     }
-    const uint64_t behind = qwen_bank_prompt_bytes(rt);
-    const uint64_t state = qwen4exp_payload_state_bytes(&rt->graph[bank], h[7]);
-    const bool prompt = qwen4exp_agnes() &&
-        (payload_bytes == state + behind ||
-         payload_bytes == state + agnes_ring_bytes(h[7]) + behind);
-    if (prompt) { remaining -= behind; }
+    const uint64_t prompt = qwen_record_prompt_bytes(&rt->graph[bank], payload_bytes, h[7]);
+    remaining -= prompt;
     int *tokens = NULL;
     float *logits = rt->bank_logits + (size_t)bank * DS4_N_VOCAB;
     const uint64_t before = qwen_batch_census_live();
@@ -60954,7 +60969,7 @@ static int qwen_cont_bank_restore_payload(
     memcpy(ctx->bank_hist + (size_t)bank * ctx->seq_cap, tokens,
            (size_t)h[7] * sizeof(*tokens));
     free(tokens);
-    if (prompt) { qwen_bank_prompt_load(rt, bank, fp, behind, ctx->serial_reserve); }
+    if (prompt) { qwen_bank_prompt_load(rt, bank, fp, prompt, ctx->serial_reserve); }
     bool logits_valid = false;
     for (uint32_t i = 0; i < DS4_N_VOCAB; i++) {
         if (isfinite(logits[i]) && logits[i] != 0.0f) {

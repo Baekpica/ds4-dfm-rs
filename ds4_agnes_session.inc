@@ -113,6 +113,7 @@ int ds4_session_agnes_trial(ds4_session *s, int first, int max_tokens, int *toke
     if (n > (uint32_t)max_tokens) { n = (uint32_t)max_tokens; }
     if (n > (uint32_t)cap) { n = (uint32_t)cap; }
     if (n > g->context_cap - g->length) { n = g->context_cap - g->length; }
+    if (n > g->capacity) { n = g->capacity; }
     // A restored session has no ring yet: ordinary steps start one.
     if (n < 2u || d->from >= g->length || d->end < g->length) { return 0; }
 

@@ -25,9 +25,9 @@ typedef struct {
     ds4_ple_row_view views[1];
 } ds4_ple_cuda_leases;
 
-/* Rows per gather tile.  Every tile costs a pageable descriptor copy, a
- * kernel launch and a lease-release host function that the stream waits
- * on, so at 256 rows a prefetched 6,144-token chunk (105K rows) paid that
+/* Rows per gather tile.  Every tile costs a kernel launch, a lease release
+ * and, where the GPU does not read pageable memory, a descriptor copy, so
+ * at 256 rows a prefetched 6,144-token chunk (105K rows) paid that
  * fixed cost 410 times while the GPU idled at layer 1; 16,384-row tiles
  * pay it 7 times and pin at most 64 MiB of pages per tile (two banks
  * gather alternately into one 2 GiB cache).  The ready-row lease takes a
@@ -318,7 +318,7 @@ ds4_qwen38_ple_cuda *ds4_qwen38_ple_cuda_create(
     context->device_base = (uint8_t *)device_base;
     context->cache_bytes = cache_bytes;
     context->row_stride_bytes = ds4_ple_store_layout(store)->row_stride_bytes;
-    status = cudaStreamCreate(&context->releases);
+    status = cudaStreamCreateWithFlags(&context->releases, cudaStreamNonBlocking);
     if (status == cudaSuccess) {
         status = cudaEventCreateWithFlags(
             &context->gathered, cudaEventDisableTiming);

@@ -40,6 +40,7 @@ static int land(ds4_session *s, int keep, char *err, size_t errlen) {
     if (keep > 1) { ds4_metric_add(&metrics.spec_hits, (uint64_t)keep - 1u); }
     return 0;
 }
+#define ds4_session_agnes_commit land
 #define ds4_session_glm53_commit land
 #define ds4_session_hy4_commit land
 #define ds4_session_iquest_commit land
@@ -79,7 +80,7 @@ static int step(int keep, uint32_t max_new, int eos, int abort_token, float temp
     bank_t *cb = &bank;
     const int tokens[4] = {10, 11, 12, 13};
     int graph = 0;
-    void *hr = &graph, *gr = NULL, *ir = NULL, *lr = NULL, *nr = NULL, *ud = NULL;
+    void *hr = &graph, *gr = NULL, *ir = NULL, *lr = NULL, *nr = NULL, *qr = NULL, *ud = NULL;
     int (*on_token)(void *, void *, int) = streaming ? deliver : NULL;
     const void *ctx = NULL;
     const int first_override = DS4_SAMPLE_OVERRIDE_NONE;

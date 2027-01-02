@@ -224,13 +224,18 @@ static inline cudaError_t l32_vit_tiles(Out *out, const __nv_bfloat16 *q, const 
 
 // Packed planes in: q, then k and v of all n rows. A CTA of 64 queries a head
 // spends 82% of L2's bandwidth on K and V; 192 share them (same bits, 18% faster).
-enum { L32_VIT_WIDE_ROWS = 4096 };
+// Only sm_121a takes their 63 KiB of static shared memory; other targets stop at 48.
+#ifdef DS4_CUDA_HAVE_MXF4
+enum { L32_VIT_WIDE_ROWS = 4096, L32_VIT_WIDE_WARPS = 12 };
+#else
+enum { L32_VIT_WIDE_ROWS = 4096, L32_VIT_WIDE_WARPS = 4 };
+#endif
 
 template<typename Out>
 static inline cudaError_t l32_vit_planes(Out *out, const __nv_bfloat16 *q, const __nv_bfloat16 *kv, uint32_t n,
         uint32_t q0, uint32_t m, cudaStream_t stream) {
     return m < L32_VIT_WIDE_ROWS ? l32_vit_tiles<4>(out, q, kv, n, q0, m, stream)
-                                 : l32_vit_tiles<12>(out, q, kv, n, q0, m, stream);
+                                 : l32_vit_tiles<L32_VIT_WIDE_WARPS>(out, q, kv, n, q0, m, stream);
 }
 
 static inline cudaError_t l32_vit_flash(float *out, const float *src, __nv_bfloat16 *q, __nv_bfloat16 *kv,

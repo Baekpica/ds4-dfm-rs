@@ -40,9 +40,11 @@ extern "C" int ds4_gpu_agnes_attention(ds4_gpu_tensor *out, ds4_gpu_tensor *scor
         return 0;
     }
     const int8_t *exps = (const int8_t *)h->exps->ptr;
-    return qsa_attention_gqa12(out, scores, query, gate, qsa_rows_fp8{(const uint8_t *)h->k->ptr, exps},
-                               qsa_rows_fp8{(const uint8_t *)h->v->ptr, exps + AGNES_KV_HEADS}, selected, counts,
-                               rows, selected_cap, h->cap) == 1;
+    const int rc = qsa_attention_gqa12(out, scores, query, gate, qsa_rows_fp8{(const uint8_t *)h->k->ptr, exps},
+                                       qsa_rows_fp8{(const uint8_t *)h->v->ptr, exps + AGNES_KV_HEADS}, selected, counts,
+                                       rows, selected_cap, h->cap);
+    if (rc < 0) { fprintf(stderr, "ds4: attention over FP8 K/V rows has no reduce without the split scratch\n"); }
+    return rc == 1;
 }
 
 // Sparse attention (cuda/agnes_index.cuh, cuda/agnes_attn.cuh).
@@ -130,7 +132,7 @@ extern "C" int ds4_gpu_agnes_attend(ds4_gpu_tensor *codes, const ds4_agnes_histo
     return cuda_ok(cudaGetLastError(), "Agnes sparse attention");
 #else
     (void)codes, (void)h, (void)p, (void)map, (void)w, (void)rope, (void)run, (void)eps, (void)then;
-    return 0;                                     // bulk copies need sm_90
+    return 0;                                     // ds4_gpu_agnes_pack_visit refused the model
 #endif
 }
 
@@ -166,18 +168,27 @@ extern "C" ds4_gpu_tensor *ds4_gpu_agnes_books(const uint8_t *const book[3], con
     return t;
 }
 
+// The device copy that packing rewrites: this process's, not the file nor a weight server's.
+static uint8_t *agnes_own_copy(const void *map, uint64_t size, uint64_t offset, uint64_t bytes, const char *what) {
+    uint8_t *at = (uint8_t *)cuda_model_range_ptr(map, offset, bytes, what);
+    const uint8_t *file = (const uint8_t *)map;
+    bool own = at && (uintptr_t)at % sizeof(uint4) == 0 && (at < file || at >= file + size);
+    for (const cuda_model_range &r : g_model_ranges) {
+        const uint8_t *from = (const uint8_t *)r.device_ptr;
+        own = own && !((r.imported_ipc || r.imported_vmm) && at >= from && at < from + r.bytes);
+    }
+    if (!own) { fprintf(stderr, "ds4: %s need a device copy of this process's own\n", what); }
+    return own ? at : nullptr;
+}
+
 extern "C" int ds4_gpu_agnes_pack(const void *map, uint64_t size, uint64_t offset, uint64_t bytes) {
     enum { PART = 32 };  // experts copied aside at a time
     // The release pads the last matrix: a mark there tells packed records from planes.
     constexpr uint64_t MARK_AT = 2ull * agx::MATRIX + agx::shape<agx::DOWN>::AT_RES +
                                  (uint64_t)agx::HIDDEN * agx::shape<agx::DOWN>::RES_ROW;
     constexpr uint64_t MARK = 0x31306b6361706761ull;
-    uint8_t *span = (uint8_t *)cuda_model_range_ptr(map, offset, bytes, "Agnes experts");
-    const uint8_t *file = (const uint8_t *)map;
-    if (!span || (uintptr_t)span % sizeof(uint4) || (span >= file && span < file + size)) {
-        fprintf(stderr, "ds4: Agnes experts need a device copy\n");
-        return 0;
-    }
+    uint8_t *span = agnes_own_copy(map, size, offset, bytes, "Agnes experts");
+    if (!span) { return 0; }
     uint64_t mark = 0;
     if (!cuda_ok(cudaMemcpy(&mark, span + MARK_AT, sizeof(mark), cudaMemcpyDeviceToHost), "Agnes pack mark")) {
         return 0;
@@ -309,12 +320,8 @@ extern "C" int ds4_gpu_agnes_pack_dense(const void *map, uint64_t size, const ds
     constexpr uint64_t ASIDE = 64ull << 20, MARK = 0x31386b6361706761ull;
     const uint64_t raw_tile = (uint64_t)agn::ROWS * (w->in / agn::BLOCK) * agn::BLOCK_BYTES, tile = agn::tile_bytes(w->in);
     const uint32_t tiles = w->out / agn::ROWS, part = (uint32_t)std::max<uint64_t>(1, ASIDE / std::max<uint64_t>(1, raw_tile));
-    uint8_t *at = agnes_dense(map, w);
-    const uint8_t *file = (const uint8_t *)map;
-    if (!at || (uintptr_t)at % sizeof(uint4) || (at >= file && at < file + size)) {
-        fprintf(stderr, "ds4: Agnes matrices need a device copy\n");
-        return 0;
-    }
+    uint8_t *at = agnes_tiled(w->in, w->out) ? agnes_own_copy(map, size, w->offset, tiles * raw_tile, "Agnes matrices") : nullptr;
+    if (!at) { return 0; }
     // Tiles shrink, so the end of the raw matrix is free for a mark.
     uint8_t *mark_at = at + tiles * raw_tile - sizeof(MARK);
     uint64_t mark = 0;
@@ -440,6 +447,10 @@ extern "C" uint64_t ds4_agnes_visit_bytes(void) { return sizeof(agh::weights); }
 static_assert(sizeof(agh::cell) * agh::WIDTH == 20480 && agh::PART == 512 && agn::TOKENS == 256 && sizeof(agn::stage) == 16896, "as ds4_agnes.h counts");
 
 extern "C" int ds4_gpu_agnes_pack_visit(ds4_gpu_tensor *visit, const void *norm, const void *down, const void *inject, const void *up) {
+#ifndef DS4_CUDA_HAVE_MXF4
+    fprintf(stderr, "ds4: Agnes's graph needs a build for the GB10: make cuda-spark\n");
+    return 0;
+#endif
     using agh::bf16;
     constexpr uint64_t NORM = agh::WIDTH * sizeof(float), LOW = (uint64_t)agh::LOW * agh::WIDTH * sizeof(bf16), OUT = (uint64_t)agh::HC * agh::WIDTH * sizeof(bf16);
     uint8_t *aside = (uint8_t *)cuda_tmp_alloc(NORM + 2 * LOW + OUT, "Agnes hyper-connection copy");
