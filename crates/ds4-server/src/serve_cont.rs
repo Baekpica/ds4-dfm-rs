@@ -1765,11 +1765,17 @@ mod native {
             });
             // An image record whose key carries no usable marker cannot be
             // rebuilt: the record is malformed, not missing.
-            let record = restored_record(envelope.text, 0, envelope.header.ext_flags);
-            let (Ok((payload, tokens)), Some(record)) = (opened, record) else {
-                ContHost::note_miss(miss, ReuseMiss::PayloadMismatch);
-                return None;
-            };
+            let record = restored_record(envelope.text, 0, envelope.header.ext_flags)
+                .ok_or_else(|| std::io::Error::other("no usable image key"));
+            let (payload, tokens, record) =
+                match opened.and_then(|(payload, tokens)| Ok((payload, tokens, record?))) {
+                    Ok(opened) => opened,
+                    Err(error) => {
+                        eprintln!("ds4-server-rs: stored bank skipped: {error}");
+                        ContHost::note_miss(miss, ReuseMiss::PayloadMismatch);
+                        return None;
+                    }
+                };
             let bank = WarmBank {
                 record: Some(record),
                 ..WarmBank::default()
