@@ -1449,6 +1449,7 @@ extern "C" {
     pub fn ds4_bridge_session_save_payload(
         s: *mut ds4_bridge_session,
         path: *const c_char,
+        offset: u64,
         err: *mut c_char,
         errlen: usize,
     ) -> c_int;
@@ -1608,6 +1609,7 @@ extern "C" {
         c: *mut ds4_bridge_batch_ctx,
         bank: i32,
         path: *const c_char,
+        offset: u64,
         err: *mut c_char,
         errlen: usize,
     ) -> c_int;

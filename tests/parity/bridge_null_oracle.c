@@ -483,7 +483,7 @@ int main(void) {
             fail("bank snapshot NULL ctx");
         if (n != 0) fail("bank snapshot NULL n");
         if (!strstr(err, "NULL")) fail("bank snapshot NULL err");
-        if (ds4_bridge_batch_ctx_bank_save_payload(NULL, 0, "/tmp/nope",
+        if (ds4_bridge_batch_ctx_bank_save_payload(NULL, 0, "/tmp/nope", 0,
                                                    err, sizeof(err)) == 0)
             fail("bank save NULL ctx");
         if (ds4_bridge_batch_ctx_bank_load_payload_range(
@@ -609,7 +609,7 @@ int main(void) {
             if (close(fd) != 0) fail("bank payload fixture close");
             bridge_bank_save_calls = 0;
             bridge_bank_save_result = 1;
-            if (ds4_bridge_batch_ctx_bank_save_payload(&fake, 1, path,
+            if (ds4_bridge_batch_ctx_bank_save_payload(&fake, 1, path, 4,
                                                        err, sizeof(err)) == 0)
                 fail("bank payload failed save");
             fd = open(path, O_RDONLY);
@@ -620,7 +620,7 @@ int main(void) {
                 fail("bank failed save changed destination");
             close(fd);
             bridge_bank_save_result = 0;
-            if (ds4_bridge_batch_ctx_bank_save_payload(&fake, 1, path,
+            if (ds4_bridge_batch_ctx_bank_save_payload(&fake, 1, path, 4,
                                                        err, sizeof(err)) != 0)
                 fail("bank payload save");
             if (bridge_bank_save_calls != 2) fail("bank payload save call");

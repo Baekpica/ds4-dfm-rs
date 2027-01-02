@@ -983,6 +983,14 @@ fn record_gains(cut: RecordCut, claim: i32, held: i32) -> bool {
     held == 0 || (cut == RecordCut::Resumes && claim >= held.saturating_add(DISK_GAIN_TOKENS))
 }
 
+/// Whether a cut of a live conversation to `kept` tokens loses more of it than
+/// a crash may: an interval that neither its last record nor the cut holds.
+/// An answer that a template renders anew is shorter.
+#[cfg(any(feature = "native", test))]
+fn cut_needs_record(bank: &WarmBank, kept: i32, interval: i32) -> bool {
+    interval > 0 && bank.committed_tokens - bank.stored_tokens.max(kept) >= interval
+}
+
 /// The bank a record of `depth` tokens is read into: the one a cold turn
 /// would take. An uncertain cut leaves a live conversation there alone, unless
 /// the record is deep and the conversation is not.
@@ -1408,7 +1416,7 @@ pub(crate) fn save_bank_record(
     committed: i32,
     generation: u64,
     reason: KvReason,
-    save_payload: impl FnOnce(&Path) -> Result<(), GenerateError>,
+    save_payload: impl FnOnce(&Path, u64) -> Result<(), GenerateError>,
 ) -> Result<bool, GenerateError> {
     if committed <= 0 {
         return Ok(false);
@@ -1811,7 +1819,8 @@ mod native {
             if tokens != self.tokens || self.captured {
                 return;
             }
-            match batch.save_bank_payload(bank, self.record.path()) {
+            let (path, offset) = (self.record.path(), self.record.offset());
+            match batch.save_bank_payload_at(bank, path, offset) {
                 Ok(()) => self.captured = true,
                 Err(error) => eprintln!("ds4-server-rs: history bank capture failed: {error}"),
             }
@@ -2916,13 +2925,21 @@ mod native {
             protected: &[bool],
             miss: &mut ReuseMiss,
         ) -> Option<WarmAdmitPlan> {
-            let stored = self
-                .stored_whole(batch, store, stepper, tokens, miss)
-                .or_else(|| self.stored_part(batch, store, stepper, tokens, miss))?;
+            // Agnes's record holds the state at its last prompt's end as well:
+            // a long one that parts from the prompt can serve more of it than a
+            // short one that matches whole.
+            let resumes = self.model_id == ds4_core::Variant::Agnes31ProVq as i32;
+            let whole = self.stored_whole(batch, store, stepper, tokens, miss);
+            let part = (resumes || whole.is_none())
+                .then(|| self.stored_part(batch, store, stepper, tokens, miss))
+                .flatten();
+            let stored = part
+                .into_iter()
+                .chain(whole)
+                .max_by_key(|stored| stored.cached)?;
             let depth = i32::try_from(stored.tokens.len()).ok()?;
             let partial = stored.cached < depth;
-            // Agnes's record holds the state at its last prompt's end as well.
-            let cut = if partial && self.model_id != ds4_core::Variant::Agnes31ProVq as i32 {
+            let cut = if partial && !resumes {
                 RecordCut::Uncertain
             } else {
                 RecordCut::Resumes
@@ -3161,9 +3178,9 @@ mod native {
                 committed,
                 snapshot.generation,
                 reason,
-                |path| {
+                |path, offset| {
                     batch
-                        .save_bank_payload(bank_i32, path)
+                        .save_bank_payload_at(bank_i32, path, offset)
                         .map_err(|error| GenerateError::Engine(error.to_string()))
                 },
             ) {
@@ -3203,6 +3220,19 @@ mod native {
             } else if plan.partial {
                 // In-place truncate must keep native hist; persisting and
                 // dropping the bank here made the engine cold-admit.
+                if let Some(store) = store {
+                    let interval = ds4_kv::continued_step(&store.opt);
+                    if cut_needs_record(&self.warm[placement.source], plan.cached, interval) {
+                        self.persist_bank(
+                            batch,
+                            store,
+                            placement.source,
+                            KvReason::BankEvict,
+                            self.warm_persist_min,
+                            false,
+                        );
+                    }
+                }
                 self.warm[placement.source].stored_tokens =
                     self.warm[placement.source].stored_tokens.min(plan.cached);
             } else {
@@ -4230,7 +4260,7 @@ mod bank_tests {
             4,
             1,
             Reason::BankShutdown,
-            |path| crate::generate::append_payload(path, b"native-payload"),
+            |path, at| crate::generate::put_payload(path, at, b"native-payload"),
         )
         .unwrap());
         let record = store.read(&store.entries()[0].path).unwrap();
@@ -5390,6 +5420,22 @@ mod bank_tests {
     }
 
     #[test]
+    fn a_cut_stores_what_only_its_bank_holds() {
+        let bank = |stored_tokens| WarmBank {
+            committed_tokens: 60_000,
+            stored_tokens,
+            ..WarmBank::default()
+        };
+        // Another conversation that shares the system prompt.
+        assert!(cut_needs_record(&bank(49_000), 8_000, 10_240));
+        assert!(!cut_needs_record(&bank(55_000), 8_000, 10_240));
+        // The same one, whose last answer is rendered anew.
+        assert!(!cut_needs_record(&bank(0), 57_000, 10_240));
+        // A store without intervals.
+        assert!(!cut_needs_record(&bank(0), 8_000, 0));
+    }
+
+    #[test]
     fn a_record_must_save_enough_over_a_live_bank() {
         use RecordCut::{Resumes, Uncertain};
 
@@ -5499,7 +5545,7 @@ mod bank_tests {
             3,
             8,
             Reason::BankShutdown,
-            |_| panic!("stale records must not stage payloads"),
+            |_, _| panic!("stale records must not stage payloads"),
         )
         .unwrap());
         assert!(store.entries().is_empty());
@@ -5511,7 +5557,7 @@ mod bank_tests {
             3,
             7,
             Reason::BankShutdown,
-            |path| crate::generate::append_payload(path, b"opaque"),
+            |path, at| crate::generate::put_payload(path, at, b"opaque"),
         )
         .unwrap());
         assert_eq!(warm.stored_tokens, 3);
@@ -5533,7 +5579,7 @@ mod bank_tests {
             3,
             7,
             Reason::BankShutdown,
-            |_| panic!("an equal record needs no payload"),
+            |_, _| panic!("an equal record needs no payload"),
         )
         .unwrap());
         assert_eq!(warm.stored_tokens, 3);
@@ -5546,7 +5592,7 @@ mod bank_tests {
             4,
             7,
             Reason::BankShutdown,
-            |_| Err(GenerateError::Engine("stage failed".into())),
+            |_, _| Err(GenerateError::Engine("stage failed".into())),
         )
         .unwrap_err();
         assert_eq!(error.to_string(), "stage failed");
@@ -5568,7 +5614,7 @@ mod bank_tests {
             2,
             1,
             Reason::BankCheckpoint,
-            |_| panic!("rewind-only records must not be persisted"),
+            |_, _| panic!("rewind-only records must not be persisted"),
         )
         .unwrap());
         assert!(store.entries().is_empty());
@@ -5587,7 +5633,7 @@ mod bank_tests {
             3,
             1,
             Reason::BankCheckpoint,
-            |path| crate::generate::append_payload(path, b"opaque"),
+            |path, at| crate::generate::put_payload(path, at, b"opaque"),
         )
         .unwrap());
         let record = store.read(&store.entries()[0].path).unwrap();
@@ -5634,7 +5680,7 @@ mod bank_tests {
             64,
             3,
             Reason::BankCheckpoint,
-            |path| crate::generate::append_payload(path, b"opaque"),
+            |path, at| crate::generate::put_payload(path, at, b"opaque"),
         )
         .unwrap());
         let record = store.read(&store.entries()[0].path).unwrap();

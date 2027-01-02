@@ -1372,26 +1372,24 @@ int ds4_bridge_session_sample_excluding(ds4_bridge_session *s,
                                         top_p, min_p, rng, excluded_id);
 }
 
-/* A payload goes behind what the caller's file holds, a record's head, so that
- * the drive takes it once. A failed save leaves the file as it was. */
-static int payload_close(FILE *fp, const char *path, uint64_t start, int rc,
+/* A failed save leaves the file as long as what precedes its payload. */
+static int payload_close(FILE *fp, const char *path, uint64_t offset, int rc,
                          char *err, size_t errlen)
 {
     if (fclose(fp) != 0 && rc == 0) {
         set_err(err, errlen, "failed to close payload");
         rc = 1;
     }
-    if (rc != 0 && truncate(path, (off_t)start) != 0) {
+    if (rc != 0 && truncate(path, (off_t)offset) != 0) {
         perror("ds4: failed payload not cut off");
     }
     return rc;
 }
 
 int ds4_bridge_session_save_payload(ds4_bridge_session *s, const char *path,
-                                    char *err, size_t errlen)
+                                    uint64_t offset, char *err, size_t errlen)
 {
     FILE *fp;
-    uint64_t start;
     int rc;
 
     if (!s || !s->session) {
@@ -1402,13 +1400,13 @@ int ds4_bridge_session_save_payload(ds4_bridge_session *s, const char *path,
         set_err(err, errlen, "payload path is required");
         return 1;
     }
-    fp = payload_file_append(path, &start);
+    fp = payload_file_write(path, offset);
     if (!fp) {
         set_err(err, errlen, "failed to open session payload for write");
         return 1;
     }
     rc = ds4_session_save_payload(s->session, fp, err, errlen);
-    return payload_close(fp, path, start, rc, err, errlen);
+    return payload_close(fp, path, offset, rc, err, errlen);
 }
 
 int ds4_bridge_session_load_payload(ds4_bridge_session *s, const char *path,
@@ -2006,10 +2004,10 @@ int ds4_bridge_batch_ctx_bank_snapshot(ds4_bridge_batch_ctx *c, int32_t bank,
 
 int ds4_bridge_batch_ctx_bank_save_payload(ds4_bridge_batch_ctx *c,
                                            int32_t bank, const char *path,
+                                           uint64_t offset,
                                            char *err, size_t errlen)
 {
     FILE *fp;
-    uint64_t start;
     int rc;
 
     if (!c || !c->ctx) {
@@ -2024,13 +2022,13 @@ int ds4_bridge_batch_ctx_bank_save_payload(ds4_bridge_batch_ctx *c,
         set_err(err, errlen, "payload path is required");
         return 1;
     }
-    fp = payload_file_append(path, &start);
+    fp = payload_file_write(path, offset);
     if (!fp) {
         set_err(err, errlen, "failed to open bank payload for write");
         return 1;
     }
     rc = ds4_cont_bank_save_payload(c->ctx, (uint32_t)bank, fp, err, errlen);
-    return payload_close(fp, path, start, rc, err, errlen);
+    return payload_close(fp, path, offset, rc, err, errlen);
 }
 
 int ds4_bridge_batch_ctx_bank_load_payload_range(ds4_bridge_batch_ctx *c,

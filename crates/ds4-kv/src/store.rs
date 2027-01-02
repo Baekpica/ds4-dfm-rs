@@ -89,9 +89,9 @@ pub struct PayloadTemp {
     path: PathBuf,
 }
 
-/// A record whose head is on disk. The native side appends the payload at
-/// `path()`, so that a long bank's gigabytes go to the drive once. Drop removes
-/// it unless it was committed.
+/// A record whose head is on disk. The native side writes the payload behind it,
+/// so that a long bank's gigabytes go to the drive once. Drop removes the file
+/// unless the record was committed.
 #[derive(Debug)]
 pub struct StagedRecord {
     file: PayloadTemp,
@@ -103,6 +103,11 @@ pub struct StagedRecord {
 impl StagedRecord {
     pub fn path(&self) -> &Path {
         self.file.path()
+    }
+
+    /// Where the payload starts in the file.
+    pub fn offset(&self) -> u64 {
+        (crate::format::FIXED_HEADER + 4) as u64 + u64::from(self.header.text_bytes)
     }
 }
 
@@ -1777,9 +1782,13 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// The payload goes behind the staged head, as native code appends it.
-    fn append(path: &Path, payload: &[u8]) {
-        let mut file = fs::OpenOptions::new().append(true).open(path).unwrap();
+    /// The payload behind the staged head, as native code writes it.
+    fn append(staged: &StagedRecord, payload: &[u8]) {
+        let mut file = fs::OpenOptions::new()
+            .append(true)
+            .open(staged.path())
+            .unwrap();
+        assert_eq!(file.metadata().unwrap().len(), staged.offset());
         file.write_all(payload).unwrap();
     }
 
@@ -1803,7 +1812,7 @@ mod tests {
             .stage_record(header.clone(), b"prompt", b"tools")
             .unwrap()
             .unwrap();
-        append(staged.path(), &payload);
+        append(&staged, &payload);
         store.refresh();
         assert!(store.entries().is_empty());
         assert_eq!(store.commit_record(staged, b"prompt").unwrap(), path);
@@ -1834,7 +1843,7 @@ mod tests {
 
         // One that outgrew the budget.
         let staged = store.stage_record(header, b"prompt", b"").unwrap().unwrap();
-        append(staged.path(), &vec![0u8; 2 << 20]);
+        append(&staged, &vec![0u8; 2 << 20]);
         let error = store.commit_record(staged, b"prompt").unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::OutOfMemory);
         assert_eq!(files(), 0);

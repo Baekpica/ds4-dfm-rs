@@ -629,6 +629,16 @@ impl BatchCtx<'_> {
     }
 
     pub fn save_bank_payload(&self, bank: i32, path: impl AsRef<Path>) -> Result<()> {
+        self.save_bank_payload_at(bank, path, 0)
+    }
+
+    /// The same in place of what the file holds from `offset` on.
+    pub fn save_bank_payload_at(
+        &self,
+        bank: i32,
+        path: impl AsRef<Path>,
+        offset: u64,
+    ) -> Result<()> {
         let c_path = cstring_payload_path(path.as_ref())?;
         let mut err = [0u8; 512];
         let rc = unsafe {
@@ -636,6 +646,7 @@ impl BatchCtx<'_> {
                 self.raw.as_ptr(),
                 bank,
                 c_path.as_ptr(),
+                offset,
                 err.as_mut_ptr() as *mut c_char,
                 err.len(),
             )
@@ -886,9 +897,11 @@ mod tests {
         _c: *mut ds4_bridge_batch_ctx,
         bank: i32,
         path: *const c_char,
+        offset: u64,
         _err: *mut c_char,
         _errlen: usize,
     ) -> c_int {
+        assert_eq!(offset, 0);
         SAVE_BANK.with(|seen| seen.set(bank));
         std::fs::write(CStr::from_ptr(path).to_string_lossy().as_ref(), b"BANK").is_err() as i32
     }

@@ -21,12 +21,14 @@ static size_t call(size_t left) {
 }
 
 static void round_trip(const char *path, const uint8_t *data, uint8_t *got, size_t head, size_t payload) {
+    /* The head, and sometimes an older payload that gives way. */
+    const size_t old = draw(2) ? draw(100000) : 0;
     FILE *plain = fopen(path, "wb");
-    assert(plain && fwrite(data, 1, head, plain) == head && fclose(plain) == 0);
+    assert(plain && fwrite(data, 1, head + old, plain) == head + old && fclose(plain) == 0);
 
     uint64_t size = 0;
-    FILE *fp = payload_file_append(path, &size);
-    assert(fp && size == head);
+    FILE *fp = payload_file_write(path, head);
+    assert(fp && ftello(fp) == (off_t)head);
     for (size_t done = 0; done < payload;) {
         const size_t n = call(payload - done);
         assert(fwrite(data + head + done, 1, n, fp) == n);
@@ -74,9 +76,9 @@ int main(void) {
     FILE *fp = payload_file_read(path, 1u << 30, &size);  /* past the end */
     assert(fp && fgetc(fp) == EOF && fclose(fp) == 0);
     assert(unlink(path) == 0 && !payload_file_read(path, 0, &size));
-    assert(!payload_file_append("/tmp", &size));
+    assert(!payload_file_write("/tmp", 0));
 #ifdef __linux__
-    fp = payload_file_append("/dev/full", &size);         /* a full drive */
+    fp = payload_file_write("/dev/full", 0);              /* a full drive */
     assert(fp);
     bool ok = true;
     for (int i = 0; ok && i < 4; i++) { ok = fwrite(data, 1, BUFFER, fp) == BUFFER; }

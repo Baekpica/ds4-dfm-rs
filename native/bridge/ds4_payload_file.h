@@ -12,6 +12,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <sys/types.h>
+#include <unistd.h>
 
 #ifdef __linux__
 #include <aio.h>
@@ -21,7 +22,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
-#include <unistd.h>
 
 enum { PAYLOAD_IO = 8 << 20, PAYLOAD_BLOCK = 4096 };
 
@@ -144,13 +144,13 @@ static FILE *payload_file_open(const char *path, bool writes, uint64_t offset, u
     struct stat st;
     bool ok = f->fd >= 0 && fstat(f->fd, &st) == 0 && posix_memalign((void **)&f->buf[0], PAYLOAD_BLOCK, PAYLOAD_IO) == 0 &&
         posix_memalign((void **)&f->buf[1], PAYLOAD_BLOCK, PAYLOAD_IO) == 0;
+    if (ok && writes) { ok = (uint64_t)st.st_size == offset || ftruncate(f->fd, (off_t)offset) == 0; }
     if (ok) {
-        *size = (uint64_t)st.st_size;
-        if (writes) { offset = *size; }
+        if (!writes) { *size = (uint64_t)st.st_size; }
         const size_t part = offset % PAYLOAD_BLOCK;
         f->place = (off_t)offset;
         f->next = (off_t)(offset - part);
-        /* A write starts with the block that the file's end lies in. */
+        /* A write starts with the block that the payload's start lies in. */
         if (writes) {
             f->used = part;
             ok = pread(f->fd, f->buf[0], part, f->next) == (ssize_t)part;
@@ -172,9 +172,9 @@ static FILE *payload_file_open(const char *path, bool writes, uint64_t offset, u
     return fp;
 }
 
-/* Writes go behind what the file holds, `*size` bytes. */
-static FILE *payload_file_append(const char *path, uint64_t *size) {
-    return payload_file_open(path, true, 0, size);
+/* Writes from `offset` on, in place of whatever the file holds there. */
+static FILE *payload_file_write(const char *path, uint64_t offset) {
+    return payload_file_open(path, true, offset, NULL);
 }
 
 /* Reads start at `offset` of a file of `*size` bytes. */
@@ -182,27 +182,23 @@ static FILE *payload_file_read(const char *path, uint64_t offset, uint64_t *size
     return payload_file_open(path, false, offset, size);
 }
 #else
-static FILE *payload_file_at(const char *path, const char *mode, uint64_t *size) {
-    FILE *fp = fopen(path, mode);
+static FILE *payload_file_write(const char *path, uint64_t offset) {
+    FILE *fp = fopen(path, "ab");
+    if (fp && (ftruncate(fileno(fp), (off_t)offset) != 0 || fseeko(fp, 0, SEEK_END) != 0)) {
+        fclose(fp);
+        return NULL;
+    }
+    return fp;
+}
+
+static FILE *payload_file_read(const char *path, uint64_t offset, uint64_t *size) {
+    FILE *fp = fopen(path, "rb");
     off_t end = -1;
-    if (fp && (fseeko(fp, 0, SEEK_END) != 0 || (end = ftello(fp)) < 0)) {
+    if (fp && (fseeko(fp, 0, SEEK_END) != 0 || (end = ftello(fp)) < 0 || fseeko(fp, (off_t)offset, SEEK_SET) != 0)) {
         fclose(fp);
         return NULL;
     }
     *size = (uint64_t)end;
-    return fp;
-}
-
-static FILE *payload_file_append(const char *path, uint64_t *size) {
-    return payload_file_at(path, "ab", size);
-}
-
-static FILE *payload_file_read(const char *path, uint64_t offset, uint64_t *size) {
-    FILE *fp = payload_file_at(path, "rb", size);
-    if (fp && fseeko(fp, (off_t)offset, SEEK_SET) != 0) {
-        fclose(fp);
-        return NULL;
-    }
     return fp;
 }
 #endif

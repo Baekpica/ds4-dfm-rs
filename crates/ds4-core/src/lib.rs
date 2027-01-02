@@ -1363,9 +1363,11 @@ fn cstring_payload_path(path: &Path) -> Result<CString> {
     })
 }
 
+/// Saves from `offset` on, behind a record's head, and reads the tokens back.
 fn save_payload_checked(
     raw: NonNull<ds4_bridge_session>,
     path: &Path,
+    offset: u64,
     expected: &[i32],
     family: ModelFamily,
     ctx: i32,
@@ -1376,6 +1378,7 @@ fn save_payload_checked(
         ds4_bridge_session_save_payload(
             raw.as_ptr(),
             c_path.as_ptr(),
+            offset,
             err.as_mut_ptr() as *mut c_char,
             err.len(),
         )
@@ -1393,12 +1396,13 @@ fn save_payload_checked(
             code: 1,
             message: format!("failed to measure session payload: {e}"),
         })?
-        .len();
-    let prefix = crate::payload::read_prefix_range(&mut file, 0, payload_bytes, family, ctx)
+        .len()
+        .saturating_sub(offset);
+    let prefix = crate::payload::read_prefix_range(&mut file, offset, payload_bytes, family, ctx)
         .map_err(|e| Error {
-            code: 1,
-            message: e.to_string(),
-        })?;
+        code: 1,
+        message: e.to_string(),
+    })?;
     let expected: Vec<u32> = expected.iter().map(|&token| token as u32).collect();
     if prefix.tokens != expected {
         return Err(Error {
@@ -4461,6 +4465,11 @@ impl Session<'_> {
     /// Native writes the full DSV4 file (header + tokens + GPU tail).
     /// Host re-reads the prefix and requires token identity to match the ledger.
     pub fn save_payload(&self, path: impl AsRef<Path>) -> Result<()> {
+        self.save_payload_at(path, 0)
+    }
+
+    /// The same in place of what the file holds from `offset` on.
+    pub fn save_payload_at(&self, path: impl AsRef<Path>, offset: u64) -> Result<()> {
         if !self.host.valid {
             return Err(Error {
                 code: 1,
@@ -4470,6 +4479,7 @@ impl Session<'_> {
         save_payload_checked(
             self.raw,
             path.as_ref(),
+            offset,
             self.host.tokens(),
             self.host.family,
             self.host.ctx,

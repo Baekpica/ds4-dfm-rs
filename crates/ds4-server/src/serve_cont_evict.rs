@@ -28,7 +28,7 @@ pub(crate) fn persist_bank_evict(
     committed: i32,
     generation: u64,
     pin_min: i32,
-    save_payload: impl FnOnce(&Path) -> Result<(), GenerateError>,
+    save_payload: impl FnOnce(&Path, u64) -> Result<(), GenerateError>,
 ) -> Result<bool, GenerateError> {
     if pinned {
         return Ok(false);
@@ -99,7 +99,7 @@ mod tests {
             70_000,
             3,
             65_536,
-            |path| crate::generate::append_payload(path, b"bank-payload"),
+            |path, at| crate::generate::put_payload(path, at, b"bank-payload"),
         )
         .unwrap();
 
@@ -131,7 +131,7 @@ mod tests {
             70_000,
             3,
             65_536,
-            |_| panic!("pinned banks must not stage a payload"),
+            |_, _| panic!("pinned banks must not stage a payload"),
         )
         .unwrap();
 
@@ -163,7 +163,7 @@ mod tests {
             70_000,
             3,
             65_536,
-            |path| crate::generate::append_payload(path, b"p"),
+            |path, at| crate::generate::put_payload(path, at, b"p"),
         )
         .unwrap();
 
@@ -193,7 +193,7 @@ mod tests {
             10,
             3,
             65_536,
-            |_| panic!("shallow banks are not the pin-tier persist set"),
+            |_, _| panic!("shallow banks are not the pin-tier persist set"),
         )
         .unwrap();
 
