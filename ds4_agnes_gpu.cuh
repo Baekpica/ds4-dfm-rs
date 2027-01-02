@@ -387,6 +387,19 @@ extern "C" int ds4_gpu_agnes_project(const ds4_agnes_product *p, uint32_t n, ds4
     return form == DS4_AGNES_F32 ? agnes_project<float>(p, n, map, x, rows) : agnes_project<__nv_bfloat16>(p, n, map, x, rows);
 }
 
+extern "C" int ds4_gpu_agnes_project_bf16(const ds4_agnes_product *p, const void *map, const ds4_gpu_tensor *x, uint32_t rows) {
+    using bf16 = __nv_bfloat16;
+    const uint32_t in = p->w.in, out = p->w.out, threads = in / agn::COLUMNS;
+    const bf16 *w = (const bf16 *)cuda_model_range_ptr(map, p->w.offset, (uint64_t)in * out * sizeof(bf16), "Agnes BF16 matrix");
+    if (!w || !rows || rows > agn::FEW || in % (32 * agn::COLUMNS) || threads > 1024 || out % agn::LINES ||
+        x->bytes < (uint64_t)rows * in * sizeof(bf16) || p->out->bytes < (uint64_t)rows * out * sizeof(float)) {
+        return 0;
+    }
+    agn::narrow_bf16<<<out / agn::LINES, threads, threads / 32 * rows * agn::LINES * sizeof(float), ds4_current_stream()>>>(
+        (float *)p->out->ptr, w, (const bf16 *)x->ptr, in, out, rows);
+    return cuda_ok(cudaGetLastError(), "Agnes BF16 rows");
+}
+
 extern "C" int ds4_gpu_agnes_matmul(ds4_gpu_tensor *out, const void *map, const ds4_agnes_matrix *w, const ds4_gpu_tensor *x, uint32_t rows) {
     if (!rows || !agnes_tiled(w->in, w->out) || x->bytes < (uint64_t)rows * w->in * sizeof(float)) {
         return 0;

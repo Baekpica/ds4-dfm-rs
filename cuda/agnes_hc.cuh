@@ -516,8 +516,10 @@ __global__ void gather(few_rows *few, cell *state, const bf16 *y, const float *i
     if (!threadIdx.x) { few->by[i][h] = by; }
 }
 
-// Sixteen rows of down a block, its warps a share of the spans each: low, and the injection.
-enum : uint32_t { STRIP = 16, FEW_WARPS = 8, AT_ONCE = 4 };   // spans a warp has in flight
+/* Sixteen rows of down a block, its warps a share of the spans each: low, and
+ * the injection. Only 21 blocks wait for DRAM, so they ask for half of the
+ * matrix at once. */
+enum : uint32_t { STRIP = 16, FEW_WARPS = 16, AT_ONCE = HC * SPANS / FEW_WARPS / 2 };
 __global__ void __launch_bounds__(FEW_WARPS * 32) reduce(few_rows *few, float *inject, const weights *w, uint32_t first, uint32_t rows) {
     __shared__ float parts[FEW_WARPS][FEW][STRIP];
     const uint32_t lane = threadIdx.x & 31u, warp = threadIdx.x >> 5, g = lane >> 2, c = lane & 3u, r0 = blockIdx.x * STRIP;
@@ -559,13 +561,14 @@ __global__ void __launch_bounds__(FEW_WARPS * 32) reduce(few_rows *few, float *i
     else { inject[(uint64_t)(first + i) * HC + r - LOW] = 2.0f * open; }
 }
 
-// A group of channels a block: up . low, then x of rows first .. in rows 0 on of `to`.
+// A group of channels a block, two streams a warp: up . low, then x of rows first .. in rows 0 on of `to`.
 __global__ void __launch_bounds__(FEW_WARPS * 32) blend(input_of to, const few_rows *few, cell *state, const weights *w, uint32_t first, uint32_t rows) {
     __shared__ __align__(16) int8_t low[FEW][LOW];
     __shared__ float low_scale[FEW][LOW_SPANS];
     __shared__ __align__(16) float logit[HC][FEW][GROUP];
-    const uint32_t lane = threadIdx.x & 31u, warp = threadIdx.x >> 5, g = lane >> 2, c = lane & 3u, d = blockIdx.x;
-    const bool live = warp < rows;
+    const uint32_t lane = threadIdx.x & 31u, own = threadIdx.x >> 5, g = lane >> 2, c = lane & 3u, d = blockIdx.x;
+    const uint32_t warp = own % (GROUP / 16), h0 = own / (GROUP / 16) * 2;
+    const bool live = own < rows;
     // A warp ends with a row; its streams are on their way from here.
     uint2 s[HC] = {}, gain[HC];
     float by[HC] = {};
@@ -580,6 +583,7 @@ __global__ void __launch_bounds__(FEW_WARPS * 32) blend(input_of to, const few_r
     }
     #pragma unroll
     for (uint32_t k = 0; k < LOW_SPANS; k++) {
+        if (own >= FEW) { break; }
         const float2 v = live ? *(const float2 *)(few->low[warp] + k * SPAN + 2 * lane) : make_float2(0.0f, 0.0f);
         float most = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), agn::TINY);
         #pragma unroll
@@ -591,37 +595,34 @@ __global__ void __launch_bounds__(FEW_WARPS * 32) blend(input_of to, const few_r
     __syncthreads();
 
     // Rows warp * 16 .. of each stream's 128, as the M of the products.
+    uint4 a[2][LOW_SPANS][2];
+    float ws[2][LOW_SPANS][2];
     #pragma unroll
-    for (uint32_t h0 = 0; h0 < HC; h0 += 2) {
-        uint4 a[2][LOW_SPANS][2];
-        float ws[2][LOW_SPANS][2];
+    for (uint32_t h = 0; h < 2; h++) {
         #pragma unroll
-        for (uint32_t h = 0; h < 2; h++) {
+        for (uint32_t k = 0; k < LOW_SPANS; k++) {
             #pragma unroll
-            for (uint32_t k = 0; k < LOW_SPANS; k++) {
-                #pragma unroll
-                for (uint32_t e = 0; e < 2; e++) {
-                    const uint32_t r = (h0 + h) * GROUP + warp * 16 + 8 * e + g;
-                    a[h][k][e] = *(const uint4 *)(w->up[d][k].code[r] + c * 16);
-                    ws[h][k][e] = w->up[d][k].scale[r];
-                }
+            for (uint32_t e = 0; e < 2; e++) {
+                const uint32_t r = (h0 + h) * GROUP + warp * 16 + 8 * e + g;
+                a[h][k][e] = *(const uint4 *)(w->up[d][k].code[r] + c * 16);
+                ws[h][k][e] = w->up[d][k].scale[r];
             }
         }
+    }
+    #pragma unroll
+    for (uint32_t h = 0; h < 2; h++) {
+        float acc[4] = {};
         #pragma unroll
-        for (uint32_t h = 0; h < 2; h++) {
-            float acc[4] = {};
+        for (uint32_t k = 0; k < LOW_SPANS; k++) {
+            const uint4 b = *(const uint4 *)(low[g] + k * SPAN + c * 16);
+            uint32_t sum[4] = {agn::ZERO, agn::ZERO, agn::ZERO, agn::ZERO};
+            agn::mma(sum, a[h][k][0].x, a[h][k][1].x, a[h][k][0].y, a[h][k][1].y, b.x, b.y);
+            agn::mma(sum, a[h][k][0].z, a[h][k][1].z, a[h][k][0].w, a[h][k][1].w, b.z, b.w);
             #pragma unroll
-            for (uint32_t k = 0; k < LOW_SPANS; k++) {
-                const uint4 b = *(const uint4 *)(low[g] + k * SPAN + c * 16);
-                uint32_t sum[4] = {agn::ZERO, agn::ZERO, agn::ZERO, agn::ZERO};
-                agn::mma(sum, a[h][k][0].x, a[h][k][1].x, a[h][k][0].y, a[h][k][1].y, b.x, b.y);
-                agn::mma(sum, a[h][k][0].z, a[h][k][1].z, a[h][k][0].w, a[h][k][1].w, b.z, b.w);
-                #pragma unroll
-                for (uint32_t e = 0; e < 4; e++) { acc[e] = fmaf(agn::value(sum[e]), ws[h][k][e / 2] * low_scale[2 * c + e % 2][k], acc[e]); }
-            }
-            #pragma unroll
-            for (uint32_t e = 0; e < 4; e++) { logit[h0 + h][2 * c + e % 2][up_channel(warp * 16 + e / 2 * 8 + g)] = acc[e]; }
+            for (uint32_t e = 0; e < 4; e++) { acc[e] = fmaf(agn::value(sum[e]), ws[h][k][e / 2] * low_scale[2 * c + e % 2][k], acc[e]); }
         }
+        #pragma unroll
+        for (uint32_t e = 0; e < 4; e++) { logit[h0 + h][2 * c + e % 2][up_channel(warp * 16 + e / 2 * 8 + g)] = acc[e]; }
     }
     __syncthreads();
     if (!live) { return; }

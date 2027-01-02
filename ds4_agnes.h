@@ -68,6 +68,9 @@ typedef struct {
 int ds4_gpu_agnes_project(const ds4_agnes_product *p, uint32_t n, ds4_agnes_form form, const void *map,
                           const ds4_gpu_tensor *codes, uint32_t rows);
 
+// The same for one BF16 matrix, BF16 rows x, at most DS4_AGNES_FEW, and F32 rows out.
+int ds4_gpu_agnes_project_bf16(const ds4_agnes_product *p, const void *map, const ds4_gpu_tensor *x, uint32_t rows);
+
 /* The four streams of `rows` tokens, FP16, in the order the visits walk them:
  * their bytes, and F32 rows [n][4][2560] of tokens `first` on into them and,
  * with a block's output y added, out of them. */

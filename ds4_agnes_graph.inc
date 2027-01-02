@@ -134,6 +134,11 @@ static bool agnes_project(const agnes_pass *p, const ds4_agnes_product *products
 
 static bool agnes_bf16_matmul(const agnes_pass *p, ds4_gpu_tensor *out,
                               const ds4_tensor *w) {
+    if (p->rows <= DS4_AGNES_FEW) {
+        const ds4_agnes_product product = agnes_product(out, w);
+        return ds4_gpu_agnes_project_bf16(&product, p->model->map, p->ws->x,
+                                          p->rows) != 0;
+    }
     return ds4_gpu_matmul_bf16_input_tensor(
                out, p->model->map, p->model->size, w->abs_offset, w->dim[0],
                w->dim[1], p->ws->x, p->rows) != 0;
@@ -267,9 +272,10 @@ static bool agnes_ngrams(const agnes_pass *p, const agnes_lane *lane,
     ds4_agnes_ws *ws = p->ws;
     ds4_qwen_ple_ws *ple = &lane->graph->ple;
     char error[256] = {0};
-    bool ok = qwen4exp_ple_prepare(ple, table->store,
-                                   table->tokens + lane->run.first,
-                                   lane->run.rows, error, sizeof(error)) &&
+    bool ok = (ple->prepared_rows == lane->run.rows ||
+               qwen4exp_ple_prepare(ple, table->store,
+                                    table->tokens + lane->run.first,
+                                    lane->run.rows, error, sizeof(error))) &&
               ds4_qwen38_ple_cuda_gather(
                   table->cuda, ple->row_ids, lane->run.rows,
                   (uint8_t *)ds4_gpu_tensor_ptr(ws->x) + lane->run.first * row,
@@ -396,7 +402,14 @@ static bool agnes_step(ds4_qwen_gpu_graph *const *graphs, const ds4_model *model
     const agnes_pass pass = {&own->agnes, model, lanes, rows, rows};
     if (rows > DS4_AGNES_FEW) { return false; }
     for (uint32_t r = 0; r < rows; r++) {
+        char error[256] = {0};
         lanes[r] = (agnes_lane){graphs[r], {r, 1u, positions[r]}};
+        // The drive takes as long as the launches of block 0; hashing one token is nothing.
+        if (!qwen4exp_ple_prepare(&graphs[r]->ple, table->store, &tokens[r], 1u,
+                                  error, sizeof(error))) {
+            fprintf(stderr, "ds4: Agnes n-gram rows failed: %s\n", error);
+            return false;
+        }
     }
     if (!agnes_embed(pass.ws, own->embedding, model, weights, tokens, rows) ||
         !agnes_blocks(&pass, own->embedding, weights, table, rows) ||

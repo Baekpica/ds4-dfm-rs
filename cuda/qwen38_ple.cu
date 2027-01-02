@@ -44,6 +44,10 @@ struct ds4_qwen38_ple_cuda {
     uint16_t *decode_table;
     bool registered;
     bool reads_host; /* kernels take descriptors from pageable memory */
+    /* Callbacks run behind the gather in a stream of their own: kernels
+     * behind a host function wait for its thread, 0.5 ms. */
+    cudaStream_t releases;
+    cudaEvent_t gathered;
     ds4_qwen38_ple_cuda_stats stats;
 };
 
@@ -232,12 +236,11 @@ static bool describe_row(
 }
 
 static void abort_gather(
-        cudaStream_t stream,
         ds4_ple_cuda_row *device_descriptors,
         ds4_ple_cuda_leases *current_leases) {
     /* Complete callbacks from earlier tiles before releasing the store-side
      * objects owned by this failed call. */
-    (void)cudaStreamSynchronize(stream);
+    (void)cudaDeviceSynchronize();
     release_leases(current_leases);
     if (device_descriptors)
         (void)cudaFree(device_descriptors);
@@ -315,6 +318,16 @@ ds4_qwen38_ple_cuda *ds4_qwen38_ple_cuda_create(
     context->device_base = (uint8_t *)device_base;
     context->cache_bytes = cache_bytes;
     context->row_stride_bytes = ds4_ple_store_layout(store)->row_stride_bytes;
+    status = cudaStreamCreate(&context->releases);
+    if (status == cudaSuccess) {
+        status = cudaEventCreateWithFlags(
+            &context->gathered, cudaEventDisableTiming);
+    }
+    if (status != cudaSuccess) {
+        cuda_error(error, error_size, status, "create PLE release stream");
+        ds4_qwen38_ple_cuda_destroy(context);
+        return NULL;
+    }
     const uint16_t *table = ds4_ple_store_decode_table(store);
     if (table) {
         const size_t bytes = DS4_PLE_FP8_CODES * sizeof(uint16_t);
@@ -337,6 +350,8 @@ void ds4_qwen38_ple_cuda_destroy(
     /* Stream callbacks hold row leases and refer to the store. Destruction is
      * rare, so a device-wide drain is the unambiguous lifetime boundary. */
     (void)cudaDeviceSynchronize();
+    if (context->gathered) (void)cudaEventDestroy(context->gathered);
+    if (context->releases) (void)cudaStreamDestroy(context->releases);
     if (context->decode_table) {
         (void)cudaFree(context->decode_table);
     }
@@ -397,7 +412,7 @@ bool ds4_qwen38_ple_cuda_gather(
         ds4_ple_cuda_leases *leases =
             allocate_leases(capacity);
         if (!leases) {
-            abort_gather(stream, device_descriptors, NULL);
+            abort_gather(device_descriptors, NULL);
             return ple_cuda_error(
                 error, error_size,
                 "cannot allocate PLE CUDA tile descriptors");
@@ -422,7 +437,7 @@ bool ds4_qwen38_ple_cuda_gather(
             !ds4_ple_store_acquire_ready_rows(
                 context->store, row_ids + emitted, capacity,
                 leases->views, &tile_rows, error, error_size)) {
-            abort_gather(stream, device_descriptors, leases);
+            abort_gather(device_descriptors, leases);
             return false;
         }
         leases->row_count = tile_rows;
@@ -430,7 +445,7 @@ bool ds4_qwen38_ple_cuda_gather(
             if (!describe_row(
                     context, &leases->views[i], &descriptors[i],
                     error, error_size)) {
-                abort_gather(stream, device_descriptors, leases);
+                abort_gather(device_descriptors, leases);
                 return false;
             }
         }
@@ -452,7 +467,7 @@ bool ds4_qwen38_ple_cuda_gather(
                     &acquired, error, error_size);
             }
             if (!ok) {
-                abort_gather(stream, device_descriptors, leases);
+                abort_gather(device_descriptors, leases);
                 return false;
             }
             if (!acquired) break;
@@ -460,13 +475,13 @@ bool ds4_qwen38_ple_cuda_gather(
             if (!describe_row(
                     context, view, &descriptors[tile_rows],
                     error, error_size)) {
-                abort_gather(stream, device_descriptors, leases);
+                abort_gather(device_descriptors, leases);
                 return false;
             }
             tile_rows++;
         }
         if (tile_rows == 0u) {
-            abort_gather(stream, device_descriptors, leases);
+            abort_gather(device_descriptors, leases);
             return ple_cuda_error(
                 error, error_size,
                 "PLE CUDA tile acquisition made no progress");
@@ -499,10 +514,15 @@ bool ds4_qwen38_ple_cuda_gather(
             status = cudaGetLastError();
         }
         if (status == cudaSuccess)
+            status = cudaEventRecord(context->gathered, stream);
+        if (status == cudaSuccess)
+            status = cudaStreamWaitEvent(
+                context->releases, context->gathered, 0);
+        if (status == cudaSuccess)
             status = cudaLaunchHostFunc(
-                stream, release_leases_callback, leases);
+                context->releases, release_leases_callback, leases);
         if (status != cudaSuccess) {
-            abort_gather(stream, device_descriptors, leases);
+            abort_gather(device_descriptors, leases);
             return cuda_error(
                 error, error_size, status,
                 "enqueue PLE CUDA gather tile");
@@ -520,7 +540,7 @@ bool ds4_qwen38_ple_cuda_gather(
     status = device_descriptors
         ? cudaFreeAsync(device_descriptors, stream) : cudaSuccess;
     if (status != cudaSuccess) {
-        abort_gather(stream, device_descriptors, NULL);
+        abort_gather(device_descriptors, NULL);
         return cuda_error(
             error, error_size, status,
             "cudaFreeAsync PLE descriptors");

@@ -379,6 +379,34 @@ __global__ void __launch_bounds__(NARROW_WARPS * 32) narrow(products<OUT> list, 
     }
 }
 
+/* The same for a small BF16 matrix and F32 products: four rows of W a block,
+ * eight columns a thread. */
+enum : uint32_t { LINES = 4, COLUMNS = 8 };
+__global__ void narrow_bf16(float *y, const __nv_bfloat16 *w, const __nv_bfloat16 *x, uint32_t in, uint32_t out, uint32_t rows) {
+    extern __shared__ float part[];               // [warp][row of x][row of W]
+    const uint32_t lane = threadIdx.x & 31u, warp = threadIdx.x >> 5, warps = blockDim.x / 32, at = threadIdx.x * COLUMNS, line = blockIdx.x * LINES;
+    float a[LINES][COLUMNS], b[COLUMNS];
+    #pragma unroll
+    for (uint32_t r = 0; r < LINES; r++) { read(w, (uint64_t)(line + r) * in + at, a[r]); }
+    for (uint32_t i = 0; i < rows; i++) {
+        read(x, (uint64_t)i * in + at, b);
+        #pragma unroll
+        for (uint32_t r = 0; r < LINES; r++) {
+            float sum = 0.0f;
+            #pragma unroll
+            for (uint32_t k = 0; k < COLUMNS; k++) { sum = fmaf(a[r][k], b[k], sum); }
+            #pragma unroll
+            for (uint32_t k = 16; k; k >>= 1) { sum += __shfl_xor_sync(~0u, sum, k); }
+            if (!lane) { part[(warp * rows + i) * LINES + r] = sum; }
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x >= rows * LINES) { return; }
+    float sum = 0.0f;
+    for (uint32_t k = 0; k < warps; k++) { sum += part[k * rows * LINES + threadIdx.x]; }
+    y[(uint64_t)(threadIdx.x / LINES) * out + line + threadIdx.x % LINES] = sum;
+}
+
 }  // namespace agn
 
 #endif
