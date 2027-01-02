@@ -48524,7 +48524,7 @@ static bool qwen_batch_runtime_decode(
             }
             rt->bank_logits_valid[bank] = 1u;
         }
-        if (rt->row_batch_calls++ == 0u)
+        if (rt->row_batch_calls++ == 0u && !qwen4exp_agnes_graph())
             fprintf(stderr,
                     "ds4: Qwen true row batch active: two-row "
                     "embedding/HC/Q8 output/PLE gather/GDN Q8 projections "
@@ -67044,6 +67044,8 @@ typedef struct {
     float min_p;
     uint64_t rng;
     int (*sample_override)(void *ud, void *user);
+    int due;            // the host's answer for the next token,
+    uint32_t due_at;    // asked when generated_len was one less; 0 before
     int (*sample_exclude)(void *ud, void *user);
     int (*step_accept)(const int *, const int *, int, int);
     int (*alive)(void *ud, void *user);
@@ -67051,6 +67053,18 @@ typedef struct {
     void (*on_checkpoint)(void *ud, void *user, int bank, int current);
     ds4_cont_seq_stats stats;
 } ds4_family_cont_bank;
+
+/* What the host requires of the next token. Asking takes a forced opener's
+ * next token from the host, so each position asks once, also where a trial
+ * ends and plain decode goes on. */
+static int family_cont_override(ds4_family_cont_bank *cb, void *ud) {
+    if (cb->due_at != cb->generated_len + 1u) {
+        cb->due_at = cb->generated_len + 1u;
+        cb->due = cb->sample_override
+            ? cb->sample_override(ud, cb->user) : DS4_SAMPLE_OVERRIDE_NONE;
+    }
+    return cb->due;
+}
 
 static bool family_cont_history_exact(const ds4_batch_ctx *ctx,
                                       uint32_t bank,
@@ -68190,13 +68204,11 @@ static int family_cont_spec(ds4_batch_ctx *ctx, ds4_family_cont_bank *banks,
     } else {
         s.step37_graph_ready = true; s.step37_graph = rt->graph[bank]; s.step37_spec = rt->spec[bank];
     }
-    const int first_override = cb->sample_override
-        ? cb->sample_override(ud, cb->user) : DS4_SAMPLE_OVERRIDE_NONE;
     uint32_t budget = cb->max_new - cb->generated_len + 1;
     const unsigned capacity = hr ? hy4_block() : gr ? GLM53_MTP_ROWS : ir ? IQ_DRAFT_SLOTS + 1 : lr ? L31_MTP_ROWS
         : nr ? N05_DF_BLOCK : qr ? DS4_AGNES_DRAFT_ROWS : S37_VERIFY;
     if (budget > capacity) { budget = capacity; }
-    if (cont_spec_forced(first_override, cb->temperature)) { budget = 1; }
+    if (cont_spec_forced(family_cont_override(cb, ud), cb->temperature)) { budget = 1; }
     int tokens[IQ_DRAFT_SLOTS + 1], target[IQ_DRAFT_SLOTS + 1];
     int n = hr ? ds4_session_hy4_trial(&s,cb->current,(int)budget,tokens,target,(int)capacity,err,errlen) : gr
         ? ds4_session_glm53_trial(&s, cb->current, (int)budget, tokens, target, (int)capacity, err, errlen)
@@ -68225,9 +68237,7 @@ static int family_cont_spec(ds4_batch_ctx *ctx, ds4_family_cont_bank *banks,
         /* A protocol exclusion may become active after an emitted token.
          * Stop the accepted prefix before it changes target selection. */
         if (cb->sample_exclude && cb->sample_exclude(ud, cb->user) >= 0) { break; }
-        const int override = i == 1 ? first_override : (cb->sample_override
-            ? cb->sample_override(ud, cb->user) : DS4_SAMPLE_OVERRIDE_NONE);
-        if (cont_spec_forced(override, cb->temperature)) { break; }
+        if (cont_spec_forced(family_cont_override(cb, ud), cb->temperature)) { break; }
         const int token = tokens[i];
         cb->generated[cb->generated_len++] = token;
         cb->current = token;
@@ -68278,8 +68288,7 @@ static int family_cont_spec(ds4_batch_ctx *ctx, ds4_family_cont_bank *banks,
         family_banked_capture_checkpoint(ctx, bank, ctx->bank_hist_len[bank], true);
     }
     if (!finished) {
-        const int override = emitted == 1 ? first_override : (cb->sample_override
-            ? cb->sample_override(ud, cb->user) : DS4_SAMPLE_OVERRIDE_NONE);
+        const int override = family_cont_override(cb, ud);
         const int excluded = cb->sample_exclude
             ? cb->sample_exclude(ud, cb->user) : -1;
         /* An uncut sampled prefix already drew this row (target[keep - 1]);
@@ -68949,6 +68958,7 @@ static int family_banked_engine_continuous_generate(
             cb->min_p = req.min_p;
             cb->rng = req.seed;
             cb->sample_override = req.sample_override;
+            cb->due_at = 0u;
             cb->sample_exclude = req.sample_exclude;
             cb->step_accept = req.step_accept;
             cb->alive = req.alive;
@@ -69062,9 +69072,7 @@ static int family_banked_engine_continuous_generate(
                      * repeated exact retry at the same frontier is a no-op. */
                     family_banked_capture_checkpoint(
                         ctx, pb, ctx->bank_hist_len[pb], true);
-                    const int override = cb->sample_override
-                        ? cb->sample_override(ud, cb->user)
-                        : DS4_SAMPLE_OVERRIDE_NONE;
+                    const int override = family_cont_override(cb, ud);
                     const int excluded_id = cb->sample_exclude
                         ? cb->sample_exclude(ud, cb->user) : -1;
                     const int token = sample_top_p_min_p_override_excluding(
@@ -69148,9 +69156,7 @@ static int family_banked_engine_continuous_generate(
             for (uint32_t row = 0u; ok && row < decode_count; row++) {
                 const uint32_t b = decode_banks[row];
                 ds4_family_cont_bank *cb = &bank[b];
-                const int override = cb->sample_override
-                    ? cb->sample_override(ud, cb->user)
-                    : DS4_SAMPLE_OVERRIDE_NONE;
+                const int override = family_cont_override(cb, ud);
                 const int excluded_id = cb->sample_exclude
                     ? cb->sample_exclude(ud, cb->user) : -1;
                 if (!qwen_batch_runtime_decode_next(
@@ -69209,9 +69215,8 @@ static int family_banked_engine_continuous_generate(
                 cb->stats.spec_hits++;
                 ds4_metric_add(&ds4_metrics_get()->spec_hits, 1u);
             }
-            const int override = !qwen_mtp && cb->sample_override
-                ? cb->sample_override(ud, cb->user)
-                : DS4_SAMPLE_OVERRIDE_NONE;
+            const int override = qwen_mtp
+                ? DS4_SAMPLE_OVERRIDE_NONE : family_cont_override(cb, ud);
             const int excluded_id = cb->sample_exclude
                 ? cb->sample_exclude(ud, cb->user) : -1;
             int token = qwen_mtp ? decode_next[row]
@@ -69238,9 +69243,7 @@ static int family_banked_engine_continuous_generate(
                 continue;
             }
             if (qwen_mtp && decode_hit[row]) {
-                const int next_override = cb->sample_override
-                    ? cb->sample_override(ud, cb->user)
-                    : DS4_SAMPLE_OVERRIDE_NONE;
+                const int next_override = family_cont_override(cb, ud);
                 const int next_excluded_id = cb->sample_exclude
                     ? cb->sample_exclude(ud, cb->user) : -1;
                 token = sample_top_p_min_p_override_excluding(
