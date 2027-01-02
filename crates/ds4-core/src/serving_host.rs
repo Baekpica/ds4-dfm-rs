@@ -51,10 +51,31 @@ const PLE_CACHE_MB_ENV: &str = "DS4_QWEN_PLE_CACHE_MB";
 const PLE_CACHE_MB_512: u64 = 512;
 const PLE_CACHE_MB_1024: u64 = 1024;
 const QWEN_PREFILL_CHUNK_ENV: &str = "DS4_QWEN_PREFILL_CHUNK";
+// Agnes-3.1-Pro on the Qwen graph: E4M3 K/V bytes with one exponent per row,
+// head and side (F32 when the switch is 0), block scores held for one slice
+// of the chunk, and S8 expert rows with a byte of scale for 16 channels.
+const AGNES_FP8_KV_ENV: &str = "DS4_AGNES_FP8_KV";
+const AGNES_KV_EXPONENTS: u64 = 4;
+const AGNES_BLOCK_SCORE_BYTES: u64 = 128 << 20;
+const AGNES_ROW_SCALE_CHANNELS: u64 = 16;
+const AGNES_GRAPH_ENV: &str = "DS4_AGNES_GRAPH";
+const AGNES_VISION_ENV: &str = "DS4_AGNES_VISION";
+// An S8 input stage of the dense products: 64 columns of 256 tokens and 128 scales.
+const AGNES_CODE_COLUMNS: u64 = 64;
+const AGNES_CODE_TOKENS: u64 = 256;
+const AGNES_CODE_STAGE: u64 = AGNES_CODE_COLUMNS * AGNES_CODE_TOKENS + 128 * SIZEOF_F32;
+// Its own graph (ds4_agnes.h): streams laid out by 512 rows, the n-gram block's
+// slice, and the tensors that share a buffer, a row of them and their padding.
+const AGNES_STREAM_ROWS: u64 = 512;
+const AGNES_NGRAM_ROWS: u64 = 256;
+const AGNES_ROOM_ROW: u64 = 37_008;
+const AGNES_ROOM_PAD: u64 = 7 * 256;
 const STEP_PREFILL_CHUNK_ENV: &str = "DS4_STEP37_PREFILL_CHUNK";
 const INKLING_PREFILL_CHUNK_ENV: &str = "DS4_INKLING_PREFILL_CHUNK";
 const LING_PREFILL_CHUNK_ENV: &str = "DS4_LING3VL_PREFILL_CHUNK";
 const QWEN_NATIVE_DEFAULT: u32 = 256;
+// Agnes's own graph (AGNES_PREFILL_ROWS, ds4.c).
+const AGNES_NATIVE_DEFAULT: u32 = 8192;
 const QWEN_NATIVE_MAX: u32 = 16384;
 // Bonsai's native chunk knob: DS4_QWEN35_PREFILL_CHUNK, 512 by default and
 // capped at 1024 by the native prefill arena.
@@ -528,7 +549,15 @@ fn quote_native_rows(
     let (per_bank, scratch, mtp_state, checkpoint) = match (caps.family, shape) {
         (ModelFamily::Qwen4Exp, Some(s)) => {
             let graph = qwen_graph_bytes(s, ctx_tokens, native);
-            let mtp = if mtp_on {
+            // Agnes' graph prices its K/V, which 14 of 56 blocks keep.
+            let kv = if s.variant == Variant::Agnes31ProVq {
+                0
+            } else {
+                kv
+            };
+            let mtp = if mtp_on && s.variant == Variant::Agnes31ProVq {
+                agnes_draft_bytes(s, u64::from(native))
+            } else if mtp_on {
                 qwen_mtp_enable_bytes(s, ctx_tokens, native)
             } else {
                 0
@@ -1678,6 +1707,10 @@ pub fn gguf_span_bytes(path: &Path, split_count: u32) -> u64 {
     if let (false, Ok(bytes)) = (path.is_dir(), crate::hy4::trunk_bytes(path)) {
         return bytes;
     }
+    // So does an Agnes body for its expert parts and vision tower.
+    if let (false, Some(bytes)) = (path.is_dir(), crate::agnes_vq::resident_bytes(path)) {
+        return bytes;
+    }
     if path.is_dir() {
         if crate::hy4::is_release(path) {
             return crate::hy4::trunk_bytes(path).unwrap_or(0);
@@ -1978,7 +2011,11 @@ fn family_native_chunk(caps: ServingCaps, ctx: u32) -> u32 {
         ),
         ModelFamily::Qwen4Exp => env_u32(
             QWEN_PREFILL_CHUNK_ENV,
-            QWEN_NATIVE_DEFAULT,
+            if caps.variant == Variant::Agnes31ProVq && agnes_graph() {
+                AGNES_NATIVE_DEFAULT
+            } else {
+                QWEN_NATIVE_DEFAULT
+            },
             1,
             QWEN_NATIVE_MAX,
         ),
@@ -2139,6 +2176,104 @@ fn qwen_qsa_score_rows(capacity: u32) -> u32 {
     capacity.min(QWEN_QSA_SCORE_ROWS)
 }
 
+// C `qwen4exp_block_score_rows`.
+fn qwen_block_score_rows(shape: Shape, cap: u32, blocks: u64) -> u64 {
+    let cap = u64::from(cap);
+    if shape.variant != Variant::Agnes31ProVq {
+        return cap;
+    }
+    (AGNES_BLOCK_SCORE_BYTES / (blocks.max(1) * SIZEOF_F32)).clamp(1, cap)
+}
+
+// One token's K and V in a QSA layer, with Agnes's exponents.
+fn qwen_kv_row_bytes(shape: Shape) -> u64 {
+    let values = 2 * u64::from(shape.n_head_kv).saturating_mul(u64::from(shape.n_head_dim));
+    let fp8 = shape.variant == Variant::Agnes31ProVq && agnes_on(AGNES_FP8_KV_ENV);
+    if fp8 {
+        values + AGNES_KV_EXPONENTS
+    } else {
+        values * SIZEOF_F32
+    }
+}
+
+/// Whether Agnes runs its own graph; Qwen's loop needs the release's matrices.
+pub(crate) fn agnes_graph() -> bool {
+    agnes_on(AGNES_FP8_KV_ENV) && agnes_on(AGNES_GRAPH_ENV)
+}
+
+// C `agnes_on`.
+fn agnes_on(switch: &str) -> bool {
+    std::env::var(switch).as_deref() != Ok("0")
+}
+
+// C `agnes_graph_bytes`.
+fn agnes_graph_bytes(shape: Shape, ctx: u64, p: u64) -> u64 {
+    let hidden = u64::from(shape.n_embd);
+    let hc = u64::from(shape.n_hc);
+    let width = hidden * hc;
+    let inner = u64::from(shape.n_head) * u64::from(shape.n_head_dim);
+    let index_row = u64::from(shape.n_indexer_head_dim);
+    let value_dim = QWEN_GDN_VALUE_HEADS * QWEN_GDN_HEAD;
+    let conv_dim = 2 * QWEN_GDN_KEY_HEADS * QWEN_GDN_HEAD + value_dim;
+    let qsa_layers = u64::from(shape.n_full_attn_count);
+    let gdn_layers = u64::from(shape.n_layer).saturating_sub(qsa_layers);
+
+    let embedded = p * (SIZEOF_I32 + hidden * SIZEOF_F32);
+    let logits = 2 * u64::from(shape.n_vocab) * SIZEOF_F32;
+    let streams = p.next_multiple_of(AGNES_STREAM_ROWS) * width * SIZEOF_U16;
+    let codes = agnes_codes_bytes(hidden, p) + agnes_codes_bytes(inner, p);
+    let rows = p * (hc * SIZEOF_F32 + 3 * hidden * SIZEOF_U16 + AGNES_ROOM_ROW) + AGNES_ROOM_PAD;
+    let ngrams = AGNES_NGRAM_ROWS * (hidden * SIZEOF_U16 + (2 * hidden + 7 * width) * SIZEOF_F32)
+        + p * 2 * (1 + QWEN_PLE_HOST_ID_LANES) * SIZEOF_U64
+        + width * QWEN_PLE_CONV_TAPS * SIZEOF_F32;
+    let recurrent = conv_dim * u64::from(shape.n_ssm_conv) + value_dim * QWEN_GDN_HEAD;
+    let history = QWEN_GRAPH_RATIO * index_row * SIZEOF_F32
+        + ctx / QWEN_GRAPH_RATIO * (index_row + SIZEOF_F32)
+        + ctx * qwen_kv_row_bytes(shape);
+
+    embedded
+        + logits
+        + streams
+        + codes
+        + rows
+        + ngrams
+        + gdn_layers * recurrent * SIZEOF_F32
+        + qsa_layers * history
+}
+
+// C `agnes_drafts_bytes`: what each graph drafts with.
+fn agnes_draft_bytes(shape: Shape, p: u64) -> u64 {
+    const ROWS: u64 = 8;
+    const WINDOW: u64 = 2048;
+    const RING: u64 = 4096;
+    const SLICE: u64 = 512;
+    const TAPS: u64 = 5;
+    const KV_ROW: u64 = 5 * 2 * 1024 * SIZEOF_U16;
+    const ROOM: u64 = 2_637_824;
+    const SELECTOR: u64 = 256 + 2 * 16;
+    let hidden = u64::from(shape.n_embd);
+    let slice = p.min(SLICE);
+    let qsa_layers = u64::from(shape.n_full_attn_count);
+    let gdn_layers = u64::from(shape.n_layer).saturating_sub(qsa_layers);
+    let qkv = (2 * QWEN_GDN_KEY_HEADS + QWEN_GDN_VALUE_HEADS) * QWEN_GDN_HEAD;
+    let index = u64::from(shape.n_indexer_head + 1) * u64::from(shape.n_indexer_head_dim);
+
+    let past = RING * KV_ROW + agnes_codes_bytes(TAPS * hidden, p.min(WINDOW));
+    let rows = slice * (KV_ROW + hidden * SIZEOF_F32) + agnes_codes_bytes(hidden, slice);
+    let block =
+        ROOM + 2 * hidden * SIZEOF_U16 + ROWS * (SELECTOR + u64::from(shape.n_vocab)) * SIZEOF_F32;
+    let trial = ROWS
+        * (gdn_layers * (qkv * SIZEOF_U16 + 2 * QWEN_GDN_VALUE_HEADS * SIZEOF_F32)
+            + qsa_layers * index * SIZEOF_U16)
+        + hidden * u64::from(shape.n_hc) * QWEN_PLE_CONV_TAPS * SIZEOF_F32;
+    past + rows + block + trial
+}
+
+// C `ds4_agnes_codes_bytes`.
+fn agnes_codes_bytes(columns: u64, rows: u64) -> u64 {
+    rows.div_ceil(AGNES_CODE_TOKENS) * (columns / AGNES_CODE_COLUMNS) * AGNES_CODE_STAGE
+}
+
 // C `qwen4exp_graph_bytes_estimate`. Each continuous bank owns one copy.
 fn qwen_graph_bytes(shape: Shape, ctx: u32, cap: u32) -> u64 {
     if ctx < 4 || cap == 0 || cap > ctx {
@@ -2146,6 +2281,10 @@ fn qwen_graph_bytes(shape: Shape, ctx: u32, cap: u32) -> u64 {
     }
     let p = u64::from(cap);
     let ctx = u64::from(ctx);
+    let agnes = shape.variant == Variant::Agnes31ProVq;
+    if agnes && agnes_graph() {
+        return agnes_graph_bytes(shape, ctx, p);
+    }
     let hidden = u64::from(shape.n_embd);
     let hc = u64::from(shape.n_hc);
     let width = hidden.saturating_mul(hc);
@@ -2231,7 +2370,11 @@ fn qwen_graph_bytes(shape: Shape, ctx: u32, cap: u32) -> u64 {
         )
         .saturating_mul(SIZEOF_F32),
     );
-    bytes = bytes.saturating_add(p.saturating_mul(blocks).saturating_mul(SIZEOF_F32));
+    bytes = bytes.saturating_add(
+        qwen_block_score_rows(shape, cap, blocks)
+            .saturating_mul(blocks)
+            .saturating_mul(SIZEOF_F32),
+    );
     bytes = bytes.saturating_add(p.saturating_mul(selected_blocks).saturating_mul(SIZEOF_U32));
     bytes = bytes.saturating_add(p.saturating_mul(selected_tokens).saturating_mul(SIZEOF_I32));
     bytes = bytes.saturating_add(p.saturating_mul(SIZEOF_U32));
@@ -2241,14 +2384,16 @@ fn qwen_graph_bytes(shape: Shape, ctx: u32, cap: u32) -> u64 {
             .saturating_mul(selected_tokens)
             .saturating_mul(SIZEOF_F32),
     );
+    // Agnes keeps raw index keys for one chunk and the block left open.
+    let raw_rows = if agnes { p + QWEN_GRAPH_RATIO } else { ctx };
     bytes = bytes.saturating_add(
-        qsa_layers
-            .saturating_mul(
-                ctx.saturating_mul(u64::from(shape.n_indexer_head_dim))
-                    .saturating_add(blocks.saturating_mul(u64::from(shape.n_indexer_head_dim)))
-                    .saturating_add(ctx.saturating_mul(kv).saturating_mul(2)),
-            )
-            .saturating_mul(SIZEOF_F32),
+        qsa_layers.saturating_mul(
+            raw_rows
+                .saturating_add(blocks)
+                .saturating_mul(u64::from(shape.n_indexer_head_dim))
+                .saturating_mul(SIZEOF_F32)
+                .saturating_add(ctx.saturating_mul(qwen_kv_row_bytes(shape))),
+        ),
     );
     bytes = bytes.saturating_add(
         p.saturating_mul(u64::from(shape.n_expert))
@@ -2259,14 +2404,14 @@ fn qwen_graph_bytes(shape: Shape, ctx: u32, cap: u32) -> u64 {
             .saturating_mul(2)
             .saturating_mul(SIZEOF_F32),
     );
+    let routed = if agnes {
+        hidden + hidden / AGNES_ROW_SCALE_CHANNELS
+    } else {
+        (u64::from(shape.n_ff_exp) * 3 + hidden) * SIZEOF_F32
+    };
     bytes = bytes.saturating_add(
         p.saturating_mul(u64::from(shape.n_expert_used))
-            .saturating_mul(
-                u64::from(shape.n_ff_exp)
-                    .saturating_mul(3)
-                    .saturating_add(hidden),
-            )
-            .saturating_mul(SIZEOF_F32),
+            .saturating_mul(routed),
     );
     bytes.saturating_add(
         p.saturating_mul(
@@ -2318,7 +2463,14 @@ fn qwen_checkpoint_slot_bytes(shape: Shape) -> u64 {
         .saturating_mul(QWEN_GDN_HEAD)
         .saturating_mul(SIZEOF_F32);
     let gdn_layers = u64::from(shape.n_layer.saturating_sub(shape.n_full_attn_count));
+    // Agnes also copies each QSA layer's open index block.
+    let open = if shape.variant == Variant::Agnes31ProVq {
+        QWEN_GRAPH_RATIO * u64::from(shape.n_indexer_head_dim) * SIZEOF_F32
+    } else {
+        0
+    };
     ple.saturating_add(gdn_layers.saturating_mul(conv.saturating_add(recurrent)))
+        .saturating_add(u64::from(shape.n_full_attn_count).saturating_mul(open))
 }
 
 fn qwen_checkpoint_pool_bytes(shape: Shape) -> u64 {
@@ -3022,12 +3174,27 @@ fn qwen_media_bytes(s: Shape, req: &ServingRequest) -> (u64, u64) {
     let horizontal = QWEN_IMAGE_MAX_PIXELS + (QWEN_IMAGE_FACTOR / 2) * QWEN_IMAGE_MAX_AXIS;
     let resize = 9 * QWEN_IMAGE_MAX_PIXELS + 3 * horizontal + 32 * 4 * QWEN_IMAGE_MAX_AXIS;
     let projected = features * u64::from(s.n_embd) * SIZEOF_F32;
+    let tower = if s.variant == Variant::Agnes31ProVq && agnes_on(AGNES_VISION_ENV) {
+        agnes_sight_bytes(4 * ctx.min(tokens_per_image))
+    } else {
+        patches * row * SIZEOF_F32
+    };
     // Encoding is synchronous. The solver scales other banks' retained
     // features/M-RoPE with each candidate width; neither is resident credit.
     (
-        patches * row * SIZEOF_F32 + projected + 6 * ctx * SIZEOF_I32 + resize,
+        tower + projected + 6 * ctx * SIZEOF_I32 + resize,
         projected + 3 * ctx * SIZEOF_I32,
     )
+}
+
+// C `agnes_sight_bytes` and `agnes_sight_host_bytes`: Agnes encodes its images
+// one by one, `patches` of the largest.
+fn agnes_sight_bytes(patches: u64) -> u64 {
+    const ROWS: u64 = 1024;
+    let wide = patches.min(ROWS) * QWEN_VISION_FF * (SIZEOF_F32 + SIZEOF_U16);
+    let device = 2 * QWEN_VISION_HIDDEN * (SIZEOF_F32 + SIZEOF_U16) + 10 * SIZEOF_I32;
+    let host = QWEN_VISION_PATCH * SIZEOF_F32 + 12 * SIZEOF_I32;
+    wide + patches * (device + host)
 }
 
 // Maximum glm53_vision_smart_resize grid: 8000 merged tokens, four patches
@@ -6297,6 +6464,41 @@ mod tests {
             d2.per_bank_bytes.unwrap() > d1.per_bank_bytes.unwrap(),
             "draft 2 must charge per-bank MTP enable"
         );
+    }
+
+    // The sizes that the native graph prints for the same context and chunk.
+    #[test]
+    fn agnes_graph_matches_the_native_plan() {
+        let _env = lock_test_env();
+        let shape = crate::shape::shape_for_variant(Variant::Agnes31ProVq);
+        for (ctx, cap, tenths) in [(36_929, 4096, 10_950), (8192, 256, 3547)] {
+            let mib = super::qwen_graph_bytes(shape, ctx, cap) as f64 / (1 << 20) as f64;
+            assert_eq!((mib * 10.).round() as u64, tenths);
+        }
+        let drafting =
+            super::qwen_graph_bytes(shape, 8192, 8192) + super::agnes_draft_bytes(shape, 8192);
+        assert_eq!((drafting as f64 / (1 << 20) as f64).round() as u64, 1188);
+    }
+
+    #[test]
+    fn agnes_images_match_the_native_charge() {
+        // `workspace=` of native's line for a 4,096 x 4,096 image: 65,536
+        // patches one by one, less features, positions and the decoder's own.
+        let mib = super::agnes_sight_bytes(65_536) as f64 / (1 << 20) as f64;
+        assert_eq!(mib.round() as u64, 1279);
+    }
+
+    #[test]
+    fn agnes_graph_prefills_long_chunks() {
+        let _env = lock_test_env();
+        let _chunk = EnvGuard::unset(QWEN_PREFILL_CHUNK_ENV);
+        let caps = serving_caps(ModelFamily::Qwen4Exp, Variant::Agnes31ProVq);
+        assert_eq!(
+            family_native_chunk(caps, 65_536),
+            super::AGNES_NATIVE_DEFAULT
+        );
+        let _graph = EnvGuard::set(super::AGNES_GRAPH_ENV, "0");
+        assert_eq!(family_native_chunk(caps, 65_536), QWEN_NATIVE_DEFAULT);
     }
 
     #[test]

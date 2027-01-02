@@ -698,6 +698,8 @@ pub fn native_ctx_default(caps: ServingCaps) -> Option<u32> {
         | ModelFamily::K2hVq => caps.ctx_max,
         ModelFamily::Mimo2 if caps.variant == Variant::Mimo26FlashVq => caps.ctx_max,
         ModelFamily::DeepSeek4 if caps.variant == Variant::Intellect4 => caps.ctx_max,
+        // Agnes applies its YaRN at every length, so cached keys never change.
+        ModelFamily::Qwen4Exp if caps.variant == Variant::Agnes31ProVq => caps.ctx_max,
         _ => None,
     }
 }
@@ -759,6 +761,30 @@ pub fn serving_caps(family: ModelFamily, variant: Variant) -> ServingCaps {
             ctx_max: None,
             qualified_ctx: Some(32768),
             qualified_banks: Some(1),
+            qualified_prompt: None,
+            media_serial: false,
+        };
+    }
+    // Qwen3.8's lanes; its DFlash2 drafter (`--mtp`) drafts for a lone bank too.
+    if variant == Variant::Agnes31ProVq {
+        return ServingCaps {
+            family,
+            variant,
+            banks: BankLane::Persistent,
+            bank_support: Support::Qualified,
+            reuse: ReuseKind::Partial,
+            reuse_support: Support::Qualified,
+            disk: Support::Qualified,
+            snapshot: Support::Qualified,
+            mtp: MtpKind::Sidecar,
+            mtp_support: Support::Qualified,
+            spec_lane: SpecLane::Both,
+            // A one-token draft is the open's default with MTP off (MiMo's rule).
+            spec_draft_min: 2,
+            host: HostNeed::Cuda,
+            ctx_max: Some(crate::agnes_vq::CONTEXT as u32),
+            qualified_ctx: Some(crate::agnes_vq::CONTEXT as u32),
+            qualified_banks: Some(2),
             qualified_prompt: None,
             media_serial: false,
         };
@@ -1600,7 +1626,8 @@ pub fn resolve_plan(
             | ModelFamily::NemochonkVq
             | ModelFamily::Glm54Vq
             | ModelFamily::Ernie55Vq
-    ) {
+    ) || caps.variant == Variant::Agnes31ProVq
+    {
         if let Err(failure) = crate::check_draft(caps.variant, caps.family, draft as i32) {
             issues.push(error("mtp_draft", failure.message));
         }
@@ -1793,7 +1820,7 @@ pub fn resolve_plan(
     let sched_cap = prefill_window.or(native);
     let requested_boot = req
         .sched_chunk
-        .unwrap_or(prefill_window.unwrap_or(DEFAULT_SCHED_CHUNK));
+        .unwrap_or(prefill_window.unwrap_or(caps.cold_chunk()));
     if req.chunk_fence == ChunkFence::On && requested_boot > PREFILL_CHUNK_FENCE {
         issues.push(warn(
             "chunk_fenced",
@@ -1934,12 +1961,22 @@ pub fn resolve_plan(
 }
 
 impl ServingCaps {
+    /// Rows a prompt prefills at a time while nothing decodes. Agnes reads its
+    /// experts once a pass: 8,192 rows run a tenth faster than twice 4,096.
+    fn cold_chunk(self) -> u32 {
+        if self.variant == Variant::Agnes31ProVq {
+            return PREFILL_CHUNK_FENCE;
+        }
+        DEFAULT_SCHED_CHUNK
+    }
+
     /// Drafts a boot runs without `--mtp-draft`: the family's fewest, or
-    /// Ling-3.3's whole block, of which each pass verifies the proposals
-    /// their confidence is worth ([`crate::ling31_mtp`]).
+    /// Ling-3.3's and Agnes's whole block, of which each pass verifies the
+    /// proposals their confidence is worth ([`crate::ling31_mtp`]).
     pub(crate) fn default_draft(self) -> i32 {
         match self.variant {
             Variant::Ling33FlashVq => LING33_DRAFTS,
+            Variant::Agnes31ProVq => crate::agnes_vq::dflash2::DRAFTS,
             _ => self.spec_draft_min,
         }
     }
@@ -1954,6 +1991,7 @@ impl ServingCaps {
             Variant::Kexaone236B => "k-exaone",
             Variant::Dots3NotePrev => "dots3-note",
             Variant::Qwen38FlashNext => "qwen4exp",
+            Variant::Agnes31ProVq => "agnes_vq",
             Variant::Glm53Flash => "glm5-next",
             Variant::Glm53FlashVq => "GLM-5.3-Flash-VQ",
             Variant::Ling31FlashVq => "ling31_vq",
@@ -4411,6 +4449,20 @@ mod tests {
         assert!(p.issues.iter().any(|i| i.code == "ctx_unqualified"));
         assert!(p.issues.iter().any(|i| i.code == "banks_unqualified"));
         assert!(p.issues.iter().any(|i| i.code == "prompt_bound"));
+    }
+
+    #[test]
+    fn agnes_prefills_as_wide_as_its_graph() {
+        let caps = caps(ModelFamily::Qwen4Exp, Variant::Agnes31ProVq);
+        for native in [8192, 2048] {
+            let facts = EngineFacts {
+                native_chunk: Some(native),
+                ..EngineFacts::default()
+            };
+            let p = resolve_plan(&ServingRequest::default(), Some(caps), &facts);
+            assert_eq!(p.effective.sched_chunk, native);
+            assert_eq!(p.effective.sched_chunk_live, DEFAULT_SCHED_LIVE);
+        }
     }
 
     #[test]

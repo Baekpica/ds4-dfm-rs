@@ -924,6 +924,24 @@ extern "C" {
         errlen: usize,
     ) -> c_int;
 
+    pub fn ds4_bridge_agnes_trial(
+        s: *mut ds4_bridge_session,
+        first: i32,
+        max_tokens: i32,
+        tokens: *mut i32,
+        target: *mut i32,
+        cap: i32,
+        err: *mut c_char,
+        errlen: usize,
+    ) -> c_int;
+
+    pub fn ds4_bridge_agnes_commit(
+        s: *mut ds4_bridge_session,
+        keep: i32,
+        err: *mut c_char,
+        errlen: usize,
+    ) -> c_int;
+
     pub fn ds4_bridge_beam_trial(
         s: *mut ds4_bridge_session,
         first: i32,
@@ -1385,6 +1403,9 @@ extern "C" {
         errlen: usize,
     ) -> c_int;
 
+    /// Agnes trials verify as many rows as `f` picks (process-wide).
+    pub fn ds4_bridge_set_agnes_rows(f: Option<unsafe extern "C" fn(*const c_float, u32) -> u32>);
+
     /// Every native draw goes through `f` (process-wide).
     pub fn ds4_bridge_set_host_sampler(
         f: Option<
@@ -1431,6 +1452,7 @@ extern "C" {
     pub fn ds4_bridge_session_save_payload(
         s: *mut ds4_bridge_session,
         path: *const c_char,
+        offset: u64,
         err: *mut c_char,
         errlen: usize,
     ) -> c_int;
@@ -1551,6 +1573,13 @@ extern "C" {
 
     pub fn ds4_bridge_batch_ctx_supports_partial_reuse(c: *mut ds4_bridge_batch_ctx) -> c_int;
 
+    pub fn ds4_bridge_batch_ctx_partial_keep(
+        c: *mut ds4_bridge_batch_ctx,
+        bank: c_int,
+        cut: c_int,
+        prompt: c_int,
+    ) -> c_int;
+
     pub fn ds4_bridge_batch_ctx_trim_free(c: *mut ds4_bridge_batch_ctx, want_bytes: u64) -> u64;
 
     pub fn ds4_bridge_batch_ctx_generate_static(
@@ -1583,6 +1612,7 @@ extern "C" {
         c: *mut ds4_bridge_batch_ctx,
         bank: i32,
         path: *const c_char,
+        offset: u64,
         err: *mut c_char,
         errlen: usize,
     ) -> c_int;

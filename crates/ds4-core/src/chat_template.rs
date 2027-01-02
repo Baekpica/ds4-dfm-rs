@@ -55,6 +55,7 @@ impl ChatOptions {
         use ChatThinkMode::{High, Low, Max, None};
         let effort = match (model_id, mode) {
             (6, High | Max) => "xhigh",
+            (id, High | Max) if id == crate::Variant::Agnes31ProVq as i32 => "xhigh",
             (2, Low) => "medium",
             (2, Max) => "xhigh",
             // GLM-5.4 told to reason at max and then denied its think span
@@ -91,6 +92,16 @@ impl ChatOptions {
             effort,
             prefill,
         }
+    }
+
+    /// The effort as the request spelled it: Agnes's template tells `medium`
+    /// from `low`, which share a mode.
+    pub fn with_name(mut self, name: Option<&str>) -> Self {
+        let agnes = self.model == crate::Variant::Agnes31ProVq as i32;
+        if agnes && self.mode == ChatThinkMode::Low && name == Some("medium") {
+            self.effort = "medium";
+        }
+        self
     }
 }
 

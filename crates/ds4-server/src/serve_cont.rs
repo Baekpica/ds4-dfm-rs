@@ -962,6 +962,52 @@ fn warm_partial_token_cut(
         .filter(|cut| *cut >= min_tokens.max(1))
 }
 
+/// Tokens a stored conversation must save over a live bank to be worth its load.
+#[cfg(any(feature = "native", test))]
+const DISK_GAIN_TOKENS: i32 = 1024;
+
+/// Where a prompt may resume in a bank that was read from disk.
+#[cfg(any(feature = "native", test))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RecordCut {
+    /// Behind the record's last token, or ahead of it: its bank knows a place.
+    Resumes,
+    /// Ahead of the last token, which many families' restored banks cannot.
+    Uncertain,
+}
+
+/// Whether a record that opens a prompt with `claim` tokens is worth its load
+/// where a live bank keeps `held` of them.
+#[cfg(any(feature = "native", test))]
+fn record_gains(cut: RecordCut, claim: i32, held: i32) -> bool {
+    held == 0 || (cut == RecordCut::Resumes && claim >= held.saturating_add(DISK_GAIN_TOKENS))
+}
+
+/// Whether a cut of a live conversation to `kept` tokens loses more of it than
+/// a crash may: an interval that neither its last record nor the cut holds.
+/// An answer that a template renders anew is shorter.
+#[cfg(any(feature = "native", test))]
+fn cut_needs_record(bank: &WarmBank, kept: i32, interval: i32) -> bool {
+    interval > 0 && bank.committed_tokens - bank.stored_tokens.max(kept) >= interval
+}
+
+/// The bank a record of `depth` tokens is read into: the one a cold turn
+/// would take. An uncertain cut leaves a live conversation there alone, unless
+/// the record is deep and the conversation is not.
+#[cfg(any(feature = "native", test))]
+fn record_victim(
+    banks: &[WarmBank],
+    protected: &[bool],
+    pin_min: i32,
+    cut: RecordCut,
+    depth: i32,
+) -> Option<usize> {
+    let bank = warm_victim_pick(banks, protected, None, pin_min, true)?;
+    let spare = banks[bank].record.is_none() || warm_record_superseded(banks, bank);
+    let deeper = pin_min > 0 && depth >= pin_min && banks[bank].committed_tokens < pin_min;
+    (cut == RecordCut::Resumes || spare || deeper).then_some(bank)
+}
+
 #[cfg(any(feature = "native", test))]
 fn warm_victim_pick(
     banks: &[WarmBank],
@@ -1344,48 +1390,6 @@ fn warm_partial_admit_tokens(
 }
 
 #[cfg(any(feature = "native", test))]
-fn disk_restore_allowed(
-    warm: &WarmBank,
-    live: Option<(u64, usize)>,
-    disk_tokens: u32,
-    pin_min: i32,
-) -> bool {
-    let Some(record) = warm.record.as_ref() else {
-        return true;
-    };
-    let Some((generation, live_tokens)) = live else {
-        return true;
-    };
-    if record.generation != generation {
-        return true;
-    }
-    let Ok(pin_min) = usize::try_from(pin_min) else {
-        return false;
-    };
-    pin_min > 0 && disk_tokens as usize >= pin_min && live_tokens < pin_min
-}
-
-#[cfg(any(feature = "native", test))]
-fn disk_restore_target_allowed(
-    banks: &[WarmBank],
-    target: usize,
-    disk_tokens: u32,
-    pin_min: i32,
-) -> bool {
-    let Some(state) = banks.get(target) else {
-        return false;
-    };
-    if warm_record_superseded(banks, target) {
-        return true;
-    }
-    let live = state
-        .record
-        .as_ref()
-        .map(|record| (record.generation, state.committed_tokens.max(0) as usize));
-    disk_restore_allowed(state, live, disk_tokens, pin_min)
-}
-
-#[cfg(any(feature = "native", test))]
 fn bank_retire_allowed(bank_enabled: bool, admitted: bool, done_called: bool) -> bool {
     bank_enabled && admitted && done_called
 }
@@ -1412,7 +1416,7 @@ pub(crate) fn save_bank_record(
     committed: i32,
     generation: u64,
     reason: KvReason,
-    save_payload: impl FnOnce(&Path) -> Result<(), GenerateError>,
+    save_payload: impl FnOnce(&Path, u64) -> Result<(), GenerateError>,
 ) -> Result<bool, GenerateError> {
     if committed <= 0 {
         return Ok(false);
@@ -1431,13 +1435,7 @@ pub(crate) fn save_bank_record(
     let mut header = crate::generate::kv_header(model_id, quant_bits, ctx, tokens);
     header.reason = reason;
     header.ext_flags = bank_persist_ext_flags(keep_ext, false, !trailer.is_empty());
-    let payload = store
-        .payload_temp()
-        .map_err(|error| GenerateError::Engine(error.to_string()))?;
-    save_payload(payload.path())?;
-    store
-        .write_payload_file(header, text, payload.path(), trailer)
-        .map_err(|error| GenerateError::Engine(error.to_string()))?;
+    crate::generate::write_checkpoint(store, header, text, trailer, save_payload)?;
     warm.stored_tokens = committed;
     Ok(true)
 }
@@ -1688,6 +1686,10 @@ mod native {
         QwenImageInput, ReuseKind, ReuseMiss, ReuseTaken, Vocab, CONT_SAMPLE_NONE,
     };
 
+    use std::path::PathBuf;
+
+    use ds4_kv::{Envelope, PayloadGuard};
+
     use crate::serve_static::{BatchStatic, CoalesceLimits, StaticExec, StaticJob, StaticRow};
     use crate::tool_memory::ToolMemory;
 
@@ -1737,6 +1739,62 @@ mod native {
         partial: bool,
     }
 
+    /// A record and what it would save a prompt, before any bank gives way.
+    struct Stored {
+        path: PathBuf,
+        payload: PayloadGuard,
+        offset: u64,
+        bytes: u64,
+        tokens: Vec<i32>,
+        /// Its texts, as the bank that will hold it.
+        bank: WarmBank,
+        /// The prompt's tokens, of which the record holds the first `cached`.
+        plan: Vec<i32>,
+        cached: i32,
+    }
+
+    impl Stored {
+        fn open(
+            store: &KvStore,
+            path: PathBuf,
+            envelope: Envelope,
+            miss: &mut ReuseMiss,
+        ) -> Option<Self> {
+            let (offset, bytes) = (envelope.payload_offset, envelope.header.payload_bytes);
+            let opened = store.open_payload(&path, &envelope).and_then(|payload| {
+                let tokens = ds4_core::record_tokens(payload.path(), offset, bytes)?;
+                Ok((payload, tokens))
+            });
+            // An image record whose key carries no usable marker cannot be
+            // rebuilt: the record is malformed, not missing.
+            let record = restored_record(envelope.text, 0, envelope.header.ext_flags)
+                .ok_or_else(|| std::io::Error::other("no usable image key"));
+            let (payload, tokens, record) =
+                match opened.and_then(|(payload, tokens)| Ok((payload, tokens, record?))) {
+                    Ok(opened) => opened,
+                    Err(error) => {
+                        eprintln!("ds4-server-rs: stored bank skipped: {error}");
+                        ContHost::note_miss(miss, ReuseMiss::PayloadMismatch);
+                        return None;
+                    }
+                };
+            let bank = WarmBank {
+                record: Some(record),
+                ..WarmBank::default()
+            };
+            Some(Self {
+                path,
+                payload,
+                offset,
+                bytes,
+                tokens,
+                bank,
+                plan: Vec::new(),
+                cached: 0,
+            })
+        }
+    }
+
     struct PreparedSlot {
         admit: ContAdmit,
         head: Vec<u8>,
@@ -1752,7 +1810,7 @@ mod native {
     struct HistoryCheckpoint {
         text: Vec<u8>,
         tokens: Vec<i32>,
-        payload: ds4_kv::PayloadTemp,
+        record: ds4_kv::StagedRecord,
         captured: bool,
     }
 
@@ -1761,27 +1819,28 @@ mod native {
             if tokens != self.tokens || self.captured {
                 return;
             }
-            match batch.save_bank_payload(bank, self.payload.path()) {
+            let (path, offset) = (self.record.path(), self.record.offset());
+            match batch.save_bank_payload_at(bank, path, offset) {
                 Ok(()) => self.captured = true,
                 Err(error) => eprintln!("ds4-server-rs: history bank capture failed: {error}"),
             }
         }
 
-        fn persist(self, store: &mut KvStore, identity: (u8, u8, u32)) {
+        fn persist(self, store: &mut KvStore) {
             if !self.captured {
                 return;
             }
-            let (model_id, quant_bits, ctx) = identity;
-            let mut header =
-                crate::generate::kv_header(model_id, quant_bits, ctx, self.tokens.len() as u32);
-            header.reason = KvReason::BankCheckpoint;
-            header.ext_flags = bank_persist_ext_flags(0, false, false);
-            if let Err(error) =
-                store.write_payload_file(header, &self.text, self.payload.path(), &[])
-            {
+            if let Err(error) = store.commit_record(self.record, &self.text) {
                 eprintln!("ds4-server-rs: history bank checkpoint failed: {error}");
             }
         }
+    }
+
+    /// What a turn leaves for the disk, written once its client has the answer.
+    #[derive(Default)]
+    struct Leaving {
+        history: Option<HistoryCheckpoint>,
+        bank: Option<i32>,
     }
 
     struct PreparedImages {
@@ -1806,7 +1865,7 @@ mod native {
                 cache_spans: Vec::new(),
             });
         }
-        if model_id != 6 {
+        if syntax_for_model_id(model_id) != ModelSyntax::Qwen4Exp {
             return Err(GenerateError::Unsupported(
                 "image input is supported only by Qwen4Exp",
             ));
@@ -2223,11 +2282,10 @@ mod native {
                 });
             }
             for (_, slot) in std::mem::take(&mut self.slots) {
-                let result = self.host.finish_driven(
+                let (result, left) = self.host.finish_driven(
                     self.batch,
                     slot.job,
                     Some(error.clone()),
-                    self.store.as_deref_mut(),
                     slot.cors,
                     None,
                 );
@@ -2235,6 +2293,8 @@ mod native {
                     key: slot.key,
                     result,
                 });
+                self.host
+                    .store_turn(self.batch, self.store.as_deref_mut(), left);
             }
         }
     }
@@ -2324,16 +2384,13 @@ mod native {
             let key = slot.key;
             let source = &mut self.source;
             let mut publish = |outcome: &GenerateOutcome| source.publish(key, outcome);
-            let result = self.host.finish_driven(
-                self.batch,
-                slot.job,
-                None,
-                self.store.as_deref_mut(),
-                slot.cors,
-                Some(&mut publish),
-            );
+            let (result, left) =
+                self.host
+                    .finish_driven(self.batch, slot.job, None, slot.cors, Some(&mut publish));
             drop(publish);
             self.record_result(ContOwnedResult { key, result });
+            self.host
+                .store_turn(self.batch, self.store.as_deref_mut(), left);
         }
 
         fn sample_override(&mut self, user: usize) -> i32 {
@@ -2561,6 +2618,24 @@ mod native {
             })
         }
 
+        /// The tokens of a partial claim a bank keeps: a recurrent family goes
+        /// back to a checkpoint, and has none below some claims.
+        fn kept(
+            batch: &BatchCtx<'_>,
+            bank: usize,
+            claim: i32,
+            prompt: &[i32],
+            miss: &mut ReuseMiss,
+        ) -> Option<i32> {
+            let prompt = i32::try_from(prompt.len()).ok()?;
+            let kept = batch.partial_keep(i32::try_from(bank).ok()?, claim, prompt);
+            if kept <= 0 {
+                Self::note_miss(miss, ReuseMiss::NoCheckpoint);
+                return None;
+            }
+            Some(kept)
+        }
+
         fn warm_partial_plan(
             &mut self,
             batch: &BatchCtx<'_>,
@@ -2589,6 +2664,7 @@ mod native {
                 ) {
                     self.warm[source].committed_tokens =
                         i32::try_from(snapshot.tokens.len()).ok()?;
+                    let cached = Self::kept(batch, source, cached, &tokens, miss)?;
                     return Some(WarmAdmitPlan {
                         source,
                         tokens,
@@ -2742,78 +2818,142 @@ mod native {
             (protected, retry_min)
         }
 
-        fn disk_victim(&self, protected: &[bool], disk_tokens: u32) -> Option<usize> {
-            if let Some(bank) =
-                warm_victim_pick(&self.warm, protected, None, self.warm_pin_min, false)
-            {
-                return Some(bank);
-            }
-            if self.warm_pin_min <= 0 || disk_tokens < self.warm_pin_min as u32 {
+        /// The record whose whole conversation opens the prompt.
+        fn stored_whole(
+            &self,
+            batch: &BatchCtx<'_>,
+            store: &mut KvStore,
+            stepper: &ContStepper,
+            tokens: &[i32],
+            miss: &mut ReuseMiss,
+        ) -> Option<Stored> {
+            let identity = self.identity()?;
+            let key = stepper.cache_prompt.as_deref();
+            let (path, envelope) = store
+                .bank_text_prefix_candidate_identity(
+                    key.unwrap_or(&stepper.prompt),
+                    identity.0,
+                    identity.1,
+                    identity.2,
+                    key.map_or(0, |_| EXT_IMAGE_PIXELS_V2),
+                )
+                // An envelope that will not read is a refusal by the record,
+                // not an absence; `Ok(None)` is the absence.
+                .unwrap_or_else(|_| {
+                    Self::note_miss(miss, ReuseMiss::PayloadMismatch);
+                    None
+                })?;
+            let mut stored = Stored::open(store, path, envelope, miss)?;
+            (stored.plan, stored.cached) = warm_admit_tokens(
+                &stored.bank,
+                &stepper.prompt,
+                key,
+                &stored.tokens,
+                0,
+                batch.seq_cap(),
+                false,
+                |suffix| self.vocab.encode_rendered_bytes(suffix),
+            )?;
+            // An official template re-rendered this conversation, so the
+            // stored tokens are no longer this prompt's prefix.
+            if !crate::chat_input::same_prompt(self.model_id, self.template, &stored.plan, tokens) {
+                Self::note_miss(miss, ReuseMiss::RenderedPrefix);
                 return None;
             }
-            let bank = warm_victim_pick(&self.warm, protected, None, self.warm_pin_min, true)?;
-            (self.warm[bank].committed_tokens < self.warm_pin_min).then_some(bank)
+            Some(stored)
         }
 
-        fn disk_plan(
+        /// The record that shares most of the prompt before the two part.
+        fn stored_part(
+            &self,
+            batch: &BatchCtx<'_>,
+            store: &mut KvStore,
+            stepper: &ContStepper,
+            tokens: &[i32],
+            miss: &mut ReuseMiss,
+        ) -> Option<Stored> {
+            if !self.warm_disk_partial {
+                return None;
+            }
+            let identity = self.identity()?;
+            let key = stepper.cache_prompt.as_deref();
+            let (path, envelope, lcp) = store
+                .bank_text_lcp_candidate_identity(
+                    key.unwrap_or(&stepper.prompt),
+                    identity.0,
+                    identity.1,
+                    identity.2,
+                    usize::try_from(self.warm_partial_min).ok()?,
+                    key.map_or(0, |_| EXT_IMAGE_PIXELS_V2),
+                )
+                .unwrap_or_else(|_| {
+                    Self::note_miss(miss, ReuseMiss::PayloadMismatch);
+                    None
+                })?;
+            let mut stored = Stored::open(store, path, envelope, miss)?;
+            let Some((plan, cached)) = warm_partial_admit_tokens(
+                &stored.bank,
+                tokens,
+                &stored.tokens,
+                0,
+                self.warm_partial_min,
+                batch.seq_cap(),
+                qwen_image_cache_token_cap(&stepper.image_cache_spans, lcp),
+            ) else {
+                // The store matched on bytes; the tokens those bytes cover can
+                // still fall short of the partial minimum. That is a refusal by
+                // the threshold, not the bank budget that stays quiet.
+                if i32::try_from(tokens.len()).is_ok_and(|n| n <= batch.seq_cap()) {
+                    Self::note_miss(miss, ReuseMiss::BelowThreshold);
+                }
+                return None;
+            };
+            (stored.plan, stored.cached) = (plan, cached);
+            Some(stored)
+        }
+
+        /// A conversation from disk, for a prompt of which a live bank keeps
+        /// the first `held` tokens. Its own tokens decide before a live
+        /// conversation gives way to it.
+        fn stored_plan(
             &mut self,
             batch: &BatchCtx<'_>,
             store: &mut KvStore,
-            prompt: &[u8],
-            cache_prompt: Option<&[u8]>,
+            stepper: &ContStepper,
+            tokens: &[i32],
+            held: i32,
             protected: &[bool],
             miss: &mut ReuseMiss,
         ) -> Option<WarmAdmitPlan> {
-            let identity = self.identity()?;
-            let request_key = cache_prompt.unwrap_or(prompt);
-            let identity_flags = cache_prompt
-                .is_some()
-                .then_some(EXT_IMAGE_PIXELS_V2)
-                .unwrap_or(0);
-            // An envelope that will not read is a refusal by the record,
-            // not an absence; `Ok(None)` is the absence.
-            let candidate = match store.bank_text_prefix_candidate_identity(
-                request_key,
-                identity.0,
-                identity.1,
-                identity.2,
-                identity_flags,
-            ) {
-                Ok(candidate) => candidate,
-                Err(_) => {
-                    Self::note_miss(miss, ReuseMiss::PayloadMismatch);
-                    return None;
-                }
+            // Agnes's record holds the state at its last prompt's end as well:
+            // a long one that parts from the prompt can serve more of it than a
+            // short one that matches whole.
+            let resumes = self.model_id == ds4_core::Variant::Agnes31ProVq as i32;
+            let whole = self.stored_whole(batch, store, stepper, tokens, miss);
+            let part = (resumes || whole.is_none())
+                .then(|| self.stored_part(batch, store, stepper, tokens, miss))
+                .flatten();
+            let stored = part
+                .into_iter()
+                .chain(whole)
+                .max_by_key(|stored| stored.cached)?;
+            let depth = i32::try_from(stored.tokens.len()).ok()?;
+            let partial = stored.cached < depth;
+            let cut = if partial && !resumes {
+                RecordCut::Uncertain
+            } else {
+                RecordCut::Resumes
             };
-            let (path, envelope) = candidate?;
-            let target = self.disk_victim(protected, envelope.header.tokens)?;
-            if !disk_restore_target_allowed(
-                &self.warm,
-                target,
-                envelope.header.tokens,
-                self.warm_pin_min,
-            ) {
+            if !record_gains(cut, stored.cached, held) {
                 return None;
             }
-            // An image record whose key carries no usable marker cannot be
-            // rebuilt: the record is malformed, not missing.
-            let payload = match store.open_payload(&path, &envelope) {
-                Ok(payload) => payload,
-                Err(_) => {
-                    Self::note_miss(miss, ReuseMiss::PayloadMismatch);
-                    return None;
-                }
-            };
-            let Some(mut record) = restored_record(envelope.text, 0, envelope.header.ext_flags)
-            else {
-                Self::note_miss(miss, ReuseMiss::PayloadMismatch);
-                return None;
-            };
+            let target = record_victim(&self.warm, protected, self.warm_pin_min, cut, depth)?;
+            let _ = self.evict_bank(batch, Some(&mut *store), target, false);
             let snapshot = match batch.load_bank_payload_range(
                 i32::try_from(target).ok()?,
-                payload.path(),
-                envelope.payload_offset,
-                envelope.header.payload_bytes,
+                stored.payload.path(),
+                stored.offset,
+                stored.bytes,
             ) {
                 Ok(snapshot) => snapshot,
                 Err(error) => {
@@ -2822,144 +2962,35 @@ mod native {
                     return None;
                 }
             };
-            if usize::try_from(envelope.header.tokens).ok() != Some(snapshot.tokens.len()) {
-                // The payload disagrees with its own envelope. The record is
+            if snapshot.tokens != stored.tokens {
+                // The payload disagrees with its own head. The record is
                 // discarded, so the next request finds nothing — but this
                 // one was refused by a mismatch, not by an absence.
                 Self::note_miss(miss, ReuseMiss::PayloadMismatch);
-                let _ = store.discard_bank(&path);
+                let _ = store.discard_bank(&stored.path);
                 return None;
             }
-            let committed = i32::try_from(snapshot.tokens.len()).ok()?;
+            let mut record = stored.bank.record?;
             record.generation = snapshot.generation;
             self.warm[target].record = Some(record);
-            self.warm[target].committed_tokens = committed;
-            self.warm[target].stored_tokens = committed;
+            self.warm[target].committed_tokens = depth;
+            self.warm[target].stored_tokens = depth;
             self.note_use(target);
-            let _ = store.touch_hit(&path);
-            let (tokens, cached) = warm_admit_tokens(
-                &self.warm[target],
-                prompt,
-                cache_prompt,
-                &snapshot.tokens,
-                snapshot.generation,
-                batch.seq_cap(),
-                false,
-                |suffix| self.vocab.encode_rendered_bytes(suffix),
-            )?;
-            Some(WarmAdmitPlan {
-                source: target,
-                tokens,
-                cached,
-                partial: false,
-            })
-        }
-
-        fn disk_partial_plan(
-            &mut self,
-            batch: &BatchCtx<'_>,
-            store: &mut KvStore,
-            prompt: &[u8],
-            cache_prompt: Option<&[u8]>,
-            cache_spans: &[ImageCacheSpan],
-            prompt_tokens: &[i32],
-            protected: &[bool],
-            miss: &mut ReuseMiss,
-        ) -> Option<WarmAdmitPlan> {
-            if !self.warm_disk_partial {
-                return None;
-            }
-            let identity = self.identity()?;
-            let min_prefix = usize::try_from(self.warm_partial_min).ok()?;
-            let request_key = cache_prompt.unwrap_or(prompt);
-            let identity_flags = cache_prompt
-                .is_some()
-                .then_some(EXT_IMAGE_PIXELS_V2)
-                .unwrap_or(0);
-            let candidate = match store.bank_text_lcp_candidate_identity(
-                request_key,
-                identity.0,
-                identity.1,
-                identity.2,
-                min_prefix,
-                identity_flags,
-            ) {
-                Ok(candidate) => candidate,
-                Err(_) => {
-                    Self::note_miss(miss, ReuseMiss::PayloadMismatch);
-                    return None;
+            let _ = store.touch_hit(&stored.path);
+            let cached = if partial {
+                let kept = Self::kept(batch, target, stored.cached, &stored.plan, miss);
+                if kept.is_none() {
+                    self.warm[target].record = None;
                 }
-            };
-            let (path, envelope, cache_lcp) = candidate?;
-            let target = self.disk_victim(protected, envelope.header.tokens)?;
-            if !disk_restore_target_allowed(
-                &self.warm,
-                target,
-                envelope.header.tokens,
-                self.warm_pin_min,
-            ) {
-                return None;
-            }
-            let payload = match store.open_payload(&path, &envelope) {
-                Ok(payload) => payload,
-                Err(_) => {
-                    Self::note_miss(miss, ReuseMiss::PayloadMismatch);
-                    return None;
-                }
-            };
-            let Some(mut record) = restored_record(envelope.text, 0, envelope.header.ext_flags)
-            else {
-                Self::note_miss(miss, ReuseMiss::PayloadMismatch);
-                return None;
-            };
-            let snapshot = match batch.load_bank_payload_range(
-                i32::try_from(target).ok()?,
-                payload.path(),
-                envelope.payload_offset,
-                envelope.header.payload_bytes,
-            ) {
-                Ok(snapshot) => snapshot,
-                Err(error) => {
-                    eprintln!("ds4-server-rs: partial bank restore skipped: {error}");
-                    Self::note_miss(miss, ReuseMiss::PayloadMismatch);
-                    return None;
-                }
-            };
-            if usize::try_from(envelope.header.tokens).ok() != Some(snapshot.tokens.len()) {
-                Self::note_miss(miss, ReuseMiss::PayloadMismatch);
-                let _ = store.discard_bank(&path);
-                return None;
-            }
-            let committed = i32::try_from(snapshot.tokens.len()).ok()?;
-            record.generation = snapshot.generation;
-            self.warm[target].record = Some(record);
-            self.warm[target].committed_tokens = committed;
-            self.warm[target].stored_tokens = committed;
-            self.note_use(target);
-            let _ = store.touch_hit(&path);
-            // The store matched on bytes; the tokens those bytes cover can
-            // still fall short of the partial minimum. That is a refusal by
-            // the threshold, not the bank budget that stays quiet.
-            let fits = i32::try_from(prompt_tokens.len()).is_ok_and(|n| n <= batch.seq_cap());
-            let Some((tokens, cached)) = warm_partial_admit_tokens(
-                &self.warm[target],
-                prompt_tokens,
-                &snapshot.tokens,
-                snapshot.generation,
-                self.warm_partial_min,
-                batch.seq_cap(),
-                qwen_image_cache_token_cap(cache_spans, cache_lcp),
-            ) else {
-                if fits {
-                    Self::note_miss(miss, ReuseMiss::BelowThreshold);
-                }
-                return None;
+                kept?
+            } else {
+                stored.cached
             };
             Some(WarmAdmitPlan {
                 source: target,
-                tokens,
+                tokens: stored.plan,
                 cached,
-                partial: true,
+                partial,
             })
         }
 
@@ -3147,9 +3178,9 @@ mod native {
                 committed,
                 snapshot.generation,
                 reason,
-                |path| {
+                |path, offset| {
                     batch
-                        .save_bank_payload(bank_i32, path)
+                        .save_bank_payload_at(bank_i32, path, offset)
                         .map_err(|error| GenerateError::Engine(error.to_string()))
                 },
             ) {
@@ -3189,6 +3220,19 @@ mod native {
             } else if plan.partial {
                 // In-place truncate must keep native hist; persisting and
                 // dropping the bank here made the engine cold-admit.
+                if let Some(store) = store {
+                    let interval = ds4_kv::continued_step(&store.opt);
+                    if cut_needs_record(&self.warm[placement.source], plan.cached, interval) {
+                        self.persist_bank(
+                            batch,
+                            store,
+                            placement.source,
+                            KvReason::BankEvict,
+                            self.warm_persist_min,
+                            false,
+                        );
+                    }
+                }
                 self.warm[placement.source].stored_tokens =
                     self.warm[placement.source].stored_tokens.min(plan.cached);
             } else {
@@ -3402,55 +3446,38 @@ mod native {
                 let (hold, hold_retry) = self.protected_banks(bank_hold_retry);
                 let protected = reserve.protect(&hold);
                 let warm = if capture_done && self.warm_reuse != ReuseKind::None {
-                    self.warm_plan(
+                    let live = self.warm_plan(
                         batch,
                         &stepper.prompt,
                         stepper.cache_prompt.as_deref(),
                         &stepper.image_cache_spans,
                         &tokens,
                         &mut miss,
-                    )
-                    .or_else(|| {
-                        store.as_deref_mut().and_then(|store| {
-                            self.disk_plan(
-                                batch,
-                                store,
-                                &stepper.prompt,
-                                stepper.cache_prompt.as_deref(),
-                                &protected,
-                                &mut miss,
-                            )
-                            .filter(|plan| {
-                                // An official template re-rendered this
-                                // conversation, so the stored tokens are no
-                                // longer this prompt's prefix.
-                                let kept = crate::chat_input::same_prompt(
-                                    self.model_id,
-                                    self.template,
-                                    &plan.tokens,
+                    );
+                    match live {
+                        Some(plan) if !plan.partial => Some(plan),
+                        live => {
+                            let held = live.as_ref().map_or(0, |plan| plan.cached);
+                            let stored = store.as_deref_mut().and_then(|store| {
+                                self.stored_plan(
+                                    batch, store, &stepper, &tokens, held, &protected, &mut miss,
+                                )
+                            });
+                            // A restore that failed may have taken the live
+                            // plan's bank: ask the banks again.
+                            stored.or_else(|| {
+                                live?;
+                                self.warm_plan(
+                                    batch,
+                                    &stepper.prompt,
+                                    stepper.cache_prompt.as_deref(),
+                                    &stepper.image_cache_spans,
                                     &tokens,
-                                );
-                                if !kept {
-                                    Self::note_miss(&mut miss, ReuseMiss::RenderedPrefix);
-                                }
-                                kept
+                                    &mut miss,
+                                )
                             })
-                        })
-                    })
-                    .or_else(|| {
-                        store.as_deref_mut().and_then(|store| {
-                            self.disk_partial_plan(
-                                batch,
-                                store,
-                                &stepper.prompt,
-                                stepper.cache_prompt.as_deref(),
-                                &stepper.image_cache_spans,
-                                &tokens,
-                                &protected,
-                                &mut miss,
-                            )
-                        })
-                    })
+                        }
+                    }
                 } else {
                     None
                 };
@@ -3589,19 +3616,24 @@ mod native {
             // follows at retirement; the advancing bank keeps its own state.
             let history = frontier.and_then(|(text, tokens)| {
                 let checkpoint_at = tokens.len() as i32;
-                let store = store.as_deref()?;
+                let (model_id, quant_bits, ctx) = self.identity()?;
+                let store = store.as_deref_mut()?;
                 if !self.warm_checkpoint
                     || !bank_persist_eligible(checkpoint_at, self.warm_persist_min)
                     || checkpoint_at < store.opt.min_tokens
                 {
                     return None;
                 }
-                let payload = store.payload_temp().ok()?;
+                let mut header =
+                    crate::generate::kv_header(model_id, quant_bits, ctx, checkpoint_at as u32);
+                header.reason = KvReason::BankCheckpoint;
+                header.ext_flags = bank_persist_ext_flags(0, false, false);
+                let record = store.stage_record(header, &text, &[]).ok()??;
                 admit.checkpoint_at = checkpoint_at;
                 Some(HistoryCheckpoint {
                     text,
                     tokens,
-                    payload,
+                    record,
                     captured: false,
                 })
             });
@@ -3618,20 +3650,53 @@ mod native {
             })
         }
 
+        /// A turn's records, after its answer: 15 GB at a million tokens. A
+        /// bank waits until it has grown by an interval, also over turns that
+        /// call tools; one that gives way or shuts down is written whole.
+        fn store_turn(&mut self, batch: &BatchCtx<'_>, store: Option<&mut KvStore>, left: Leaving) {
+            let Some(store) = store else {
+                return;
+            };
+            if let Some(history) = left.history {
+                history.persist(store);
+            }
+            if let Some(bank) = left.bank.filter(|_| self.warm_checkpoint) {
+                self.persist_bank(
+                    batch,
+                    store,
+                    bank as usize,
+                    KvReason::BankCheckpoint,
+                    self.warm_persist_min,
+                    true,
+                );
+            }
+        }
+
         fn finish_driven(
             &mut self,
             batch: &BatchCtx<'_>,
             mut job: JobSlot<'_>,
             native_err: Option<String>,
-            mut store: Option<&mut KvStore>,
             cors: bool,
             publish: Option<&mut dyn FnMut(&GenerateOutcome)>,
+        ) -> (Result<GenerateOutcome, GenerateError>, Leaving) {
+            let mut left = Leaving {
+                history: job.history.take(),
+                bank: None,
+            };
+            let result = self.answer_driven(batch, job, native_err, cors, publish, &mut left.bank);
+            (result, left)
+        }
+
+        fn answer_driven(
+            &mut self,
+            batch: &BatchCtx<'_>,
+            mut job: JobSlot<'_>,
+            native_err: Option<String>,
+            cors: bool,
+            publish: Option<&mut dyn FnMut(&GenerateOutcome)>,
+            retired: &mut Option<i32>,
         ) -> Result<GenerateOutcome, GenerateError> {
-            if let (Some(history), Some(store), Some(identity)) =
-                (job.history.take(), store.as_deref_mut(), self.identity())
-            {
-                history.persist(store, identity);
-            }
             let timings = {
                 let completion = job.stepper.completion();
                 let mut timings = ReqTimings {
@@ -3669,14 +3734,14 @@ mod native {
             let capture_done = job.capture_done;
             let allow_generated_snapshot =
                 native_err.is_none() && io_ok && job.stepper.has_complete_tool_turn();
-            let retired = retired_bank(
+            *retired = retired_bank(
                 capture_done,
                 admitted,
                 done_called,
                 actual_bank,
                 batch.max_seq(),
             );
-            if let Some(bank) = retired {
+            if let Some(bank) = *retired {
                 self.retire(
                     batch,
                     bank,
@@ -3686,18 +3751,6 @@ mod native {
                     !io_ok,
                     allow_generated_snapshot,
                 );
-                if self.warm_checkpoint {
-                    if let Some(store) = store.as_deref_mut() {
-                        self.persist_bank(
-                            batch,
-                            store,
-                            bank as usize,
-                            KvReason::BankCheckpoint,
-                            self.warm_persist_min,
-                            true,
-                        );
-                    }
-                }
             }
             if let Some(error) = native_err {
                 if admitted && io_ok && job.stepper.req.stream {
@@ -3751,24 +3804,8 @@ mod native {
                         });
                 }
             }
-            let mut tool_remembered = false;
             if let Some((calls, exact)) = job.stepper.take_tool_replay() {
-                tool_remembered = self.tool_memory.remember(&calls, &exact) > 0;
-            }
-            if tool_remembered && self.warm_checkpoint {
-                if let (Some(store), Some(bank)) = (
-                    store.as_deref_mut(),
-                    retired.and_then(|bank| usize::try_from(bank).ok()),
-                ) {
-                    self.persist_bank(
-                        batch,
-                        store,
-                        bank,
-                        KvReason::BankCheckpoint,
-                        self.warm_persist_min,
-                        false,
-                    );
-                }
+                self.tool_memory.remember(&calls, &exact);
             }
             if let Some(publish) = publish {
                 publish(&outcome);
@@ -3941,8 +3978,11 @@ mod native {
             let job = driver.slots.remove(&user).ok_or_else(|| {
                 GenerateError::Engine("continuous driver lost the admitted job".into())
             })?;
-            self.host
-                .finish_driven(&self.batch, job, native_err, store, cors, None)
+            let (result, left) = self
+                .host
+                .finish_driven(&self.batch, job, native_err, cors, None);
+            self.host.store_turn(&self.batch, store, left);
+            result
         }
 
         fn generate_batch(
@@ -3989,14 +4029,18 @@ mod native {
             let native_err = native_err.flatten();
             for (index, user, cors) in order {
                 results[index] = Some(match driver.slots.remove(&user) {
-                    Some(job) => self.host.finish_driven(
-                        &self.batch,
-                        job,
-                        native_err.clone(),
-                        store.as_deref_mut(),
-                        cors,
-                        None,
-                    ),
+                    Some(job) => {
+                        let (result, left) = self.host.finish_driven(
+                            &self.batch,
+                            job,
+                            native_err.clone(),
+                            cors,
+                            None,
+                        );
+                        self.host
+                            .store_turn(&self.batch, store.as_deref_mut(), left);
+                        result
+                    }
                     None => Err(GenerateError::Engine(
                         "continuous driver lost an admitted job".into(),
                     )),
@@ -4216,8 +4260,7 @@ mod bank_tests {
             4,
             1,
             Reason::BankShutdown,
-            |path| fs::write(path, b"native-payload")
-                .map_err(|e| GenerateError::Engine(e.to_string())),
+            |path, at| crate::generate::put_payload(path, at, b"native-payload"),
         )
         .unwrap());
         let record = store.read(&store.entries()[0].path).unwrap();
@@ -5377,53 +5420,61 @@ mod bank_tests {
     }
 
     #[test]
-    fn disk_restore_replaces_only_empty_stale_or_shallow_live_banks() {
-        let empty = WarmBank::default();
-        assert!(disk_restore_allowed(&empty, Some((7, 70_000)), 1, 65_536));
-
-        let live = WarmBank {
-            record: Some(WarmRecord {
-                text: b"live".to_vec(),
-                cache_text: None,
-                exact_text: None,
-                exact_cache_text: None,
-                partial_only: false,
-                generation: 7,
-                ext_flags: 0,
-                trailer: Vec::new(),
-            }),
-            committed_tokens: 70_000,
-            stored_tokens: 0,
-            last_use: 0,
+    fn a_cut_stores_what_only_its_bank_holds() {
+        let bank = |stored_tokens| WarmBank {
+            committed_tokens: 60_000,
+            stored_tokens,
+            ..WarmBank::default()
         };
-        assert!(disk_restore_allowed(&live, Some((8, 70_000)), 1, 65_536));
-        assert!(disk_restore_allowed(
-            &live,
-            Some((7, 32_000)),
-            70_000,
-            65_536,
-        ));
-        assert!(!disk_restore_allowed(
-            &live,
-            Some((7, 70_000)),
-            70_000,
-            65_536,
-        ));
-        assert!(!disk_restore_allowed(
-            &live,
-            Some((7, 32_000)),
-            32_000,
-            65_536,
-        ));
+        // Another conversation that shares the system prompt.
+        assert!(cut_needs_record(&bank(49_000), 8_000, 10_240));
+        assert!(!cut_needs_record(&bank(55_000), 8_000, 10_240));
+        // The same one, whose last answer is rendered anew.
+        assert!(!cut_needs_record(&bank(0), 57_000, 10_240));
+        // A store without intervals.
+        assert!(!cut_needs_record(&bank(0), 8_000, 0));
     }
 
     #[test]
-    fn disk_restore_may_replace_a_superseded_deep_record() {
-        let mut banks = vec![warm("trunk", 1), warm("trunk child", 2)];
-        banks[0].committed_tokens = 70_000;
-        banks[1].committed_tokens = 70_000;
-        assert!(disk_restore_target_allowed(&banks, 0, 10, 65_536));
-        assert!(!disk_restore_target_allowed(&banks, 1, 10, 65_536));
+    fn a_record_must_save_enough_over_a_live_bank() {
+        use RecordCut::{Resumes, Uncertain};
+
+        // No live bank: any record. A shared opening: the deeper record.
+        assert!(record_gains(Resumes, 200, 0));
+        assert!(record_gains(Resumes, 9_000, 300));
+        assert!(!record_gains(Resumes, 1_300, 300));
+        // A bank that may not resume there is no match for a live one.
+        assert!(record_gains(Uncertain, 200, 0));
+        assert!(!record_gains(Uncertain, 9_000, 300));
+    }
+
+    #[test]
+    fn a_record_takes_the_cold_turns_bank() {
+        use RecordCut::{Resumes, Uncertain};
+
+        const PIN: i32 = 65_536;
+        let banks = |live, older| {
+            let mut banks = vec![warm("a", 2), warm("b", 1)];
+            banks[0].committed_tokens = live;
+            banks[1].committed_tokens = older;
+            banks
+        };
+        let shallow = banks(20_000, 30_000);
+        assert_eq!(record_victim(&shallow, &[], PIN, Resumes, 9_000), Some(1));
+        assert_eq!(record_victim(&shallow, &[], PIN, Uncertain, 9_000), None);
+        // A deep record over a shallow conversation, but no deep one.
+        assert_eq!(
+            record_victim(&shallow, &[], PIN, Uncertain, 70_000),
+            Some(1)
+        );
+        let deep = banks(70_000, 80_000);
+        assert_eq!(record_victim(&deep, &[], PIN, Uncertain, 90_000), None);
+        // An empty bank and a superseded one cost nobody.
+        let mut free = banks(20_000, 30_000);
+        free[0].record = None;
+        assert_eq!(record_victim(&free, &[], PIN, Uncertain, 200), Some(0));
+        let twice = vec![warm("trunk", 1), warm("trunk child", 2)];
+        assert_eq!(record_victim(&twice, &[], PIN, Uncertain, 200), Some(0));
     }
 
     #[test]
@@ -5468,7 +5519,7 @@ mod bank_tests {
     }
 
     #[test]
-    fn bank_save_stages_before_reuse_and_advances_marker_only_on_success() {
+    fn bank_save_reuses_an_equal_record_and_moves_its_marker_on_success() {
         let (dir, mut store) = temp_store("save-order");
         let trailer =
             crate::tool_memory::encode_ktm(&[(b"call_1", b"<tool_call>x</tool_call>")]).unwrap();
@@ -5494,7 +5545,7 @@ mod bank_tests {
             3,
             8,
             Reason::BankShutdown,
-            |_| panic!("stale records must not stage payloads"),
+            |_, _| panic!("stale records must not stage payloads"),
         )
         .unwrap());
         assert!(store.entries().is_empty());
@@ -5506,7 +5557,7 @@ mod bank_tests {
             3,
             7,
             Reason::BankShutdown,
-            |path| fs::write(path, b"opaque").map_err(|e| GenerateError::Engine(e.to_string())),
+            |path, at| crate::generate::put_payload(path, at, b"opaque"),
         )
         .unwrap());
         assert_eq!(warm.stored_tokens, 3);
@@ -5521,19 +5572,33 @@ mod bank_tests {
         assert_eq!(record.trailer, trailer);
 
         warm.stored_tokens = 1;
-        let error = save_bank_record(
+        assert!(save_bank_record(
             &mut store,
             &mut warm,
             (0, 2, 8192),
             3,
             7,
             Reason::BankShutdown,
-            |_| Err(GenerateError::Engine("stage failed".into())),
+            |_, _| panic!("an equal record needs no payload"),
+        )
+        .unwrap());
+        assert_eq!(warm.stored_tokens, 3);
+
+        warm.record.as_mut().unwrap().text = b"shared prefix, longer".to_vec();
+        let error = save_bank_record(
+            &mut store,
+            &mut warm,
+            (0, 2, 8192),
+            4,
+            7,
+            Reason::BankShutdown,
+            |_, _| Err(GenerateError::Engine("stage failed".into())),
         )
         .unwrap_err();
         assert_eq!(error.to_string(), "stage failed");
-        assert_eq!(warm.stored_tokens, 1);
+        assert_eq!(warm.stored_tokens, 3);
         assert_eq!(store.read(&path).unwrap().payload, b"opaque");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -5549,7 +5614,7 @@ mod bank_tests {
             2,
             1,
             Reason::BankCheckpoint,
-            |_| panic!("rewind-only records must not be persisted"),
+            |_, _| panic!("rewind-only records must not be persisted"),
         )
         .unwrap());
         assert!(store.entries().is_empty());
@@ -5568,7 +5633,7 @@ mod bank_tests {
             3,
             1,
             Reason::BankCheckpoint,
-            |path| fs::write(path, b"opaque").map_err(|e| GenerateError::Engine(e.to_string())),
+            |path, at| crate::generate::put_payload(path, at, b"opaque"),
         )
         .unwrap());
         let record = store.read(&store.entries()[0].path).unwrap();
@@ -5615,7 +5680,7 @@ mod bank_tests {
             64,
             3,
             Reason::BankCheckpoint,
-            |path| fs::write(path, b"opaque").map_err(|e| GenerateError::Engine(e.to_string())),
+            |path, at| crate::generate::put_payload(path, at, b"opaque"),
         )
         .unwrap());
         let record = store.read(&store.entries()[0].path).unwrap();

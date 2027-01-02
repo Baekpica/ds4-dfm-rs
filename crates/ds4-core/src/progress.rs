@@ -32,8 +32,15 @@ impl PrefillCheckpoint<'_> {
         self.tokens
     }
 
-    pub fn save_payload(&self, path: impl AsRef<Path>) -> Result<()> {
-        save_payload_checked(self.raw, path.as_ref(), self.tokens, self.family, self.ctx)
+    pub fn save_payload_at(&self, path: impl AsRef<Path>, offset: u64) -> Result<()> {
+        save_payload_checked(
+            self.raw,
+            path.as_ref(),
+            offset,
+            self.tokens,
+            self.family,
+            self.ctx,
+        )
     }
 }
 
@@ -107,6 +114,7 @@ impl Session<'_> {
 mod tests {
     use std::cell::{Cell, RefCell};
     use std::ffi::CStr;
+    use std::io::{Seek, SeekFrom, Write};
     use std::marker::PhantomData;
     use std::os::raw::{c_char, c_void};
     use std::ptr::NonNull;
@@ -173,6 +181,7 @@ mod tests {
     unsafe extern "C" fn ds4_bridge_session_save_payload(
         s: *mut ds4_bridge_session,
         path: *const c_char,
+        offset: u64,
         _err: *mut c_char,
         _errlen: usize,
     ) -> i32 {
@@ -198,10 +207,17 @@ mod tests {
             ],
             tokens: tokens.into_iter().map(|token| token as u32).collect(),
         };
-        match std::fs::write(path.as_ref(), prefix.encode()) {
-            Ok(()) => 0,
-            Err(_) => 1,
-        }
+        let saved = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(path.as_ref())
+            .and_then(|mut file| {
+                file.set_len(offset)?;
+                file.seek(SeekFrom::End(0))?;
+                file.write_all(&prefix.encode())
+            });
+        i32::from(saved.is_err())
     }
 
     #[no_mangle]
@@ -213,7 +229,7 @@ mod tests {
         _err: *mut c_char,
         _errlen: usize,
     ) -> i32 {
-        ds4_bridge_session_save_payload(s, path, _err, _errlen)
+        ds4_bridge_session_save_payload(s, path, 0, _err, _errlen)
     }
 
     #[no_mangle]
@@ -298,7 +314,9 @@ mod tests {
         let tokens = TokenBuffer::from_tokens(vec![10, 20, 30, 40]);
         let path =
             std::env::temp_dir().join(format!("ds4-prefill-checkpoint-{}", std::process::id()));
-        let _ = std::fs::remove_file(&path);
+        // A record's head: the payload goes behind it and is checked there.
+        let head = b"head";
+        std::fs::write(&path, head).unwrap();
         let mut seen = Vec::new();
 
         session
@@ -309,7 +327,9 @@ mod tests {
                     checkpoint.tokens().to_vec(),
                 ));
                 if checkpoint.current() == 2 {
-                    checkpoint.save_payload(&path).unwrap();
+                    checkpoint
+                        .save_payload_at(&path, head.len() as u64)
+                        .unwrap();
                 }
             })
             .unwrap();
@@ -323,6 +343,7 @@ mod tests {
             ]
         );
         assert_eq!(session.host().tokens(), tokens.as_slice());
+        assert!(std::fs::read(&path).unwrap().starts_with(head));
         std::fs::remove_file(path).unwrap();
     }
 

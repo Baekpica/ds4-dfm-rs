@@ -2,7 +2,7 @@
  * rows (packed BF16 [q | k | v], 3,072 per row), scale 1/8, no mask.
  * Ling-3.2 uses the same tile with 72-wide heads and separate Q, K, V planes.
  *
- *   CTA = 64 query rows x 1 head, 4 warps of 16 rows
+ *   CTA = 64 query rows x 1 head, 4 warps of 16 rows, or 192 rows, 12 warps
  *   for each block of 64 keys (K and V double-buffered through cp.async):
  *       S = Q K^T            m16n8k16 BF16 MMA, F32
  *       online softmax       exp2 of S * log2(e) / 8, F32 row max and sum
@@ -33,12 +33,12 @@ __device__ __forceinline__ uint32_t ink2_fa_at(uint32_t row, uint32_t chunk) {
 }
 
 // A 64-row tile of one head's q, k or v columns (rows past n read as zero).
-template<uint32_t head>
+template<uint32_t head, uint32_t threads>
 __device__ __forceinline__ void ink2_fa_load(uint32_t tile, const __nv_bfloat16 *qkv, uint32_t row0, uint32_t n,
         uint32_t col) {
     constexpr uint32_t stride = head == L32_VIT_HEAD ? head * INK2_FA_HEADS : INK2_FA_ROW;
     constexpr uint32_t chunks = head / 8u;
-    for (uint32_t i = threadIdx.x; i < INK2_FA_BQ * chunks; i += INK2_FA_THREADS) {
+    for (uint32_t i = threadIdx.x; i < INK2_FA_BQ * chunks; i += threads) {
         const uint32_t r = i / chunks, ch = i % chunks, row = row0 + r;
         const __nv_bfloat16 *src = qkv + (uint64_t)(row < n ? row : 0u) * stride + col + ch * 8u;
         const uint32_t bytes = row < n ? 16u : 0u;
@@ -72,25 +72,26 @@ __device__ __forceinline__ uint32_t ink2_fa_pack(float lo, float hi) {
 __device__ __forceinline__ void ink2_fa_store(float *o, __nv_bfloat16 v) { *o = __bfloat162float(v); }
 __device__ __forceinline__ void ink2_fa_store(__nv_bfloat16 *o, __nv_bfloat16 v) { *o = v; }
 
-// Each CTA computes 64 queries of one head over a single image or frame pair.
+// Each CTA computes 16 queries a warp of one head over a single image or frame pair.
 // `Out` is what holds the BF16 result: F32, or BF16 for a product that reads it.
-template<uint32_t head, typename Out>
-__global__ void __launch_bounds__(INK2_FA_THREADS) ink2_vit_flash_kernel(Out *o, const __nv_bfloat16 *q,
+template<uint32_t head, typename Out, uint32_t warps = INK2_FA_THREADS / 32>
+__global__ void __launch_bounds__(32 * warps) ink2_vit_flash_kernel(Out *o, const __nv_bfloat16 *q,
         const __nv_bfloat16 *k_plane, const __nv_bfloat16 *v, uint32_t n, uint32_t q0, uint32_t m) {
     static_assert(head == INK2_FA_HEAD || head == L32_VIT_HEAD);
-    constexpr uint32_t cols = head / 8u, steps = (head + 15u) / 16u;
-    __shared__ __align__(128) __nv_bfloat16 smem[5 * INK2_FA_BQ * head];
-    // Q, then K and V of key blocks b at tiles 1 + b % 2 and 3 + b % 2 (no
-    // runtime-indexed arrays: those land on the stack).
+    constexpr uint32_t cols = head / 8u, steps = (head + 15u) / 16u, threads = 32 * warps;
+    constexpr uint32_t rows = 16 * warps, qt = rows / INK2_FA_BQ;
+    __shared__ __align__(128) __nv_bfloat16 smem[(qt + 4) * INK2_FA_BQ * head];
+    // `qt` tiles of Q, then K of key blocks b at qt + b % 2 and V two tiles on
+    // (no runtime-indexed arrays: those land on the stack).
     const uint32_t sq = (uint32_t)__cvta_generic_to_shared(smem), tile = INK2_FA_BQ * head * 2u;
     const uint32_t h = blockIdx.y, w = threadIdx.x / 32u, lane = threadIdx.x % 32u, g = lane / 4u, t = lane % 4u;
-    const uint32_t row0 = q0 + blockIdx.x * INK2_FA_BQ, end = q0 + m;
+    const uint32_t row0 = q0 + blockIdx.x * rows, end = q0 + m;
     const uint32_t qc = h * head;
     const uint32_t blocks = (n + INK2_FA_BK - 1u) / INK2_FA_BK;
 
-    ink2_fa_load<head>(sq, q, row0, end, qc);
-    ink2_fa_load<head>(sq + tile, k_plane, 0u, n, qc);
-    ink2_fa_load<head>(sq + 3u * tile, v, 0u, n, qc);
+    for (uint32_t i = 0; i < qt; i++) { ink2_fa_load<head, threads>(sq + i * tile, q, row0 + i * INK2_FA_BQ, end, qc); }
+    ink2_fa_load<head, threads>(sq + qt * tile, k_plane, 0u, n, qc);
+    ink2_fa_load<head, threads>(sq + (qt + 2u) * tile, v, 0u, n, qc);
     asm volatile("cp.async.commit_group;\n");
 
     uint32_t qa[steps][4];
@@ -99,8 +100,8 @@ __global__ void __launch_bounds__(INK2_FA_THREADS) ink2_vit_flash_kernel(Out *o,
     for (uint32_t b = 0; b < blocks; b++) {
         if (b + 1u < blocks) {
             const uint32_t next = ((b + 1u) & 1u) * tile;
-            ink2_fa_load<head>(sq + tile + next, k_plane, (b + 1u) * INK2_FA_BK, n, qc);
-            ink2_fa_load<head>(sq + 3u * tile + next, v, (b + 1u) * INK2_FA_BK, n, qc);
+            ink2_fa_load<head, threads>(sq + qt * tile + next, k_plane, (b + 1u) * INK2_FA_BK, n, qc);
+            ink2_fa_load<head, threads>(sq + (qt + 2u) * tile + next, v, (b + 1u) * INK2_FA_BK, n, qc);
             asm volatile("cp.async.commit_group;\n");
             asm volatile("cp.async.wait_group 1;\n");
         } else {
@@ -110,12 +111,12 @@ __global__ void __launch_bounds__(INK2_FA_THREADS) ink2_vit_flash_kernel(Out *o,
         if (b == 0u) {
             // A fragments of this warp's 16 query rows, in steps of 16 dims.
             for (uint32_t k = 0; k < steps; k++) {
-                const uint32_t r = w * 16u + lane % 8u + (lane / 8u) % 2u * 8u, ch = 2u * k + lane / 16u;
-                ink2_fa_ldsm4(sq + ink2_fa_at(r, ch), qa[k][0], qa[k][1], qa[k][2], qa[k][3]);
+                const uint32_t r = w % 4u * 16u + lane % 8u + (lane / 8u) % 2u * 8u, ch = 2u * k + lane / 16u;
+                ink2_fa_ldsm4(sq + w / 4u * tile + ink2_fa_at(r, ch), qa[k][0], qa[k][1], qa[k][2], qa[k][3]);
             }
             if constexpr (head == L32_VIT_HEAD) { qa[steps - 1][2] = qa[steps - 1][3] = 0; }
         }
-        const uint32_t kt = sq + (1u + (b & 1u)) * tile, vt = sq + (3u + (b & 1u)) * tile, key0 = b * INK2_FA_BK;
+        const uint32_t kt = sq + (qt + (b & 1u)) * tile, vt = kt + 2u * tile, key0 = b * INK2_FA_BK;
 
         // S = Q K^T: eight n tiles of 8 keys; ldmatrix x4 covers two of them per k step.
         float s[8][4] = {};
@@ -212,14 +213,29 @@ __global__ void l32_vit_pack(__nv_bfloat16 *q, __nv_bfloat16 *kv, const float *s
     }
 }
 
-// Packed planes in: q, then k and v of all n rows.
+template<uint32_t warps, typename Out>
+static inline cudaError_t l32_vit_tiles(Out *out, const __nv_bfloat16 *q, const __nv_bfloat16 *kv, uint32_t n,
+        uint32_t q0, uint32_t m, cudaStream_t stream) {
+    const dim3 grid((m + 16u * warps - 1u) / (16u * warps), INK2_FA_HEADS);
+    ink2_vit_flash_kernel<L32_VIT_HEAD, Out, warps><<<grid, 32 * warps, 0, stream>>>(
+        out, q, kv, kv + n * L32_VIT_WIDTH, n, q0, m);
+    return cudaGetLastError();
+}
+
+// Packed planes in: q, then k and v of all n rows. A CTA of 64 queries a head
+// spends 82% of L2's bandwidth on K and V; 192 share them (same bits, 18% faster).
+// Only sm_121a takes their 63 KiB of static shared memory; other targets stop at 48.
+#ifdef DS4_CUDA_HAVE_MXF4
+enum { L32_VIT_WIDE_ROWS = 4096, L32_VIT_WIDE_WARPS = 12 };
+#else
+enum { L32_VIT_WIDE_ROWS = 4096, L32_VIT_WIDE_WARPS = 4 };
+#endif
+
 template<typename Out>
 static inline cudaError_t l32_vit_planes(Out *out, const __nv_bfloat16 *q, const __nv_bfloat16 *kv, uint32_t n,
         uint32_t q0, uint32_t m, cudaStream_t stream) {
-    const dim3 grid((m + INK2_FA_BQ - 1u) / INK2_FA_BQ, INK2_FA_HEADS);
-    ink2_vit_flash_kernel<L32_VIT_HEAD><<<grid, INK2_FA_THREADS, 0, stream>>>(
-        out, q, kv, kv + n * L32_VIT_WIDTH, n, q0, m);
-    return cudaGetLastError();
+    return m < L32_VIT_WIDE_ROWS ? l32_vit_tiles<4>(out, q, kv, n, q0, m, stream)
+                                 : l32_vit_tiles<L32_VIT_WIDE_WARPS>(out, q, kv, n, q0, m, stream);
 }
 
 static inline cudaError_t l32_vit_flash(float *out, const float *src, __nv_bfloat16 *q, __nv_bfloat16 *kv,

@@ -4,6 +4,7 @@
 //! Copied from `ds4.c` / `ds4.h` at v0.6.3-dfm. Little-endian `payload_put_u32`.
 
 use std::io::{self, Read, Seek, SeekFrom};
+use std::path::Path;
 
 use crate::serving::LING31_NATIVE_CTX;
 use crate::session::SessionLedger;
@@ -324,6 +325,22 @@ fn read_payload_exact(reader: &mut impl Read, bytes: &mut [u8]) -> io::Result<()
             e
         }
     })
+}
+
+/// The tokens a stored bank answers for, whatever its family keeps behind them.
+pub fn record_tokens(path: &Path, offset: u64, length: u64) -> io::Result<Vec<i32>> {
+    let mut file = std::fs::File::open(path)?;
+    file.seek(SeekFrom::Start(offset))?;
+    let mut header = [0u8; HEADER_BYTES];
+    read_payload_exact(&mut file, &mut header)?;
+    let fields = parse_fields(&header).map_err(|e| invalid_data(e.message))?;
+    let bytes = u64::from(fields[7]) * 4;
+    if HEADER_BYTES as u64 + bytes > length {
+        return Err(invalid_data("truncated session payload"));
+    }
+    let mut raw = vec![0u8; bytes as usize];
+    read_payload_exact(&mut file, &mut raw)?;
+    Ok(raw.chunks_exact(4).map(|t| get_u32(t) as i32).collect())
 }
 
 pub(crate) fn read_prefix_range(
@@ -953,6 +970,23 @@ mod tests {
     use std::io::{Cursor, Seek};
 
     use super::*;
+
+    #[test]
+    fn a_record_names_its_tokens() {
+        let path = std::env::temp_dir().join(format!("ds4-record-tokens-{}", std::process::id()));
+        let mut fields = [0u32; U32_FIELDS];
+        (fields[0], fields[1], fields[7]) = (MAGIC, VERSION, 3);
+        let words = fields.iter().chain(&[7, 8, 9]);
+        let payload: Vec<u8> = words.flat_map(|word| word.to_le_bytes()).collect();
+        let bytes = payload.len() as u64;
+        std::fs::write(&path, [b"text".as_slice(), &payload, b"state"].concat()).unwrap();
+
+        assert_eq!(record_tokens(&path, 4, bytes + 5).unwrap(), [7, 8, 9]);
+        // A payload shorter than its tokens, and one that starts elsewhere.
+        assert!(record_tokens(&path, 4, bytes - 1).is_err());
+        assert!(record_tokens(&path, 0, bytes).is_err());
+        std::fs::remove_file(path).unwrap();
+    }
 
     fn glm_prefix(tag: [u8; 4]) -> HostPrefix {
         HostPrefix {

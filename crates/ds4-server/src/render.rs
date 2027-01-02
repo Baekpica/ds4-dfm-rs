@@ -215,7 +215,9 @@ pub fn syntax_for_model_id(model_id: i32) -> ModelSyntax {
         3 => ModelSyntax::Motif3,
         4 => ModelSyntax::Exaone,
         5 => ModelSyntax::Dots3,
-        6 => ModelSyntax::Qwen4Exp,
+        // 35: Agnes keeps Qwen3.8's think span, XML tool calls and stops under its
+        // own Jinja template.
+        6 | 35 => ModelSyntax::Qwen4Exp,
         // 17: GLM VQ keeps GLM-5.3's template, tool markers and parser;
         // 32: GLM-5.4 its markers and parser under its own Jinja template.
         7 | 17 | 32 => ModelSyntax::Glm53,

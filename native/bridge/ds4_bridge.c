@@ -2,6 +2,7 @@
 
 #include "ds4.h"
 #include "ds4_distributed.h"
+#include "ds4_payload_file.h"
 #include "ds41_forward.h"   /* the V4.1 run surface (P5): generate + feed + switches */
 
 #include <pthread.h>
@@ -740,6 +741,25 @@ int ds4_bridge_beam_commit(ds4_bridge_session *s, int32_t keep, char *err, size_
     return ds4_session_beam_commit(s->session, keep, err, errlen);
 }
 
+int ds4_bridge_agnes_trial(ds4_bridge_session *s, int32_t first, int32_t max_tokens,
+                           int32_t *tokens, int32_t *target, int32_t cap, char *err, size_t errlen)
+{
+    if (!s || !s->session) {
+        set_err(err, errlen, "session is NULL");
+        return -1;
+    }
+    return ds4_session_agnes_trial(s->session, first, max_tokens, tokens, target, cap, err, errlen);
+}
+
+int ds4_bridge_agnes_commit(ds4_bridge_session *s, int32_t keep, char *err, size_t errlen)
+{
+    if (!s || !s->session) {
+        set_err(err, errlen, "session is NULL");
+        return 1;
+    }
+    return ds4_session_agnes_commit(s->session, keep, err, errlen);
+}
+
 int ds4_bridge_minimax_trial(ds4_bridge_session *s, int32_t first, int32_t max_tokens,
                              int32_t *tokens, int32_t *target, int32_t cap, char *err, size_t errlen)
 {
@@ -1334,6 +1354,11 @@ void ds4_bridge_set_host_sampler(ds4_bridge_host_sample_fn fn)
     ds4_set_host_sampler(fn);
 }
 
+void ds4_bridge_set_agnes_rows(ds4_bridge_agnes_rows_fn fn)
+{
+    ds4_set_agnes_rows(fn);
+}
+
 int ds4_bridge_session_set_spec_sampler(ds4_bridge_session *s,
                                         ds4_bridge_spec_verify_fn verify, void *ud)
 {
@@ -1352,8 +1377,22 @@ int ds4_bridge_session_sample_excluding(ds4_bridge_session *s,
                                         top_p, min_p, rng, excluded_id);
 }
 
+/* A failed save leaves the file as long as what precedes its payload. */
+static int payload_close(FILE *fp, const char *path, uint64_t offset, int rc,
+                         char *err, size_t errlen)
+{
+    if (fclose(fp) != 0 && rc == 0) {
+        set_err(err, errlen, "failed to close payload");
+        rc = 1;
+    }
+    if (rc != 0 && truncate(path, (off_t)offset) != 0) {
+        perror("ds4: failed payload not cut off");
+    }
+    return rc;
+}
+
 int ds4_bridge_session_save_payload(ds4_bridge_session *s, const char *path,
-                                    char *err, size_t errlen)
+                                    uint64_t offset, char *err, size_t errlen)
 {
     FILE *fp;
     int rc;
@@ -1366,17 +1405,13 @@ int ds4_bridge_session_save_payload(ds4_bridge_session *s, const char *path,
         set_err(err, errlen, "payload path is required");
         return 1;
     }
-    fp = fopen(path, "wb");
+    fp = payload_file_write(path, offset);
     if (!fp) {
         set_err(err, errlen, "failed to open session payload for write");
         return 1;
     }
     rc = ds4_session_save_payload(s->session, fp, err, errlen);
-    if (fclose(fp) != 0 && rc == 0) {
-        set_err(err, errlen, "failed to close session payload");
-        return 1;
-    }
-    return rc;
+    return payload_close(fp, path, offset, rc, err, errlen);
 }
 
 int ds4_bridge_session_load_payload(ds4_bridge_session *s, const char *path,
@@ -1384,7 +1419,6 @@ int ds4_bridge_session_load_payload(ds4_bridge_session *s, const char *path,
 {
     FILE *fp;
     int rc;
-    off_t sz;
     uint64_t payload_bytes;
 
     if (!s || !s->session) {
@@ -1395,26 +1429,9 @@ int ds4_bridge_session_load_payload(ds4_bridge_session *s, const char *path,
         set_err(err, errlen, "payload path is required");
         return 1;
     }
-    fp = fopen(path, "rb");
+    fp = payload_file_read(path, 0, &payload_bytes);
     if (!fp) {
         set_err(err, errlen, "failed to open session payload for read");
-        return 1;
-    }
-    if (fseeko(fp, 0, SEEK_END) != 0) {
-        fclose(fp);
-        set_err(err, errlen, "failed to measure session payload");
-        return 1;
-    }
-    sz = ftello(fp);
-    if (sz < 0) {
-        fclose(fp);
-        set_err(err, errlen, "failed to measure session payload");
-        return 1;
-    }
-    payload_bytes = (uint64_t)sz;
-    if (fseeko(fp, 0, SEEK_SET) != 0) {
-        fclose(fp);
-        set_err(err, errlen, "failed to rewind session payload");
         return 1;
     }
     rc = ds4_session_load_payload(s->session, fp, payload_bytes, err, errlen);
@@ -1431,7 +1448,6 @@ int ds4_bridge_session_load_payload_range(ds4_bridge_session *s, const char *pat
 {
     FILE *fp;
     int rc;
-    off_t sz;
     uint64_t file_bytes;
 
     if (!s || !s->session) {
@@ -1446,31 +1462,14 @@ int ds4_bridge_session_load_payload_range(ds4_bridge_session *s, const char *pat
         set_err(err, errlen, "session payload range overflows");
         return 1;
     }
-    fp = fopen(path, "rb");
+    fp = payload_file_read(path, offset, &file_bytes);
     if (!fp) {
         set_err(err, errlen, "failed to open session payload for read");
         return 1;
     }
-    if (fseeko(fp, 0, SEEK_END) != 0) {
-        fclose(fp);
-        set_err(err, errlen, "failed to measure session payload");
-        return 1;
-    }
-    sz = ftello(fp);
-    if (sz < 0) {
-        fclose(fp);
-        set_err(err, errlen, "failed to measure session payload");
-        return 1;
-    }
-    file_bytes = (uint64_t)sz;
     if (offset > file_bytes || length > file_bytes - offset) {
         fclose(fp);
         set_err(err, errlen, "truncated session payload range");
-        return 1;
-    }
-    if (fseeko(fp, (off_t)offset, SEEK_SET) != 0) {
-        fclose(fp);
-        set_err(err, errlen, "failed to seek session payload range");
         return 1;
     }
     rc = ds4_session_load_payload(s->session, fp, length, err, errlen);
@@ -1859,6 +1858,12 @@ int ds4_bridge_batch_ctx_supports_partial_reuse(ds4_bridge_batch_ctx *c)
     return ds4_batch_ctx_supports_partial_reuse(c->ctx);
 }
 
+int ds4_bridge_batch_ctx_partial_keep(ds4_bridge_batch_ctx *c, int bank, int cut, int prompt)
+{
+    if (!c || !c->ctx) return 0;
+    return ds4_batch_ctx_partial_keep(c->ctx, bank, cut, prompt);
+}
+
 uint64_t ds4_bridge_batch_ctx_trim_free(ds4_bridge_batch_ctx *c, uint64_t want_bytes)
 {
     if (!c || !c->ctx || want_bytes == 0) return 0;
@@ -2004,13 +2009,11 @@ int ds4_bridge_batch_ctx_bank_snapshot(ds4_bridge_batch_ctx *c, int32_t bank,
 
 int ds4_bridge_batch_ctx_bank_save_payload(ds4_bridge_batch_ctx *c,
                                            int32_t bank, const char *path,
+                                           uint64_t offset,
                                            char *err, size_t errlen)
 {
-    char *tmp;
     FILE *fp;
-    int fd;
     int rc;
-    size_t path_len;
 
     if (!c || !c->ctx) {
         set_err(err, errlen, "batch ctx is NULL");
@@ -2024,43 +2027,13 @@ int ds4_bridge_batch_ctx_bank_save_payload(ds4_bridge_batch_ctx *c,
         set_err(err, errlen, "payload path is required");
         return 1;
     }
-    path_len = strlen(path);
-    if (path_len > SIZE_MAX - sizeof(".tmp.XXXXXX")) {
-        set_err(err, errlen, "bank payload path is too long");
-        return 1;
-    }
-    tmp = malloc(path_len + sizeof(".tmp.XXXXXX"));
-    if (!tmp) {
-        set_err(err, errlen, "failed to allocate bank payload path");
-        return 1;
-    }
-    snprintf(tmp, path_len + sizeof(".tmp.XXXXXX"), "%s.tmp.XXXXXX", path);
-    fd = mkstemp(tmp);
-    if (fd < 0) {
-        free(tmp);
-        set_err(err, errlen, "failed to create bank payload staging file");
-        return 1;
-    }
-    fp = fdopen(fd, "wb");
+    fp = payload_file_write(path, offset);
     if (!fp) {
-        close(fd);
-        unlink(tmp);
-        free(tmp);
-        set_err(err, errlen, "failed to open bank payload staging file");
+        set_err(err, errlen, "failed to open bank payload for write");
         return 1;
     }
     rc = ds4_cont_bank_save_payload(c->ctx, (uint32_t)bank, fp, err, errlen);
-    if (fclose(fp) != 0 && rc == 0) {
-        set_err(err, errlen, "failed to close bank payload");
-        rc = 1;
-    }
-    if (rc == 0 && rename(tmp, path) != 0) {
-        set_err(err, errlen, "failed to install bank payload");
-        rc = 1;
-    }
-    if (rc != 0) unlink(tmp);
-    free(tmp);
-    return rc;
+    return payload_close(fp, path, offset, rc, err, errlen);
 }
 
 int ds4_bridge_batch_ctx_bank_load_payload_range(ds4_bridge_batch_ctx *c,
@@ -2072,7 +2045,6 @@ int ds4_bridge_batch_ctx_bank_load_payload_range(ds4_bridge_batch_ctx *c,
 {
     FILE *fp;
     int rc;
-    off_t sz;
     uint64_t file_bytes;
 
     if (!c || !c->ctx) {
@@ -2091,25 +2063,14 @@ int ds4_bridge_batch_ctx_bank_load_payload_range(ds4_bridge_batch_ctx *c,
         set_err(err, errlen, "bank payload range overflows");
         return 1;
     }
-    fp = fopen(path, "rb");
+    fp = payload_file_read(path, offset, &file_bytes);
     if (!fp) {
         set_err(err, errlen, "failed to open bank payload for read");
         return 1;
     }
-    if (fseeko(fp, 0, SEEK_END) != 0 || (sz = ftello(fp)) < 0) {
-        fclose(fp);
-        set_err(err, errlen, "failed to measure bank payload");
-        return 1;
-    }
-    file_bytes = (uint64_t)sz;
     if (offset > file_bytes || length > file_bytes - offset) {
         fclose(fp);
         set_err(err, errlen, "truncated bank payload range");
-        return 1;
-    }
-    if (fseeko(fp, (off_t)offset, SEEK_SET) != 0) {
-        fclose(fp);
-        set_err(err, errlen, "failed to seek bank payload range");
         return 1;
     }
     rc = ds4_cont_bank_restore_payload(c->ctx, (uint32_t)bank, fp, length,

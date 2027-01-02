@@ -277,7 +277,7 @@ fn add_ple(model: &Path, inputs: &mut Vec<Input>) -> Result<(Input, Value), Stri
     let path = selected
         .as_ref()
         .map(|p| p.join("ple-manifest.json"))
-        .unwrap_or_else(|| parent.join("ple/ple-manifest.json"));
+        .unwrap_or_else(|| ds4_core::qwen_ple_manifest(parent));
     ple_inputs(path, parent, selected.as_deref(), inputs)
 }
 

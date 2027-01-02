@@ -763,7 +763,7 @@ int main(void) {
             "QSA index query RoPE");
     REQUIRE(ds4_gpu_qwen4exp_qsa_pool_blocks_tensor(
                 dpool, draw, NULL, model_map, model_size, index_k_norm_offset,
-                0u, BLOCK_CAP, BLOCK_CAP, RATIO, INDEX_DIM,
+                0u, 0u, BLOCK_CAP, BLOCK_CAP, RATIO, INDEX_DIM,
                 ROTARY_DIM, QWEN_ROPE_BASE, 1.0f, YARN_ORIG_CTX, 1.0e-6f),
             "QSA pooled index blocks");
     REQUIRE(ds4_gpu_qwen4exp_qsa_block_scores_tensor(
@@ -791,7 +791,7 @@ int main(void) {
                 QWEN_YARN_FACTOR);
     REQUIRE(ds4_gpu_qwen4exp_qsa_pool_blocks_tensor(
                 dpool, draw, dmrope, model_map, model_size,
-                index_k_norm_offset, 0u, BLOCK_CAP, BLOCK_CAP, RATIO,
+                index_k_norm_offset, 0u, 0u, BLOCK_CAP, BLOCK_CAP, RATIO,
                 INDEX_DIM, ROTARY_DIM, QWEN_ROPE_BASE, QWEN_YARN_FACTOR,
                 YARN_ORIG_CTX, 1.0e-6f),
             "QSA M-RoPE pooled index blocks");

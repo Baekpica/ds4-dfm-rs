@@ -20,6 +20,8 @@ For square HSS4 experts (1,536 columns and rows), specialize the tensor-core pro
 
 For token batches of at least 64, the same producer hints the routed activation's 128-byte cache line two stages ahead. The full HSS4 time fell another 4.83%, prefill rose 1.37%, and 63/64-row tests and frontier logits matched. At one row the hints cost instructions without a clear gain. [Activation lookahead](../../evidence/campaigns/2026-12/hy41-optimization.md#activation-lookahead)
 
+`HSS4` version 3 has 64 residual codewords for version 1's 16: 5.625 bits a weight. As S8 the two books add without a carry when magnitudes are stored as half-integer units, where a sign flip is a NOT, and residuals as integers. The unit that minimizes the error lies at 0.7 of the one that covers the largest codeword: 1.5–1.8% rounding instead of 2.1–2.4%. Agnes-3.1-Pro's held-out NLL moved by −0.0033 ± 0.0025 against FP16 products. [Kernel](../../../cuda/agnes_experts.cuh) · [Record](../../evidence/campaigns/2027-01/agnes31-pro-gb10.md#experts)
+
 ## Numerical constraints and performance bound
 
 Measure both agreement with the teacher and loss on the actual text. In the 26-case H200 evaluation, hVQ reduced generated-position KL vs iVQ from 0.2899 to 0.2408 while NLL rose from 1.3466 to 1.3589. Conversion can be memory-limited even on an accelerator sized for serving. Layer 0 peaked at 96.8 GiB device memory during conversion on this H200.

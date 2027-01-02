@@ -18,6 +18,8 @@ DeepSeek V4 keeps every compressed row, but the groups its compressors are still
 
 A wrapped raw ring holds the window under a cut only until later rows displace it. V4's bank check compared the cut with the branch's current length. It missed the rows of a longer branch abandoned earlier, and banks restored from disk with only their last 128 raw rows. `ring_holds` takes the newest row ever written and the restored position. A record that keeps only that window cannot serve a cut, so the server does not read one for a changed prompt.
 
+Put a recurrent checkpoint where the next prompt will part from this one. Agnes' template renders a prompt's last tokens anew once an answer follows, so a copy of the state at the prompt's end never matched, and copies every 4,096 tokens or more missed short conversations altogether. The last pass over a prompt now copies each block's state at the last multiple of sixteen rows, a boundary of the recurrence's tiles, where a cut changes no bit. A copy at any other row moves the tiles and with them the rounding: the first version cut one row before the end, and a resumed bank gave other tokens than the cold run. The next turn of a 12K conversation starts after 0.20 s instead of 3.4. [`ds4_agnes_mark`](../../../ds4_agnes.h) · [Record](../../evidence/campaigns/2027-01/agnes31-pro-gb10.md#reuse)
+
 ## Numerical constraints and performance bound
 
 Compare reused and cold next-token results, restore payloads and cached/computed token counts. Test identical resends and actual client continuations. A recurrent snapshot containing only its final state can accelerate a prompt extending that history. Bound net TTFT savings by skipped prefill minus restore, copy and replay time.

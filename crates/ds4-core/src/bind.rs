@@ -463,6 +463,23 @@ fn bind_solar_open2_layer(out: &mut Vec<BindName>, shape: &Shape, il: u32) {
     reqf(out, "blk.%u.ffn_down_shexp.weight", il);
 }
 
+/// Agnes names one expert span per block and the books its words index.
+const AGNES_EXPERTS: [&str; 7] = [
+    "blk.%u.ffn_exps.weight",
+    "blk.%u.ffn_gate_exps.ss_book",
+    "blk.%u.ffn_gate_exps.ss_residual_book",
+    "blk.%u.ffn_up_exps.ss_book",
+    "blk.%u.ffn_up_exps.ss_residual_book",
+    "blk.%u.ffn_down_exps.ss_book",
+    "blk.%u.ffn_down_exps.ss_residual_book",
+];
+const QWEN_EXPERTS: [&str; 4] = [
+    "blk.%u.ffn_gate_exps.weight",
+    "blk.%u.ffn_up_exps.weight",
+    "blk.%u.ffn_down_exps.main.weight",
+    "blk.%u.ffn_down_exps.tail.weight",
+];
+
 fn bind_qwen4exp_layer(out: &mut Vec<BindName>, shape: &Shape, il: u32) {
     for name in [
         "blk.%u.hc_attn.norm.weight",
@@ -501,12 +518,16 @@ fn bind_qwen4exp_layer(out: &mut Vec<BindName>, shape: &Shape, il: u32) {
             reqf(out, name, il);
         }
     }
+    reqf(out, "blk.%u.ffn_gate_inp.weight", il);
+    let experts: &[&str] = if shape.variant == Variant::Agnes31ProVq {
+        &AGNES_EXPERTS
+    } else {
+        &QWEN_EXPERTS
+    };
+    for name in experts {
+        reqf(out, name, il);
+    }
     for name in [
-        "blk.%u.ffn_gate_inp.weight",
-        "blk.%u.ffn_gate_exps.weight",
-        "blk.%u.ffn_up_exps.weight",
-        "blk.%u.ffn_down_exps.main.weight",
-        "blk.%u.ffn_down_exps.tail.weight",
         "blk.%u.ffn_gate_shexp.weight",
         "blk.%u.ffn_up_shexp.weight",
         "blk.%u.ffn_down_shexp.weight",
@@ -1029,7 +1050,9 @@ pub fn bind_names(shape: &Shape) -> Vec<BindName> {
             for il in 0..shape.n_layer {
                 bind_qwen4exp_layer(&mut out, shape, il);
             }
-            bind_qwen4exp_mtp(&mut out);
+            if shape.n_nextn_predict != 0 {
+                bind_qwen4exp_mtp(&mut out);
+            }
             bind_qwen4exp_vision(&mut out);
         }
         ModelFamily::Motif3 => {
@@ -1554,6 +1577,7 @@ pub fn variant_from_bind_name(s: &str) -> Option<Variant> {
         "exaone-moe" => Some(Variant::Kexaone236B),
         "dots3note" | "dots3-note" => Some(Variant::Dots3NotePrev),
         "qwen4exp" => Some(Variant::Qwen38FlashNext),
+        "agnes_vq" => Some(Variant::Agnes31ProVq),
         "glm5-next" => Some(Variant::Glm53Flash),
         "k2-horizon" => Some(Variant::K2Horizon375B),
         "inkling" => Some(Variant::InklingSmall),

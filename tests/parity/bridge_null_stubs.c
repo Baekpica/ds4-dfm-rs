@@ -272,6 +272,16 @@ int ds4_session_beam_commit(ds4_session *s, int keep, char *err, size_t errlen) 
     (void)s; (void)keep; (void)err; (void)errlen;
     STUB("ds4_session_beam_commit");
 }
+int ds4_session_agnes_trial(ds4_session *s, int first, int max_tokens,
+                            int *tokens, int *target, int cap, char *err, size_t errlen) {
+    (void)s; (void)first; (void)max_tokens; (void)tokens; (void)target; (void)cap;
+    (void)err; (void)errlen;
+    STUB("ds4_session_agnes_trial");
+}
+int ds4_session_agnes_commit(ds4_session *s, int keep, char *err, size_t errlen) {
+    (void)s; (void)keep; (void)err; (void)errlen;
+    STUB("ds4_session_agnes_commit");
+}
 int ds4_session_iquest_trial(ds4_session *s, int first, int max_tokens,
         int *tokens, int *target, int capacity, char *err, size_t errlen) {
     (void)s; (void)first; (void)max_tokens; (void)tokens; (void)target;
@@ -539,6 +549,10 @@ void ds4_set_host_sampler(ds4_host_sample_fn fn) {
     (void)fn;
     STUB("ds4_set_host_sampler");
 }
+void ds4_set_agnes_rows(ds4_agnes_rows_fn fn) {
+    (void)fn;
+    STUB("ds4_set_agnes_rows");
+}
 void ds4_session_set_spec_sampler(ds4_session *s, ds4_spec_verify_fn verify, void *ud) {
     (void)s; (void)verify; (void)ud;
     STUB("ds4_session_set_spec_sampler");
@@ -618,6 +632,10 @@ bool ds4_batch_ctx_supports_partial_reuse(const ds4_batch_ctx *ctx) {
     (void)ctx;
     return false;
 }
+int ds4_batch_ctx_partial_keep(ds4_batch_ctx *ctx, int bank, int cut, int prompt) {
+    (void)ctx; (void)bank; (void)cut; (void)prompt;
+    return 0;
+}
 uint64_t ds4_batch_ctx_trim_free(ds4_batch_ctx *ctx, uint64_t want_bytes) {
     (void)ctx;
     (void)want_bytes;
@@ -679,7 +697,7 @@ int ds4_cont_bank_save_payload(ds4_batch_ctx *ctx, uint32_t bank, FILE *fp,
     bridge_bank_save_calls++;
     if (bridge_bank_save_result != 0) {
         if (err && errlen) snprintf(err, errlen, "bank save failed");
-        return bridge_bank_save_result;
+        return fwrite("HALF", 1, 4, fp) == 4 ? bridge_bank_save_result : -1;
     }
     return fwrite("BANK", 1, 4, fp) == 4 ? 0 : 1;
 }

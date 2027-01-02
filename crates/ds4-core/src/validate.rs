@@ -43,6 +43,9 @@ const QWEN_REVISIONS: [&[u8]; 5] = [
 /// (core_validate.c:26-33). The older tables keep the derived expectation.
 const V41_MAX_COMPRESS_RATIO: u32 = 2;
 const QWEN_CONFIG_SHA: &[u8] = b"889658f2508e8c61d409b02e70e0d78d8d4452ec65aaafbe129805d213d2e74b";
+const AGNES_CONFIG_SHA: &[u8] = b"5e8f3615c24a69183ce5c9d673602a2a19ce3d573e60f7af704eded2e14d64cf";
+const AGNES_LICENSE_SHA: &[u8] =
+    b"465dcafcac7d3542a0cfc150fc550e0b7228c22ee68c8f1f81db942e7c658cb4";
 const QWEN_LICENSE_SHA: &[u8] = b"a0dc422560841fd68e06d974907f8b4c709bca44a67daad2b528437bdf676c08";
 const SWIFT_LICENSE_SHA: &[u8] =
     b"7a3af3e6b43fcb7c486ea8167252a36a9532dcbdf02d1704a749881872ec551c";
@@ -1289,6 +1292,9 @@ fn qwen_source_license(revision: Option<&[u8]>) -> (&'static [u8], &'static [u8]
     if revision == Some(SWIFT_REVISION) {
         return (SWIFT_LICENSE_SHA, b"swift-open-license-1.0");
     }
+    if revision == Some(crate::agnes_vq::REVISION) {
+        return (AGNES_LICENSE_SHA, b"qwen-community-1.0");
+    }
     (QWEN_LICENSE_SHA, b"qwen-community-1.0")
 }
 
@@ -1467,6 +1473,54 @@ fn validate_glm53(g: &GgufFile, shape: &Shape) -> Result<(), ValidateError> {
     Ok(())
 }
 
+/// What an Agnes body states beyond Qwen3.8's keys: the block loop, the
+/// expert parts, its FP8 n-gram sidecar and the declared YaRN positions.
+fn validate_agnes(g: &GgufFile, shape: &Shape) -> Result<(), ValidateError> {
+    const PLE_PAYLOAD: u64 = 51_200_245_760;
+    for (key, want) in [
+        ("general.quantization", b"VQ-common-Q8".as_slice()),
+        ("qwen4exp.experts.storage", b"hvq_parts"),
+        ("qwen4exp.experts.parts_dir", b"hVQ"),
+        ("qwen4exp.vision.storage", b"mmproj"),
+        ("qwen4exp.rope.scaling.type", b"yarn"),
+        (
+            "qwen4exp.ple.weight_storage",
+            b"ssd_backed_bounded_page_cache",
+        ),
+        ("qwen4exp.ple.storage_dtype", b"FP8_E4M3FN"),
+        (
+            "qwen4exp.ple.sidecar_manifest",
+            b"ple-fp8/ple-manifest.json",
+        ),
+    ] {
+        expect_string(g, key, want)?;
+    }
+    expect_u64(
+        "ple.sidecar_payload_bytes",
+        req_u64c(g, "qwen4exp.ple.sidecar_payload_bytes")?,
+        PLE_PAYLOAD,
+    )?;
+    expect_f32(
+        "rope.scaling.factor",
+        req_f32(g, "qwen4exp.rope.scaling.factor")?,
+        4.0,
+    )?;
+    expect_u64(
+        "rope.scaling.original_context_length",
+        req_u64c(g, "qwen4exp.rope.scaling.original_context_length")?,
+        shape.rope_orig_ctx,
+    )?;
+    let n = u64::from(shape.n_layer);
+    let maps = [
+        array_nonnegative_u32s(g, "qwen4exp.experts.part_of_layer", n)?,
+        array_nonnegative_u32s(g, "qwen4exp.loop.duplicate_of_layer", n)?,
+    ];
+    if !crate::agnes_vq::loops(maps) {
+        return Err(ValidateError::Token("agnes-loop"));
+    }
+    Ok(())
+}
+
 fn validate_qwen_external_ple(g: &GgufFile) -> Result<(), ValidateError> {
     let external = qwen_ssd_precision(g.get_string("general.quantization")).is_some();
     if external != has_key(g, "qwen4exp.ple.weight_storage") {
@@ -1500,6 +1554,7 @@ fn validate_qwen_external_ple(g: &GgufFile) -> Result<(), ValidateError> {
 }
 
 fn validate_qwen4exp(g: &GgufFile, shape: &Shape) -> Result<(), ValidateError> {
+    let agnes = shape.variant == Variant::Agnes31ProVq;
     let u32s = [
         ("block_count", "qwen4exp.block_count", shape.n_layer),
         (
@@ -1559,7 +1614,11 @@ fn validate_qwen4exp(g: &GgufFile, shape: &Shape) -> Result<(), ValidateError> {
             "qwen4exp.expert_shared_feed_forward_length",
             shape.n_ff_shexp,
         ),
-        ("nextn_predict_layers", "qwen4exp.nextn_predict_layers", 1),
+        (
+            "nextn_predict_layers",
+            "qwen4exp.nextn_predict_layers",
+            shape.n_nextn_predict,
+        ),
         (
             "full_attention_interval",
             "qwen4exp.full_attention_interval",
@@ -1639,7 +1698,11 @@ fn validate_qwen4exp(g: &GgufFile, shape: &Shape) -> Result<(), ValidateError> {
             shape.n_embd,
         ),
         ("ple.conv_kernel", "qwen4exp.ple.conv_kernel", 4),
-        ("mtp.block_count", "qwen4exp.mtp.block_count", 1),
+        (
+            "mtp.block_count",
+            "qwen4exp.mtp.block_count",
+            shape.n_nextn_predict,
+        ),
         ("vision.block_count", "qwen4exp.vision.block_count", 27),
         (
             "vision.embedding_length",
@@ -1680,15 +1743,27 @@ fn validate_qwen4exp(g: &GgufFile, shape: &Shape) -> Result<(), ValidateError> {
     expect_u64(
         "context_length",
         req_u64c(g, "qwen4exp.context_length")?,
-        shape.rope_orig_ctx,
+        if agnes {
+            crate::agnes_vq::CONTEXT
+        } else {
+            shape.rope_orig_ctx
+        },
     )?;
     expect_bool(
         "rms_norm.zero_centered",
         req_bool(g, "qwen4exp.rms_norm.zero_centered")?,
         true,
     )?;
-    validate_qwen_external_ple(g)?;
-    expect_bool("mtp.present", req_bool(g, "qwen4exp.mtp.present")?, true)?;
+    if agnes {
+        validate_agnes(g, shape)?;
+    } else {
+        validate_qwen_external_ple(g)?;
+    }
+    expect_bool(
+        "mtp.present",
+        req_bool(g, "qwen4exp.mtp.present")?,
+        shape.n_nextn_predict != 0,
+    )?;
     expect_bool(
         "vision.present",
         req_bool(g, "qwen4exp.vision.present")?,
@@ -1709,15 +1784,26 @@ fn validate_qwen4exp(g: &GgufFile, shape: &Shape) -> Result<(), ValidateError> {
         "qwen4exp.attention.output_gate_type",
         b"sigmoid".as_slice(),
     )?;
-    if !qwen_source_revision_supported(g.get_string("general.source.revision")) {
+    let revision = g.get_string("general.source.revision");
+    let supported = if agnes {
+        revision == Some(crate::agnes_vq::REVISION)
+    } else {
+        qwen_source_revision_supported(revision)
+    };
+    if !supported {
         return Err(ValidateError::TokenKey(
             "mismatch-string",
             "general.source.revision".into(),
         ));
     }
-    let (license_sha, license_name) = qwen_source_license(g.get_string("general.source.revision"));
+    let (license_sha, license_name) = qwen_source_license(revision);
+    let config_sha = if agnes {
+        AGNES_CONFIG_SHA
+    } else {
+        QWEN_CONFIG_SHA
+    };
     for (key, want) in [
-        ("qwen4exp.source.config_sha256", QWEN_CONFIG_SHA),
+        ("qwen4exp.source.config_sha256", config_sha),
         ("qwen4exp.source.license_sha256", license_sha),
         ("general.license", b"other".as_slice()),
         ("general.license.name", license_name),
@@ -2172,7 +2258,11 @@ pub fn dump_validate(path: &std::path::Path) -> String {
                         Variant::SolarOpen2_250B => SHAPE_SOLAR_OPEN2_250B,
                         Variant::Kexaone236B => SHAPE_KEXAONE_236B,
                         Variant::Dots3NotePrev => SHAPE_DOTS3_NOTE_PREV,
+                        Variant::Qwen38FlashNext if crate::agnes_vq::owns(&g) => {
+                            crate::shape::SHAPE_AGNES31_PRO_VQ
+                        }
                         Variant::Qwen38FlashNext => SHAPE_QWEN38_FLASH_NEXT,
+                        Variant::Agnes31ProVq => crate::shape::SHAPE_AGNES31_PRO_VQ,
                         Variant::Qwen35_27B => SHAPE_QWEN35,
                         Variant::Glm53Flash => SHAPE_GLM53_FLASH,
                         Variant::Glm53FlashVq => crate::shape::SHAPE_GLM53_VQ,

@@ -106,9 +106,14 @@ pub fn continued_store_target(opt: &Options, last_store_tokens: i32, live_tokens
     live_tokens
 }
 
+/// Every record is whole, 15 GB at a million tokens: a long bank waits until
+/// it has grown by an eighth, so that all its records come to nine of the last.
 pub fn bank_checkpoint_due(opt: &Options, committed: i32, stored_tokens: i32) -> bool {
+    const GROWTH: i32 = 8;
     let step = continued_step(opt);
-    step > 0 && committed >= opt.min_tokens && committed >= stored_tokens + step
+    step > 0
+        && committed >= opt.min_tokens
+        && committed >= stored_tokens.saturating_add(step.max(stored_tokens / GROWTH))
 }
 
 pub fn file_size_bytes(text_bytes: u64, payload_bytes: u64, trailer_bytes: u64) -> Option<u64> {
@@ -266,6 +271,14 @@ mod tests {
             DEFAULT_CONTINUED_INTERVAL_TOKENS
         );
         assert_eq!(continued_step(&opt), 10240);
+    }
+
+    #[test]
+    fn a_long_bank_waits_for_an_eighth_more() {
+        let opt = Options::default();
+        assert!(bank_checkpoint_due(&opt, 50_240, 40_000));
+        assert!(!bank_checkpoint_due(&opt, 899_999, 800_000));
+        assert!(bank_checkpoint_due(&opt, 900_000, 800_000));
     }
 
     #[test]

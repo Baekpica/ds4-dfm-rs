@@ -7,7 +7,8 @@
 //!
 //! ```text
 //! DS4_QWEN_PLE_DIR set:  <dir>/ple-manifest.json
-//! otherwise:             <gguf dir>/ple/ple-manifest.json
+//! otherwise:             <gguf dir>/ple/ple-manifest.json, else
+//!                        <gguf dir>/ple-fp8/ple-manifest.json
 //! payload root:          V1 = that dir, V2 = the manifest's dir
 //! ```
 
@@ -24,7 +25,7 @@ const DIR_ENV: &str = "DS4_QWEN_PLE_DIR";
 const CACHE_ENV: &str = "DS4_QWEN_PLE_CACHE_MB";
 const WORKERS_ENV: &str = "DS4_QWEN_PLE_WORKERS";
 const SELECTED_MANIFEST: &str = "ple-manifest.json";
-const DEFAULT_MANIFEST: &str = "ple/ple-manifest.json";
+const DEFAULT_MANIFESTS: [&str; 2] = ["ple/ple-manifest.json", "ple-fp8/ple-manifest.json"];
 
 const DEFAULT_CACHE_MB: u32 = 2048;
 const CACHE_MB_CHOICES: [u32; 3] = [512, 1024, 2048];
@@ -169,6 +170,15 @@ fn fail(message: impl std::fmt::Display) -> Error {
     }
 }
 
+/// The sidecar manifest beside a GGUF in `dir`.
+pub fn default_manifest(dir: &Path) -> PathBuf {
+    let [bf16, fp8] = DEFAULT_MANIFESTS.map(|m| dir.join(m));
+    if !bf16.exists() && fp8.exists() {
+        return fp8;
+    }
+    bf16
+}
+
 /// Resolves the sidecar beside `model_path` (or `DS4_QWEN_PLE_DIR`),
 /// validates it and reads the cache policy, warning on ignored values.
 pub(crate) fn resolve(model_path: &Path) -> Result<Sidecar, Error> {
@@ -185,7 +195,7 @@ pub(crate) fn resolve(model_path: &Path) -> Result<Sidecar, Error> {
                 .filter(|dir| !dir.as_os_str().is_empty())
                 .unwrap_or(Path::new("."))
                 .to_path_buf();
-            let manifest = dir.join(DEFAULT_MANIFEST);
+            let manifest = default_manifest(&dir);
             (dir, manifest)
         }
     };

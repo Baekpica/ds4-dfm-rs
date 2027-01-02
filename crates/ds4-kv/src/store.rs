@@ -1,10 +1,10 @@
 //! Directory-backed KVC catalog: refresh, prefix lookup, LCP, evict.
 
 use crate::format::{
-    fill_header, is_automatic_exact_replay, is_bank_replay_v1, path_for_sha, read_envelope,
-    read_header_text, read_metadata, read_path, read_text_prefix, sha_hex_name, stage_stream,
-    text_sha_hex, write_path, Envelope, FormatError, Header, Reason, Record, EXT_IMAGE_PIXELS_V2,
-    EXT_TOOL_MAP,
+    fill_header, finish_head, is_automatic_exact_replay, is_bank_replay_v1, path_for_sha,
+    read_envelope, read_header_text, read_metadata, read_path, read_text_prefix, sha_hex_name,
+    stage_head, stage_stream, text_sha_hex, write_path, Envelope, FormatError, Header, Reason,
+    Record, EXT_IMAGE_PIXELS_V2, EXT_TOOL_MAP,
 };
 use crate::policy::{
     eviction_score, file_size_bytes, file_size_fits, EvictionContext, Options, ScoreEntry,
@@ -87,6 +87,28 @@ pub struct Store {
 #[derive(Debug)]
 pub struct PayloadTemp {
     path: PathBuf,
+}
+
+/// A record whose head is on disk. The native side writes the payload behind it,
+/// so that a long bank's gigabytes go to the drive once. Drop removes the file
+/// unless the record was committed.
+#[derive(Debug)]
+pub struct StagedRecord {
+    file: PayloadTemp,
+    path: PathBuf,
+    header: Header,
+    trailer: Vec<u8>,
+}
+
+impl StagedRecord {
+    pub fn path(&self) -> &Path {
+        self.file.path()
+    }
+
+    /// Where the payload starts in the file.
+    pub fn offset(&self) -> u64 {
+        (crate::format::FIXED_HEADER + 4) as u64 + u64::from(self.header.text_bytes)
+    }
 }
 
 /// Holds an inode while a native loader reopens its descriptor path.
@@ -455,6 +477,66 @@ impl Store {
         let staged = stage_stream(&path, &header, text, &mut payload, payload_bytes, &trailer)
             .map_err(format_io_error)?;
         self.commit_staged(&path, staged, extra, &incoming)?;
+        Ok(path)
+    }
+
+    /// Starts a record, or returns `None` when an equal one is stored. Its
+    /// text goes to `commit_record` again.
+    pub fn stage_record(
+        &mut self,
+        mut header: Header,
+        text: &[u8],
+        trailer: &[u8],
+    ) -> io::Result<Option<StagedRecord>> {
+        if !trailer.is_empty() {
+            header.ext_flags |= EXT_TOOL_MAP;
+        }
+        if self
+            .reuse_compatible(header.clone(), text, trailer)?
+            .is_some()
+        {
+            return Ok(None);
+        }
+        let trailer = self.scoped_trailer(&mut header, trailer);
+        header.text_bytes = text.len() as u32;
+        let path = path_for_sha(&self.dir, &text_sha_hex(text));
+        let (file, _) = stage_head(&path, &header, text, 0).map_err(format_io_error)?;
+        Ok(Some(StagedRecord {
+            file: PayloadTemp { path: file },
+            path,
+            header,
+            trailer,
+        }))
+    }
+
+    /// Puts a staged record in the catalog once its payload is behind the head.
+    pub fn commit_record(&mut self, staged: StagedRecord, text: &[u8]) -> io::Result<PathBuf> {
+        let StagedRecord {
+            file,
+            path,
+            mut header,
+            trailer,
+        } = staged;
+        let size = finish_head(file.path(), &mut header, &trailer).map_err(format_io_error)?;
+        if !file_size_fits(
+            self.budget_bytes,
+            text.len() as u64,
+            header.payload_bytes,
+            trailer.len() as u64,
+        ) {
+            return Err(io::Error::new(
+                io::ErrorKind::OutOfMemory,
+                "KVC file exceeds budget",
+            ));
+        }
+        let incoming = EvictionContext {
+            text,
+            model_id: header.model_id,
+            quant_bits: header.quant_bits,
+            ctx_size: header.ctx_size,
+            reject_different_quant: self.reject_different_quant,
+        };
+        self.commit_staged(&path, file.path().to_path_buf(), size, &incoming)?;
         Ok(path)
     }
 
@@ -1697,6 +1779,74 @@ mod tests {
         assert!(second_path.exists());
         drop(second);
         assert!(!second_path.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The payload behind the staged head, as native code writes it.
+    fn append(staged: &StagedRecord, payload: &[u8]) {
+        let mut file = fs::OpenOptions::new()
+            .append(true)
+            .open(staged.path())
+            .unwrap();
+        assert_eq!(file.metadata().unwrap().len(), staged.offset());
+        file.write_all(payload).unwrap();
+    }
+
+    #[test]
+    fn staged_record_equals_a_copied_one() {
+        let dir = std::env::temp_dir().join(format!("ds4-kv-staged-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut store = Store::open(&dir, 16, false, Options::default()).unwrap();
+        store.bind_identity([7; 32]);
+        let header = rec(b"prompt", 512).header;
+        let payload = vec![5u8; 70_000];
+        let temp = store.payload_temp().unwrap();
+        fs::write(temp.path(), &payload).unwrap();
+        let path = store
+            .write_payload_file(header.clone(), b"prompt", temp.path(), b"tools")
+            .unwrap();
+        let copied = fs::read(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+
+        let staged = store
+            .stage_record(header.clone(), b"prompt", b"tools")
+            .unwrap()
+            .unwrap();
+        append(&staged, &payload);
+        store.refresh();
+        assert!(store.entries().is_empty());
+        assert_eq!(store.commit_record(staged, b"prompt").unwrap(), path);
+        assert_eq!(fs::read(&path).unwrap(), copied);
+        assert_eq!(store.read(&path).unwrap().payload, payload);
+
+        // An equal record is not written again.
+        assert!(store
+            .stage_record(header, b"prompt", b"")
+            .unwrap()
+            .is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn staged_record_leaves_nothing_behind() {
+        let dir = std::env::temp_dir().join(format!("ds4-kv-unstaged-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut store = Store::open(&dir, 1, false, Options::default()).unwrap();
+        let header = rec(b"prompt", 512).header;
+        let files = || fs::read_dir(&dir).unwrap().count();
+
+        // A payload that failed.
+        let staged = store.stage_record(header.clone(), b"prompt", b"").unwrap();
+        assert_eq!(files(), 1);
+        drop(staged);
+        assert_eq!(files(), 0);
+
+        // One that outgrew the budget.
+        let staged = store.stage_record(header, b"prompt", b"").unwrap().unwrap();
+        append(&staged, &vec![0u8; 2 << 20]);
+        let error = store.commit_record(staged, b"prompt").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::OutOfMemory);
+        assert_eq!(files(), 0);
         let _ = fs::remove_dir_all(&dir);
     }
 

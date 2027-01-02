@@ -404,7 +404,7 @@ int main(int argc, char **argv) {
                 TEST_RATIO, TEST_BUDGET),
             "allocate real QSA workspace");
     REQUIRE(qwen4exp_qsa_state_alloc(
-                &state, TEST_CONTEXT, TEST_RATIO, TEST_INDEX_DIM,
+                &state, TEST_CONTEXT, TEST_CONTEXT, TEST_RATIO, TEST_INDEX_DIM,
                 TEST_KV_HEADS, TEST_HEAD_DIM),
             "allocate real QSA persistent state");
     const uint64_t demand_page = ds4_gpu_vmm_demand_page();

@@ -118,7 +118,13 @@ pub fn probe_mtp_sidecar(
         return crate::hy4::sidecar::draft(std::path::Path::new(path), release);
     }
     if shape.family == ModelFamily::BeamVq {
-        return crate::beam_vq::dflash2::inspect(std::path::Path::new(path))
+        return crate::beam_vq::dflash2::CONTRACT
+            .inspect(std::path::Path::new(path))
+            .map_err(|message| Error { code: 1, message });
+    }
+    if shape.variant == crate::Variant::Agnes31ProVq {
+        return crate::agnes_vq::dflash2::CONTRACT
+            .inspect(std::path::Path::new(path))
             .map_err(|message| Error { code: 1, message });
     }
     attach_siblings(

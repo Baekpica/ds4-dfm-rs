@@ -8,12 +8,14 @@
 //! crate. Application crates (`ds4-cli`, `ds4-server`, …) must not call
 //! `ds4-sys` directly.
 
+mod agnes_vq;
 mod axk2_vq;
 mod batch;
 mod beam_mtp;
 mod beam_vq;
 mod bind;
 pub mod chat_template;
+mod dflash2;
 mod dots3_mtp;
 mod engram;
 mod ernie55_vq;
@@ -145,10 +147,11 @@ pub use minimax_vq::media as minimax_media;
 pub use minimax_vq::Feature as MinimaxFeature;
 pub use payload::{
     dump_cmd as payload_dump_cmd, dump_script as payload_dump_script, encode_fields, parse_prefix,
-    put_u32, tail as payload_tail, HostPrefix, PayloadError, PayloadLayout, HEADER_BYTES,
-    LAYOUT_DOTS3, LAYOUT_EXAONE, LAYOUT_MOTIF3, LAYOUT_QWEN4EXP, LAYOUT_SOLAR,
+    put_u32, record_tokens, tail as payload_tail, HostPrefix, PayloadError, PayloadLayout,
+    HEADER_BYTES, LAYOUT_DOTS3, LAYOUT_EXAONE, LAYOUT_MOTIF3, LAYOUT_QWEN4EXP, LAYOUT_SOLAR,
     MAGIC as PAYLOAD_MAGIC, U32_FIELDS as PAYLOAD_U32_FIELDS, VERSION as PAYLOAD_VERSION,
 };
+pub use ple::default_manifest as qwen_ple_manifest;
 pub use progress::PrefillCheckpoint;
 pub use sample::Sampler;
 pub use serving::{
@@ -379,8 +382,9 @@ struct Inkling2Spans {
 }
 
 /// `check_mtp_draft` for a known artifact: Hy4-flash's DFly2 has five slots
-/// where Hy4.1-flash's DFly2.1 has seven, and Ling-3.1 and 3.2 draft with
-/// their MTP block where 3.3 has DSpark.
+/// where Hy4.1-flash's DFly2.1 has seven, Ling-3.1 and 3.2 draft with their
+/// MTP block where 3.3 has DSpark, and Agnes takes a DFlash2 file where
+/// Qwen3.8 has an MTP layer.
 pub fn check_draft(variant: Variant, family: ModelFamily, draft: i32) -> Result<()> {
     if variant == Variant::Hy4FlashMxq && draft > 5 {
         return Err(Error {
@@ -395,6 +399,12 @@ pub fn check_draft(variant: Variant, family: ModelFamily, draft: i32) -> Result<
         return Err(Error {
             code: 1,
             message: "Ling-3.1 and 3.2 accept at most three recursive draft tokens".into(),
+        });
+    }
+    if variant == Variant::Agnes31ProVq && draft > agnes_vq::dflash2::DRAFTS {
+        return Err(Error {
+            code: 1,
+            message: "Agnes DFlash2 drafts at most seven tokens per block".into(),
         });
     }
     check_mtp_draft(family, draft)
@@ -1353,9 +1363,11 @@ fn cstring_payload_path(path: &Path) -> Result<CString> {
     })
 }
 
+/// Saves from `offset` on, behind a record's head, and reads the tokens back.
 fn save_payload_checked(
     raw: NonNull<ds4_bridge_session>,
     path: &Path,
+    offset: u64,
     expected: &[i32],
     family: ModelFamily,
     ctx: i32,
@@ -1366,6 +1378,7 @@ fn save_payload_checked(
         ds4_bridge_session_save_payload(
             raw.as_ptr(),
             c_path.as_ptr(),
+            offset,
             err.as_mut_ptr() as *mut c_char,
             err.len(),
         )
@@ -1383,12 +1396,13 @@ fn save_payload_checked(
             code: 1,
             message: format!("failed to measure session payload: {e}"),
         })?
-        .len();
-    let prefix = crate::payload::read_prefix_range(&mut file, 0, payload_bytes, family, ctx)
+        .len()
+        .saturating_sub(offset);
+    let prefix = crate::payload::read_prefix_range(&mut file, offset, payload_bytes, family, ctx)
         .map_err(|e| Error {
-            code: 1,
-            message: e.to_string(),
-        })?;
+        code: 1,
+        message: e.to_string(),
+    })?;
     let expected: Vec<u32> = expected.iter().map(|&token| token as u32).collect();
     if prefix.tokens != expected {
         return Err(Error {
@@ -1966,12 +1980,14 @@ impl Model {
         if identified.shape.family == ModelFamily::NaiveN05 {
             naive_open_check(backend, &tuning, mtp_path, dspark_path, distributed)?;
         }
-        // MiMo's and Beam's MTP files are block drafters the native open binds
-        // itself: no sibling bind map.
-        let dflash = matches!(
-            identified.shape.family,
-            ModelFamily::Mimo2 | ModelFamily::BeamVq | ModelFamily::Hy4
-        ) && mtp_path.is_some();
+        // MiMo's, Beam's and Agnes's MTP files are block drafters the native
+        // open binds itself: no sibling bind map.
+        let dflash = (identified.shape.variant == Variant::Agnes31ProVq
+            || matches!(
+                identified.shape.family,
+                ModelFamily::Mimo2 | ModelFamily::BeamVq | ModelFamily::Hy4
+            ))
+            && mtp_path.is_some();
         if identified.shape.family == ModelFamily::Mimo2
             && (backend != Backend::Cuda || distributed.is_some() || dspark_path.is_some())
         {
@@ -1992,7 +2008,13 @@ impl Model {
             if identified.shape.family == ModelFamily::Hy4 {
                 hy4::sidecar::draft(path, hy4::Release::of(identified.shape.variant))?;
             } else if identified.shape.family == ModelFamily::BeamVq {
-                beam_vq::dflash2::inspect(path).map_err(|message| Error { code: 1, message })?;
+                beam_vq::dflash2::CONTRACT
+                    .inspect(path)
+                    .map_err(|message| Error { code: 1, message })?;
+            } else if identified.shape.variant == Variant::Agnes31ProVq {
+                agnes_vq::dflash2::CONTRACT
+                    .inspect(path)
+                    .map_err(|message| Error { code: 1, message })?;
             } else if identified.shape.variant == Variant::Mimo26FlashVq {
                 // Only the release's own DFlash part, hashed with the release.
                 let part = mimo2_vq::drafter_path(&root);
@@ -2267,7 +2289,10 @@ impl Model {
         };
         let mut ffi_plan = pack_bind_plan(&bind_plan, &inventory)?;
         let mut ffi_bind = pack_host_bind_map(&bind_plan)?;
-        let mapping = if Path::new(path).is_dir() || identified.shape.family == ModelFamily::Hy4 {
+        let mapping = if Path::new(path).is_dir()
+            || identified.shape.family == ModelFamily::Hy4
+            || identified.shape.variant == Variant::Agnes31ProVq
+        {
             ShardMapping::Named
         } else {
             ShardMapping::Legacy
@@ -2466,10 +2491,12 @@ impl Model {
             expert_usage: expert_usage.as_ref().map_or(ptr::null(), |u| u.as_ptr()),
         };
         let mut ffi_distributed = distributed.map(pack_distributed).transpose()?;
-        // Every native draw (serial, banks, verify rows) is the Rust sampler.
+        // Every native draw (serial, banks, verify rows) is the Rust sampler,
+        // and so is the choice of the rows that an Agnes trial verifies.
         static HOST_SAMPLER: std::sync::Once = std::sync::Once::new();
         HOST_SAMPLER.call_once(|| unsafe {
             ds4_sys::ds4_bridge_set_host_sampler(Some(sample::host_draw));
+            ds4_sys::ds4_bridge_set_agnes_rows(Some(agnes_vq::dflash2::native_rows));
         });
         // Taken where native took it; a held lock returns an error.
         let instance_lock = instance_lock::acquire()?;
@@ -2979,6 +3006,7 @@ impl Session<'_> {
         if !matches!(
             self.host.family,
             ModelFamily::Step37
+                | ModelFamily::Qwen4Exp
                 | ModelFamily::Gemma4Vq
                 | ModelFamily::Hy4
                 | ModelFamily::Ling3Vl
@@ -4122,7 +4150,7 @@ impl Session<'_> {
         if self.host.family == ModelFamily::Ernie55Vq {
             return self.eval_block_argmax::<8>(first, max_tokens, eos, limit);
         }
-        if self.host.family == ModelFamily::Hy4 {
+        if self.host.family == ModelFamily::Hy4 || self.shape.variant == Variant::Agnes31ProVq {
             return self.eval_block_argmax::<8>(first, max_tokens, eos, limit);
         }
         if self.host.family == ModelFamily::Dots3Note {
@@ -4439,6 +4467,11 @@ impl Session<'_> {
     /// Native writes the full DSV4 file (header + tokens + GPU tail).
     /// Host re-reads the prefix and requires token identity to match the ledger.
     pub fn save_payload(&self, path: impl AsRef<Path>) -> Result<()> {
+        self.save_payload_at(path, 0)
+    }
+
+    /// The same in place of what the file holds from `offset` on.
+    pub fn save_payload_at(&self, path: impl AsRef<Path>, offset: u64) -> Result<()> {
         if !self.host.valid {
             return Err(Error {
                 code: 1,
@@ -4448,6 +4481,7 @@ impl Session<'_> {
         save_payload_checked(
             self.raw,
             path.as_ref(),
+            offset,
             self.host.tokens(),
             self.host.family,
             self.host.ctx,
@@ -5418,6 +5452,30 @@ mod tests {
         errlen: usize,
     ) -> i32 {
         ds4_bridge_step37_trial(s, first, max, tokens, target, cap, err, errlen)
+    }
+
+    #[no_mangle]
+    unsafe extern "C" fn ds4_bridge_agnes_trial(
+        s: *mut ds4_bridge_session,
+        first: i32,
+        max: i32,
+        tokens: *mut i32,
+        target: *mut i32,
+        cap: i32,
+        err: *mut c_char,
+        errlen: usize,
+    ) -> i32 {
+        ds4_bridge_step37_trial(s, first, max, tokens, target, cap, err, errlen)
+    }
+
+    #[no_mangle]
+    extern "C" fn ds4_bridge_agnes_commit(
+        s: *mut ds4_bridge_session,
+        keep: i32,
+        err: *mut c_char,
+        errlen: usize,
+    ) -> i32 {
+        ds4_bridge_step37_commit(s, keep, err, errlen)
     }
 
     #[no_mangle]

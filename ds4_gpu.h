@@ -1757,6 +1757,7 @@ int ds4_gpu_qwen4exp_qsa_pool_blocks_tensor(
         uint64_t                model_size,
         uint64_t                norm_weight_offset,
         uint32_t                first_block,
+        uint32_t                raw_block0, /* block of raw_key_cache's first row */
         uint32_t                n_blocks,
         uint32_t                block_cap,
         uint32_t                ratio,
@@ -1825,6 +1826,7 @@ int ds4_gpu_qwen4exp_vision_patch_position_tensor(
         uint64_t              model_size,
         uint64_t              patch_bias_offset,
         uint64_t              position_weight_offset,
+        uint32_t              position_type, /* GGUF Q8_0 or BF16 */
         const ds4_gpu_tensor *position_indices,
         const ds4_gpu_tensor *position_weights,
         uint32_t              rows,

@@ -18,7 +18,7 @@ use ds4_sys::{
     ds4_bridge_batch_ctx_bank_save_payload, ds4_bridge_batch_ctx_bank_snapshot,
     ds4_bridge_batch_ctx_create_fit, ds4_bridge_batch_ctx_destroy,
     ds4_bridge_batch_ctx_generate_static, ds4_bridge_batch_ctx_max_seq,
-    ds4_bridge_batch_ctx_raw_cap, ds4_bridge_batch_ctx_seq_cap,
+    ds4_bridge_batch_ctx_partial_keep, ds4_bridge_batch_ctx_raw_cap, ds4_bridge_batch_ctx_seq_cap,
     ds4_bridge_batch_ctx_supports_partial_reuse, ds4_bridge_batch_ctx_trim_free,
     ds4_bridge_cont_request, ds4_bridge_cont_stats, ds4_bridge_continuous_generate,
     ds4_bridge_qwen_image_input,
@@ -231,7 +231,10 @@ unsafe extern "C" fn tramp_admit(ud: *mut c_void, req: *mut ds4_bridge_cont_requ
     r.sample_exclude = a.exclude_eos.then_some(tramp_sample_exclude);
     r.step_accept = Some(if t.family == crate::ModelFamily::IQuestQ1 {
         crate::iquest::accept_banked
-    } else if t.family == crate::ModelFamily::Hy4 {
+    } else if matches!(
+        t.family,
+        crate::ModelFamily::Hy4 | crate::ModelFamily::Qwen4Exp
+    ) {
         crate::step37_mtp::accept_banked::<8>
     } else if t.family == crate::ModelFamily::NaiveN05 {
         crate::naive_mtp::accept_banked
@@ -431,6 +434,12 @@ impl BatchCtx<'_> {
         unsafe { ds4_bridge_batch_ctx_supports_partial_reuse(self.raw.as_ptr()) != 0 }
     }
 
+    /// Of the first `cut` tokens `bank` shares with a prompt of `prompt`
+    /// tokens, how many a partial claim keeps.
+    pub fn partial_keep(&self, bank: i32, cut: i32, prompt: i32) -> i32 {
+        unsafe { ds4_bridge_batch_ctx_partial_keep(self.raw.as_ptr(), bank, cut, prompt) }
+    }
+
     pub fn trim_free(&mut self, want_bytes: u64) -> u64 {
         unsafe { ds4_bridge_batch_ctx_trim_free(self.raw.as_ptr(), want_bytes) }
     }
@@ -620,6 +629,16 @@ impl BatchCtx<'_> {
     }
 
     pub fn save_bank_payload(&self, bank: i32, path: impl AsRef<Path>) -> Result<()> {
+        self.save_bank_payload_at(bank, path, 0)
+    }
+
+    /// The same in place of what the file holds from `offset` on.
+    pub fn save_bank_payload_at(
+        &self,
+        bank: i32,
+        path: impl AsRef<Path>,
+        offset: u64,
+    ) -> Result<()> {
         let c_path = cstring_payload_path(path.as_ref())?;
         let mut err = [0u8; 512];
         let rc = unsafe {
@@ -627,6 +646,7 @@ impl BatchCtx<'_> {
                 self.raw.as_ptr(),
                 bank,
                 c_path.as_ptr(),
+                offset,
                 err.as_mut_ptr() as *mut c_char,
                 err.len(),
             )
@@ -833,6 +853,16 @@ mod tests {
     }
 
     #[no_mangle]
+    unsafe extern "C" fn ds4_bridge_batch_ctx_partial_keep(
+        _c: *mut ds4_bridge_batch_ctx,
+        _bank: c_int,
+        cut: c_int,
+        _prompt: c_int,
+    ) -> c_int {
+        cut
+    }
+
+    #[no_mangle]
     unsafe extern "C" fn ds4_bridge_batch_ctx_trim_free(
         _c: *mut ds4_bridge_batch_ctx,
         want_bytes: u64,
@@ -867,9 +897,11 @@ mod tests {
         _c: *mut ds4_bridge_batch_ctx,
         bank: i32,
         path: *const c_char,
+        offset: u64,
         _err: *mut c_char,
         _errlen: usize,
     ) -> c_int {
+        assert_eq!(offset, 0);
         SAVE_BANK.with(|seen| seen.set(bank));
         std::fs::write(CStr::from_ptr(path).to_string_lossy().as_ref(), b"BANK").is_err() as i32
     }

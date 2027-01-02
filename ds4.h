@@ -718,6 +718,10 @@ int  ds4_batch_ctx_seq_cap(const ds4_batch_ctx *ctx);
  * with no safe base degrades to cold.  Exact-frontier reuse is separate.
  * Returns false for NULL. */
 bool ds4_batch_ctx_supports_partial_reuse(const ds4_batch_ctx *ctx);
+/* Of the first `cut` tokens a bank shares with a prompt of `prompt` tokens, how
+ * many a partial claim keeps: the last checkpoint's on Qwen4Exp, 0 without one.
+ * Other families answer `cut`, and their admission decides. */
+int ds4_batch_ctx_partial_keep(ds4_batch_ctx *ctx, int bank, int cut, int prompt);
 /* Batched generation over a persistent context (W4); same semantics as
  * ds4_engine_batched_generate_ex but reuses ctx's graph + slabs.  n <= ctx max_seq,
  * Σ(prompt len) <= ctx max_total_tokens. Returns 0 on success. */
@@ -1502,6 +1506,15 @@ int ds4_session_naive_commit(ds4_session *s, int keep, char *err, size_t errlen)
 int ds4_session_beam_trial(ds4_session *s, int first, int max_tokens,
                            int *tokens, int *target, int cap, char *err, size_t errlen);
 int ds4_session_beam_commit(ds4_session *s, int keep, char *err, size_t errlen);
+// Agnes DFlash2: the same contract, up to seven proposals.
+int ds4_session_agnes_trial(ds4_session *s, int first, int max_tokens,
+                            int *tokens, int *target, int cap, char *err, size_t errlen);
+int ds4_session_agnes_commit(ds4_session *s, int keep, char *err, size_t errlen);
+/* The host's choice of rows for a trial's pass, 1 to n + 1: the anchor and the
+ * proposals worth theirs. ahead[i] is how far proposal i was ahead of the
+ * drafter's second choice. Without one a trial verifies all n. */
+typedef uint32_t (*ds4_agnes_rows_fn)(const float *ahead, uint32_t n);
+void ds4_set_agnes_rows(ds4_agnes_rows_fn fn);
 /* MiniMax DSpark: the same trial/commit contract over the release's drafter
  * part (block of 7: up to six proposals). */
 int ds4_session_minimax_trial(ds4_session *s, int first, int max_tokens,

@@ -374,14 +374,13 @@ pub(crate) fn write_stream(
     result
 }
 
-pub(crate) fn stage_stream(
+/// A new file beside `path` that holds a record up to its payload.
+pub(crate) fn stage_head(
     path: &Path,
     header: &Header,
     text: &[u8],
-    payload: &mut impl Read,
     payload_bytes: u64,
-    trailer: &[u8],
-) -> Result<PathBuf, FormatError> {
+) -> Result<(PathBuf, fs::File), FormatError> {
     if text.len() > u32::MAX as usize {
         return Err(FormatError::TextLenMismatch);
     }
@@ -401,30 +400,69 @@ pub(crate) fn stage_stream(
             Err(e) => return Err(FormatError::Io(e)),
         }
     };
+    let mut head = fixed_header(header, payload_bytes).to_vec();
+    head.extend_from_slice(&(text.len() as u32).to_le_bytes());
+    if let Err(error) = f.write_all(&head).and_then(|()| f.write_all(text)) {
+        let _ = fs::remove_file(&tmp);
+        return Err(FormatError::Io(error));
+    }
+    Ok((tmp, f))
+}
+
+fn fixed_header(header: &Header, payload_bytes: u64) -> [u8; FIXED_HEADER] {
+    fill_header(
+        header.model_id,
+        header.quant_bits,
+        header.reason,
+        header.ext_flags,
+        header.tokens,
+        header.hits,
+        header.ctx_size,
+        header.created_at,
+        header.last_used,
+        payload_bytes,
+    )
+}
+
+/// Ends a staged record whose payload was appended behind its head: the
+/// trailer, then the header that counts the payload. Returns the file's size.
+pub(crate) fn finish_head(
+    tmp: &Path,
+    header: &mut Header,
+    trailer: &[u8],
+) -> Result<u64, FormatError> {
+    let mut f = fs::OpenOptions::new().write(true).open(tmp)?;
+    let end = f.seek(SeekFrom::End(0))?;
+    header.payload_bytes = end
+        .checked_sub((FIXED_HEADER + 4) as u64 + u64::from(header.text_bytes))
+        .ok_or(FormatError::Truncated)?;
+    f.write_all(trailer)?;
+    f.seek(SeekFrom::Start(0))?;
+    f.write_all(&fixed_header(header, header.payload_bytes))?;
+    let size = end + trailer.len() as u64;
+    if header.payload_bytes > PAYLOAD_WRITEBACK_BYTES {
+        payload_writeback(&f, 0, size)?;
+    }
+    f.sync_all()?;
+    Ok(size)
+}
+
+pub(crate) fn stage_stream(
+    path: &Path,
+    header: &Header,
+    text: &[u8],
+    payload: &mut impl Read,
+    payload_bytes: u64,
+    trailer: &[u8],
+) -> Result<PathBuf, FormatError> {
+    let (tmp, mut f) = stage_head(path, header, text, payload_bytes)?;
     let result: Result<(), FormatError> = (|| {
-        let h = fill_header(
-            header.model_id,
-            header.quant_bits,
-            header.reason,
-            header.ext_flags,
-            header.tokens,
-            header.hits,
-            header.ctx_size,
-            header.created_at,
-            header.last_used,
-            payload_bytes,
-        );
-        f.write_all(&h)?;
-        let mut raw_text_bytes = [0u8; 4];
-        le_put32(&mut raw_text_bytes, text.len() as u32);
-        f.write_all(&raw_text_bytes)?;
-        f.write_all(text)?;
         // Large checkpoints trade periodic writeback latency for bounded dirty
         // output cache. Small payloads retain their single-copy/flush path.
         let bounded = payload_bytes > PAYLOAD_WRITEBACK_BYTES;
         let mut remaining = payload_bytes;
         let mut writeback_start = 0;
-        let mut writeback_end = (FIXED_HEADER + raw_text_bytes.len() + text.len()) as u64;
+        let mut writeback_end = (FIXED_HEADER + 4 + text.len()) as u64;
         while remaining > PAYLOAD_WRITEBACK_BYTES {
             let copied = io::copy(&mut (&mut *payload).take(PAYLOAD_WRITEBACK_BYTES), &mut f)?;
             if copied != PAYLOAD_WRITEBACK_BYTES {

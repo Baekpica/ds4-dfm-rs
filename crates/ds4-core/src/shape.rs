@@ -152,6 +152,7 @@ pub enum Variant {
     Glm54Vq = 32,
     Hy41FlashVq = 33,
     Ling33FlashVq = 34,
+    Agnes31ProVq = 35,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -436,6 +437,7 @@ pub fn shape_for_variant(v: Variant) -> Shape {
         Variant::Kexaone236B => SHAPE_KEXAONE_236B,
         Variant::Dots3NotePrev => SHAPE_DOTS3_NOTE_PREV,
         Variant::Qwen38FlashNext => SHAPE_QWEN38_FLASH_NEXT,
+        Variant::Agnes31ProVq => SHAPE_AGNES31_PRO_VQ,
         Variant::Glm53Flash => SHAPE_GLM53_FLASH,
         Variant::Glm53FlashVq => SHAPE_GLM53_VQ,
         Variant::K2Horizon375B => SHAPE_K2_HORIZON_375B,
@@ -1087,6 +1089,16 @@ pub const SHAPE_QWEN38_FLASH_NEXT: Shape = Shape {
     rope_yarn_beta_slow: 0.0,
     compress_rope_freq_base: 0.0,
     rope_orig_ctx: 262144,
+};
+
+/// Agnes-3.1-Pro: Qwen3.8-Flash-Next's blocks, 56 of them, without the MTP one.
+pub(crate) const SHAPE_AGNES31_PRO_VQ: Shape = Shape {
+    name: "Agnes-3.1-Pro-VQ",
+    variant: Variant::Agnes31ProVq,
+    n_layer: 56,
+    n_nextn_predict: 0,
+    n_full_attn_count: 14,
+    ..SHAPE_QWEN38_FLASH_NEXT
 };
 
 /// Prism Bonsai 2 27B (qwen35). A dense trunk: 3 of every 4 layers are gated

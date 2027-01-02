@@ -82,6 +82,8 @@ freeze or permission to bind native internals.
 | `ds4_bridge_ling33_propose` | Ling-3.3 DSpark drafts for the next trial; borrowed output of each proposal's probability, their count, 0 without a drafter and -1 on failure |
 | `ds4_bridge_ling31_commit` | keep the accepted prefix of the pending trial; reject rows roll back without re-forward |
 | `ds4_bridge_gemma4_trial` / `ds4_bridge_gemma4_commit` | verify assistant proposals against the target, then publish the logits, hidden row and KV frontier for the prefix Rust keeps |
+| `ds4_bridge_agnes_trial` / `ds4_bridge_agnes_commit` | DFlash 2 proposals and one pass over as many as are worth their row, borrowed token/target outputs; commit advances the recurrent state by the kept rows |
+| `ds4_bridge_set_agnes_rows` | `ds4_set_agnes_rows`: process-wide host choice of those rows from the proposals' margins, for serial and banked trials; NULL verifies every proposal |
 | `ds4_bridge_session_argmax` | greedy next id |
 | `ds4_bridge_session_ctx` | session context length |
 | `ds4_bridge_session_rewind` | `ds4_session_rewind` |
@@ -89,8 +91,9 @@ freeze or permission to bind native internals.
 | `ds4_bridge_session_generation` | Inc 5a content generation |
 | `ds4_bridge_session_prefill_cap` | chunk cap used by the native graph |
 | `ds4_bridge_session_sync_keep` | rows a sync keeps of the live state (common prefix the family can resume); -1: extension only |
+| `ds4_bridge_batch_ctx_partial_keep` | of a claim on a bank's first `cut` tokens, those a fork or resume keeps: a recurrent family's newest checkpoint at or below it, 0 without one; `cut` elsewhere |
 | `ds4_bridge_session_set_spec_sampler` | `ds4_session_set_spec_sampler`: speculative trials hand their verify rows to the host's `verify` callback (sample-and-match) until cleared (NULL); `ud` must outlive those trials |
-| `ds4_bridge_session_save_payload` | path wrapper over `ds4_session_save_payload` (native writes header+tokens+GPU tail) |
+| `ds4_bridge_session_save_payload` | path wrapper over `ds4_session_save_payload` + `offset` (native writes header+tokens+GPU tail from there on with direct I/O, so a record's head can be there first; a failed save leaves the file `offset` bytes long) |
 | `ds4_bridge_session_load_payload` | path wrapper; `payload_bytes` = file size |
 | `ds4_bridge_session_load_payload_range` | path + checked `offset`/`length`; native consumes exactly that embedded DSV4 range |
 | `ds4_bridge_spec_snapshot` | cumulative process-global draft/hit/quench counters; individually atomic reads into caller-owned POD |

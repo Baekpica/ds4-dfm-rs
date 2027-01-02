@@ -482,7 +482,8 @@ trait SerialKvIo {
     ) -> Result<(), GenerateError> {
         self.sync(tokens)
     }
-    fn save_payload(&mut self, path: &Path) -> Result<(), GenerateError>;
+    /// Saves from the file's `offset` on, behind a record's head.
+    fn save_payload(&mut self, path: &Path, offset: u64) -> Result<(), GenerateError>;
     fn load_payload_range(
         &mut self,
         path: &Path,
@@ -493,28 +494,38 @@ trait SerialKvIo {
 }
 
 #[cfg(any(feature = "native", test))]
-fn write_checkpoint(
+/// Writes one record. `save_payload` takes its file and the payload's offset.
+pub(crate) fn write_checkpoint(
     store: &mut KvStore,
     header: KvHeader,
     text: &[u8],
     trailer: &[u8],
-    save_payload: impl FnOnce(&Path) -> Result<(), GenerateError>,
+    save_payload: impl FnOnce(&Path, u64) -> Result<(), GenerateError>,
 ) -> Result<(), GenerateError> {
-    if store
-        .reuse_compatible(header.clone(), text, trailer)
-        .map_err(|error| GenerateError::Engine(error.to_string()))?
-        .is_some()
-    {
-        return Ok(());
-    }
-    let payload = store
-        .payload_temp()
+    let staged = store
+        .stage_record(header, text, trailer)
         .map_err(|error| GenerateError::Engine(error.to_string()))?;
-    save_payload(payload.path())?;
+    let Some(staged) = staged else {
+        return Ok(());
+    };
+    save_payload(staged.path(), staged.offset())?;
     store
-        .write_payload_file(header, text, payload.path(), trailer)
+        .commit_record(staged, text)
         .map_err(|error| GenerateError::Engine(error.to_string()))?;
     Ok(())
+}
+
+/// What native code does with a payload's file.
+#[cfg(test)]
+pub(crate) fn put_payload(path: &Path, offset: u64, payload: &[u8]) -> Result<(), GenerateError> {
+    let put = std::fs::OpenOptions::new()
+        .append(true)
+        .open(path)
+        .and_then(|mut file| {
+            file.set_len(offset)?;
+            file.write_all(payload)
+        });
+    put.map_err(|error| GenerateError::Engine(error.to_string()))
 }
 
 #[cfg(any(feature = "native", test))]
@@ -610,7 +621,9 @@ fn try_store_live(
     let mut header = kv_header(model_id, quant_bits, ctx, tokens);
     header.reason = reason;
     header.ext_flags = ext_flags;
-    write_checkpoint(store, header, &text, &trailer, |path| io.save_payload(path))?;
+    write_checkpoint(store, header, &text, &trailer, |path, at| {
+        io.save_payload(path, at)
+    })?;
     Ok(true)
 }
 
@@ -918,9 +931,9 @@ fn disk_sync_template(
                 io.checkpoint_trailer(&text),
             ) {
                 let header = kv_header(model_id, quant_bits, ctx, prefix.len() as u32);
-                if let Err(error) =
-                    write_checkpoint(store, header, &text, &trailer, |path| io.save_payload(path))
-                {
+                if let Err(error) = write_checkpoint(store, header, &text, &trailer, |path, at| {
+                    io.save_payload(path, at)
+                }) {
                     eprintln!("ds4-server-rs: history KV checkpoint failed: {error}");
                 }
             }
@@ -4521,9 +4534,9 @@ impl SerialKvIo for NativeSerialKvIo<'_, '_, '_, '_> {
                 };
                 let mut header = kv_header(model_id, quant_bits, ctx, token_count);
                 header.reason = KvReason::Continued;
-                match write_checkpoint(store, header, &text, &trailer, |path| {
+                match write_checkpoint(store, header, &text, &trailer, |path, offset| {
                     checkpoint
-                        .save_payload(path)
+                        .save_payload_at(path, offset)
                         .map_err(|error| GenerateError::Engine(error.to_string()))
                 }) {
                     Ok(()) => {
@@ -4542,9 +4555,9 @@ impl SerialKvIo for NativeSerialKvIo<'_, '_, '_, '_> {
         result
     }
 
-    fn save_payload(&mut self, path: &Path) -> Result<(), GenerateError> {
+    fn save_payload(&mut self, path: &Path, offset: u64) -> Result<(), GenerateError> {
         self.session
-            .save_payload(path)
+            .save_payload_at(path, offset)
             .map_err(|error| GenerateError::Engine(error.to_string()))
     }
 
@@ -4579,6 +4592,8 @@ fn serial_mtp_ready(family: ds4_core::ModelFamily, sidecar: bool, dots3: bool, d
         ds4_core::ModelFamily::Dots3Note => dots3,
         ds4_core::ModelFamily::Xing41Vq => draft == 1,
         ds4_core::ModelFamily::Hy4 => sidecar && ds4_core::check_mtp_draft(family, draft).is_ok(),
+        // Agnes's DFlash2 file; Qwen's own layer drafts in the bank driver.
+        ds4_core::ModelFamily::Qwen4Exp => sidecar && draft > 1,
         ds4_core::ModelFamily::Inkling
         | ds4_core::ModelFamily::Step37
         | ds4_core::ModelFamily::NaiveN05 => sidecar,
@@ -5696,7 +5711,7 @@ mod disk_sync_tests {
             Ok(())
         }
 
-        fn save_payload(&mut self, path: &Path) -> Result<(), GenerateError> {
+        fn save_payload(&mut self, path: &Path, offset: u64) -> Result<(), GenerateError> {
             self.events.push("save");
             self.save_calls += 1;
             self.saved_prefixes.push(self.live.clone());
@@ -5705,7 +5720,7 @@ mod disk_sync_tests {
                     "injected payload save failure".into(),
                 ));
             }
-            fs::write(path, b"current-payload").map_err(|e| GenerateError::Engine(e.to_string()))
+            super::put_payload(path, offset, b"current-payload")
         }
 
         fn load_payload_range(

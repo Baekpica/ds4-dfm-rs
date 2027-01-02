@@ -76,6 +76,11 @@ impl crate::Session<'_> {
                 ds4_sys::ds4_bridge_hy4_trial as Trial,
                 ds4_sys::ds4_bridge_hy4_commit as Commit,
             )
+        } else if self.shape.variant == crate::Variant::Agnes31ProVq {
+            (
+                ds4_sys::ds4_bridge_agnes_trial as Trial,
+                ds4_sys::ds4_bridge_agnes_commit as Commit,
+            )
         } else {
             (
                 ds4_sys::ds4_bridge_step37_trial as Trial,

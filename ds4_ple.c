@@ -1,4 +1,5 @@
 #include "ds4_ple.h"
+#include "ds4_ple_ring.h"
 #include "native/bridge/ds4_host_load.h"
 
 #include <errno.h>
@@ -29,6 +30,11 @@
 #define DS4_PLE_FP8_SCALE_BITS 0x3951u
 #define DS4_PLE_ROWS_PER_PART UINT64_C(2500012)
 #define DS4_PLE_PARTS_PER_FILE 32u
+/* Reads in flight of an io_uring worker.  Two reach what one NVMe drive
+ * serves: 740K pages a second, against 470K by 64 blocking readers. */
+#define DS4_PLE_RINGS 2u
+#define DS4_PLE_RING_DEPTH 128u
+#define DS4_PLE_RING_BATCH 8u
 
 typedef struct {
     uint32_t logical_part;
@@ -1395,82 +1401,167 @@ static void cache_release(ds4_ple_store *store, uint32_t slot_index) {
     pthread_mutex_unlock(&store->mutex);
 }
 
+/* A page read, from the queue to its slot. */
+typedef struct {
+    ds4_ple_work_item item;
+    uint8_t *data;
+    uint32_t file_index;
+    uint64_t page_offset;
+    uint64_t started;
+} ds4_ple_read;
+
+static ds4_ple_read cache_take_locked(ds4_ple_store *store) {
+    const ds4_ple_work_item item = store->queue[store->queue_head];
+    store->queue_head = (store->queue_head + 1u) % store->layout.cache_slots;
+    store->queue_count--;
+    const ds4_ple_cache_slot *slot = &store->slots[item.slot];
+    return (ds4_ple_read){item, slot->data, slot->file_index, slot->page_offset,
+                          store->latency_stats ? ple_now_ns() : 0};
+}
+
+/* The blocking read; returns 0 or an errno. */
+static int cache_read_page(const ds4_ple_store *store, const ds4_ple_read *read) {
+    ssize_t got;
+    do {
+        got = pread(store->physical[read->file_index].fd, read->data,
+                    DS4_PLE_PAGE_BYTES, (off_t)read->page_offset);
+    } while (got < 0 && errno == EINTR);
+    return got == (ssize_t)DS4_PLE_PAGE_BYTES ? 0 : (got < 0 ? errno : EIO);
+}
+
+static void cache_drop_page(const ds4_ple_store *store, const ds4_ple_read *read) {
+#ifdef POSIX_FADV_DONTNEED
+    const ds4_ple_physical_file *file = &store->physical[read->file_index];
+    if (!file->direct_io)
+        (void)posix_fadvise(file->fd, (off_t)read->page_offset,
+                            DS4_PLE_PAGE_BYTES, POSIX_FADV_DONTNEED);
+#else
+    (void)store;
+    (void)read;
+#endif
+}
+
+static void cache_finish_locked(ds4_ple_store *store, const ds4_ple_read *read,
+                                int saved, uint64_t finished) {
+    ds4_ple_cache_slot *slot = &store->slots[read->item.slot];
+    if (slot->generation == read->item.generation &&
+        slot->state == DS4_PLE_PAGE_LOADING) {
+        store->stats.read_operations++;
+        if (store->latency_stats) {
+            const uint64_t elapsed =
+                finished >= read->started ? finished - read->started : 0;
+            uint64_t second =
+                (finished - store->opened_ns) / UINT64_C(1000000000);
+            if (second > 255u) second = 255u;
+            store->stats.timeline_reads[second]++;
+            store->stats.read_latency_samples++;
+            store->stats.read_nanoseconds_total += elapsed;
+            if (elapsed > store->stats.read_nanoseconds_max)
+                store->stats.read_nanoseconds_max = elapsed;
+            store->stats.read_latency_histogram[
+                ds4_ple_latency_bucket(elapsed)]++;
+        }
+        if (saved == 0) {
+            slot->state = DS4_PLE_PAGE_READY;
+            store->stats.physical_bytes += DS4_PLE_PAGE_BYTES;
+        } else {
+            slot->state = DS4_PLE_PAGE_ERROR;
+            slot->error_number = saved;
+            store->stats.read_errors++;
+        }
+    }
+    if (slot->awaited || store->set_waiters)
+        pthread_cond_broadcast(&store->state_cond);
+}
+
 static void *cache_worker(void *opaque) {
     ds4_ple_store *store = opaque;
+    pthread_mutex_lock(&store->mutex);
     for (;;) {
-        pthread_mutex_lock(&store->mutex);
         while (!store->stopping && store->queue_count == 0)
             pthread_cond_wait(&store->work_cond, &store->mutex);
-        if (store->stopping) {
-            pthread_mutex_unlock(&store->mutex);
-            return NULL;
-        }
-        const ds4_ple_work_item item =
-            store->queue[store->queue_head];
-        store->queue_head =
-            (store->queue_head + 1u) % store->layout.cache_slots;
-        store->queue_count--;
-        ds4_ple_cache_slot *slot = &store->slots[item.slot];
-        const uint32_t file_index = slot->file_index;
-        const uint64_t page_offset = slot->page_offset;
-        uint8_t *data = slot->data;
+        if (store->stopping) break;
+        const ds4_ple_read read = cache_take_locked(store);
         pthread_mutex_unlock(&store->mutex);
 
-        const uint64_t read_started =
-            store->latency_stats ? ple_now_ns() : 0;
-        ssize_t got;
-        do {
-            got = pread(store->physical[file_index].fd, data,
-                        DS4_PLE_PAGE_BYTES, (off_t)page_offset);
-        } while (got < 0 && errno == EINTR);
-        const uint64_t read_finished =
-            store->latency_stats ? ple_now_ns() : 0;
-        const uint64_t read_elapsed =
-            read_finished >= read_started
-                ? read_finished - read_started : 0;
-        const int saved =
-            got == (ssize_t)DS4_PLE_PAGE_BYTES
-                ? 0
-                : (got < 0 ? errno : EIO);
-#ifdef POSIX_FADV_DONTNEED
-        if (!store->physical[file_index].direct_io)
-            (void)posix_fadvise(store->physical[file_index].fd,
-                                (off_t)page_offset,
-                                DS4_PLE_PAGE_BYTES,
-                                POSIX_FADV_DONTNEED);
-#endif
+        const int saved = cache_read_page(store, &read);
+        const uint64_t finished = store->latency_stats ? ple_now_ns() : 0;
+        cache_drop_page(store, &read);
 
         pthread_mutex_lock(&store->mutex);
-        slot = &store->slots[item.slot];
-        if (slot->generation == item.generation &&
-            slot->state == DS4_PLE_PAGE_LOADING) {
-            store->stats.read_operations++;
-            if (store->latency_stats) {
-                uint64_t second =
-                    (read_finished - store->opened_ns) / UINT64_C(1000000000);
-                if (second > 255u) second = 255u;
-                store->stats.timeline_reads[second]++;
-                store->stats.read_latency_samples++;
-                store->stats.read_nanoseconds_total += read_elapsed;
-                if (read_elapsed > store->stats.read_nanoseconds_max)
-                    store->stats.read_nanoseconds_max = read_elapsed;
-                store->stats.read_latency_histogram[
-                    ds4_ple_latency_bucket(read_elapsed)]++;
-            }
-            if (saved == 0) {
-                slot->state = DS4_PLE_PAGE_READY;
-                store->stats.physical_bytes += DS4_PLE_PAGE_BYTES;
-            } else {
-                slot->state = DS4_PLE_PAGE_ERROR;
-                slot->error_number = saved;
-                store->stats.read_errors++;
-            }
-        }
-        if (slot->awaited || store->set_waiters)
-            pthread_cond_broadcast(&store->state_cond);
-        pthread_mutex_unlock(&store->mutex);
+        cache_finish_locked(store, &read, saved, finished);
     }
+    pthread_mutex_unlock(&store->mutex);
+    return NULL;
 }
+
+#ifdef DS4_PLE_HAS_RING
+/* One lock for the pages that came and for those that go next:
+ *
+ *   finish, take | push | sleep until some of the reads in flight are done */
+static void *cache_ring_worker(void *opaque) {
+    ds4_ple_store *store = opaque;
+    ple_ring ring;
+    if (!ple_ring_open(&ring, DS4_PLE_RING_DEPTH)) return cache_worker(store);
+    ds4_ple_read reads[DS4_PLE_RING_DEPTH];
+    uint32_t idle[DS4_PLE_RING_DEPTH], done[DS4_PLE_RING_DEPTH];
+    int saved[DS4_PLE_RING_DEPTH];
+    uint32_t n_idle = 0, n_done = 0;
+    while (n_idle < DS4_PLE_RING_DEPTH) { idle[n_idle] = n_idle; n_idle++; }
+
+    for (;;) {
+        const uint64_t finished =
+            n_done && store->latency_stats ? ple_now_ns() : 0;
+        pthread_mutex_lock(&store->mutex);
+        for (uint32_t i = 0; i < n_done; i++) {
+            cache_finish_locked(store, &reads[done[i]], saved[i], finished);
+            idle[n_idle++] = done[i];
+        }
+        while (!store->stopping && store->queue_count == 0 &&
+               n_idle == DS4_PLE_RING_DEPTH)
+            pthread_cond_wait(&store->work_cond, &store->mutex);
+        const uint32_t before = n_idle;
+        while (!store->stopping && store->queue_count && n_idle)
+            reads[idle[--n_idle]] = cache_take_locked(store);
+        pthread_mutex_unlock(&store->mutex);
+
+        for (uint32_t i = n_idle; i < before; i++) {
+            const ds4_ple_read *read = &reads[idle[i]];
+            ple_ring_push(&ring, store->physical[read->file_index].fd, read->data,
+                          DS4_PLE_PAGE_BYTES, read->page_offset, idle[i]);
+        }
+        /* Pages belong to the kernel until their reads are done. */
+        const uint32_t flying = DS4_PLE_RING_DEPTH - n_idle;
+        if (!flying) break;
+        const bool woke = ple_ring_wait(&ring, 1u + flying / DS4_PLE_RING_BATCH);
+        uint32_t tag;
+        int got;
+        for (n_done = 0; woke && ple_ring_pop(&ring, &tag, &got); n_done++) {
+            /* The blocking read repeats a short or failed one and names its error. */
+            done[n_done] = tag;
+            saved[n_done] = got == (int)DS4_PLE_PAGE_BYTES
+                ? 0 : cache_read_page(store, &reads[tag]);
+            cache_drop_page(store, &reads[tag]);
+        }
+        if (!woke) {
+            fprintf(stderr, "ds4: io_uring failed under the PLE cache: %s\n",
+                    strerror(errno));
+            abort();
+        }
+    }
+    ple_ring_close(&ring);
+    return NULL;
+}
+
+static bool cache_rings_work(void) {
+    const char *value = getenv("DS4_PLE_IO_URING");
+    ple_ring ring;
+    if ((value && strcmp(value, "0") == 0) ||
+        !ple_ring_open(&ring, DS4_PLE_RING_DEPTH)) return false;
+    ple_ring_close(&ring);
+    return true;
+}
+#endif
 
 static bool resolve_row(ds4_ple_store *store, uint64_t global_row,
                         uint32_t *file_index, uint64_t *file_offset,
@@ -1666,6 +1757,7 @@ static ds4_ple_store *store_start(ds4_ple_store *store, size_t slots,
     store->layout.cache_bytes =
         slots * DS4_PLE_PAGE_BYTES;
     store->layout.worker_count = worker_count;
+    uint32_t threads = worker_count;
     store->set_count =
         (uint32_t)slots / DS4_PLE_CACHE_WAYS;
     if (posix_memalign(&store->cache_memory,
@@ -1676,7 +1768,8 @@ static ds4_ple_store *store_start(ds4_ple_store *store, size_t slots,
         !(store->queue =
               calloc(slots, sizeof(*store->queue))) ||
         !(store->workers =
-              calloc(worker_count, sizeof(*store->workers)))) {
+              calloc(worker_count > DS4_PLE_RINGS ? worker_count : DS4_PLE_RINGS,
+                     sizeof(*store->workers)))) {
         ple_error(error, error_size,
                   "cannot allocate bounded PLE cache");
         store_destroy(store);
@@ -1708,10 +1801,16 @@ static ds4_ple_store *store_start(ds4_ple_store *store, size_t slots,
         return NULL;
     }
     store->state_cond_ready = true;
-    for (uint32_t i = 0; i < worker_count; i++) {
+    void *(*worker)(void *) = cache_worker;
+#ifdef DS4_PLE_HAS_RING
+    if (cache_rings_work()) {
+        worker = cache_ring_worker;
+        threads = DS4_PLE_RINGS;
+    }
+#endif
+    for (uint32_t i = 0; i < threads; i++) {
         const int rc =
-            pthread_create(&store->workers[i], NULL,
-                           cache_worker, store);
+            pthread_create(&store->workers[i], NULL, worker, store);
         if (rc != 0) {
             ple_error(error, error_size,
                       "cannot create PLE I/O worker: %s",

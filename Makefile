@@ -328,7 +328,7 @@ ds4.o: ds4.c $(GEMMA4_NATIVE_INCS) $(NAIVE_NATIVE_INCS) $(IQUEST_NATIVE_INCS) ds
 # Not linked into the C oracles. Phase 3 shadows link this object plus CORE_OBJS.
 rust-bridge: native/bridge/ds4_bridge.o
 
-native/bridge/ds4_bridge.o: native/bridge/ds4_bridge.c native/bridge/ds4_bridge.h native/bridge/ds4_host_load.h ds4.h ds4_distributed.h ds41_forward.h
+native/bridge/ds4_bridge.o: native/bridge/ds4_bridge.c native/bridge/ds4_bridge.h native/bridge/ds4_host_load.h native/bridge/ds4_payload_file.h ds4.h ds4_distributed.h ds41_forward.h
 	$(CC) $(CFLAGS) -I. $(DEPFLAGS) -c -o $@ native/bridge/ds4_bridge.c
 
 # Phase 9: Rust host is the default name. Cargo [[bin]] stays *-rs;
@@ -590,7 +590,7 @@ test-ds41-vision-gate:
 	python3 tests/test_ds41_vision_stage.py
 	python3 tests/test_ds41_vision_gate.py
 
-tests/test_ds41_bridge_lifetime: tests/test_ds41_bridge_lifetime.c native/bridge/ds4_bridge.c native/bridge/ds4_bridge.h
+tests/test_ds41_bridge_lifetime: tests/test_ds41_bridge_lifetime.c native/bridge/ds4_bridge.c native/bridge/ds4_bridge.h native/bridge/ds4_payload_file.h
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -I. -o $@ $< -Wl,--gc-sections
 
 .PHONY: test-ds41-bridge-lifetime test-ds41-moe-fork test-ds41-gr-forward \
@@ -674,7 +674,7 @@ tests/parity/admit_c_oracle: tests/parity/admit_c_oracle.c
 tests/parity/render_c_oracle: tests/parity/render_c_oracle.c tests/parity/render_tools_inc.c
 	$(CC) $(CFLAGS) -o $@ tests/parity/render_c_oracle.c
 
-tests/parity/bridge_null_oracle: tests/parity/bridge_null_oracle.c tests/parity/bridge_null_stubs.c native/bridge/ds4_bridge.c native/bridge/ds4_bridge.h ds4_distributed.h
+tests/parity/bridge_null_oracle: tests/parity/bridge_null_oracle.c tests/parity/bridge_null_stubs.c native/bridge/ds4_bridge.c native/bridge/ds4_bridge.h native/bridge/ds4_payload_file.h ds4_distributed.h
 	$(CC) $(CFLAGS) -I. -o $@ tests/parity/bridge_null_oracle.c tests/parity/bridge_null_stubs.c native/bridge/ds4_bridge.c $(LDLIBS)
 
 tests/parity/cont_c_oracle: tests/parity/cont_c_oracle.c
@@ -782,7 +782,7 @@ ds4-bench-rs: ds4-bench
 ds4-server-rs: ds4-server
 	cp -f ds4-server $@
 
-ds4_ple.o: ds4_ple.c ds4_ple.h native/bridge/ds4_host_load.h
+ds4_ple.o: ds4_ple.c ds4_ple.h ds4_ple_ring.h native/bridge/ds4_host_load.h
 	$(CC) $(CFLAGS) $(DEPFLAGS) -c -o $@ ds4_ple.c
 
 ds4_cli.o: ds4_cli.c ds4.h ds4_mem_census.h ds4_model_catalog.h ds4_mem_gov.h ds4_distributed.h linenoise.h
@@ -1069,7 +1069,7 @@ test-inkling2-attn: tests/test_inkling2_attn
 CI_PARITY := test-kv-parity test-dist-parity test-server-parity \
 	test-catalog-parity test-tokenizer-parity test-session-parity
 CI_MODEL_FREE := test-model-registration test-vq-source-release \
-	test-family-cont-spec-finish test-ling33-kv
+	test-family-cont-spec-finish test-ling33-kv test-payload-file
 
 .PHONY: ci ci-lint ci-rust ci-parity ci-model-free test-iquest-model-free \
 	gate-ds41 gate-iquest gate-qwen gate-glm53 gate-mimo2 gate-gemma4 gate-inkling2
@@ -1135,6 +1135,13 @@ gate-intellect4: test-flash-hvq test-flash-attn test-flash-index test-flash-out 
 	cargo test -p ds4-core --lib gve8
 	cargo test -p ds4-server --lib intellect4
 	cargo test -p ds4-server --test intellect4_output
+
+# Agnes-3.1-Pro: the HSS4 version 3 experts against FP64, the release reader
+# and the host's prompt bytes and ids.
+.PHONY: gate-agnes
+gate-agnes: tests/test_agnes_cuda
+	./tests/test_agnes_cuda
+	cargo test -p ds4-core --lib agnes
 
 .PHONY: gate-hy4
 gate-hy4: tests/test_hy4_cuda
@@ -2037,6 +2044,9 @@ tests/inkling2_quality: $(DS4_RS_SOURCES) native/bridge/ds4_bridge.o $(CORE_OBJS
 		$(DS4_RS_LIBS)
 	cp -f "$(DS4_RS_TARGET_DIR)/release/examples/inkling2_quality" $@
 
+tests/test_agnes_cuda: tests/test_agnes_cuda.cu ds4_agnes.h ds4_gpu.h $(DS4_CUDA_CORE_OBJS)
+	$(NVCC) $(NVCCFLAGS) -std=c++17 -I. -o $@ $< $(DS4_CUDA_CORE_OBJS) $(CUDA_LDLIBS)
+
 tests/test_hy4_cuda: tests/test_hy4_cuda.cu ds4_hy4.h ds4_gpu.h $(DS4_CUDA_CORE_OBJS)
 	$(NVCC) $(NVCCFLAGS) -std=c++17 -I. -o $@ $< $(DS4_CUDA_CORE_OBJS) $(CUDA_LDLIBS)
 
@@ -2207,6 +2217,13 @@ tests/test_ling33_draft: tests/test_ling33_draft.cu ds4_ling33.h cuda/l33_draft.
 # The row tier on plain memory against the rows last written.
 tests/test_ling33_kv: tests/test_ling33_kv.c ds4_ling33_kv.h ds4_ling33_kv.inc
 	$(CC) -O2 -Wall -Wextra -std=c99 -I. -o $@ $<
+
+tests/test_payload_file: tests/test_payload_file.c native/bridge/ds4_payload_file.h
+	$(CC) $(CFLAGS) -UNDEBUG -I. -o $@ tests/test_payload_file.c $(LDLIBS)
+
+.PHONY: test-payload-file
+test-payload-file: tests/test_payload_file
+	./tests/test_payload_file
 
 .PHONY: test-ling33-kv
 test-ling33-kv: tests/test_ling33_kv
@@ -2532,8 +2549,8 @@ INKLING2_NATIVE_DEPS = ds4_inkling2.h ds4_inkling2_bind.inc ds4_inkling2_kv.inc 
 ds4.o ds4_cpu.o: $(INKLING2_NATIVE_DEPS)
 ds4_cuda.o ds4_cuda_range_test.o: ds4_inkling2.h ds4_inkling2_gpu.cuh cuda/inkling2_attn.cuh cuda/inkling2_res.cuh cuda/inkling2_draft.cuh \
 	cuda/inkling2_vit_attn.cuh cuda/beam_mma8w.cuh cuda/glm_vq_decode.cuh cuda/glm_vq_ops.cuh
-ds4.o ds4_cpu.o: ds4_hy4.h ds4_hy4_bind.inc ds4_hy4_vision.inc ds4_hy4_graph.inc ds4_hy4_payload.inc ds4_hy4_session.inc ds4_hy4_draft.inc ds4_hy4_batch.inc ds4_hy4_bank_payload.inc
-ds4_cuda.o ds4_cuda_range_test.o: ds4_hy4.h ds4_hy4_gpu.cuh cuda/hy4_moe.cuh
+ds4.o ds4_cpu.o: ds4_agnes.h ds4_agnes_bind.inc ds4_agnes_draft.inc ds4_agnes_graph.inc ds4_agnes_session.inc ds4_agnes_vision.inc ds4_hy4.h ds4_hy4_bind.inc ds4_hy4_vision.inc ds4_hy4_graph.inc ds4_hy4_payload.inc ds4_hy4_session.inc ds4_hy4_draft.inc ds4_hy4_batch.inc ds4_hy4_bank_payload.inc
+ds4_cuda.o ds4_cuda_range_test.o: ds4_hy4.h ds4_hy4_gpu.cuh cuda/hy4_moe.cuh ds4_agnes.h ds4_agnes_gpu.cuh cuda/agnes_attn.cuh cuda/agnes_index.cuh cuda/agnes_dense.cuh cuda/agnes_experts.cuh cuda/agnes_gdn.cuh cuda/agnes_hc.cuh cuda/agnes_draft.cuh
 
 ds4.o ds4_cpu.o ds4_cuda.o ds4_cuda_range_test.o tests/test_xing41_cuda: native/mapped_rows.h
 ds4.o ds4_cpu.o: ds4_ernie55.h ds4_ernie55_bind.inc ds4_ernie55_graph.inc ds4_ernie55_session.inc ds4_payload_state.inc \
@@ -2872,7 +2889,7 @@ test-qwen4exp-tokenizer: tests/test_qwen4exp_tokenizer
 		{ echo "set DS4_QWEN4EXP_MODEL to the structural or completed Qwen4Exp GGUF" >&2; exit 2; }
 	./tests/test_qwen4exp_tokenizer "$(DS4_QWEN4EXP_MODEL)"
 
-tests/test_qwen4exp_ple: tests/test_qwen4exp_ple.c ds4_ple.c ds4_ple.h
+tests/test_qwen4exp_ple: tests/test_qwen4exp_ple.c ds4_ple.c ds4_ple.h ds4_ple_ring.h
 	$(CC) $(CFLAGS) -I. -o $@ tests/test_qwen4exp_ple.c ds4_ple.c $(LDLIBS)
 
 test-qwen4exp-ple: tests/test_qwen4exp_ple
@@ -2880,7 +2897,7 @@ test-qwen4exp-ple: tests/test_qwen4exp_ple
 		{ echo "set DS4_QWEN4EXP_ROOT to the SSD-PLE artifact root" >&2; exit 2; }
 	./tests/test_qwen4exp_ple "$(DS4_QWEN4EXP_ROOT)"
 
-tests/libds4ple_test.so: ds4_ple.c ds4_ple.h native/bridge/ds4_host_load.h
+tests/libds4ple_test.so: ds4_ple.c ds4_ple.h ds4_ple_ring.h native/bridge/ds4_host_load.h
 	$(CC) $(CFLAGS) -fPIC -shared -I. -o $@ ds4_ple.c $(LDLIBS)
 
 .PHONY: test-ple-formats
@@ -3039,7 +3056,7 @@ BUILD_PROGRAMS := \
     tests/libglm_vq_decode.so tests/libglm_vq_fp8.so tests/libglm_vq_index.so \
     tests/libglm_vq_linear.so tests/libglm_vq_mma.so tests/libglm_vq_test.so tests/ling31_mtp_gate \
     tests/gemma4_head_rows tests/gemma4_moe_persist tests/gemma4_mtp_gate tests/gemma4_q4_decode \
-    tests/gemma4_ring tests/gemma4_drafter_knob tests/gemma4_q8_down_gate tests/ling31_quality tests/ling32_goldens tests/minimax_quality tests/gemma4_quality tests/hy4_quality tests/ernie55_quality tests/test_hy4_cuda tests/minimax_state tests/minimax_vision tests/axk2_quality tests/k2h_quality tests/mimo2_vq_quality tests/mimo2_ga8 \
+    tests/gemma4_ring tests/gemma4_drafter_knob tests/gemma4_q8_down_gate tests/ling31_quality tests/ling32_goldens tests/minimax_quality tests/gemma4_quality tests/hy4_quality tests/ernie55_quality tests/test_hy4_cuda tests/test_agnes_cuda tests/minimax_state tests/minimax_vision tests/axk2_quality tests/k2h_quality tests/mimo2_vq_quality tests/mimo2_ga8 \
     tests/naive_attention_profile tests/naive_banks tests/naive_bind tests/naive_dense \
     tests/naive_draft_bind tests/naive_draft_graph tests/naive_draft_ops tests/naive_gate \
     tests/naive_graph tests/naive_index_profile tests/naive_index_u2_profile tests/naive_memory \
@@ -3082,7 +3099,7 @@ BUILD_PROGRAMS := \
     tests/test_inkling_norm tests/test_inkling_payload tests/test_inkling_q8_batch \
     tests/test_inkling_session tests/test_iquest_dispatch tests/test_iquest_prefix \
     tests/test_gemma4_primitives tests/test_iquest_primitives tests/test_k2_lifecycle tests/test_k2_rewind tests/test_v4_rewind \
-    tests/test_ling31_flash tests/test_ling33_csa tests/test_ling33_draft tests/test_ling33_kv tests/test_ling32_vit tests/test_ling31_prefill_attn tests/test_ling31_residual tests/test_ling31_mlp tests/test_glm_vq_index_walk tests/test_axk2_topk tests/test_axk2_flash tests/test_axk2_q8 tests/test_axk2_decode tests/test_axk2_norm tests/test_k2h_attn tests/test_flash_hvq tests/test_flash_attn tests/test_flash_index tests/test_flash_out tests/test_flash_dense tests/test_flash_hc \
+    tests/test_ling31_flash tests/test_ling33_csa tests/test_ling33_draft tests/test_ling33_kv tests/test_payload_file tests/test_ling32_vit tests/test_ling31_prefill_attn tests/test_ling31_residual tests/test_ling31_mlp tests/test_glm_vq_index_walk tests/test_axk2_topk tests/test_axk2_flash tests/test_axk2_q8 tests/test_axk2_decode tests/test_axk2_norm tests/test_k2h_attn tests/test_flash_hvq tests/test_flash_attn tests/test_flash_index tests/test_flash_out tests/test_flash_dense tests/test_flash_hc \
     tests/test_ling31_stop tests/test_ling3vl_matmul tests/test_ling3vl_media tests/test_ling3vl_mla \
     tests/test_ling3vl_mla_expand tests/test_ling3vl_moefuse tests/test_ling3vl_primitives \
     tests/test_ling3vl_q5pair tests/test_ling3vl_vision tests/test_minimax_artifacts \

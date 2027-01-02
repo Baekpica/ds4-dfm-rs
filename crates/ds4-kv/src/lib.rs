@@ -22,8 +22,8 @@ pub use format::{
 };
 pub use host::{bank_checkpoint_due_from_host, continued_store_target_from_host, HostKvView};
 pub use policy::{
-    bank_checkpoint_due, chat_anchor_pos, continued_store_target, eviction_score, file_size_fits,
-    store_len, EvictionContext, Options, ScoreEntry,
+    bank_checkpoint_due, chat_anchor_pos, continued_step, continued_store_target, eviction_score,
+    file_size_fits, store_len, EvictionContext, Options, ScoreEntry,
 };
 pub use sha1::sha1_hex;
-pub use store::{Entry, PayloadGuard, PayloadTemp, PrefixAnswer, Store};
+pub use store::{Entry, PayloadGuard, PayloadTemp, PrefixAnswer, StagedRecord, Store};

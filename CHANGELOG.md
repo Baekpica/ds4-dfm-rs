@@ -8,6 +8,33 @@ for exact provenance. Historical entries retain their original scope.
 
 ## Unreleased
 
+- Baekpica added [Agnes-3.1-Pro hVQ](docs/models/agnes31-pro-vq.md) to the
+  CUDA hosts: Qwen3.8's hybrid of Gated DeltaNet and sparse attention in 56
+  blocks, sign-split hVQ experts at 5.625 bits, images and a native context
+  of 1,000,000 tokens. On one DGX Spark 32 frontiers from 2K to 64K gave
+  2,946.9 / 33.03 prefill and decode tok/s with the DFlash 2 drafter,
+  2,962.9 / 26.96 without; the first port ran 32K at 1,344. A prompt of
+  989,684 tokens runs at 3,940, and decodes behind it at 27.4.
+  The drafter is [Dyluhn/Agnes-3.1-Pro-DFlash2](https://huggingface.co/Dyluhn/Agnes-3.1-Pro-DFlash2),
+  converted by `tools/agnes_dflash2.py`.
+  [PR #190](https://github.com/Baekpica/ds4-dfm-rs/pull/190) · [Rounds and output checks](docs/evidence/campaigns/2027-01/agnes31-pro-gb10.md)
+
+- With a disk KV directory, a turn that calls a tool no longer waits until the
+  whole conversation is written: 3.0 to 0.8 s at 120K tokens on Agnes. Records
+  follow the answer, each at least 10,240 tokens and an eighth longer than the
+  last. They go to the drive once instead of twice, with direct I/O, in every
+  family: 2.1 GB in 0.4 instead of 2.2 s, and back in 0.5 instead of 0.9 s. Stored conversations come back in three cases where the server used to
+  prefill them again: when the template renders the last answer anew, when a
+  live bank shares only the system prompt, and when no bank is free.
+  [Contract](docs/serving/contract.md)
+
+- `tool_choice: "required"` holds after thinking when a bank drafts: the draft
+  trial used to spend the forced call opener.
+  [Sampled speculation](docs/serving/speculative-sampling.md)
+
+- Qwen3.8 reads its n-gram table through io_uring, and its banks no longer
+  keep the checkpoints of the conversation they held before a restore.
+
 - Baekpica added [Ling-3.3-flash VQ](docs/models/ling33-flash-vq.md) to the
   CUDA hosts: sparse attention over four-row blocks, 12/13-bit hVQ experts,
   the corrected DSpark drafter, images and video. One session holds the

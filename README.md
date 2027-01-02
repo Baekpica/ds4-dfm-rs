@@ -40,6 +40,7 @@ documented whole-model results are omitted.
 | Model / artifact | Prefill | Decode | Workload / evidence |
 |---|---:|---:|---|
 | Qwen3.8 Flash Next Q5, FP8 PLE | 1,323.1 | 28.93 | [2K–64K sweep, MTP 2](docs/benchmarks/performance.md#qwen) |
+| Agnes-3.1-Pro hVQ | 2,946.9 | 33.03 | [2K–64K sweep, DFlash 2, plain 2,962.9 / 26.96](docs/benchmarks/performance.md#agnes-31-pro-hvq) |
 | Tencent Hy4-flash MXQ | 1,170.10 | 20.97 | [2K–64K incremental, MQ-Q5-Q8, Q8_0 DFly2 depth 2](docs/benchmarks/performance.md#hy4-flash-mxq) |
 | Tencent Hy4.1-flash VQ | 1,347.2 | 21.32 | [2K–64K full prompts, 4K cap, Q8_0 DFly2.1 up to 2 drafts](docs/benchmarks/performance.md#hy41-flash-vq) |
 | NemoChonk-Flash 422B-A24B Preview hVQ | 1,486.97 | 37.63 | [2K–64K incremental, MTP 3, six frontiers](docs/benchmarks/performance.md#nemochonk-flash-preview-hvq) |
@@ -201,6 +202,7 @@ and the [mixed-quant collection](https://huggingface.co/collections/Baekpica/ds4
 | Swift1.5-Qwen3.8 Flash Next | `qwen4exp` | [Baekpica Q5 + FP8 SSD-PLE](https://huggingface.co/Baekpica/Swift1.5-Qwen3.8-Flash-Next-Mixed-Quant-GGUF) | [Qwen runtime; bounded serving, throughput unmeasured](docs/models/families.md#qwen-derivatives) |
 | Darwin-180B-RSI | `qwen4exp` | [Baekpica Q5 + FP8 SSD-PLE](https://huggingface.co/Baekpica/Darwin-180B-RSI-Mixed-Quant-GGUF) | [Rust hosts: 8K two-bank CUDA, MTP, images and disk restore; throughput unmeasured](docs/models/families.md#darwin-180b-rsi) |
 | ThinkingCap-Qwen3.8 Flash Next | `qwen4exp` | [Baekpica Q5 + FP8 SSD-PLE](https://huggingface.co/Baekpica/ThinkingCap-Qwen3.8-Flash-Next-Mixed-Quant-GGUF) | [Rust hosts: 8K two-bank CUDA, MTP, thinking, images and disk restore; throughput unmeasured](docs/models/families.md#thinkingcap-qwen38-flash-next) |
+| Agnes-3.1-Pro | `qwen4exp` (`hvq_parts` experts) | [Baekpica sign-split hVQ + Q8_0, FP8 SSD-PLE, BF16 mmproj](https://huggingface.co/Baekpica/Agnes-3.1-Pro-VQ-GGUF) | [5.625-bit experts, native 1,000,000 tokens with E4M3 K/V, images, two banks, partial reuse, disk KV and DFlash 2 drafting; 2K–64K measured](docs/models/agnes31-pro-vq.md) |
 | Prism Bonsai 2 27B | `qwen35` | [Pinned PQ2_0](docs/models/BONSAI.md) | Serial CUDA text and CPU reference; [limits](docs/models/BONSAI.md) |
 | GLM 5.3 Flash | `glm5-next` | [antirez Q2](https://huggingface.co/antirez/glm-5.3-flash-gguf/blob/main/GLM-5.3-Flash-Q2.gguf) + [vision](https://huggingface.co/antirez/glm-5.3-flash-gguf/blob/main/GLM-5.3-Flash-Vision-Encoder.gguf) | [Historical 2K text/image qualification](docs/models/families.md#glm-53-flash-release-scope) |
 | GLM 5.3 Flash Uncensored | `glm5-next` | [Baekpica mixed IQ2_XXS/IQ2_XS/Q2_K + BF16 vision](https://huggingface.co/Baekpica/GLM-5.3-Flash-Uncensored-Mixed-Quant-GGUF) | [Optional SSD streaming, banks, MTP, native 1M and cached HTTP/image gates](docs/models/glm53-uncensored.md) |

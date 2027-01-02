@@ -254,6 +254,7 @@ tests/naive_banks
 /tests/hy4_quality
 /tests/ernie55_quality
 /tests/test_hy4_cuda
+/tests/test_agnes_cuda
 /tests/test_ernie55_routes
 /tests/test_ernie55_group
 /tests/test_ernie55_attention
@@ -297,6 +298,7 @@ tests/naive_banks
 /tests/test_ling33_csa
 /tests/test_ling33_draft
 /tests/test_ling33_kv
+/tests/test_payload_file
 /tests/test_ling32_vit
 /tests/test_ling31_flash.ptxas
 /tests/test_ling31_stop
