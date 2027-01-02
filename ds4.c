@@ -1973,8 +1973,13 @@ static bool qwen4exp_agnes(void) {
 
 /* Agnes's K/V rows are E4M3 bytes; DS4_AGNES_FP8_KV=0 keeps F32 to compare. */
 static bool qwen4exp_fp8_kv(void) {
-    const char *env = getenv("DS4_AGNES_FP8_KV");
-    return qwen4exp_agnes() && !(env && !strcmp(env, "0"));
+    return qwen4exp_agnes() && agnes_on("DS4_AGNES_FP8_KV");
+}
+
+/* Agnes's wide passes run ds4_agnes_graph.inc; DS4_AGNES_GRAPH=0 keeps
+ * Qwen's loop to compare. */
+static bool qwen4exp_agnes_graph(void) {
+    return qwen4exp_agnes() && agnes_on("DS4_AGNES_GRAPH");
 }
 
 #define QWEN4EXP_KV_EXPONENTS 4u /* K and V of two heads, one byte each */
@@ -29006,6 +29011,29 @@ static bool qwen4exp_graph_ensure_mrope(
     return written;
 }
 
+#include "ds4_agnes_graph.inc"
+
+// Logits of the last `logits_rows` of the `rows` rows in graph->hc.mixed.
+static bool qwen4exp_graph_head(
+        ds4_qwen_gpu_graph *graph,
+        const ds4_model *model,
+        const ds4_weights *weights,
+        uint32_t rows,
+        uint32_t logits_rows,
+        float *logits) {
+    const uint64_t row_bytes = (uint64_t)DS4_N_EMBD * sizeof(float);
+    ds4_gpu_tensor *tail = ds4_gpu_tensor_view(
+        graph->hc.mixed, (uint64_t)(rows - logits_rows) * row_bytes,
+        (uint64_t)logits_rows * row_bytes);
+    const bool ok = tail && plain_graph_matmul_tensor(
+        graph->logits, model, weights->output,
+        DS4_N_EMBD, DS4_N_VOCAB, tail, logits_rows);
+    ds4_gpu_tensor_free(tail);
+    return ok && ds4_gpu_tensor_read(
+        graph->logits, 0, logits,
+        (uint64_t)logits_rows * DS4_N_VOCAB * sizeof(float)) != 0;
+}
+
 /* checkpoint_rows > 0 records the state frontier after that many rows in
  * the GDN/PLE checkpoint buffers (two-row MTP verify). */
 static bool qwen4exp_graph_forward_chunk_impl(
@@ -29066,6 +29094,22 @@ static bool qwen4exp_graph_forward_chunk_impl(
                                begin - image_begin) * row_bytes,
                     (uint64_t)count * row_bytes)) return false;
         }
+    }
+    const bool final_wanted =
+        metal_graph_debug_wants("final", DS4_N_LAYER, pos0);
+    if (qwen4exp_agnes_graph() && !stable_hc) {
+        const uint32_t head_rows = final_wanted ? rows : logits_rows;
+        if (!agnes_blocks(graph, model, weights, ple_store, ple_cuda, rows,
+                          pos0, head_rows, next_tokens, next_rows)) {
+            return false;
+        }
+        metal_graph_debug_dump_tensor(
+            "final", graph->hc.mixed, (uint64_t)head_rows * DS4_N_EMBD,
+            DS4_N_LAYER, pos0);
+        graph->length = pos0 + rows;
+        return logits_rows == 0u ||
+               qwen4exp_graph_head(graph, model, weights, head_rows,
+                                   logits_rows, logits);
     }
     if (!ds4_gpu_repeat_hc_rows_tensor(
             graph->hidden[0], graph->embedding,
@@ -29133,8 +29177,7 @@ static bool qwen4exp_graph_forward_chunk_impl(
     }
 
     if (current != graph->hidden[0]) return false;
-    if (logits_rows != 0u ||
-        metal_graph_debug_wants("final", DS4_N_LAYER, pos0)) {
+    if (logits_rows != 0u || final_wanted) {
         if (!qwen4exp_hc_begin(
                 &graph->hc, model, &weights->qwen_input_hc,
                 current, rows, stable_hc))
@@ -29143,21 +29186,9 @@ static bool qwen4exp_graph_forward_chunk_impl(
             "final", graph->hc.mixed, (uint64_t)rows * DS4_N_EMBD,
             DS4_N_LAYER, pos0);
     }
-    if (logits_rows != 0u) {
-        const uint64_t row_bytes = (uint64_t)DS4_N_EMBD * sizeof(float);
-        const uint32_t first_row = rows - logits_rows;
-        ds4_gpu_tensor *tail = ds4_gpu_tensor_view(
-            graph->hc.mixed, (uint64_t)first_row * row_bytes,
-            (uint64_t)logits_rows * row_bytes);
-        const bool ok = tail && plain_graph_matmul_tensor(
-            graph->logits, model, weights->output,
-            DS4_N_EMBD, DS4_N_VOCAB, tail, logits_rows);
-        ds4_gpu_tensor_free(tail);
-        if (!ok || !ds4_gpu_tensor_read(
-                graph->logits, 0, logits,
-                (uint64_t)logits_rows * DS4_N_VOCAB * sizeof(float)))
-            return false;
-    }
+    if (logits_rows != 0u && !qwen4exp_graph_head(
+            graph, model, weights, rows, logits_rows, logits))
+        return false;
     graph->length = pos0 + rows;
     graph->verify_frontier_valid = checkpoint_rows != 0u;
     return true;

@@ -1,11 +1,20 @@
 #ifndef DS4_AGNES_H
 #define DS4_AGNES_H
 
+#include <stdbool.h>
 #include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+// DS4_AGNES_<NAME>=0 keeps the path a switch replaced.
+static inline bool agnes_on(const char *name) {
+    const char *env = getenv(name);
+    return !(env && !strcmp(env, "0"));
+}
 
 typedef struct ds4_gpu_tensor ds4_gpu_tensor;
 
@@ -50,6 +59,34 @@ int ds4_gpu_agnes_experts(ds4_gpu_tensor *rows, const ds4_gpu_tensor *x, const d
 // out[t] = the ten rows of token t + sigmoid(gate[t]) * shared[t], F32.
 int ds4_gpu_agnes_sum(ds4_gpu_tensor *out, const ds4_gpu_tensor *rows, const ds4_gpu_tensor *shared,
                       const ds4_gpu_tensor *gate, uint32_t tokens);
+
+// Matrices of one hyper-connection visit in the model map; no `inject` at the head.
+typedef struct {
+    uint64_t norm, down, inject, up;
+} ds4_agnes_visit;
+
+// What a visit starts from: its FP16 streams, or F32 rows of four streams or of one that all four copy.
+typedef enum { DS4_AGNES_STATE, DS4_AGNES_F32_STREAMS, DS4_AGNES_F32_ROW } ds4_agnes_from;
+
+/* One visit of rows first .. first + rows. Adds `y`, the output of the block
+ * that ran (null before any), through `injection` to the [rows][4][2560] FP16
+ * streams in `state`; leaves the next block's input in row 0 on of `x`, F32,
+ * and of `x16`, BF16, and its injection in `injection`. */
+int ds4_gpu_agnes_hc(ds4_gpu_tensor *state, const ds4_gpu_tensor *f32, ds4_agnes_from from, const ds4_gpu_tensor *y,
+                     ds4_gpu_tensor *injection, ds4_gpu_tensor *x, ds4_gpu_tensor *x16, const void *map,
+                     const ds4_agnes_visit *w, uint32_t first, uint32_t rows, float eps);
+
+// The streams with `y` added, as F32 rows.
+int ds4_gpu_agnes_unfold(ds4_gpu_tensor *out, const ds4_gpu_tensor *state, const ds4_gpu_tensor *y,
+                         const ds4_gpu_tensor *injection, uint32_t rows);
+
+/* Gated DeltaNet of `rows` tokens: causal convolution, recurrence, gated norm.
+ * `qkv` and `z` are projected rows, `b` the input gates, `log_decay` the
+ * state's. Advances `state` and `past`, the convolution's last four rows.
+ * `conv` and `norm` are weights' offsets in the map. */
+int ds4_gpu_agnes_gdn(ds4_gpu_tensor *out, ds4_gpu_tensor *state, ds4_gpu_tensor *past, const ds4_gpu_tensor *qkv,
+                      const ds4_gpu_tensor *z, const ds4_gpu_tensor *b, const ds4_gpu_tensor *log_decay,
+                      const void *map, uint64_t conv, uint64_t norm, uint32_t rows, float eps);
 
 #ifdef __cplusplus
 }

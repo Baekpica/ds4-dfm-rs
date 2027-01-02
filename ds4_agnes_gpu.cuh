@@ -2,14 +2,10 @@
 #include "ds4_agnes.h"
 #include "cuda/agnes_attn.cuh"
 #include "cuda/agnes_experts.cuh"
+#include "cuda/agnes_gdn.cuh"
+#include "cuda/agnes_hc.cuh"
 
 enum { AGNES_HEADS = 24, AGNES_KV_HEADS = 2, AGNES_HEAD_DIM = 256, AGNES_KV_DIM = AGNES_KV_HEADS * AGNES_HEAD_DIM };
-
-// DS4_AGNES_<NAME>=0 keeps the path a switch replaced.
-static bool agnes_on(const char *name) {
-    const char *env = getenv(name);
-    return !(env && !strcmp(env, "0"));
-}
 
 static bool agnes_kv_bound(const ds4_agnes_kv *kv) {
     return kv && kv->k && kv->v && kv->exps && kv->k->bytes >= (uint64_t)kv->cap * AGNES_KV_DIM &&
@@ -198,3 +194,95 @@ extern "C" int ds4_gpu_agnes_sum(ds4_gpu_tensor *out, const ds4_gpu_tensor *rows
     return cuda_ok(cudaGetLastError(), "Agnes expert sum");
 }
 static_assert(DS4_AGNES_ROWS_BYTES == agx::USED * (agx::HIDDEN + agx::shape<agx::DOWN>::TILES * sizeof(float)));
+
+// Hyper-connections (cuda/agnes_hc.cuh).
+
+extern "C" int ds4_gpu_agnes_hc(ds4_gpu_tensor *state, const ds4_gpu_tensor *f32, ds4_agnes_from from, const ds4_gpu_tensor *y,
+                                ds4_gpu_tensor *injection, ds4_gpu_tensor *x, ds4_gpu_tensor *x16, const void *map,
+                                const ds4_agnes_visit *w, uint32_t first, uint32_t rows, float eps) {
+    using agh::bf16;
+    using agh::cell;
+    const uint64_t end = (uint64_t)first + rows, stream = (uint64_t)agh::DIM * sizeof(float);
+    const uint64_t f32_row = from == DS4_AGNES_F32_ROW ? stream : agh::HC * stream;
+    if (!rows || state->bytes < end * agh::WIDTH * sizeof(cell) || (from != DS4_AGNES_STATE && (!f32 || f32->bytes < end * f32_row)) ||
+        (y && y->bytes < end * stream) || injection->bytes < end * agh::HC * sizeof(float) || x->bytes < rows * stream || x16->bytes < rows * stream / 2) {
+        return 0;
+    }
+    const auto matrix = [&](uint64_t offset, uint64_t values, uint64_t size) {
+        return offset ? cuda_model_range_ptr(map, offset, values * size, "Agnes hyper-connection") : nullptr;
+    };
+    const uint64_t low_values = (uint64_t)agh::LOW * agh::WIDTH;
+    const agh::weights m = {(const float *)matrix(w->norm, agh::WIDTH, sizeof(float)), (const bf16 *)matrix(w->down, low_values, sizeof(bf16)),
+                            (const bf16 *)matrix(w->inject, agh::HC * agh::WIDTH, sizeof(bf16)), (const bf16 *)matrix(w->up, low_values, sizeof(bf16))};
+    if (!m.norm || !m.down || !m.up || (w->inject && !m.out)) {
+        return 0;
+    }
+    static const bool ready = [] {
+        return cudaFuncSetAttribute(agh::fold<cell>, cudaFuncAttributeMaxDynamicSharedMemorySize, sizeof(agh::fold_room)) == cudaSuccess &&
+               cudaFuncSetAttribute(agh::fold<float>, cudaFuncAttributeMaxDynamicSharedMemorySize, sizeof(agh::fold_room)) == cudaSuccess &&
+               cudaFuncSetAttribute(agh::mix, cudaFuncAttributeMaxDynamicSharedMemorySize, sizeof(agh::mix_room)) == cudaSuccess;
+    }();
+    const uint64_t products = (uint64_t)rows * agh::HC * agh::SUMS, scales = (uint64_t)rows * agh::HC;
+    float *work = (float *)cuda_tmp_alloc((products + scales) * sizeof(float) + (uint64_t)rows * agh::LOW * sizeof(bf16), "Agnes hyper-connections");
+    if (!ready || !work) {
+        return 0;
+    }
+    bf16 *low = (bf16 *)(work + products + scales);
+    cell *to = (cell *)state->ptr + (uint64_t)first * agh::WIDTH;
+    float *inject = (float *)injection->ptr + (uint64_t)first * agh::HC;
+    const float *out = y ? (const float *)y->ptr + (uint64_t)first * agh::DIM : nullptr;
+    const cudaStream_t st = ds4_current_stream();
+    const uint32_t tiles = (rows + agh::TOKENS - 1) / agh::TOKENS;
+    if (from == DS4_AGNES_STATE) {
+        agh::fold<cell><<<dim3(agh::HC, tiles), agh::THREADS, sizeof(agh::fold_room), st>>>(
+            to, {to, agh::WIDTH, agh::DIM}, out, inject, m, work, work + products, rows, eps);
+    } else {
+        const float *at = (const float *)f32->ptr + first * (f32_row / sizeof(float));
+        agh::fold<float><<<dim3(agh::HC, tiles), agh::THREADS, sizeof(agh::fold_room), st>>>(
+            to, {at, (uint32_t)(f32_row / sizeof(float)), from == DS4_AGNES_F32_ROW ? 0u : (uint32_t)agh::DIM}, out, inject, m, work,
+            work + products, rows, eps);
+    }
+    agh::squash<<<rows, agh::SUMS, 0, st>>>(low, inject, work);
+    agh::mix<<<dim3(agh::DIM / agh::MIX_CHANNELS, tiles), agh::THREADS, sizeof(agh::mix_room), st>>>(
+        (float *)x->ptr, (bf16 *)x16->ptr, to, low, work + products, m, rows);
+    return cuda_ok(cudaGetLastError(), "Agnes hyper-connections");
+}
+
+extern "C" int ds4_gpu_agnes_unfold(ds4_gpu_tensor *out, const ds4_gpu_tensor *state, const ds4_gpu_tensor *y,
+                                    const ds4_gpu_tensor *injection, uint32_t rows) {
+    enum { THREADS = 256 };
+    const uint64_t values = (uint64_t)rows * agh::WIDTH;
+    if (!rows || out->bytes < values * sizeof(float) || state->bytes < values * sizeof(agh::cell) ||
+        y->bytes < (uint64_t)rows * agh::DIM * sizeof(float) || injection->bytes < (uint64_t)rows * agh::HC * sizeof(float)) {
+        return 0;
+    }
+    agh::unfold<<<dim3(agh::WIDTH / 4 / THREADS, rows), THREADS, 0, ds4_current_stream()>>>(
+        (float *)out->ptr, (const agh::cell *)state->ptr, (const float *)y->ptr, (const float *)injection->ptr);
+    return cuda_ok(cudaGetLastError(), "Agnes streams");
+}
+
+// Gated DeltaNet (cuda/agnes_gdn.cuh).
+
+extern "C" int ds4_gpu_agnes_gdn(ds4_gpu_tensor *out, ds4_gpu_tensor *state, ds4_gpu_tensor *past, const ds4_gpu_tensor *qkv,
+                                 const ds4_gpu_tensor *z, const ds4_gpu_tensor *b, const ds4_gpu_tensor *log_decay,
+                                 const void *map, uint64_t conv, uint64_t norm, uint32_t rows, float eps) {
+    enum { KEEP_THREADS = 256 };
+    const uint64_t row = sizeof(float) * rows, taps = (uint64_t)agd::QKV * agd::TAPS;
+    if (!rows || out->bytes < row * agd::OUT || qkv->bytes < row * agd::QKV || z->bytes < row * agd::OUT ||
+        b->bytes < row * agd::HEADS || log_decay->bytes < row * agd::HEADS || past->bytes < taps * sizeof(float) ||
+        state->bytes < (uint64_t)agd::HEADS * agd::KEYS * agd::COLS * sizeof(float)) {
+        return 0;
+    }
+    const agd::input in = {(const float *)qkv->ptr, (const float *)z->ptr, (const float *)b->ptr, (const float *)log_decay->ptr,
+                           (const __nv_bfloat16 *)cuda_model_range_ptr(map, conv, taps * sizeof(__nv_bfloat16), "Agnes convolution"),
+                           (const float *)past->ptr,
+                           (const float *)cuda_model_range_ptr(map, norm, agd::COLS * sizeof(float), "Agnes output norm")};
+    static const bool ready = cudaFuncSetAttribute(agd::run, cudaFuncAttributeMaxDynamicSharedMemorySize, sizeof(agd::room)) == cudaSuccess;
+    if (!ready || !in.conv || !in.norm) {
+        return 0;
+    }
+    const cudaStream_t st = ds4_current_stream();
+    agd::run<<<agd::HEADS, agd::THREADS, sizeof(agd::room), st>>>((float *)out->ptr, (float *)state->ptr, in, rows, eps);
+    agd::keep<<<agd::QKV / KEEP_THREADS, KEEP_THREADS, 0, st>>>((float *)past->ptr, in.qkv, rows);
+    return cuda_ok(cudaGetLastError(), "Agnes Gated DeltaNet");
+}
