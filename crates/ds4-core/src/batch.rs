@@ -18,7 +18,7 @@ use ds4_sys::{
     ds4_bridge_batch_ctx_bank_save_payload, ds4_bridge_batch_ctx_bank_snapshot,
     ds4_bridge_batch_ctx_create_fit, ds4_bridge_batch_ctx_destroy,
     ds4_bridge_batch_ctx_generate_static, ds4_bridge_batch_ctx_max_seq,
-    ds4_bridge_batch_ctx_raw_cap, ds4_bridge_batch_ctx_seq_cap,
+    ds4_bridge_batch_ctx_partial_keep, ds4_bridge_batch_ctx_raw_cap, ds4_bridge_batch_ctx_seq_cap,
     ds4_bridge_batch_ctx_supports_partial_reuse, ds4_bridge_batch_ctx_trim_free,
     ds4_bridge_cont_request, ds4_bridge_cont_stats, ds4_bridge_continuous_generate,
     ds4_bridge_qwen_image_input,
@@ -434,6 +434,12 @@ impl BatchCtx<'_> {
         unsafe { ds4_bridge_batch_ctx_supports_partial_reuse(self.raw.as_ptr()) != 0 }
     }
 
+    /// Of the first `cut` tokens `bank` shares with a prompt of `prompt`
+    /// tokens, how many a partial claim keeps.
+    pub fn partial_keep(&self, bank: i32, cut: i32, prompt: i32) -> i32 {
+        unsafe { ds4_bridge_batch_ctx_partial_keep(self.raw.as_ptr(), bank, cut, prompt) }
+    }
+
     pub fn trim_free(&mut self, want_bytes: u64) -> u64 {
         unsafe { ds4_bridge_batch_ctx_trim_free(self.raw.as_ptr(), want_bytes) }
     }
@@ -833,6 +839,16 @@ mod tests {
         _c: *mut ds4_bridge_batch_ctx,
     ) -> c_int {
         1
+    }
+
+    #[no_mangle]
+    unsafe extern "C" fn ds4_bridge_batch_ctx_partial_keep(
+        _c: *mut ds4_bridge_batch_ctx,
+        _bank: c_int,
+        cut: c_int,
+        _prompt: c_int,
+    ) -> c_int {
+        cut
     }
 
     #[no_mangle]

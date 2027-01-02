@@ -628,6 +628,10 @@ bool ds4_batch_ctx_supports_partial_reuse(const ds4_batch_ctx *ctx) {
     (void)ctx;
     return false;
 }
+int ds4_batch_ctx_partial_keep(ds4_batch_ctx *ctx, int bank, int cut, int prompt) {
+    (void)ctx; (void)bank; (void)cut; (void)prompt;
+    return 0;
+}
 uint64_t ds4_batch_ctx_trim_free(ds4_batch_ctx *ctx, uint64_t want_bytes) {
     (void)ctx;
     (void)want_bytes;

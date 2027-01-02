@@ -48042,6 +48042,7 @@ typedef struct {
     uint64_t last_use;
     uint32_t pos;
     uint8_t logits_valid;
+    uint8_t prompt; /* left ahead of a prompt's end, where its next turn starts */
 } ds4_partial_checkpoint;
 
 static bool partial_checkpoint_ref(const ds4_partial_checkpoint *cp,
@@ -51583,27 +51584,9 @@ static bool qwen_checkpoint_state_copy(
     return cursor - base == rt->checkpoint_slot_bytes;
 }
 
-static bool qwen_batch_runtime_capture_checkpoint(
-        ds4_qwen_batch_runtime *rt, uint32_t bank, uint32_t pos,
-        bool logits_valid, uint64_t reserve) {
-    if (!rt || !rt->checkpoint_slab || !rt->checkpoint_logits ||
-        bank >= rt->max_seq || pos == 0u || rt->graph[bank].length != pos) {
-        return false;
-    }
-    for (uint32_t i = 0; i < DS4_PARTIAL_CHECKPOINT_SLOTS; i++) {
-        ds4_partial_checkpoint *cp = &rt->checkpoint[i];
-        if (cp->pos != pos || !partial_checkpoint_ref(cp, bank)) continue;
-        if (logits_valid && rt->bank_logits_valid[bank] &&
-            !cp->logits_valid) {
-            memcpy(rt->checkpoint_logits + (size_t)i * DS4_N_VOCAB,
-                   rt->bank_logits + (size_t)bank * DS4_N_VOCAB,
-                   (size_t)DS4_N_VOCAB * sizeof(float));
-            cp->logits_valid = 1u;
-        }
-        cp->last_use = ++rt->checkpoint_clock;
-        return true;
-    }
-
+/* A slot for a checkpoint, empty or else the one unused for longest, with its
+ * memory mapped; -1 if that does not fit. Whatever it held is forgotten. */
+static int qwen_checkpoint_slot(ds4_qwen_batch_runtime *rt, uint64_t reserve) {
     uint32_t slot = DS4_PARTIAL_CHECKPOINT_SLOTS;
     uint64_t oldest = UINT64_MAX;
     for (uint32_t i = 0; i < DS4_PARTIAL_CHECKPOINT_SLOTS; i++) {
@@ -51617,23 +51600,58 @@ static bool qwen_batch_runtime_capture_checkpoint(
             slot = i;
         }
     }
-    if (slot >= DS4_PARTIAL_CHECKPOINT_SLOTS) return false;
+    if (slot >= DS4_PARTIAL_CHECKPOINT_SLOTS) return -1;
     const uint64_t off = (uint64_t)slot * rt->checkpoint_slot_bytes;
     const uint64_t need = batch_span_need(
         rt->checkpoint_slab, off, rt->checkpoint_slot_bytes);
     const uint64_t usable = ds4_mem_usable_beyond(reserve);
-    if (need != 0u && usable != UINT64_MAX && need > usable) return false;
+    if (need != 0u && usable != UINT64_MAX && need > usable) return -1;
     if (ds4_gpu_tensor_ensure(
-            rt->checkpoint_slab, off, rt->checkpoint_slot_bytes) == 0 ||
-        !qwen_checkpoint_state_copy(rt, bank, slot, true)) {
-        return false;
+            rt->checkpoint_slab, off, rt->checkpoint_slot_bytes) == 0) {
+        return -1;
     }
+    memset(&rt->checkpoint[slot], 0, sizeof(rt->checkpoint[slot]));
+    return (int)slot;
+}
 
+static ds4_partial_checkpoint *qwen_checkpoint_publish(
+        ds4_qwen_batch_runtime *rt, int slot, uint32_t bank, uint32_t pos) {
     ds4_partial_checkpoint *cp = &rt->checkpoint[slot];
-    memset(cp, 0, sizeof(*cp));
     cp->pos = pos;
     cp->last_use = ++rt->checkpoint_clock;
     partial_checkpoint_set_ref(cp, bank);
+    return cp;
+}
+
+static bool qwen_batch_runtime_capture_checkpoint(
+        ds4_qwen_batch_runtime *rt, uint32_t bank, uint32_t pos,
+        bool logits_valid, uint64_t reserve) {
+    if (!rt || !rt->checkpoint_slab || !rt->checkpoint_logits ||
+        bank >= rt->max_seq || pos == 0u || rt->graph[bank].length != pos) {
+        return false;
+    }
+    for (uint32_t i = 0; i < DS4_PARTIAL_CHECKPOINT_SLOTS; i++) {
+        ds4_partial_checkpoint *cp = &rt->checkpoint[i];
+        // A prompt's end: the few rows behind qwen_batch_runtime_finish's copy cost less than another.
+        const bool behind = qwen4exp_agnes_graph() && cp->pos < pos &&
+                            pos - cp->pos <= DS4_AGNES_TILE;
+        if ((cp->pos != pos && !behind) || !partial_checkpoint_ref(cp, bank)) continue;
+        if (logits_valid && rt->bank_logits_valid[bank] &&
+            !cp->logits_valid && !behind) {
+            memcpy(rt->checkpoint_logits + (size_t)i * DS4_N_VOCAB,
+                   rt->bank_logits + (size_t)bank * DS4_N_VOCAB,
+                   (size_t)DS4_N_VOCAB * sizeof(float));
+            cp->logits_valid = 1u;
+        }
+        cp->last_use = ++rt->checkpoint_clock;
+        return true;
+    }
+
+    const int slot = qwen_checkpoint_slot(rt, reserve);
+    if (slot < 0 || !qwen_checkpoint_state_copy(rt, bank, (uint32_t)slot, true)) {
+        return false;
+    }
+    ds4_partial_checkpoint *cp = qwen_checkpoint_publish(rt, slot, bank, pos);
     if (logits_valid && rt->bank_logits_valid[bank]) {
         memcpy(rt->checkpoint_logits + (size_t)slot * DS4_N_VOCAB,
                rt->bank_logits + (size_t)bank * DS4_N_VOCAB,
@@ -51641,6 +51659,35 @@ static bool qwen_batch_runtime_capture_checkpoint(
         cp->logits_valid = 1u;
     }
     return true;
+}
+
+/* The pass over a prompt's last rows. Agnes's leaves a checkpoint a few rows
+ * ahead of the end: a prompt sent again goes on there, and so does one that
+ * holds the answer to this in its own rendering, which begins at the last row.
+ * Cut between two tiles of the recurrence, the pass itself stays the same. */
+static bool qwen_batch_runtime_finish(
+        ds4_qwen_batch_runtime *rt, ds4_engine *e, uint32_t bank,
+        const int *tokens, uint32_t rows, uint32_t pos, uint64_t reserve) {
+    const uint32_t row = rows ? (rows - 1u) / DS4_AGNES_TILE * DS4_AGNES_TILE : 0u;
+    int slot = -1;
+    if (qwen4exp_agnes_graph() && rt && bank < rt->max_seq && rt->checkpoint_slab) {
+        ds4_qwen_gpu_graph *g = &rt->graph[bank];
+        if (row == 0u) {
+            (void)qwen_batch_runtime_capture_checkpoint(rt, bank, pos, false, reserve);
+        } else if ((slot = qwen_checkpoint_slot(rt, reserve)) >= 0) {
+            const uint64_t at = (uint64_t)slot * rt->checkpoint_slot_bytes;
+            g->mark = (ds4_agnes_mark){
+                rt->checkpoint_slab, at,
+                at + ds4_gpu_tensor_bytes(g->ple.conv_state), row};
+        }
+    }
+    const bool ok = qwen_batch_runtime_prefill(
+        rt, e, bank, tokens, rows, pos, true, NULL, 0u);
+    if (slot >= 0) {
+        rt->graph[bank].mark.row = 0u;
+        if (ok) { qwen_checkpoint_publish(rt, slot, bank, pos + row)->prompt = 1u; }
+    }
+    return ok;
 }
 
 static bool qwen_batch_runtime_checkpoint_due(
@@ -60775,13 +60822,68 @@ static int solar_cont_bank_restore_payload(
     return 0;
 }
 
+/* An Agnes record goes on behind the state at the bank's end with the deepest
+ * checkpoint a prompt left: its position and its slot's bytes. The next turn
+ * of a client that does not return the reasoning starts there. */
+static int qwen_bank_prompt_slot(const ds4_qwen_batch_runtime *rt, uint32_t bank) {
+    int best = -1;
+    for (uint32_t i = 0; rt->checkpoint_slab && i < DS4_PARTIAL_CHECKPOINT_SLOTS; i++) {
+        const ds4_partial_checkpoint *cp = &rt->checkpoint[i];
+        if (cp->pos != 0u && cp->prompt && cp->pos < rt->graph[bank].length &&
+            partial_checkpoint_ref(cp, bank) &&
+            (best < 0 || cp->pos > rt->checkpoint[best].pos)) {
+            best = (int)i;
+        }
+    }
+    return best;
+}
+
+static uint64_t qwen_bank_prompt_bytes(const ds4_qwen_batch_runtime *rt) {
+    return sizeof(uint32_t) + rt->checkpoint_slot_bytes;
+}
+
+static int qwen_bank_prompt_save(const ds4_qwen_batch_runtime *rt, int slot, FILE *fp,
+                                 char *err, size_t errlen) {
+    if (payload_write_u32(fp, rt->checkpoint[slot].pos, err, errlen) != 0) { return 1; }
+    uint8_t *buf = xmalloc(DS4_SESSION_IO_CHUNK);
+    const int rc = payload_write_tensor_span(
+        fp, rt->checkpoint_slab, (uint64_t)slot * rt->checkpoint_slot_bytes,
+        rt->checkpoint_slot_bytes, buf, DS4_SESSION_IO_CHUNK, err, errlen);
+    free(buf);
+    return rc;
+}
+
+// Without room for it, or with an unreadable one, the bank just has no checkpoint.
+static void qwen_bank_prompt_load(ds4_qwen_batch_runtime *rt, uint32_t bank, FILE *fp,
+                                  uint64_t remaining, uint64_t reserve) {
+    char err[256] = {0};
+    uint32_t pos = 0u;
+    if (!rt->checkpoint_slab ||
+        payload_read_u32(fp, &pos, &remaining, err, sizeof(err)) != 0 ||
+        pos == 0u || pos >= rt->graph[bank].length) {
+        return;
+    }
+    const int slot = qwen_checkpoint_slot(rt, reserve);
+    if (slot < 0) { return; }
+    uint8_t *buf = xmalloc(DS4_SESSION_IO_CHUNK);
+    if (payload_read_tensor_span(
+            fp, rt->checkpoint_slab, (uint64_t)slot * rt->checkpoint_slot_bytes,
+            rt->checkpoint_slot_bytes, buf, DS4_SESSION_IO_CHUNK, &remaining,
+            err, sizeof(err)) == 0) {
+        qwen_checkpoint_publish(rt, slot, bank, pos)->prompt = 1u;
+    }
+    free(buf);
+}
+
 static uint64_t qwen_cont_bank_payload_bytes(ds4_batch_ctx *ctx,
                                              uint32_t bank) {
     if (!ctx || !ctx->qwen || bank >= ctx->max_seq ||
         !ctx->bank_hist_valid[bank] || ctx->bank_hist_len[bank] == 0u ||
         ctx->qwen->graph[bank].length != ctx->bank_hist_len[bank]) return 0u;
-    return qwen4exp_payload_bytes_for_graph(
+    const uint64_t bytes = qwen4exp_payload_bytes_for_graph(
         &ctx->qwen->graph[bank], ctx->bank_hist_len[bank]);
+    return bytes && qwen_bank_prompt_slot(ctx->qwen, bank) >= 0
+        ? bytes + qwen_bank_prompt_bytes(ctx->qwen) : bytes;
 }
 
 static int qwen_cont_bank_save_payload(
@@ -60791,10 +60893,13 @@ static int qwen_cont_bank_save_payload(
         payload_set_err(err, errlen, "Qwen4Exp bank payload layout is invalid");
         return 1;
     }
-    return qwen4exp_payload_save_graph(
+    const int slot = qwen_bank_prompt_slot(ctx->qwen, bank);
+    const int rc = qwen4exp_payload_save_graph(
         &ctx->qwen->graph[bank], ctx->e->qwen_ple_store,
         ctx->bank_hist + (size_t)bank * ctx->seq_cap,
         ctx->bank_hist_len[bank], NULL, fp, err, errlen);
+    return rc != 0 || slot < 0
+        ? rc : qwen_bank_prompt_save(ctx->qwen, slot, fp, err, errlen);
 }
 
 static int qwen_cont_bank_restore_payload(
@@ -60809,6 +60914,8 @@ static int qwen_cont_bank_restore_payload(
     ctx->bank_gen[bank]++;
     ctx->bank_hist_valid[bank] = 0u;
     ctx->bank_hist_len[bank] = 0u;
+    // Those of the conversation the bank held name other tokens.
+    qwen_batch_runtime_drop_checkpoints(rt, bank);
     if (!qwen_batch_runtime_reset_bank(
             rt, ctx->e->qwen_ple_store, bank)) {
         payload_set_err(err, errlen,
@@ -60825,6 +60932,12 @@ static int qwen_cont_bank_restore_payload(
                         "Qwen4Exp bank payload does not fit current token bound");
         return 1;
     }
+    const uint64_t behind = qwen_bank_prompt_bytes(rt);
+    const uint64_t state = qwen4exp_payload_state_bytes(&rt->graph[bank], h[7]);
+    const bool prompt = qwen4exp_agnes() &&
+        (payload_bytes == state + behind ||
+         payload_bytes == state + agnes_ring_bytes(h[7]) + behind);
+    if (prompt) { remaining -= behind; }
     int *tokens = NULL;
     float *logits = rt->bank_logits + (size_t)bank * DS4_N_VOCAB;
     const uint64_t before = qwen_batch_census_live();
@@ -60841,6 +60954,7 @@ static int qwen_cont_bank_restore_payload(
     memcpy(ctx->bank_hist + (size_t)bank * ctx->seq_cap, tokens,
            (size_t)h[7] * sizeof(*tokens));
     free(tokens);
+    if (prompt) { qwen_bank_prompt_load(rt, bank, fp, behind, ctx->serial_reserve); }
     bool logits_valid = false;
     for (uint32_t i = 0; i < DS4_N_VOCAB; i++) {
         if (isfinite(logits[i]) && logits[i] != 0.0f) {
@@ -66022,6 +66136,14 @@ bool ds4_batch_ctx_supports_partial_reuse(const ds4_batch_ctx *ctx) {
     return ctx && ctx->supports_partial_reuse;
 }
 
+int ds4_batch_ctx_partial_keep(ds4_batch_ctx *ctx, int bank, int cut, int prompt) {
+    if (!ctx || bank < 0 || (uint32_t)bank >= ctx->max_seq || cut <= 0) { return 0; }
+    if (!ctx->qwen || (uint32_t)cut >= ctx->bank_hist_len[bank]) { return cut; }
+    const int slot = qwen_batch_runtime_find_checkpoint(
+        ctx->qwen, (uint32_t)bank, (uint32_t)cut, (uint32_t)prompt);
+    return slot < 0 ? 0 : (int)ctx->qwen->checkpoint[slot].pos;
+}
+
 static int family_engine_batched_generate_ctx(
         ds4_batch_ctx *ctx, const ds4_tokens *prompts, int n,
         const int *max_new_tokens, const int *eos_ids,
@@ -67768,9 +67890,11 @@ static bool family_banked_prefill(
                                   final ? M2_FINAL_ROWS : M2_MORE_ROWS);
     }
     if (ctx->qwen) {
-        return qwen_batch_runtime_prefill(
-            ctx->qwen, ctx->e, bank, tokens, rows, pos, final,
-            next_tokens, next_rows);
+        return final
+            ? qwen_batch_runtime_finish(ctx->qwen, ctx->e, bank, tokens, rows,
+                                        pos, ctx->serial_reserve)
+            : qwen_batch_runtime_prefill(ctx->qwen, ctx->e, bank, tokens, rows,
+                                         pos, false, next_tokens, next_rows);
     }
     if (ctx->motif3) {
         return motif3_batch_runtime_prefill(
@@ -72418,6 +72542,9 @@ int ds4_batch_ctx_seq_cap(const ds4_batch_ctx *ctx) { (void)ctx; return 0; }
 bool ds4_batch_ctx_supports_partial_reuse(const ds4_batch_ctx *ctx) {
     (void)ctx;
     return false;
+}
+int ds4_batch_ctx_partial_keep(ds4_batch_ctx *ctx, int bank, int cut, int prompt) {
+    (void)ctx; (void)bank; (void)cut; (void)prompt; return 0;
 }
 int ds4_batch_ctx_commit_rate(const ds4_batch_ctx *ctx,
                               uint64_t *obs_bpt, uint64_t *phys_bpt) {

@@ -659,6 +659,7 @@ int ds4_bridge_batch_ctx_max_seq(ds4_bridge_batch_ctx *c);
 int ds4_bridge_batch_ctx_raw_cap(ds4_bridge_batch_ctx *c);
 int ds4_bridge_batch_ctx_seq_cap(ds4_bridge_batch_ctx *c);
 int ds4_bridge_batch_ctx_supports_partial_reuse(ds4_bridge_batch_ctx *c);
+int ds4_bridge_batch_ctx_partial_keep(ds4_bridge_batch_ctx *c, int bank, int cut, int prompt);
 uint64_t ds4_bridge_batch_ctx_trim_free(ds4_bridge_batch_ctx *c, uint64_t want_bytes);
 
 /* Static greedy batch over the persistent native context.  Prompts and output

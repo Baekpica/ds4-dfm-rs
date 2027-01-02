@@ -718,6 +718,10 @@ int  ds4_batch_ctx_seq_cap(const ds4_batch_ctx *ctx);
  * with no safe base degrades to cold.  Exact-frontier reuse is separate.
  * Returns false for NULL. */
 bool ds4_batch_ctx_supports_partial_reuse(const ds4_batch_ctx *ctx);
+/* Of the first `cut` tokens a bank shares with a prompt of `prompt` tokens, how
+ * many a partial claim keeps: the last checkpoint's on Qwen4Exp, 0 without one.
+ * Other families answer `cut`, and their admission decides. */
+int ds4_batch_ctx_partial_keep(ds4_batch_ctx *ctx, int bank, int cut, int prompt);
 /* Batched generation over a persistent context (W4); same semantics as
  * ds4_engine_batched_generate_ex but reuses ctx's graph + slabs.  n <= ctx max_seq,
  * Σ(prompt len) <= ctx max_total_tokens. Returns 0 on success. */

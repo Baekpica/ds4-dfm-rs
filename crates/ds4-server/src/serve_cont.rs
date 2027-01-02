@@ -962,6 +962,28 @@ fn warm_partial_token_cut(
         .filter(|cut| *cut >= min_tokens.max(1))
 }
 
+/// Tokens a stored conversation must save over a live bank to be worth its load.
+#[cfg(any(feature = "native", test))]
+const DISK_GAIN_TOKENS: usize = 1024;
+
+/// How much of a request, by its key's bytes and its tokens, a live bank holds.
+#[cfg(any(feature = "native", test))]
+#[derive(Clone, Copy)]
+struct LiveDepth {
+    key_bytes: usize,
+    tokens: usize,
+    held: i32,
+}
+
+#[cfg(any(feature = "native", test))]
+impl LiveDepth {
+    /// Whether a record that shares `bytes` of the key is worth its load.
+    fn passed_by(self, bytes: usize) -> bool {
+        let held = usize::try_from(self.held).unwrap_or(0);
+        held == 0 || self.tokens * bytes / self.key_bytes.max(1) >= held + DISK_GAIN_TOKENS
+    }
+}
+
 #[cfg(any(feature = "native", test))]
 fn warm_victim_pick(
     banks: &[WarmBank],
@@ -1341,48 +1363,6 @@ fn warm_partial_admit_tokens(
     }
     let cached = warm_partial_token_cut(snapshot_tokens, prompt_tokens, min_tokens, token_cap)?;
     Some((prompt_tokens.to_vec(), cached))
-}
-
-#[cfg(any(feature = "native", test))]
-fn disk_restore_allowed(
-    warm: &WarmBank,
-    live: Option<(u64, usize)>,
-    disk_tokens: u32,
-    pin_min: i32,
-) -> bool {
-    let Some(record) = warm.record.as_ref() else {
-        return true;
-    };
-    let Some((generation, live_tokens)) = live else {
-        return true;
-    };
-    if record.generation != generation {
-        return true;
-    }
-    let Ok(pin_min) = usize::try_from(pin_min) else {
-        return false;
-    };
-    pin_min > 0 && disk_tokens as usize >= pin_min && live_tokens < pin_min
-}
-
-#[cfg(any(feature = "native", test))]
-fn disk_restore_target_allowed(
-    banks: &[WarmBank],
-    target: usize,
-    disk_tokens: u32,
-    pin_min: i32,
-) -> bool {
-    let Some(state) = banks.get(target) else {
-        return false;
-    };
-    if warm_record_superseded(banks, target) {
-        return true;
-    }
-    let live = state
-        .record
-        .as_ref()
-        .map(|record| (record.generation, state.committed_tokens.max(0) as usize));
-    disk_restore_allowed(state, live, disk_tokens, pin_min)
 }
 
 #[cfg(any(feature = "native", test))]
@@ -2561,6 +2541,24 @@ mod native {
             })
         }
 
+        /// The tokens of a partial claim a bank keeps: a recurrent family goes
+        /// back to a checkpoint, and has none below some claims.
+        fn kept(
+            batch: &BatchCtx<'_>,
+            bank: usize,
+            claim: i32,
+            prompt: &[i32],
+            miss: &mut ReuseMiss,
+        ) -> Option<i32> {
+            let prompt = i32::try_from(prompt.len()).ok()?;
+            let kept = batch.partial_keep(i32::try_from(bank).ok()?, claim, prompt);
+            if kept <= 0 {
+                Self::note_miss(miss, ReuseMiss::NoCheckpoint);
+                return None;
+            }
+            Some(kept)
+        }
+
         fn warm_partial_plan(
             &mut self,
             batch: &BatchCtx<'_>,
@@ -2589,6 +2587,7 @@ mod native {
                 ) {
                     self.warm[source].committed_tokens =
                         i32::try_from(snapshot.tokens.len()).ok()?;
+                    let cached = Self::kept(batch, source, cached, &tokens, miss)?;
                     return Some(WarmAdmitPlan {
                         source,
                         tokens,
@@ -2742,17 +2741,49 @@ mod native {
             (protected, retry_min)
         }
 
-        fn disk_victim(&self, protected: &[bool], disk_tokens: u32) -> Option<usize> {
-            if let Some(bank) =
-                warm_victim_pick(&self.warm, protected, None, self.warm_pin_min, false)
-            {
-                return Some(bank);
+        /// A stored conversation takes the bank its cold prefill would take.
+        fn disk_victim(&self, protected: &[bool]) -> Option<usize> {
+            warm_victim_pick(&self.warm, protected, None, self.warm_pin_min, true)
+        }
+
+        /// A conversation from disk, for a prompt of which a live bank holds
+        /// no more than its first `held` tokens.
+        fn stored_plan(
+            &mut self,
+            batch: &BatchCtx<'_>,
+            store: &mut KvStore,
+            stepper: &ContStepper,
+            tokens: &[i32],
+            held: i32,
+            protected: &[bool],
+            miss: &mut ReuseMiss,
+        ) -> Option<WarmAdmitPlan> {
+            let (prompt, key) = (&stepper.prompt, stepper.cache_prompt.as_deref());
+            let spans = &stepper.image_cache_spans;
+            let live = LiveDepth {
+                key_bytes: key.unwrap_or(prompt).len(),
+                tokens: tokens.len(),
+                held,
+            };
+            let Some(plan) = self.disk_plan(batch, store, prompt, key, live, protected, miss)
+            else {
+                return self.disk_partial_plan(
+                    batch, store, prompt, key, spans, tokens, live, protected, miss,
+                );
+            };
+            // An official template re-rendered this conversation, so the
+            // stored tokens are no longer this prompt's prefix.
+            if crate::chat_input::same_prompt(self.model_id, self.template, &plan.tokens, tokens) {
+                return Some(plan);
             }
-            if self.warm_pin_min <= 0 || disk_tokens < self.warm_pin_min as u32 {
-                return None;
+            Self::note_miss(miss, ReuseMiss::RenderedPrefix);
+            // Their bank is live by now: they serve up to where the two part,
+            // or leave it to a cold turn.
+            let part = self.warm_partial_plan(batch, prompt, key, spans, tokens, miss);
+            if part.is_none() {
+                self.warm[plan.source].record = None;
             }
-            let bank = warm_victim_pick(&self.warm, protected, None, self.warm_pin_min, true)?;
-            (self.warm[bank].committed_tokens < self.warm_pin_min).then_some(bank)
+            part
         }
 
         fn disk_plan(
@@ -2761,6 +2792,7 @@ mod native {
             store: &mut KvStore,
             prompt: &[u8],
             cache_prompt: Option<&[u8]>,
+            live: LiveDepth,
             protected: &[bool],
             miss: &mut ReuseMiss,
         ) -> Option<WarmAdmitPlan> {
@@ -2785,16 +2817,9 @@ mod native {
                     return None;
                 }
             };
-            let (path, envelope) = candidate?;
-            let target = self.disk_victim(protected, envelope.header.tokens)?;
-            if !disk_restore_target_allowed(
-                &self.warm,
-                target,
-                envelope.header.tokens,
-                self.warm_pin_min,
-            ) {
-                return None;
-            }
+            let (path, envelope) =
+                candidate.filter(|(_, envelope)| live.passed_by(envelope.text.len()))?;
+            let target = self.disk_victim(protected)?;
             // An image record whose key carries no usable marker cannot be
             // rebuilt: the record is malformed, not missing.
             let payload = match store.open_payload(&path, &envelope) {
@@ -2809,6 +2834,7 @@ mod native {
                 Self::note_miss(miss, ReuseMiss::PayloadMismatch);
                 return None;
             };
+            let _ = self.evict_bank(batch, Some(&mut *store), target, false);
             let snapshot = match batch.load_bank_payload_range(
                 i32::try_from(target).ok()?,
                 payload.path(),
@@ -2863,6 +2889,7 @@ mod native {
             cache_prompt: Option<&[u8]>,
             cache_spans: &[ImageCacheSpan],
             prompt_tokens: &[i32],
+            live: LiveDepth,
             protected: &[bool],
             miss: &mut ReuseMiss,
         ) -> Option<WarmAdmitPlan> {
@@ -2890,16 +2917,9 @@ mod native {
                     return None;
                 }
             };
-            let (path, envelope, cache_lcp) = candidate?;
-            let target = self.disk_victim(protected, envelope.header.tokens)?;
-            if !disk_restore_target_allowed(
-                &self.warm,
-                target,
-                envelope.header.tokens,
-                self.warm_pin_min,
-            ) {
-                return None;
-            }
+            let (path, envelope, cache_lcp) =
+                candidate.filter(|(_, _, lcp)| live.passed_by(*lcp))?;
+            let target = self.disk_victim(protected)?;
             let payload = match store.open_payload(&path, &envelope) {
                 Ok(payload) => payload,
                 Err(_) => {
@@ -2912,6 +2932,7 @@ mod native {
                 Self::note_miss(miss, ReuseMiss::PayloadMismatch);
                 return None;
             };
+            let _ = self.evict_bank(batch, Some(&mut *store), target, false);
             let snapshot = match batch.load_bank_payload_range(
                 i32::try_from(target).ok()?,
                 payload.path(),
@@ -2953,6 +2974,11 @@ mod native {
                 if fits {
                     Self::note_miss(miss, ReuseMiss::BelowThreshold);
                 }
+                self.warm[target].record = None;
+                return None;
+            };
+            let Some(cached) = Self::kept(batch, target, cached, &tokens, miss) else {
+                self.warm[target].record = None;
                 return None;
             };
             Some(WarmAdmitPlan {
@@ -3402,55 +3428,25 @@ mod native {
                 let (hold, hold_retry) = self.protected_banks(bank_hold_retry);
                 let protected = reserve.protect(&hold);
                 let warm = if capture_done && self.warm_reuse != ReuseKind::None {
-                    self.warm_plan(
+                    let live = self.warm_plan(
                         batch,
                         &stepper.prompt,
                         stepper.cache_prompt.as_deref(),
                         &stepper.image_cache_spans,
                         &tokens,
                         &mut miss,
-                    )
-                    .or_else(|| {
-                        store.as_deref_mut().and_then(|store| {
-                            self.disk_plan(
-                                batch,
-                                store,
-                                &stepper.prompt,
-                                stepper.cache_prompt.as_deref(),
-                                &protected,
-                                &mut miss,
-                            )
-                            .filter(|plan| {
-                                // An official template re-rendered this
-                                // conversation, so the stored tokens are no
-                                // longer this prompt's prefix.
-                                let kept = crate::chat_input::same_prompt(
-                                    self.model_id,
-                                    self.template,
-                                    &plan.tokens,
-                                    &tokens,
-                                );
-                                if !kept {
-                                    Self::note_miss(&mut miss, ReuseMiss::RenderedPrefix);
-                                }
-                                kept
-                            })
-                        })
-                    })
-                    .or_else(|| {
-                        store.as_deref_mut().and_then(|store| {
-                            self.disk_partial_plan(
-                                batch,
-                                store,
-                                &stepper.prompt,
-                                stepper.cache_prompt.as_deref(),
-                                &stepper.image_cache_spans,
-                                &tokens,
-                                &protected,
-                                &mut miss,
+                    );
+                    let held = match &live {
+                        Some(plan) if !plan.partial => None,
+                        part => Some(part.as_ref().map_or(0, |plan| plan.cached)),
+                    };
+                    held.zip(store.as_deref_mut())
+                        .and_then(|(held, store)| {
+                            self.stored_plan(
+                                batch, store, &stepper, &tokens, held, &protected, &mut miss,
                             )
                         })
-                    })
+                        .or(live)
                 } else {
                     None
                 };
@@ -5377,53 +5373,18 @@ mod bank_tests {
     }
 
     #[test]
-    fn disk_restore_replaces_only_empty_stale_or_shallow_live_banks() {
-        let empty = WarmBank::default();
-        assert!(disk_restore_allowed(&empty, Some((7, 70_000)), 1, 65_536));
-
-        let live = WarmBank {
-            record: Some(WarmRecord {
-                text: b"live".to_vec(),
-                cache_text: None,
-                exact_text: None,
-                exact_cache_text: None,
-                partial_only: false,
-                generation: 7,
-                ext_flags: 0,
-                trailer: Vec::new(),
-            }),
-            committed_tokens: 70_000,
-            stored_tokens: 0,
-            last_use: 0,
+    fn a_record_must_save_enough_over_a_live_bank() {
+        let live = |held| LiveDepth {
+            key_bytes: 40_000,
+            tokens: 10_000,
+            held,
         };
-        assert!(disk_restore_allowed(&live, Some((8, 70_000)), 1, 65_536));
-        assert!(disk_restore_allowed(
-            &live,
-            Some((7, 32_000)),
-            70_000,
-            65_536,
-        ));
-        assert!(!disk_restore_allowed(
-            &live,
-            Some((7, 70_000)),
-            70_000,
-            65_536,
-        ));
-        assert!(!disk_restore_allowed(
-            &live,
-            Some((7, 32_000)),
-            32_000,
-            65_536,
-        ));
-    }
-
-    #[test]
-    fn disk_restore_may_replace_a_superseded_deep_record() {
-        let mut banks = vec![warm("trunk", 1), warm("trunk child", 2)];
-        banks[0].committed_tokens = 70_000;
-        banks[1].committed_tokens = 70_000;
-        assert!(disk_restore_target_allowed(&banks, 0, 10, 65_536));
-        assert!(!disk_restore_target_allowed(&banks, 1, 10, 65_536));
+        // No live bank: any record. A shared opening: the deeper record.
+        assert!(live(0).passed_by(400));
+        assert!(live(300).passed_by(36_000));
+        // The same conversation is live up to its last prompt.
+        assert!(!live(9_400).passed_by(40_000));
+        assert!(!live(300).passed_by(4_000));
     }
 
     #[test]
