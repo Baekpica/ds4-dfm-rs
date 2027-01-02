@@ -17,7 +17,7 @@ for exact provenance. Historical entries retain their original scope.
   989,684 tokens runs at 3,940, and decodes behind it at 27.4.
   The drafter is [Dyluhn/Agnes-3.1-Pro-DFlash2](https://huggingface.co/Dyluhn/Agnes-3.1-Pro-DFlash2),
   converted by `tools/agnes_dflash2.py`.
-  [PR #@PR@](https://github.com/Baekpica/ds4-dfm-rs/pull/@PR@) · [Rounds and output checks](docs/evidence/campaigns/2027-01/agnes31-pro-gb10.md)
+  [PR #190](https://github.com/Baekpica/ds4-dfm-rs/pull/190) · [Rounds and output checks](docs/evidence/campaigns/2027-01/agnes31-pro-gb10.md)
 
 - With a disk KV directory, a turn that calls a tool no longer waits until the
   whole conversation is written: 3.0 to 0.8 s at 120K tokens on Agnes. Records
