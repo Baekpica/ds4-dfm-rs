@@ -28448,6 +28448,8 @@ static bool qwen4exp_graph_alloc(ds4_qwen_gpu_graph *graph,
     return true;
 }
 
+#include "ds4_agnes_vision.inc"
+
 static bool qwen4exp_graph_prepare_images(
         ds4_qwen_gpu_graph *graph,
         const ds4_model *model,
@@ -28476,7 +28478,7 @@ static bool qwen4exp_graph_prepare_images(
     ds4_gpu_tensor *projected = NULL;
     bool ok = false;
 
-    uint64_t p = 0u, f = 0u, resize_peak = 0u;
+    uint64_t p = 0u, f = 0u, resize_peak = 0u, largest = 0u;
     bool need_vision = false;
     uint32_t previous_end = 0u;
     for (uint32_t i = 0; i < image_count; i++) {
@@ -28535,6 +28537,7 @@ static bool qwen4exp_graph_prepare_images(
         if (resize_bytes > resize_peak) resize_peak = resize_bytes;
         previous_end = images[i].token_offset + (uint32_t)count;
         if (previous_end > cached) need_vision = true;
+        if (previous_end > cached && patches > largest) { largest = patches; }
     }
 
     uint64_t transient = 0u;
@@ -28551,6 +28554,7 @@ static bool qwen4exp_graph_prepare_images(
         }
         goto build_mrope;
     }
+    const bool one_by_one = qwen4exp_agnes() && agnes_on("DS4_AGNES_VISION") && ds4_gpu_l32_vit_fuses();
 #define QWEN_VISION_CHARGE(values, type)                                     \
     do {                                                                      \
         const uint64_t qv_values_ = (uint64_t)(values);                       \
@@ -28564,11 +28568,15 @@ static bool qwen4exp_graph_prepare_images(
     } while (0)
     /* Host patches/metadata remain live while their GPU copies run.  Decoder
      * scratch is conservatively charged at its largest per-image peak. */
-    QWEN_VISION_CHARGE(2u * p * DS4_QWEN_VISION_PATCH_DIM, float);
-    QWEN_VISION_CHARGE(2u * p * DS4_QWEN_VISION_HIDDEN, float);
-    QWEN_VISION_CHARGE(p * 3u * DS4_QWEN_VISION_HIDDEN, float);
-    QWEN_VISION_CHARGE(p * DS4_QWEN_VISION_FF, float);
-    QWEN_VISION_CHARGE(24u * p, int32_t);
+    if (one_by_one) {
+        QWEN_VISION_CHARGE(agnes_sight_bytes(largest) + agnes_sight_host_bytes(largest), uint8_t);
+    } else {
+        QWEN_VISION_CHARGE(2u * p * DS4_QWEN_VISION_PATCH_DIM, float);
+        QWEN_VISION_CHARGE(2u * p * DS4_QWEN_VISION_HIDDEN, float);
+        QWEN_VISION_CHARGE(p * 3u * DS4_QWEN_VISION_HIDDEN, float);
+        QWEN_VISION_CHARGE(p * DS4_QWEN_VISION_FF, float);
+        QWEN_VISION_CHARGE(24u * p, int32_t);
+    }
     QWEN_VISION_CHARGE(f * DS4_N_EMBD, float);
     QWEN_VISION_CHARGE(6u * token_count, int32_t);
     QWEN_VISION_CHARGE(resize_peak, uint8_t);
@@ -28580,6 +28588,14 @@ static bool qwen4exp_graph_prepare_images(
                      "image workspace needs %.1f MiB but only %.1f MiB is available",
                      (double)transient / 1048576.0, (double)usable / 1048576.0);
         goto done;
+    }
+
+    if (one_by_one) {
+        projected = ds4_gpu_tensor_alloc(f * DS4_N_EMBD * sizeof(float));
+        if (!agnes_see(projected, model, &weights->qwen_vision, images, image_count, cached, largest, error, error_size)) {
+            goto done;
+        }
+        goto build_mrope;
     }
 
     if (!qwen4exp_vision_host_prepare(

@@ -45,6 +45,17 @@ static int run(uint32_t n, uint32_t q0, uint32_t m, uint32_t seed) {
         return 0;
     }
     cudaMemcpy(out.data(), dout, out_floats * sizeof(float), cudaMemcpyDeviceToHost);
+    if constexpr (head == L32_VIT_HEAD) {
+        // 192 queries a CTA: the same bits, and no write past the range either.
+        std::vector<float> wide(out_floats, 12345.0f);
+        cudaMemcpy(dout, wide.data(), out_floats * sizeof(float), cudaMemcpyHostToDevice);
+        status = l32_vit_tiles<12>(dout, dq, dq + n * HD, n, q0, m, 0);
+        cudaMemcpy(wide.data(), dout, out_floats * sizeof(float), cudaMemcpyDeviceToHost);
+        if (status != cudaSuccess || memcmp(wide.data(), out.data(), out_floats * sizeof(float))) {
+            printf("n %u q0 %u m %u: the wide tile differs  FAIL\n", n, q0, m);
+            return 0;
+        }
+    }
     cudaFree(dq);
     cudaFree(dout);
 

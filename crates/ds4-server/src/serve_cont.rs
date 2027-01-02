@@ -1806,7 +1806,7 @@ mod native {
                 cache_spans: Vec::new(),
             });
         }
-        if model_id != 6 {
+        if syntax_for_model_id(model_id) != ModelSyntax::Qwen4Exp {
             return Err(GenerateError::Unsupported(
                 "image input is supported only by Qwen4Exp",
             ));

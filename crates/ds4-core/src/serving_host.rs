@@ -59,6 +59,7 @@ const AGNES_KV_EXPONENTS: u64 = 4;
 const AGNES_BLOCK_SCORE_BYTES: u64 = 128 << 20;
 const AGNES_ROW_SCALE_CHANNELS: u64 = 128;
 const AGNES_GRAPH_ENV: &str = "DS4_AGNES_GRAPH";
+const AGNES_VISION_ENV: &str = "DS4_AGNES_VISION";
 // An S8 input stage of the dense products: 64 columns of 256 tokens and 128 scales.
 const AGNES_CODE_COLUMNS: u64 = 64;
 const AGNES_CODE_TOKENS: u64 = 256;
@@ -2179,8 +2180,7 @@ fn qwen_block_score_rows(shape: Shape, cap: u32, blocks: u64) -> u64 {
 // One token's K and V in a QSA layer, with Agnes's exponents.
 fn qwen_kv_row_bytes(shape: Shape) -> u64 {
     let values = 2 * u64::from(shape.n_head_kv).saturating_mul(u64::from(shape.n_head_dim));
-    let fp8 = shape.variant == Variant::Agnes31ProVq
-        && std::env::var(AGNES_FP8_KV_ENV).as_deref() != Ok("0");
+    let fp8 = shape.variant == Variant::Agnes31ProVq && agnes_on(AGNES_FP8_KV_ENV);
     if fp8 {
         values + AGNES_KV_EXPONENTS
     } else {
@@ -2190,9 +2190,12 @@ fn qwen_kv_row_bytes(shape: Shape) -> u64 {
 
 /// Whether Agnes runs its own graph; Qwen's loop needs the release's matrices.
 pub(crate) fn agnes_graph() -> bool {
-    [AGNES_FP8_KV_ENV, AGNES_GRAPH_ENV]
-        .iter()
-        .all(|name| std::env::var(name).as_deref() != Ok("0"))
+    agnes_on(AGNES_FP8_KV_ENV) && agnes_on(AGNES_GRAPH_ENV)
+}
+
+// C `agnes_on`.
+fn agnes_on(switch: &str) -> bool {
+    std::env::var(switch).as_deref() != Ok("0")
 }
 
 // C `agnes_graph_bytes`.
@@ -3135,12 +3138,27 @@ fn qwen_media_bytes(s: Shape, req: &ServingRequest) -> (u64, u64) {
     let horizontal = QWEN_IMAGE_MAX_PIXELS + (QWEN_IMAGE_FACTOR / 2) * QWEN_IMAGE_MAX_AXIS;
     let resize = 9 * QWEN_IMAGE_MAX_PIXELS + 3 * horizontal + 32 * 4 * QWEN_IMAGE_MAX_AXIS;
     let projected = features * u64::from(s.n_embd) * SIZEOF_F32;
+    let tower = if s.variant == Variant::Agnes31ProVq && agnes_on(AGNES_VISION_ENV) {
+        agnes_sight_bytes(4 * ctx.min(tokens_per_image))
+    } else {
+        patches * row * SIZEOF_F32
+    };
     // Encoding is synchronous. The solver scales other banks' retained
     // features/M-RoPE with each candidate width; neither is resident credit.
     (
-        patches * row * SIZEOF_F32 + projected + 6 * ctx * SIZEOF_I32 + resize,
+        tower + projected + 6 * ctx * SIZEOF_I32 + resize,
         projected + 3 * ctx * SIZEOF_I32,
     )
+}
+
+// C `agnes_sight_bytes` and `agnes_sight_host_bytes`: Agnes encodes its images
+// one by one, `patches` of the largest.
+fn agnes_sight_bytes(patches: u64) -> u64 {
+    const ROWS: u64 = 1024;
+    let wide = patches.min(ROWS) * QWEN_VISION_FF * (SIZEOF_F32 + SIZEOF_U16);
+    let device = 2 * QWEN_VISION_HIDDEN * (SIZEOF_F32 + SIZEOF_U16) + 10 * SIZEOF_I32;
+    let host = QWEN_VISION_PATCH * SIZEOF_F32 + 12 * SIZEOF_I32;
+    wide + patches * (device + host)
 }
 
 // Maximum glm53_vision_smart_resize grid: 8000 merged tokens, four patches
@@ -6427,7 +6445,10 @@ mod tests {
         let _env = lock_test_env();
         let _chunk = EnvGuard::unset(QWEN_PREFILL_CHUNK_ENV);
         let caps = serving_caps(ModelFamily::Qwen4Exp, Variant::Agnes31ProVq);
-        assert_eq!(family_native_chunk(caps, 65_536), super::AGNES_NATIVE_DEFAULT);
+        assert_eq!(
+            family_native_chunk(caps, 65_536),
+            super::AGNES_NATIVE_DEFAULT
+        );
         let _graph = EnvGuard::set(super::AGNES_GRAPH_ENV, "0");
         assert_eq!(family_native_chunk(caps, 65_536), QWEN_NATIVE_DEFAULT);
     }
