@@ -2098,6 +2098,10 @@ static uint64_t qwen4exp_graph_bytes_estimate(uint32_t context_cap,
                  : p * DS4_N_EXPERT_USED * (3u * DS4_N_FF_EXP + hidden) *
                        sizeof(float);
     bytes += p * (3u * DS4_N_FF_SHEXP + hidden) * sizeof(float);
+    if (qwen4exp_agnes_graph()) {
+        bytes += ds4_agnes_codes_bytes((uint32_t)hidden, capacity) +
+                 ds4_agnes_codes_bytes((uint32_t)q, capacity);
+    }
     return bytes;
 }
 
@@ -2776,6 +2780,9 @@ enum {
     /* "GVE8": one projection's experts as R13+8 vectors, laid out in
      * cuda/flash_hvq.cuh. */
     DS4_TENSOR_GVE8     = 0x47564538,
+    /* "AGS8": Q8_0 that qwen4exp_agnes_bind reordered into the S8 tiles of
+     * cuda/agnes_dense.cuh. */
+    DS4_TENSOR_AGNES_S8 = 0x41475338,
 };
 
 typedef struct ds4_tensor ds4_tensor;
@@ -23767,6 +23774,12 @@ static bool plain_graph_matmul_tensor(
                 out, model->map, model->size, weight->abs_offset,
                 in_dim, out_dim, x, n_tokens) != 0;
     }
+    if (weight->type == DS4_TENSOR_AGNES_S8) {
+        const ds4_agnes_matrix w = {
+            weight->abs_offset, (uint32_t)in_dim, (uint32_t)out_dim};
+        return ds4_gpu_agnes_matmul(
+                out, model->map, &w, x, (uint32_t)n_tokens) != 0;
+    }
     if (weight->type == DS4_TENSOR_Q4_K) {
         return ds4_gpu_matmul_q4_K_tensor(
                 out, model->map, model->size, weight->abs_offset,
@@ -26294,6 +26307,7 @@ static bool qwen4exp_qsa_ws_alloc(
 
 typedef enum {
     QWEN_QSA_OUTPUT,
+    QWEN_QSA_ATTENTION, /* leaves the output projection to the caller */
     QWEN_QSA_CACHE_ONLY,
 } qwen_qsa_pass;
 
@@ -26318,7 +26332,7 @@ static bool qwen4exp_qsa_forward_impl(
         !weights->k || !weights->k_norm || !weights->v || !weights->output) {
         return false;
     }
-    const bool output_needed = pass == QWEN_QSA_OUTPUT;
+    const bool output_needed = pass != QWEN_QSA_CACHE_ONLY;
     const uint32_t hidden = ws->hidden_size;
     const uint32_t index_heads = ws->index_heads;
     const uint32_t index_head_dim = ws->index_head_dim;
@@ -26520,9 +26534,9 @@ static bool qwen4exp_qsa_forward_impl(
                      ws->selected_tokens, ws->selected_counts,
                      n_tokens, heads, kv_heads, head_dim,
                      ws->selected_cap, state->context_cap)) ||
-        !plain_graph_matmul_tensor(
+        (pass == QWEN_QSA_OUTPUT && !plain_graph_matmul_tensor(
                 output, model, weights->output,
-                q_dim, hidden, ws->attention, n_tokens))) {
+                q_dim, hidden, ws->attention, n_tokens)))) {
         return false;
     }
     state->length = pos0 + n_tokens;
@@ -26613,6 +26627,38 @@ static bool qwen4exp_shared_tensor(const ds4_model *m, uint64_t i) {
 
 /* Each Agnes block's books as S8 tables, and its resident experts in the
  * order the expert kernels read. */
+/* A Q8_0 matrix becomes S8 tiles in its device copy. Looped blocks share
+ * theirs: the later ones find it reordered. */
+static bool agnes_pack(const ds4_model *m, ds4_tensor *t) {
+    const ds4_agnes_matrix w = {
+        t->abs_offset, (uint32_t)t->dim[0], (uint32_t)t->dim[1]};
+    if (t->type == DS4_TENSOR_AGNES_S8) {
+        return true;
+    }
+    if (t->type != DS4_TENSOR_Q8_0 ||
+        !ds4_gpu_agnes_pack_dense(m->map, m->size, &w)) {
+        return false;
+    }
+    t->type = DS4_TENSOR_AGNES_S8;
+    return true;
+}
+
+static bool agnes_pack_layer(const ds4_model *m, uint32_t il,
+                             const ds4_layer_weights *l) {
+    const ds4_qwen_linear_attention_weights *gdn = &l->qwen_linear_attn;
+    const ds4_qwen_qsa_weights *qsa = &l->qwen_qsa;
+    const ds4_qwen_ple_weights *ple = &l->qwen_ple;
+    return agnes_pack(m, l->ffn_gate_shexp) &&
+           agnes_pack(m, l->ffn_up_shexp) && agnes_pack(m, l->ffn_down_shexp) &&
+           (!ple->key || (agnes_pack(m, ple->key) && agnes_pack(m, ple->value))) &&
+           (ds4_qwen4exp_layer_is_full_attention(il)
+                ? agnes_pack(m, qsa->index_qk) && agnes_pack(m, qsa->q) &&
+                      agnes_pack(m, qsa->k) && agnes_pack(m, qsa->v) &&
+                      agnes_pack(m, qsa->output)
+                : agnes_pack(m, gdn->qkv) && agnes_pack(m, gdn->z) &&
+                      agnes_pack(m, gdn->out));
+}
+
 static bool qwen4exp_agnes_bind(ds4_weights *w, const ds4_model *m) {
     static const char *const books[3] = {
         "blk.%u.ffn_gate_exps.ss_book", "blk.%u.ffn_up_exps.ss_book",
@@ -26630,11 +26676,12 @@ static bool qwen4exp_agnes_bind(ds4_weights *w, const ds4_model *m) {
         const ds4_tensor *experts = w->layer[il].agnes_experts;
         w->layer[il].agnes_books = ds4_gpu_agnes_books(book, residual);
         if (!w->layer[il].agnes_books ||
-            !ds4_gpu_agnes_pack(m->map, m->size, experts->abs_offset, experts->bytes)) {
+            !ds4_gpu_agnes_pack(m->map, m->size, experts->abs_offset, experts->bytes) ||
+            !agnes_pack_layer(m, il, &w->layer[il])) {
             return false;
         }
     }
-    return true;
+    return agnes_pack(m, w->output);
 }
 
 /* Qwen4Exp keeps its MoE scratch separate from the older plain-residual
@@ -27066,7 +27113,7 @@ static bool qwen4exp_moe_finish(
     }
     return layer->agnes_experts
         ? ds4_gpu_agnes_sum(output, ws->routed_down, ws->shared_out,
-                            ws->router_logits, n_tokens) != 0
+                            ws->router_logits, DS4_AGNES_F32, n_tokens) != 0
         : ds4_gpu_qwen4exp_moe_sum_shared_tensor(
               output, ws->routed_down, ws->shared_out, ws->router_logits,
               hidden, n_used, n_tokens) != 0;
@@ -28088,6 +28135,10 @@ typedef struct {
     ds4_qwen_qsa_ws qsa_ws;
     ds4_qwen_qsa_state qsa_state[DS4_MAX_LAYER];
     ds4_qwen_moe_ws moe_ws;
+    /* Agnes's wide passes: a block's input as S8 tiles, and the input of its
+     * last projection. */
+    ds4_gpu_tensor *agnes_codes;
+    ds4_gpu_tensor *agnes_inner_codes;
 
     /* Image features are computed once at admission and copied over the
      * corresponding image-pad token rows as chunked prefill reaches them. */
@@ -28164,6 +28215,8 @@ static void qwen4exp_graph_free(ds4_qwen_gpu_graph *graph) {
     qwen4exp_gdn_ws_free(&graph->gdn_ws);
     qwen4exp_ple_ws_free(&graph->ple);
     qwen4exp_hc_ws_free(&graph->hc);
+    ds4_gpu_tensor_free(graph->agnes_inner_codes);
+    ds4_gpu_tensor_free(graph->agnes_codes);
     ds4_gpu_tensor_free(graph->mrope_positions);
     qwen4exp_graph_clear_multimodal(graph);
     ds4_gpu_tensor_free(graph->logits);
@@ -28234,6 +28287,13 @@ static bool qwen4exp_graph_alloc(ds4_qwen_gpu_graph *graph,
     QWEN_GRAPH_ALLOC(hidden[1], (uint64_t)capacity * width, float);
     QWEN_GRAPH_ALLOC(block, (uint64_t)capacity * hidden, float);
     QWEN_GRAPH_ALLOC(logits, 2u * (uint64_t)DS4_N_VOCAB, float);
+    if (qwen4exp_agnes_graph()) {
+        QWEN_GRAPH_ALLOC(agnes_codes,
+                         ds4_agnes_codes_bytes(DS4_N_EMBD, capacity), uint8_t);
+        QWEN_GRAPH_ALLOC(agnes_inner_codes,
+                         ds4_agnes_codes_bytes(DS4_N_HEAD * DS4_N_HEAD_DIM,
+                                               capacity), uint8_t);
+    }
 #undef QWEN_GRAPH_ALLOC
 
     if (!qwen4exp_hc_ws_alloc(
@@ -75776,9 +75836,10 @@ int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt) {
         {
             // MiMo VQ's and K2-Horizon hVQ's memory plans have no additive Q8
             // replica of their bodies (K2's would double its 10.6 GB of Q8_0).
+            // Agnes reorders its own in place.
             if (!load_slice && !opt->ssd_streaming && DS4_MODEL_VARIANT != DS4_VARIANT_MIMO26_FLASH_VQ &&
                 DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_K2H_VQ && DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_ERNIE55_VQ && DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_XING41_VQ &&
-                DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_NEMOCHONK_VQ && DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_GLM54_VQ) {
+                DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_NEMOCHONK_VQ && DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_GLM54_VQ && !qwen4exp_agnes()) {
                 int built = 0;
                 if ((e->model.split_count > 1u || hy41() || DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_MINIMAX_VQ ||
                      weights_gve8(&e->weights)) &&

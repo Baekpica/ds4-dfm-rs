@@ -1,7 +1,7 @@
 #ifndef DS4_AGNES_EXPERTS_CUH
 #define DS4_AGNES_EXPERTS_CUH
 
-#include "beam_mma8w.cuh"
+#include "agnes_dense.cuh"
 
 /* Agnes-3.1-Pro's routed experts (HSS4 version 3):
  *
@@ -472,10 +472,10 @@ template <part P> __global__ void __launch_bounds__(THREADS, 1) project(job j) {
 }
 
 // y[t] = its USED rows of down + sigmoid(gate[t]) * shared[t].
-__global__ void sum(float *y, const uint8_t *rows, const float *scale, const float *shared, const float *gate) {
+template <class T> __global__ void sum(T *y, const uint8_t *rows, const float *scale, const T *shared, const float *gate) {
     using S = shape<DOWN>;
     const uint32_t t = blockIdx.y, d = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
-    const float4 always = *(const float4 *)(shared + (uint64_t)t * HIDDEN + d);
+    const float4 always = agn::four(shared + (uint64_t)t * HIDDEN + d);
     const float open = 1.0f / (1.0f + expf(-gate[t]));
     float v[4] = {always.x * open, always.y * open, always.z * open, always.w * open};
     #pragma unroll
@@ -486,7 +486,7 @@ __global__ void sum(float *y, const uint8_t *rows, const float *scale, const flo
         #pragma unroll
         for (uint32_t i = 0; i < 4; i++) { v[i] = fmaf((float)(int8_t)(codes >> 8 * i), by, v[i]); }
     }
-    *(float4 *)(y + (uint64_t)t * HIDDEN + d) = make_float4(v[0], v[1], v[2], v[3]);
+    agn::store(y + (uint64_t)t * HIDDEN + d, v);
 }
 
 }  // namespace agx

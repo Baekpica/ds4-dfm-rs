@@ -41,6 +41,7 @@ struct weights { const float *norm; const bf16 *down, *out, *up; };
 // Streams on the way in: a token's row and stream h in it, in values of T.
 template <class T> struct streams { const T *at; uint32_t row, stream; };
 
+__device__ __forceinline__ float2 wide(uint32_t v) { return make_float2(__uint_as_float(v << 16), __uint_as_float(v & 0xffff0000u)); }
 __device__ __forceinline__ uint32_t narrow(float a, float b) {
     const __nv_bfloat162 v = __floats2bfloat162_rn(a, b);
     return *(const uint32_t *)&v;
@@ -97,7 +98,7 @@ static_assert(sizeof(fold_room) <= 101376);
  * operands. The first side reads and rewrites the streams and shares N.
  * y may be null. */
 template <class IN>
-__global__ void __launch_bounds__(THREADS, 1) fold(cell *to, streams<IN> from, const float *y, const float *inject, weights w,
+__global__ void __launch_bounds__(THREADS, 1) fold(cell *to, streams<IN> from, const bf16 *y, const float *inject, weights w,
                                                    float *products, float *scales, uint32_t rows, float eps) {
     extern __shared__ __align__(16) uint8_t memory[];
     fold_room &m = *(fold_room *)memory;
@@ -131,7 +132,7 @@ __global__ void __launch_bounds__(THREADS, 1) fold(cell *to, streams<IN> from, c
     #pragma unroll
     for (uint32_t i = 0; i < 2; i++) { add[i] = y && live[i] ? inject[(uint64_t)t[i] * HC + h] : 0.0f; }
 
-    struct { uint4 s[2][sizeof(IN) / 2]; float4 y[2][2], w[2]; } v;
+    struct { uint4 s[2][sizeof(IN) / 2], y[2]; float4 w[2]; } v;
     const auto load = [&](uint32_t s) {
         const uint32_t at = s * SPAN + c * 8;
         #pragma unroll
@@ -143,10 +144,9 @@ __global__ void __launch_bounds__(THREADS, 1) fold(cell *to, streams<IN> from, c
             for (uint32_t k = 0; k < sizeof(IN) / 2; k++) { v.s[i][k] = *(const uint4 *)((const uint8_t *)(row + at) + 16 * k); }
             if (!c && s % IN_LINE == 0 && s + AHEAD < SPANS) { ahead(row + (s + AHEAD) * SPAN); }
             if (!y) { continue; }
-            const float *out = y + (uint64_t)t[i] * DIM;
-            v.y[i][0] = *(const float4 *)(out + at);
-            v.y[i][1] = *(const float4 *)(out + at + 4);
-            if (!c && s + AHEAD < SPANS) { ahead(out + (s + AHEAD) * SPAN); }
+            const bf16 *out = y + (uint64_t)t[i] * DIM;
+            v.y[i] = *(const uint4 *)(out + at);
+            if (!c && s % (LINE / sizeof(bf16) / SPAN) == 0 && s + AHEAD < SPANS) { ahead(out + (s + AHEAD) * SPAN); }
         }
     };
 
@@ -168,9 +168,9 @@ __global__ void __launch_bounds__(THREADS, 1) fold(cell *to, streams<IN> from, c
                     if constexpr (sizeof(IN) == 2) { u = open_cells(part(v.s[i][0], k)); }
                     else { u = make_float2(__uint_as_float(part(v.s[i][k / 2], 2 * (k % 2))), __uint_as_float(part(v.s[i][k / 2], 2 * (k % 2) + 1))); }
                     if (y) {
-                        const float4 o = v.y[i][k / 2];
-                        u.x = fmaf(k % 2 ? o.z : o.x, add[i], u.x);
-                        u.y = fmaf(k % 2 ? o.w : o.y, add[i], u.y);
+                        const float2 o = wide(part(v.y[i], k));
+                        u.x = fmaf(o.x, add[i], u.x);
+                        u.y = fmaf(o.y, add[i], u.y);
                     }
                     kept[k] = cells(u.x, u.y);
                     square[i] = fmaf(u.x, u.x, fmaf(u.y, u.y, square[i]));
@@ -338,13 +338,13 @@ __global__ void __launch_bounds__(THREADS, 1) mix(float *x, bf16 *x16, const cel
 }
 
 // S' in F32, for a reader outside the visits.
-__global__ void unfold(float *to, const cell *from, const float *y, const float *inject) {
+__global__ void unfold(float *to, const cell *from, const bf16 *y, const float *inject) {
     const uint32_t t = blockIdx.y, d = (blockIdx.x * blockDim.x + threadIdx.x) * 4, h = d / DIM;
     const uint2 v = *(const uint2 *)(from + (uint64_t)t * WIDTH + d);
-    const float4 o = *(const float4 *)(y + (uint64_t)t * DIM + d % DIM);
-    const float2 a = open_cells(v.x), b = open_cells(v.y);
+    const uint2 out = *(const uint2 *)(y + (uint64_t)t * DIM + d % DIM);
+    const float2 a = open_cells(v.x), b = open_cells(v.y), p = wide(out.x), q = wide(out.y);
     const float by = inject[(uint64_t)t * HC + h];
-    *(float4 *)(to + (uint64_t)t * WIDTH + d) = make_float4(fmaf(o.x, by, a.x), fmaf(o.y, by, a.y), fmaf(o.z, by, b.x), fmaf(o.w, by, b.y));
+    *(float4 *)(to + (uint64_t)t * WIDTH + d) = make_float4(fmaf(p.x, by, a.x), fmaf(p.y, by, a.y), fmaf(q.x, by, b.x), fmaf(q.y, by, b.y));
 }
 
 }  // namespace agh

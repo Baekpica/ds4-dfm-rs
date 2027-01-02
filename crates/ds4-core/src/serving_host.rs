@@ -58,6 +58,11 @@ const AGNES_FP8_KV_ENV: &str = "DS4_AGNES_FP8_KV";
 const AGNES_KV_EXPONENTS: u64 = 4;
 const AGNES_BLOCK_SCORE_BYTES: u64 = 128 << 20;
 const AGNES_ROW_SCALE_CHANNELS: u64 = 128;
+const AGNES_GRAPH_ENV: &str = "DS4_AGNES_GRAPH";
+// An S8 input stage of the dense products: 64 columns of 256 tokens and 128 scales.
+const AGNES_CODE_COLUMNS: u64 = 64;
+const AGNES_CODE_TOKENS: u64 = 256;
+const AGNES_CODE_STAGE: u64 = AGNES_CODE_COLUMNS * AGNES_CODE_TOKENS + 128 * SIZEOF_F32;
 const STEP_PREFILL_CHUNK_ENV: &str = "DS4_STEP37_PREFILL_CHUNK";
 const INKLING_PREFILL_CHUNK_ENV: &str = "DS4_INKLING_PREFILL_CHUNK";
 const LING_PREFILL_CHUNK_ENV: &str = "DS4_LING3VL_PREFILL_CHUNK";
@@ -2171,6 +2176,11 @@ fn qwen_kv_row_bytes(shape: Shape) -> u64 {
     }
 }
 
+// C `ds4_agnes_codes_bytes`.
+fn agnes_codes_bytes(columns: u64, rows: u64) -> u64 {
+    rows.div_ceil(AGNES_CODE_TOKENS) * (columns / AGNES_CODE_COLUMNS) * AGNES_CODE_STAGE
+}
+
 // C `qwen4exp_graph_bytes_estimate`. Each continuous bank owns one copy.
 fn qwen_graph_bytes(shape: Shape, ctx: u32, cap: u32) -> u64 {
     if ctx < 4 || cap == 0 || cap > ctx {
@@ -2307,6 +2317,9 @@ fn qwen_graph_bytes(shape: Shape, ctx: u32, cap: u32) -> u64 {
         p.saturating_mul(u64::from(shape.n_expert_used))
             .saturating_mul(routed),
     );
+    if agnes && std::env::var(AGNES_GRAPH_ENV).as_deref() != Ok("0") {
+        bytes = bytes.saturating_add(agnes_codes_bytes(hidden, p) + agnes_codes_bytes(q, p));
+    }
     bytes.saturating_add(
         p.saturating_mul(
             u64::from(shape.n_ff_shexp)

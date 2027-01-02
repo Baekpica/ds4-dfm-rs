@@ -1,10 +1,12 @@
-// Agnes-3.1-Pro's kernels: HSS4 version 3 experts against the format in FP64,
-// hyper-connections and Gated DeltaNet against their formulas in FP64, and
-// FP8 K/V rows against the F32 attention over the values they decode to.
+// Agnes-3.1-Pro's kernels: HSS4 version 3 experts and repacked Q8_0 matrices
+// against their formats in FP64, hyper-connections and Gated DeltaNet against
+// their formulas in FP64, and FP8 K/V rows against the F32 attention over the
+// values they decode to.
 #include "../ds4_agnes.h"
 #include "../ds4_gpu.h"
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -55,6 +57,8 @@ struct Release {
     size_t experts = EXPERTS * 3 * MATRIX;    // bytes of span; the matrices below follow
     ds4_agnes_visit visit;
     size_t conv, head_norm;
+    ds4_agnes_matrix dense = {0, 640, 384};
+    std::vector<double> dense_values;
     uint32_t seed = 41;
 
     uint32_t rnd() { return (seed = seed * 1664525u + 1013904223u) >> 8; }
@@ -101,6 +105,19 @@ struct Release {
         visit.up = matrix<__nv_bfloat16>((size_t)WIDTH * LOW, 0.3f);
         conv = matrix<__nv_bfloat16>(QKV * TAPS, 0.5f);
         head_norm = matrix<float>(COLS, 1.f);
+
+        // Q8_0: an FP16 scale and 32 codes a block.
+        dense.offset = span.size();
+        for (size_t i = 0; i < (size_t)dense.in * dense.out / 32; i++) {
+            const __half scale = __float2half(0.002f + 0.001f * unit());
+            const auto *at = (const uint8_t *)&scale;
+            span.insert(span.end(), at, at + sizeof(scale));
+            for (int j = 0; j < 32; j++) {
+                const int8_t code = (int8_t)(127 * unit());
+                span.push_back((uint8_t)code);
+                dense_values.push_back(double(__half2float(scale)) * code);
+            }
+        }
     }
 
     // Row r of an expert's matrix `kind` (gate, up, down) times v.
@@ -161,7 +178,7 @@ static void experts(Release &rel) {
         auto *work = tensor((size_t)n * DS4_AGNES_ROWS_BYTES), *out = tensor(x.size() * 4);
         const ds4_agnes_experts w = {0, rel.experts, tables};
         check(ds4_gpu_agnes_experts(work, xt, ids, wt, rel.span.data(), &w, n), "experts");
-        check(ds4_gpu_agnes_sum(out, work, st, gt, n), "sum");
+        check(ds4_gpu_agnes_sum(out, work, st, gt, DS4_AGNES_F32, n), "sum");
         std::vector<float> got(x.size());
         check(ds4_gpu_tensor_read(out, 0, got.data(), got.size() * 4), "read");
 
@@ -214,6 +231,39 @@ static std::vector<float> noise(Release &rel, size_t n, float peak) {
     return v;
 }
 
+// BF16 rows; `v` keeps the values they round to.
+static ds4_gpu_tensor *upload_bf16(std::vector<float> &v) {
+    std::vector<__nv_bfloat16> rows(v.size());
+    for (size_t i = 0; i < v.size(); i++) {
+        rows[i] = __float2bfloat16(v[i]);
+        v[i] = __bfloat162float(rows[i]);
+    }
+    return upload(rows);
+}
+
+static std::vector<float> download_bf16(const ds4_gpu_tensor *t, size_t n) {
+    const auto rows = download<__nv_bfloat16>(t, n);
+    std::vector<float> v(n);
+    for (size_t i = 0; i < n; i++) {
+        v[i] = __bfloat162float(rows[i]);
+    }
+    return v;
+}
+
+// Values of S8 input tiles: stages of 256 tokens by 64 columns, then a scale for the first or last 128 tokens of the group.
+static std::vector<float> decode(const ds4_gpu_tensor *codes, size_t in, size_t rows) {
+    enum { TOKENS = 256, STAGE = 64, STAGE_BYTES = TOKENS * STAGE + TOKENS / 2 * 4 };
+    const auto bytes = download<uint8_t>(codes, ds4_agnes_codes_bytes(in, rows));
+    std::vector<float> v(rows * in);
+    for (size_t i = 0; i < v.size(); i++) {
+        const size_t t = i / in % TOKENS, c = i % in, tile = i / in / TOKENS * (in / STAGE) * STAGE_BYTES;
+        float scale;
+        std::memcpy(&scale, &bytes[tile + (c / 128 * 2 + t / 128) * STAGE_BYTES + TOKENS * STAGE + t % 128 * 4], sizeof(scale));
+        v[i] = scale * (int8_t)bytes[tile + c / STAGE * STAGE_BYTES + t * STAGE + c % STAGE];
+    }
+    return v;
+}
+
 static double apart(const std::vector<float> &got, const std::vector<double> &want) {
     double err = 0, norm = 0;
     for (size_t i = 0; i < want.size(); i++) {
@@ -223,12 +273,44 @@ static double apart(const std::vector<float> &got, const std::vector<double> &wa
     return std::sqrt(err / norm);
 }
 
-// A first visit from F32 rows, then one from the BF16 streams it left, with a block's output.
+// y = W x after Q8_0 became S8 tiles: F32 and BF16 rows, and the gated input of a shared expert.
+static void dense(Release &rel) {
+    const ds4_agnes_matrix &w = rel.dense;
+    for (int i = 0; i < 2; i++) {
+        check(ds4_gpu_agnes_pack_dense(rel.span.data(), rel.span.size(), &w), "pack dense");
+    }
+    for (unsigned rows : {1u, 9u, 300u}) {
+        const size_t values = (size_t)rows * w.in;
+        auto x = noise(rel, values, 2.f), gate = noise(rel, values, 4.f);
+        auto *xt = upload_bf16(x), *gt = upload_bf16(gate), *wide = upload(x);
+        auto *codes = tensor(ds4_agnes_codes_bytes(w.in, rows)), *out = tensor((size_t)rows * w.out * 4);
+        const auto compare = [&](const std::vector<float> &got, const auto &input) {
+            for (size_t t = 0; t < rows; t += rows > 9 ? 149 : 4) {
+                std::vector<double> want(w.out);
+                for (size_t i = 0; i < rel.dense_values.size(); i++) {
+                    want[i / w.in] += rel.dense_values[i] * input(t * w.in + i % w.in);
+                }
+                check(apart({got.begin() + t * w.out, got.begin() + (t + 1) * w.out}, want) < 1.5e-2, "dense = Q8_0 formula");
+            }
+        };
+        check(ds4_gpu_agnes_matmul(out, rel.span.data(), &w, wide, rows), "dense F32");
+        compare(download<float>(out, (size_t)rows * w.out), [&](size_t i) { return double(x[i]); });
+        check(ds4_gpu_agnes_encode_glu(codes, gt, xt, w.in, rows) &&
+                  ds4_gpu_agnes_project(out, DS4_AGNES_BF16, rel.span.data(), &w, codes, rows), "dense BF16");
+        compare(download_bf16(out, (size_t)rows * w.out), [&](size_t i) { return x[i] * double(gate[i]) / (1. + std::exp(-double(gate[i]))); });
+        for (auto *t : {xt, gt, wide, codes, out}) {
+            ds4_gpu_tensor_free(t);
+        }
+    }
+}
+
+// A first visit from F32 rows, then one from the FP16 streams it left, with a block's output.
 static void hyper_connections(Release &rel) {
     enum { ROWS = 70, FROM = 3, T = 69 };
     constexpr float EPS = 1e-6f;
-    const auto x0 = noise(rel, (size_t)ROWS * HIDDEN, 3.f), y = noise(rel, x0.size(), 1.f);
-    auto *row = upload(x0), *yt = upload(y), *inject = tensor(ROWS * HC * 4), *x = tensor(x0.size() * 4);
+    const auto x0 = noise(rel, (size_t)ROWS * HIDDEN, 3.f);
+    auto y = noise(rel, x0.size(), 1.f);
+    auto *row = upload(x0), *yt = upload_bf16(y), *inject = tensor(ROWS * HC * 4), *x = tensor(x0.size() * 4);
     auto *x16 = tensor(x0.size() * 2), *state = tensor((size_t)ROWS * WIDTH * 2), *f32 = tensor((size_t)ROWS * WIDTH * 4);
     std::vector<double> streams(WIDTH), gate(HC, 0.);
     for (size_t i = 0; i < WIDTH; i++) {
@@ -294,7 +376,7 @@ static void hyper_connections(Release &rel) {
 static void gated_deltanet(Release &rel) {
     enum { ROWS = 63, FIRST = 40, HEAD_AT = 29, KEY = HEAD_AT / (VALUE_HEADS / KEY_HEADS) };
     constexpr double EPS = 1e-6;
-    const auto qkv = noise(rel, (size_t)ROWS * QKV, 3.f), z = noise(rel, (size_t)ROWS * OUT, 3.f);
+    auto qkv = noise(rel, (size_t)ROWS * QKV, 3.f), z = noise(rel, (size_t)ROWS * OUT, 3.f);
     const auto past = noise(rel, QKV * TAPS, 3.f), start = noise(rel, (size_t)VALUE_HEADS * KEYS * COLS, 1.f);
     std::vector<float> b(ROWS * VALUE_HEADS), log_decay(b.size()), got;
     for (size_t i = 0; i < b.size(); i++) {
@@ -306,12 +388,18 @@ static void gated_deltanet(Release &rel) {
     for (unsigned at : {0u, (unsigned)FIRST}) {
         const unsigned n = at ? ROWS - FIRST : FIRST;
         const auto part = [&](const std::vector<float> &v, size_t row) {
-            return upload(std::vector<float>(v.begin() + at * row, v.begin() + (at + n) * row));
+            return std::vector<float>(v.begin() + at * row, v.begin() + (at + n) * row);
         };
-        auto *qt = part(qkv, QKV), *zt = part(z, OUT), *bt = part(b, VALUE_HEADS), *dt = part(log_decay, VALUE_HEADS);
-        auto *out = tensor((size_t)n * OUT * 4);
+        const auto narrow = [&](std::vector<float> &v, size_t row) {
+            auto rows = part(v, row);
+            auto *t = upload_bf16(rows);
+            std::copy(rows.begin(), rows.end(), v.begin() + at * row);
+            return t;
+        };
+        auto *qt = narrow(qkv, QKV), *zt = narrow(z, OUT), *bt = upload(part(b, VALUE_HEADS)), *dt = upload(part(log_decay, VALUE_HEADS));
+        auto *out = tensor(ds4_agnes_codes_bytes(OUT, n));
         check(ds4_gpu_agnes_gdn(out, state, tail, qt, zt, bt, dt, rel.span.data(), rel.conv, rel.head_norm, n, EPS), "Gated DeltaNet");
-        const auto rows = download<float>(out, (size_t)n * OUT);
+        const auto rows = decode(out, OUT, n);
         got.insert(got.end(), rows.begin(), rows.end());
         for (auto *t : {qt, zt, bt, dt, out}) {
             ds4_gpu_tensor_free(t);
@@ -353,7 +441,7 @@ static void gated_deltanet(Release &rel) {
         for (size_t c = 0; c < COLS; c++) {
             want[c] = o[c] / std::sqrt(square / COLS + EPS) * rel.value<float>(rel.head_norm, c) / (1. + std::exp(-z[at + c]));
         }
-        check(apart({got.begin() + at, got.begin() + at + COLS}, want) < 2e-3, "recurrence = one token at a time");
+        check(apart({got.begin() + at, got.begin() + at + COLS}, want) < 2.5e-2, "recurrence = one token at a time");
     }
     const auto end = download<float>(state, start.size());
     check(apart({end.begin() + HEAD_AT * KEYS * COLS, end.begin() + (HEAD_AT + 1) * KEYS * COLS}, s) < 2e-3, "recurrent state");
@@ -450,6 +538,7 @@ int main() {
     check(ds4_gpu_init(), "CUDA init");
     Release rel;
     experts(rel);
+    dense(rel);
     hyper_connections(rel);
     gated_deltanet(rel);
     kv_rows(rel.seed);

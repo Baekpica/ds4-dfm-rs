@@ -1,7 +1,7 @@
 #ifndef DS4_AGNES_GDN_CUH
 #define DS4_AGNES_GDN_CUH
 
-#include "beam_mma8w.cuh"
+#include "agnes_dense.cuh"
 
 /* Agnes-3.1-Pro's Gated DeltaNet over a run of tokens.
  *
@@ -30,7 +30,7 @@
  *   step i   warps 8-10  convolve q, k and v of tile i; warp 10 then takes
  *                        L and U of tile i - 1
  *            warps 0-7   tile i - 2
- *            warp 11     normalizes and gates the rows of tile i - 3 */
+ *            warp 11     normalizes, gates and encodes the rows of tile i - 3 */
 namespace agd {
 
 enum : uint32_t {
@@ -56,13 +56,17 @@ struct tile {
 struct room {
     tile tiles[TILES];
     float out[OUTS][TILE][COLS];
+    float4 each[4][TILE / 4];                     // a value a token, by the warps that are no walkers
 };
-static_assert(sizeof(room) <= 101376, "one head a processor");
+static_assert(sizeof(room) <= 101376 && COLS == agn::GROUP);
+
+typedef __nv_bfloat16 bf16;
 
 // Rows of the projections, the convolution's and the output norm's weights.
 struct input {
-    const float *qkv, *z, *b, *log_decay;         // rows x 10240, x 6144, x 48, x 48
-    const __nv_bfloat16 *conv;                    // 10240 x 4 taps
+    const bf16 *qkv, *z;                          // rows x 10240, x 6144
+    const float *b, *log_decay;                   // rows x 48
+    const bf16 *conv;                             // 10240 x 4 taps
     const float *past;                            // 10240 x 4 rows before the run
     const float *norm;                            // 128
 };
@@ -75,17 +79,57 @@ __device__ __forceinline__ void mma(float (&d)[4], uint32_t a0, uint32_t a1, uin
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
         : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]) : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b.x), "r"(b.y));
 }
-__device__ __forceinline__ float warp_sum(float v) {
+
+/* Four neighbouring BF16 channels of a tile's rows. Loads are issued a step
+ * before their use, and the lines of two tiles later go to L2. */
+struct quad {
+    uint2 row[TILE];
+    __device__ __forceinline__ void load(const bf16 *at, uint32_t width, uint32_t t0, uint32_t rows, uint32_t lane) {
+        #pragma unroll
+        for (uint32_t t = 0; t < TILE; t++) {
+            row[t] = t0 + t < rows ? *(const uint2 *)(at + (uint64_t)(t0 + t) * width) : make_uint2(0, 0);
+            const uint32_t later = t0 + t + 2 * TILE;
+            if (!(lane & 15u) && later < rows) { asm volatile("prefetch.global.L2 [%0];" :: "l"(at + (uint64_t)later * width)); }
+        }
+    }
+    __device__ __forceinline__ float at(uint32_t t, uint32_t i) const {
+        const uint32_t v = i < 2 ? row[t].x : row[t].y;
+        return __uint_as_float(i % 2 ? v & 0xffff0000u : v << 16);
+    }
+};
+
+/* A lane's values of sixteen tokens, each reduced over the warp: half of them
+ * change hands at a time. Lanes 2t and 2t + 1 end with token t's. */
+template <class OP> __device__ __forceinline__ float across(float (&v)[TILE], uint32_t lane, OP op) {
     #pragma unroll
-    for (uint32_t i = 16; i; i >>= 1) { v += __shfl_xor_sync(~0u, v, i); }
-    return v;
+    for (uint32_t n = TILE / 2; n; n /= 2) {
+        const bool high = lane & 2 * n;
+        #pragma unroll
+        for (uint32_t i = 0; i < n; i++) { v[i] = op(high ? v[n + i] : v[i], __shfl_xor_sync(~0u, high ? v[i] : v[n + i], 2 * n)); }
+    }
+    return op(v[0], __shfl_xor_sync(~0u, v[0], 1));
+}
+__device__ __forceinline__ float across_sum(float (&v)[TILE], uint32_t lane) { return across(v, lane, [](float a, float b) { return a + b; }); }
+
+// Posts token lane / 2's value and takes all sixteen.
+__device__ __forceinline__ void exchange(float (&all)[TILE], float4 (&each)[TILE / 4], float mine, uint32_t lane) {
+    if (!(lane & 1u)) { ((float *)each)[lane / 2] = mine; }
+    __syncwarp();
+    #pragma unroll
+    for (uint32_t i = 0; i < TILE / 4; i++) {
+        const float4 v = each[i];
+        all[4 * i] = v.x;
+        all[4 * i + 1] = v.y;
+        all[4 * i + 2] = v.z;
+        all[4 * i + 3] = v.w;
+    }
 }
 
 // Four neighbouring channels a lane through the causal convolution and SiLU.
 struct strand {
-    const float *at;
+    const bf16 *at;
     float w[4][TAPS], past[4][TAPS - 1];
-    float4 row[TILE];
+    quad raw;
     __device__ __forceinline__ strand(const input &in, uint32_t channel) : at(in.qkv + channel) {
         #pragma unroll
         for (uint32_t i = 0; i < 4; i++) {
@@ -95,24 +139,18 @@ struct strand {
             for (uint32_t j = 1; j < TAPS; j++) { past[i][j - 1] = in.past[(channel + i) * TAPS + j]; }
         }
     }
-    // A tile's rows; the ones of two tiles later go to L2.
-    __device__ __forceinline__ void load(uint32_t t0, uint32_t rows, uint32_t lane) {
+    __device__ __forceinline__ void load(uint32_t t0, uint32_t rows, uint32_t lane) { raw.load(at, QKV, t0, rows, lane); }
+    __device__ __forceinline__ void convolve(float (&y)[TILE][4]) {
         #pragma unroll
         for (uint32_t t = 0; t < TILE; t++) {
-            row[t] = t0 + t < rows ? *(const float4 *)(at + (uint64_t)(t0 + t) * QKV) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-            const uint32_t later = t0 + t + 2 * TILE;
-            if (!(lane & 7u) && later < rows) { asm volatile("prefetch.global.L2 [%0];" :: "l"(at + (uint64_t)later * QKV)); }
-        }
-    }
-    __device__ __forceinline__ void next(uint32_t t, float (&y)[4]) {
-        const float now[4] = {row[t].x, row[t].y, row[t].z, row[t].w};
-        #pragma unroll
-        for (uint32_t i = 0; i < 4; i++) {
-            const float u = fmaf(w[i][0], past[i][0], fmaf(w[i][1], past[i][1], fmaf(w[i][2], past[i][2], w[i][3] * now[i])));
-            past[i][0] = past[i][1];
-            past[i][1] = past[i][2];
-            past[i][2] = now[i];
-            y[i] = u / (1.0f + expf(-u));
+            #pragma unroll
+            for (uint32_t i = 0; i < 4; i++) {
+                const float now = raw.at(t, i), u = fmaf(w[i][0], past[i][0], fmaf(w[i][1], past[i][1], fmaf(w[i][2], past[i][2], w[i][3] * now)));
+                past[i][0] = past[i][1];
+                past[i][1] = past[i][2];
+                past[i][2] = now;
+                y[t][i] = u / (1.0f + expf(-u));
+            }
         }
     }
 };
@@ -120,35 +158,43 @@ struct strand {
 enum side { Q, K };
 
 // Unit rows of q (times 128^-1/2) or k, as both products' right operands.
-template <side WHICH> __device__ __forceinline__ void unit_rows(tile &to, strand &s, uint32_t live, uint32_t lane) {
+template <side WHICH> __device__ __forceinline__ void unit_rows(tile &to, strand &s, float4 (&each)[TILE / 4], uint32_t live, uint32_t lane) {
+    float y[TILE][4], sum[TILE], by[TILE];
+    s.convolve(y);
+    #pragma unroll
+    for (uint32_t t = 0; t < TILE; t++) { sum[t] = y[t][0] * y[t][0] + y[t][1] * y[t][1] + y[t][2] * y[t][2] + y[t][3] * y[t][3]; }
+    const float norm = rsqrtf(across_sum(sum, lane) + 1e-6f) * (WHICH == Q ? 0.08838834764831845f : 1.0f);
+    exchange(by, each, lane / 2 < live ? norm : 0.0f, lane);
     #pragma unroll
     for (uint32_t t = 0; t < TILE; t++) {
-        float y[4];
-        s.next(t, y);
-        const float sum = warp_sum(y[0] * y[0] + y[1] * y[1] + y[2] * y[2] + y[3] * y[3]);
-        const float by = t < live ? rsqrtf(sum + 1e-6f) * (WHICH == Q ? 0.08838834764831845f : 1.0f) : 0.0f;
+        #pragma unroll
+        for (uint32_t i = 0; i < 4; i++) { y[t][i] *= by[t]; }
         #pragma unroll
         for (uint32_t i = 0; i < 4; i += 2) {
-            const uint32_t key = lane * 4 + i, pair = half_pair(y[i] * by, y[i + 1] * by);
+            const uint32_t key = lane * 4 + i;
             uint2 &word = (WHICH == Q ? to.q : to.k)[t / 8][key / 16][t % 8][key / 2 % 4];
-            (key & 8u ? word.y : word.x) = pair;
-            if constexpr (WHICH == K) {
-                #pragma unroll
-                for (uint32_t j = 0; j < 2; j++) {
-                    ((uint16_t *)&to.kt[key / 8][key % 8 + j][t / 2 % 4])[t / 8 * 2 + t % 2] = (uint16_t)(pair >> 16 * j);
-                }
+            (key & 8u ? word.y : word.x) = half_pair(y[t][i], y[t][i + 1]);
+        }
+    }
+    if constexpr (WHICH == K) {
+        #pragma unroll
+        for (uint32_t i = 0; i < 4; i++) {
+            #pragma unroll
+            for (uint32_t c = 0; c < 4; c++) {
+                to.kt[lane / 2][lane % 2 * 4 + i][c] = make_uint2(half_pair(y[2 * c][i], y[2 * c + 1][i]), half_pair(y[2 * c + 8][i], y[2 * c + 9][i]));
             }
         }
     }
 }
 
 __device__ __forceinline__ void value_rows(tile &to, strand &s, uint32_t live, uint32_t lane) {
+    float y[TILE][4];
+    s.convolve(y);
+    const auto at = [&](uint32_t t, uint32_t i) { return t < live ? y[t][i] : 0.0f; };
     #pragma unroll
-    for (uint32_t t = 0; t < TILE; t++) {
-        float y[4];
-        s.next(t, y);
+    for (uint32_t i = 0; i < 4; i++) {
         #pragma unroll
-        for (uint32_t i = 0; i < 4; i++) { ((float *)&to.v[lane * 4 + i][t / 2 % 4])[t / 8 * 2 + t % 2] = t < live ? y[i] : 0.0f; }
+        for (uint32_t c = 0; c < 4; c++) { to.v[lane * 4 + i][c] = make_float4(at(2 * c, i), at(2 * c + 1, i), at(2 * c + 8, i), at(2 * c + 9, i)); }
     }
 }
 
@@ -261,7 +307,8 @@ __device__ __forceinline__ void walk(float (&s)[KEYS / 8][4], const tile &m, flo
     }
 }
 
-__global__ void __launch_bounds__(THREADS, 1) run(float *out, float *state, input in, uint32_t rows, float eps) {
+// `out` takes the rows as input tiles of the projection that follows.
+__global__ void __launch_bounds__(THREADS, 1) run(agn::stage *out, float *state, input in, uint32_t rows, float eps) {
     extern __shared__ __align__(16) uint8_t memory[];
     room &m = *(room *)memory;
     const uint32_t head = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;
@@ -291,13 +338,13 @@ __global__ void __launch_bounds__(THREADS, 1) run(float *out, float *state, inpu
     if (warp < WALKERS + 3) {
         const uint32_t part = warp - WALKERS, first = part == 2 ? V_AT + head * COLS : part * K_AT + head / SHARE * KEYS;
         strand s(in, first + lane * 4);
+        s.load(0, rows, lane);
         for (uint32_t i = 0; i < steps; i++) {
             if (i < tiles) {
                 tile &to = m.tiles[i % TILES];
                 const uint32_t t0 = i * TILE, live = min((uint32_t)TILE, rows - t0);
-                s.load(t0, rows, lane);
-                if (part == 0) { unit_rows<Q>(to, s, live, lane); }
-                else if (part == 1) { unit_rows<K>(to, s, live, lane); }
+                if (part == 0) { unit_rows<Q>(to, s, m.each[0], live, lane); }
+                else if (part == 1) { unit_rows<K>(to, s, m.each[1], live, lane); }
                 else {
                     if (lane < TILE) {
                         const uint64_t at = (uint64_t)(t0 + lane) * HEADS + head;
@@ -306,6 +353,7 @@ __global__ void __launch_bounds__(THREADS, 1) run(float *out, float *state, inpu
                     }
                     value_rows(to, s, live, lane);
                 }
+                if (i + 1 < tiles) { s.load(t0 + TILE, rows, lane); }
             }
             if (part == 2 && i >= 1 && i - 1 < tiles) { couple(m.tiles[(i - 1) % TILES], lane); }
             __syncthreads();
@@ -313,39 +361,49 @@ __global__ void __launch_bounds__(THREADS, 1) run(float *out, float *state, inpu
         return;
     }
 
-    const float4 w = ((const float4 *)in.norm)[lane];
-    const uint64_t at = head * COLS + lane * 4;
+    const float4 w4 = ((const float4 *)in.norm)[lane];
+    const float w[4] = {w4.x, w4.y, w4.z, w4.w};
+    quad z;
     for (uint32_t i = 0; i < steps; i++) {
         if (i >= LAG) {
             const uint32_t t0 = (i - LAG) * TILE, live = min((uint32_t)TILE, rows - t0);
-            float4 z[TILE];
+            float v[TILE][4], one[TILE], by[TILE];
             #pragma unroll
             for (uint32_t t = 0; t < TILE; t++) {
-                if (t < live) { z[t] = *(const float4 *)(in.z + (uint64_t)(t0 + t) * OUT + at); }
-                const uint32_t later = t0 + t + 2 * TILE;
-                if (!(lane & 7u) && later < rows) { asm volatile("prefetch.global.L2 [%0];" :: "l"(in.z + (uint64_t)later * OUT + at)); }
-            }
-            #pragma unroll
-            for (uint32_t t = 0; t < TILE; t++) {
-                if (t >= live) { break; }
                 const float4 o = ((const float4 *)m.out[(i - 1) % OUTS][t])[lane];
-                const float scale = rsqrtf(warp_sum(o.x * o.x + o.y * o.y + o.z * o.z + o.w * o.w) / COLS + eps);
-                *(float4 *)(out + (uint64_t)(t0 + t) * OUT + at) = make_float4(
-                    o.x * scale * w.x / (1.0f + expf(-z[t].x)), o.y * scale * w.y / (1.0f + expf(-z[t].y)),
-                    o.z * scale * w.z / (1.0f + expf(-z[t].z)), o.w * scale * w.w / (1.0f + expf(-z[t].w)));
+                v[t][0] = o.x;
+                v[t][1] = o.y;
+                v[t][2] = o.z;
+                v[t][3] = o.w;
+                one[t] = o.x * o.x + o.y * o.y + o.z * o.z + o.w * o.w;
+            }
+            exchange(by, m.each[3], rsqrtf(across_sum(one, lane) / COLS + eps), lane);
+            #pragma unroll
+            for (uint32_t t = 0; t < TILE; t++) {
+                #pragma unroll
+                for (uint32_t i = 0; i < 4; i++) { v[t][i] *= by[t] * w[i] / (1.0f + expf(-z.at(t, i))); }
+                one[t] = fmaxf(fmaxf(fabsf(v[t][0]), fabsf(v[t][1])), fmaxf(fabsf(v[t][2]), fabsf(v[t][3])));
+            }
+            const float peak = fmaxf(across(one, lane, [](float a, float b) { return fmaxf(a, b); }), agn::TINY);
+            if (!(lane & 1u) && lane / 2 < live) { agn::slot(out, OUT, t0 + lane / 2, head).scale(peak / 127.0f); }
+            exchange(by, m.each[3], 127.0f / peak, lane);
+            #pragma unroll
+            for (uint32_t t = 0; t < TILE; t++) {
+                if (t < live) { agn::slot(out, OUT, t0 + t, head).put(lane * 4, agn::four_codes(v[t], by[t])); }
             }
         }
+        if (i + 1 >= LAG && i + 1 < steps) { z.load(in.z + head * COLS + lane * 4, OUT, (i + 1 - LAG) * TILE, rows, lane); }
         __syncthreads();
     }
 }
 
 // The last four raw rows stay behind for the next run's convolution.
-__global__ void keep(float *past, const float *qkv, uint32_t rows) {
+__global__ void keep(float *past, const bf16 *qkv, uint32_t rows) {
     const uint32_t channel = blockIdx.x * blockDim.x + threadIdx.x;
     float v[TAPS];
     #pragma unroll
     for (uint32_t j = 0; j < TAPS; j++) {
-        v[j] = rows + j >= TAPS ? qkv[(uint64_t)(rows + j - TAPS) * QKV + channel] : past[channel * TAPS + rows + j];
+        v[j] = rows + j >= TAPS ? __bfloat162float(qkv[(uint64_t)(rows + j - TAPS) * QKV + channel]) : past[channel * TAPS + rows + j];
     }
     *(float4 *)(past + channel * TAPS) = make_float4(v[0], v[1], v[2], v[3]);
 }
