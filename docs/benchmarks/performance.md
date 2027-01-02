@@ -51,6 +51,28 @@ main model, measured with the same protocol. The README graph shows Base Q5.
 Swift's card reuses the Base Q5 graph as a reference; no Swift throughput is
 reported here.
 
+## Agnes-3.1-Pro hVQ
+
+One GB10 averaged **2,946.9 prefill and 33.03 decode tok/s** with the DFlash 2
+drafter, **2,962.9 and 26.96** without it. Each of 32 frontiers from 2K to
+64K adds 2,048 tokens to one session and generates 128 greedy tokens. The
+figures are medians of three run means, every run a fresh process.
+
+![Agnes-3.1-Pro hVQ prefill and decode](../../speed-bench/gb10_spark_agnes31_pro_hvq_d2076761_64k.png)
+
+| | Value |
+|---|---:|
+| Prefill a frontier, drafter on | 2,854–3,020 tok/s |
+| Decode a frontier, drafter on / off | 28.8–46.9 / 26.8–27.2 tok/s |
+| Sixteen chat prompts, 400 tokens, sampled / greedy | 36.8 / 40.7 tok/s |
+| One prompt of 120,031 tokens over HTTP | 4,260–4,280 tok/s |
+| One prompt of 989,684 tokens over HTTP | 3,940 tok/s, then 27.4 tok/s decode |
+
+A 2,048-token step is a quarter of the graph's 8,192-row pass and reads every
+expert all the same: whole prompts run faster than the sweep.
+[CSVs](../../speed-bench/) · [receipt](../../speed-bench/gb10_spark_agnes31_pro_hvq_d2076761.meta.txt) ·
+[rounds, output checks and rejected variants](../evidence/campaigns/2027-01/agnes31-pro-gb10.md)
+
 ## Hy4-flash MXQ
 
 Tencent Hy4-flash MXQ's `MQ-Q5-Q8` recipe on one DGX Spark processed **1,170.10 prefill and 20.97 decode tok/s**. One process reused its KV across 32 frontiers from 2K to 64K, with 2,048 new tokens and 128 greedy outputs at each frontier. The engine used 2,048-row chunks, direct SSD reads for Engram, FP8 sparse latent KV and the Q8_0 DFly2 at draft depth two. Prefill ranged from 1,088.14 to 1,197.96 tok/s. Decode ranged from 17.09 to 28.61, averaging 1.77 output tokens per verification. [Raw CSV](../../speed-bench/gb10_spark_hy4_mxq_q8_cafaccab.csv) · [Binary and artifact receipt](../../speed-bench/gb10_spark_hy4_mxq_q8_cafaccab.meta.txt). The `MQ-Q5` recipe, which keeps Tencent's BF16 dense projections, measured 1,187.23 / 19.49 tok/s at 1.78 tokens per verification. [Raw CSV](../../speed-bench/gb10_spark_hy4_mxq_322c6ac1.csv) · [Receipt](../../speed-bench/gb10_spark_hy4_mxq_322c6ac1.meta.txt).

@@ -309,9 +309,7 @@ stripped content, keeping the reasoning only when the client returns it:
   checkpoint captured at the previous prompt's end is restored and only the
   reply and the new user turn are prefilled.
 - **Restart or another conversation.** A bank of at least 8,192 tokens is
-  written to disk when retired or evicted and restored by its next turn. With
-  one bank, set `DS4_SERVER_PIN_MIN_TOKENS=8192`: a shallower record never
-  evicts a live bank (default 65,536).
+  written to disk when retired or evicted and restored by its next turn.
 
 At 1M, one bank, a 30K conversation's next turn takes 1.3 s to the first
 token instead of 25 s. Suffixes under 32 tokens still cost 1–2 s of prefill.

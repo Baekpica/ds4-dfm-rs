@@ -38,6 +38,10 @@ the [record](../../evidence/campaigns/2026-12/nemochonk-optimization.md#producer
 
 For GLM's 8,192 × 4,096 × 4,096 projection, the packed FP16 path reduced time from 4.48 to 3.37 ms. The MMQ baseline spent 74% of its instructions on per-k32 scales. A fourth pipeline stage ran 3–5% slower than three. Prefetching raw rows two stages ahead cost 2% relative to one ahead.
 
+Q8_0 interleaves a scale with every 32 codes, so wide products kept a second, aligned copy. Repack such a matrix in place when loading: tiles of 128 rows, stages of 64 columns, one F32 scale for 128 columns. That rounds weights by another 0.7% (Q8_0 itself 0.6%), frees the copy (3.45 GiB for Agnes-3.1-Pro) and lets a tile read front to back: 149 of 169 S8 TFLOPS for 2,560 columns, 240–250 GB/s for one row of any shape. Prefill gained 22%; 176,085 tokens of public text moved by +0.0005 ± 0.0005 nats. Let the kernel ahead write its rows as S8 input tiles. [Kernel](../../../cuda/agnes_dense.cuh) · [Test](../../../tests/test_agnes_cuda.cu) · [Record](../../evidence/campaigns/2027-01/agnes31-pro-gb10.md#dense-products)
+
+Sending the next kernel's first weights to L2 from the running one lost on Agnes' single-token pass: 1 MB changed nothing, 2 MB cost 1.2%, 8 MB 2.5%. Both kernels already read at the DRAM rate, so the sender waits for what the receiver gains. [Record](../../evidence/campaigns/2027-01/agnes31-pro-gb10.md#one-token)
+
 ## Numerical constraints and performance bound
 
 Switching from Q8_1 activations to FP16 changes values. Check scale range, intermediate rounding and accumulation against the reference. On four long prompts (76 teacher-forced targets), KL vs BF16-restored Q4_K weights was 0.0024 for fused FP16 vs 0.0045 for MMQ. Wide kernels reached 82–84 TFLOPS of GB10's 107.8 TFLOPS F16 peak at 2.19 GHz.

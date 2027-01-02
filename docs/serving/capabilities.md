@@ -30,6 +30,7 @@ The request's effective and qualified plan remains authoritative.
 | K-EXAONE 236B A23B | persistent / qualified | partial / qualified | qualified | qualified | None / none / none |
 | dots3-note-prev | opt_in / qualified | partial / qualified | qualified | qualified | Embedded / serial / unverified |
 | Qwen3.8-Flash-Next | persistent / qualified | partial / qualified | qualified | qualified | Embedded / bank / qualified |
+| Agnes-3.1-Pro-VQ | persistent / qualified | partial / qualified | qualified | qualified | Sidecar / serial + bank / qualified |
 | GLM 5.3 Flash | persistent / unverified | partial / unverified | unverified | unverified | Embedded / serial + bank / unverified |
 | GLM-5.3-Flash-VQ | persistent / qualified | partial / qualified | qualified | qualified | Embedded / serial + bank / unverified |
 | K2-Horizon 375B A23B | persistent / qualified | partial / qualified | qualified | qualified | None / none / none |
@@ -73,6 +74,7 @@ not mean unlimited capacity. Qualified columns retain their workload scope.
 | K-EXAONE 236B A23B | — | — | — | — | `DS4_EXAONE_PREFILL_CHUNK` |
 | dots3-note-prev | 524288 | — | 1 | — | `DS4_DOTS3_PREFILL_CHUNK` |
 | Qwen3.8-Flash-Next | 1048576 | 262144 | 2 | — | `DS4_QWEN_PREFILL_CHUNK` |
+| Agnes-3.1-Pro-VQ | 1000000 | 1000000 | 2 | — | `DS4_QWEN_PREFILL_CHUNK` |
 | GLM 5.3 Flash | 1048576 | 2048 | 1 | — | `DS4_GLM53_PREFILL_ROWS` |
 | GLM-5.3-Flash-VQ | 1048576 | — | — | — | `DS4_GLMVQ_PREFILL_ROWS` |
 | K2-Horizon 375B A23B | — | 32768 | 1 | — | `DS4_EXAONE_PREFILL_CHUNK` |

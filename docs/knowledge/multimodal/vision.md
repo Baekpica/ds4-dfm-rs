@@ -42,6 +42,10 @@ When the tower processes frames independently, reuse the preceding projection on
 
 Check pixel and layout identity plus actual token and ring coverage before encoding a repeated visual prefix. Hy4.1 saved 73.6% on an invoice resend. The changed screenshot missed and the count changed from 3 to 9. [Hit and miss checks](../../evidence/campaigns/2026-12/hy41-optimization.md#covered-visual-prefixes)
 
+Encode a request's images one by one: scratch then follows the largest image, not the sum of four. Agnes-3.1-Pro runs Ling-3.2's fused BF16 passes that way, with the wide feed-forward rows in slices of 1,024 patches. A 4096 × 4096 image fell from 252.6 to 14.1 s and from 3.6 to 1.6 GiB, features moved by 0.35–0.66% (row median). [Tower](../../../ds4_agnes_vision.inc) · [Record](../../evidence/campaigns/2027-01/agnes31-pro-gb10.md#images)
+
+From 4,096 rows on a flash ViT tile of 192 queries beats one of 64: K and V come from L2 a third as often (L2 load 82% → 32%), 65,536 rows take 285 ms instead of 340, and the bits are the same. Eight and sixteen warps, 128 and 256 queries, were slower than twelve. Ling-3.2 and Ling-3.3 share the tile. [`l32_vit_planes`](../../../cuda/inkling2_vit_attn.cuh) · [Test](../../../tests/test_inkling2_vit_attn.cu)
+
 ## Numerical constraints and performance bound
 
 Compare processor output geometry and positions, projected rows, logits and task responses on the identical bytes. Include segment-crossing tiles, multiple inputs, a cache hit and a changed-pixel miss. At Darwin's measured shape, baseline LSU utilization was 92.78% with few bank conflicts. The gain came from fewer shared-load instructions; apply this result only after profiling the actual tile. [Darwin source 7d5ba917 plus recorded diff and gates](../../evidence/campaigns/2026-10/qwen-vision-followup-2026-10-02.md)

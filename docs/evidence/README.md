@@ -7,6 +7,10 @@ and [model contracts](../models/README.md) for the artifact and serving defaults
 
 ## Campaigns
 
+### 2027-01
+
+- 2027-01-02 · [Agnes-3.1-Pro hVQ on GB10](campaigns/2027-01/agnes31-pro-gb10.md)
+
 ### 2026-12
 
 - 2026-12-27 · [Ling-3.3-flash VQ on GB10](campaigns/2026-12/ling33-gb10.md) · [Sweep](../benchmarks/ling33-flash-vq-spark-64k-2026-12-27/README.md)

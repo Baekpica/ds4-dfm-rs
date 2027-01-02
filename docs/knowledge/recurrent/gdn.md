@@ -37,6 +37,10 @@ chunks under 16 rows keep two passes. See `DS4_NEMOCHONK_GDP_FUSE`, the
 
 Keeping 32 state rows per thread in registers halved an 8,025-row replay from 33.1 to 16.7 ms (`9829286f`). Replacing block-wide barriers with warp-local reductions cut the next comparison from 16.55 to 7.12 ms. Cold 65,536-token Qwen MQ-Q5 prefill rose from 1,204.8–1,207.0 to 1,269.6–1,274.4 tok/s. Decode stayed at 24.0 tok/s on that frontier. Two columns per lane was an untested idea in this campaign.
 
+Take sixteen tokens a step where chunks are long. With P the decay from a tile's start, the state enters a tile through two products (K S and Q S) and changes in a third, S ← P S + Kᵀ(R e); what the tokens of a tile do to each other needs only their keys, a 16 × 16 triangle. The state stays F32 in the registers of eight warps, which are the accumulators of the third product; the same registers, rounded to FP16, are the left operand of the first two. Three warps convolve the tile to come and one normalizes the tile behind. Agnes-3.1-Pro's recurrence, convolution and output norm took 0.95 ms a layer for 4,096 rows instead of 6.5, 0.66 ms of it DRAM. [Kernel](../../../cuda/agnes_gdn.cuh) · [Test](../../../tests/test_agnes_cuda.cu) · [Record](../../evidence/campaigns/2027-01/agnes31-pro-gb10.md#gated-deltanet)
+
+To verify drafts, let the pass read the state and leave it, keep the rows' projections, and advance all layers by the kept rows in one launch: 42 states in 1.4 ms, where a block's loads cover another's arithmetic. No copy of the state, no second pass. [Record](../../evidence/campaigns/2027-01/agnes31-pro-gb10.md#dflash-2)
+
 ## Numerical constraints and performance bound
 
 Hiding state traffic exposed the serial instruction path, about 230 instructions per lane and 0.9 µs per token in the replay. Once the state is resident in registers, extrapolating from peak DRAM bandwidth misses this dependency. The new reduction order gave fixture maximum error 1.5e-8 against CPU. Test chunk boundaries, split/unsplit state, and two-row verify plus rollback.

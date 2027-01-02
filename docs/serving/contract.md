@@ -109,6 +109,19 @@ Resident-bank protection and SSD checkpoint eligibility are independent:
 `DS4_SERVER_PERSIST_MIN_TOKENS` defaults to 8,192. Lowering the persistence
 threshold does not pin shallow sessions in memory.
 
+A stored conversation is loaded if its tokens save at least 1,024 over what a
+live bank keeps of the prompt. It takes the bank a cold turn would take, whose
+own conversation is stored first. Where the template renders its last answer
+anew, it serves up to the point where the two part. Only Agnes's records carry
+the state at the last prompt's end: for the other families such a record loads
+if no live bank keeps any of the prompt, and replaces no live conversation.
+
+A conversation is written after the answer that ends a turn, once it has grown
+by 10,240 tokens and by an eighth since its last record, and when its bank
+gives way or the server stops. A crash costs the tokens since that record. So
+does another conversation that shares the start and cuts the bank back to it,
+up to 10,240 tokens; beyond that the bank is stored first.
+
 HTTP disk records require a matching `local-file-stat-v1` identity: all
 GGUF/sidecar file metadata, template contents, runtime files and effective
 inference settings. This is local file identity, not full weight-content

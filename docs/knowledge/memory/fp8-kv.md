@@ -12,6 +12,8 @@ First simulate quantize/dequantize on each write in the old layout. Compare actu
 
 On Ling-3.1, actual FP8 storage matched the simulation at 32K, 64K, 96K and 128K. At 262K keys, decode attention took 804 vs 1,355 µs per layer. On Gemma-4 the scalar FP8 prefill reader consumed 95% of GPU time at 64K. Budget the reader when selecting a compressed cache.
 
+Agnes-3.1-Pro stores K and V of its sparse attention as E4M3 bytes with one power of two a head and token, 14.8 KB a token over 14 layers with S8 index keys; F32 rows would take 53 GiB at 1,000,000 tokens. Against F32 rows in the same loop the NLL of two public texts of 65,536 tokens moved by −0.0010 ± 0.0008. [Record](../../evidence/campaigns/2027-01/agnes31-pro-gb10.md#long-context)
+
 ## Numerical constraints and performance bound
 
 E4M3 times a power of two can be represented exactly at Ling's BF16 boundary. Quantizing the original latent remains lossy. At 96K its frontier KL of 0.0106 exceeded the chunk-size reference of 0.0076. Recheck long frontiers and teacher-forced targets for each recipe. For streamed decode, divide visible row bytes by usable DRAM bandwidth.

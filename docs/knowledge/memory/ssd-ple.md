@@ -12,6 +12,8 @@ During prefill the next chunk's tokens are already known. Prefetch its pages whi
 
 With first-fit eviction, increasing Qwen's workers from 16 to 64 cut 32K prefill from 597 to 339 tok/s. A true LRU victim and next-chunk lookahead protected prefetched pages. In the full September 4 round, 65K cold gather wait fell from 59.5 to 3.8 s. A separate base-Q5 incremental 2K–64K sweep on commit 84d183c measured BF16 → FP8 at 1,245.1 → 1,323.1 prefill and 28.59 → 28.93 decode tok/s.
 
+Random 4 KiB reads want queue depth, not threads. 64 blocking readers fetched 470K pages a second and 128 no more; two threads over io_uring fetch 740K of the 790K the drive serves for a third of the CPU time. Lone 2,048-row chunks of Agnes-3.1-Pro gained 2.4%, a 32K prompt 1%. Blocking readers stay for kernels and sandboxes without a ring and for `DS4_PLE_IO_URING=0`. Once the reads are fast, a short opening chunk that overlaps them only costs: 3,902 tok/s for an 8K prompt without one, 3,727 with 4,096 rows. Gather a pass's rows at once behind the first block, and queue the next chunk's reads a few blocks later. [Ring](../../../ds4_ple_ring.h) · [Record](../../evidence/campaigns/2027-01/agnes31-pro-gb10.md#the-n-gram-table)
+
 ## Numerical constraints and performance bound
 
 Use the sidecar's BF16-rounded scaled E4M3 values and verify the gather against its source. Snapshot identity must include the effective format. For random I/O, measure distinct 4 KiB page misses per chunk and achieved IOPS on the actual corpus. Only the wait exposed after GPU overlap contributes to wall time.

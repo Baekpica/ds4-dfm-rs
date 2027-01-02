@@ -58,7 +58,10 @@ draft 0 over two uniform rows then came out 25% instead of 50%).
    its own loop would decide: a forced token or anything past a closed DSML
    call. Tool syntax samples like any other position.
    The server replays the committed text on a copy of its accumulator to find
-   that position. Banks apply the same rule natively (`cont_spec_forced`).
+   that position. Banks apply the same rule natively (`cont_spec_forced`) and
+   ask the host once a position (`family_cont_override`): a question hands out
+   the next token of a forced opener. Asked again where a trial ended, the host
+   had nothing left, and "required" after thinking gave a plain answer.
 
 New families implement step 1 in their trial and call the shared step 2.
 
@@ -81,6 +84,7 @@ New families implement step 1 in their trial and call the shared step 2.
 | [NemoChonk-Flash Preview hVQ](../models/nemochonk-vq.md) | serial | one embedded block, two or three recursive proposals, recurrent state saved at each cut |
 | ERNIE 5.5 Flash Preview hVQ | serial | three bundled DSpark blocks, two proposals in automatic mode, selectable from two to seven |
 | DeepSeek V4, Qwen4Exp | banks | MTP (bank lanes sampled before this change) |
+| [Agnes-3.1-Pro hVQ](../models/agnes31-pro-vq.md#dflash-2) | serial, banks while one decodes | DFlash 2 sidecar, seven proposals, as many verified as are likely enough to be kept |
 | DeepSeek V4.1 | serial | in-kernel sampling of its own engine |
 
 Hy4 checks the target distribution at the width that verified the drafts. The

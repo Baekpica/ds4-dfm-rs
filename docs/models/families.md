@@ -70,6 +70,7 @@ This keeps the changes reviewable for a possible future upstream contribution.
 | Motif-3 | `general.architecture=motif3` | normalized latent KV, rotated `k_pe`, and SWA rings |
 | [dots3-note Preview](#dots3-serving) | `general.architecture=dots3note` (legacy `dots3-note`) | dual-geometry latent KV, DSA keys, and SWA rings |
 | Qwen3.8 Flash Next SSD-PLE | `general.architecture=qwen4exp` | Q5 main + four SSD-PLE sidecars, GDN/QSA state, embedded MTP, still images |
+| [Agnes-3.1-Pro hVQ](agnes31-pro-vq.md) | `general.architecture=qwen4exp` with `hvq_parts` experts | Qwen3.8's 56-block sibling on its own graph: 42 GDN and 14 QSA blocks with E4M3 K/V, 512 `HSS4` version 3 experts top-10 in 48 parts, FP8 SSD-PLE, images, DFlash 2 sidecar; native 1,000,000 tokens |
 | [Tencent Hy4-flash MXQ](hy4-flash-mxq.md) | `hy_v4_flash` in two pinned mixed-quant recipes | 42-layer iHC MoE, sparse MLA/IndexPool and SWA, four SSD Engram tables, host-read embedding, SigLIP2 and optional DFly2 |
 | [Tencent Hy4.1-flash VQ](hy41-flash-vq.md) | `hy_v4_flash` with the `hy41-vq-release` manifest | Hy4-flash's trunk with `HSS4` sign-split hVQ experts, BF16 Engram rows and optional DFly2.1 (seven drafts, logit correction) |
 | [NemoChonk-Flash Preview hVQ](nemochonk-vq.md) | `nemochonk_vq`, 422B-A24B | 40 GDP and 12 DSA mixers, 36 latent MoE blocks, Pixtral and an embedded recursive predictor |
