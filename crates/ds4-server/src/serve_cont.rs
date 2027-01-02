@@ -1427,13 +1427,7 @@ pub(crate) fn save_bank_record(
     let mut header = crate::generate::kv_header(model_id, quant_bits, ctx, tokens);
     header.reason = reason;
     header.ext_flags = bank_persist_ext_flags(keep_ext, false, !trailer.is_empty());
-    let payload = store
-        .payload_temp()
-        .map_err(|error| GenerateError::Engine(error.to_string()))?;
-    save_payload(payload.path())?;
-    store
-        .write_payload_file(header, text, payload.path(), trailer)
-        .map_err(|error| GenerateError::Engine(error.to_string()))?;
+    crate::generate::write_checkpoint(store, header, text, trailer, save_payload)?;
     warm.stored_tokens = committed;
     Ok(true)
 }
@@ -1808,7 +1802,7 @@ mod native {
     struct HistoryCheckpoint {
         text: Vec<u8>,
         tokens: Vec<i32>,
-        payload: ds4_kv::PayloadTemp,
+        record: ds4_kv::StagedRecord,
         captured: bool,
     }
 
@@ -1817,24 +1811,17 @@ mod native {
             if tokens != self.tokens || self.captured {
                 return;
             }
-            match batch.save_bank_payload(bank, self.payload.path()) {
+            match batch.save_bank_payload(bank, self.record.path()) {
                 Ok(()) => self.captured = true,
                 Err(error) => eprintln!("ds4-server-rs: history bank capture failed: {error}"),
             }
         }
 
-        fn persist(self, store: &mut KvStore, identity: (u8, u8, u32)) {
+        fn persist(self, store: &mut KvStore) {
             if !self.captured {
                 return;
             }
-            let (model_id, quant_bits, ctx) = identity;
-            let mut header =
-                crate::generate::kv_header(model_id, quant_bits, ctx, self.tokens.len() as u32);
-            header.reason = KvReason::BankCheckpoint;
-            header.ext_flags = bank_persist_ext_flags(0, false, false);
-            if let Err(error) =
-                store.write_payload_file(header, &self.text, self.payload.path(), &[])
-            {
+            if let Err(error) = store.commit_record(self.record, &self.text) {
                 eprintln!("ds4-server-rs: history bank checkpoint failed: {error}");
             }
         }
@@ -3599,19 +3586,24 @@ mod native {
             // follows at retirement; the advancing bank keeps its own state.
             let history = frontier.and_then(|(text, tokens)| {
                 let checkpoint_at = tokens.len() as i32;
-                let store = store.as_deref()?;
+                let (model_id, quant_bits, ctx) = self.identity()?;
+                let store = store.as_deref_mut()?;
                 if !self.warm_checkpoint
                     || !bank_persist_eligible(checkpoint_at, self.warm_persist_min)
                     || checkpoint_at < store.opt.min_tokens
                 {
                     return None;
                 }
-                let payload = store.payload_temp().ok()?;
+                let mut header =
+                    crate::generate::kv_header(model_id, quant_bits, ctx, checkpoint_at as u32);
+                header.reason = KvReason::BankCheckpoint;
+                header.ext_flags = bank_persist_ext_flags(0, false, false);
+                let record = store.stage_record(header, &text, &[]).ok()??;
                 admit.checkpoint_at = checkpoint_at;
                 Some(HistoryCheckpoint {
                     text,
                     tokens,
-                    payload,
+                    record,
                     captured: false,
                 })
             });
@@ -3635,8 +3627,8 @@ mod native {
             let Some(store) = store else {
                 return;
             };
-            if let (Some(history), Some(identity)) = (left.history, self.identity()) {
-                history.persist(store, identity);
+            if let Some(history) = left.history {
+                history.persist(store);
             }
             if let Some(bank) = left.bank.filter(|_| self.warm_checkpoint) {
                 self.persist_bank(
@@ -4238,8 +4230,7 @@ mod bank_tests {
             4,
             1,
             Reason::BankShutdown,
-            |path| fs::write(path, b"native-payload")
-                .map_err(|e| GenerateError::Engine(e.to_string())),
+            |path| crate::generate::append_payload(path, b"native-payload"),
         )
         .unwrap());
         let record = store.read(&store.entries()[0].path).unwrap();
@@ -5482,7 +5473,7 @@ mod bank_tests {
     }
 
     #[test]
-    fn bank_save_stages_before_reuse_and_advances_marker_only_on_success() {
+    fn bank_save_reuses_an_equal_record_and_moves_its_marker_on_success() {
         let (dir, mut store) = temp_store("save-order");
         let trailer =
             crate::tool_memory::encode_ktm(&[(b"call_1", b"<tool_call>x</tool_call>")]).unwrap();
@@ -5520,7 +5511,7 @@ mod bank_tests {
             3,
             7,
             Reason::BankShutdown,
-            |path| fs::write(path, b"opaque").map_err(|e| GenerateError::Engine(e.to_string())),
+            |path| crate::generate::append_payload(path, b"opaque"),
         )
         .unwrap());
         assert_eq!(warm.stored_tokens, 3);
@@ -5535,19 +5526,33 @@ mod bank_tests {
         assert_eq!(record.trailer, trailer);
 
         warm.stored_tokens = 1;
-        let error = save_bank_record(
+        assert!(save_bank_record(
             &mut store,
             &mut warm,
             (0, 2, 8192),
             3,
             7,
             Reason::BankShutdown,
+            |_| panic!("an equal record needs no payload"),
+        )
+        .unwrap());
+        assert_eq!(warm.stored_tokens, 3);
+
+        warm.record.as_mut().unwrap().text = b"shared prefix, longer".to_vec();
+        let error = save_bank_record(
+            &mut store,
+            &mut warm,
+            (0, 2, 8192),
+            4,
+            7,
+            Reason::BankShutdown,
             |_| Err(GenerateError::Engine("stage failed".into())),
         )
         .unwrap_err();
         assert_eq!(error.to_string(), "stage failed");
-        assert_eq!(warm.stored_tokens, 1);
+        assert_eq!(warm.stored_tokens, 3);
         assert_eq!(store.read(&path).unwrap().payload, b"opaque");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -5582,7 +5587,7 @@ mod bank_tests {
             3,
             1,
             Reason::BankCheckpoint,
-            |path| fs::write(path, b"opaque").map_err(|e| GenerateError::Engine(e.to_string())),
+            |path| crate::generate::append_payload(path, b"opaque"),
         )
         .unwrap());
         let record = store.read(&store.entries()[0].path).unwrap();
@@ -5629,7 +5634,7 @@ mod bank_tests {
             64,
             3,
             Reason::BankCheckpoint,
-            |path| fs::write(path, b"opaque").map_err(|e| GenerateError::Engine(e.to_string())),
+            |path| crate::generate::append_payload(path, b"opaque"),
         )
         .unwrap());
         let record = store.read(&store.entries()[0].path).unwrap();

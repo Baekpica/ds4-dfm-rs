@@ -525,6 +525,7 @@ int ds4_bridge_session_sample_excluding(ds4_bridge_session *s,
                                         float temperature, int top_k,
                                         float top_p, float min_p,
                                         uint64_t *rng, int excluded_id);
+/* Appends to the file at `path`, which a failed save leaves as it was. */
 int ds4_bridge_session_save_payload(ds4_bridge_session *s, const char *path,
                                     char *err, size_t errlen);
 int ds4_bridge_session_load_payload(ds4_bridge_session *s, const char *path,
@@ -682,7 +683,7 @@ int ds4_bridge_batch_ctx_generate_static(
 
 /* Opaque durable-bank seam.  Host metadata stays outside the native batch;
  * committed tokens are copied into caller storage and payload bytes move only
- * through files owned by the caller. */
+ * through files owned by the caller, appended as a session's are. */
 int ds4_bridge_batch_ctx_bank_snapshot(ds4_bridge_batch_ctx *c, int32_t bank,
                                        int32_t *tokens, int32_t cap,
                                        int32_t *n_tokens,

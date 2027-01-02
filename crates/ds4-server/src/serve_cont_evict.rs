@@ -99,9 +99,7 @@ mod tests {
             70_000,
             3,
             65_536,
-            |path| {
-                fs::write(path, b"bank-payload").map_err(|e| GenerateError::Engine(e.to_string()))
-            },
+            |path| crate::generate::append_payload(path, b"bank-payload"),
         )
         .unwrap();
 
@@ -165,7 +163,7 @@ mod tests {
             70_000,
             3,
             65_536,
-            |path| fs::write(path, b"p").map_err(|e| GenerateError::Engine(e.to_string())),
+            |path| crate::generate::append_payload(path, b"p"),
         )
         .unwrap();
 

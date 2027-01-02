@@ -693,7 +693,7 @@ int ds4_cont_bank_save_payload(ds4_batch_ctx *ctx, uint32_t bank, FILE *fp,
     bridge_bank_save_calls++;
     if (bridge_bank_save_result != 0) {
         if (err && errlen) snprintf(err, errlen, "bank save failed");
-        return bridge_bank_save_result;
+        return fwrite("HALF", 1, 4, fp) == 4 ? bridge_bank_save_result : -1;
     }
     return fwrite("BANK", 1, 4, fp) == 4 ? 0 : 1;
 }

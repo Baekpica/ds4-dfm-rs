@@ -328,7 +328,7 @@ ds4.o: ds4.c $(GEMMA4_NATIVE_INCS) $(NAIVE_NATIVE_INCS) $(IQUEST_NATIVE_INCS) ds
 # Not linked into the C oracles. Phase 3 shadows link this object plus CORE_OBJS.
 rust-bridge: native/bridge/ds4_bridge.o
 
-native/bridge/ds4_bridge.o: native/bridge/ds4_bridge.c native/bridge/ds4_bridge.h native/bridge/ds4_host_load.h ds4.h ds4_distributed.h ds41_forward.h
+native/bridge/ds4_bridge.o: native/bridge/ds4_bridge.c native/bridge/ds4_bridge.h native/bridge/ds4_host_load.h native/bridge/ds4_payload_file.h ds4.h ds4_distributed.h ds41_forward.h
 	$(CC) $(CFLAGS) -I. $(DEPFLAGS) -c -o $@ native/bridge/ds4_bridge.c
 
 # Phase 9: Rust host is the default name. Cargo [[bin]] stays *-rs;
@@ -590,7 +590,7 @@ test-ds41-vision-gate:
 	python3 tests/test_ds41_vision_stage.py
 	python3 tests/test_ds41_vision_gate.py
 
-tests/test_ds41_bridge_lifetime: tests/test_ds41_bridge_lifetime.c native/bridge/ds4_bridge.c native/bridge/ds4_bridge.h
+tests/test_ds41_bridge_lifetime: tests/test_ds41_bridge_lifetime.c native/bridge/ds4_bridge.c native/bridge/ds4_bridge.h native/bridge/ds4_payload_file.h
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -I. -o $@ $< -Wl,--gc-sections
 
 .PHONY: test-ds41-bridge-lifetime test-ds41-moe-fork test-ds41-gr-forward \
@@ -674,7 +674,7 @@ tests/parity/admit_c_oracle: tests/parity/admit_c_oracle.c
 tests/parity/render_c_oracle: tests/parity/render_c_oracle.c tests/parity/render_tools_inc.c
 	$(CC) $(CFLAGS) -o $@ tests/parity/render_c_oracle.c
 
-tests/parity/bridge_null_oracle: tests/parity/bridge_null_oracle.c tests/parity/bridge_null_stubs.c native/bridge/ds4_bridge.c native/bridge/ds4_bridge.h ds4_distributed.h
+tests/parity/bridge_null_oracle: tests/parity/bridge_null_oracle.c tests/parity/bridge_null_stubs.c native/bridge/ds4_bridge.c native/bridge/ds4_bridge.h native/bridge/ds4_payload_file.h ds4_distributed.h
 	$(CC) $(CFLAGS) -I. -o $@ tests/parity/bridge_null_oracle.c tests/parity/bridge_null_stubs.c native/bridge/ds4_bridge.c $(LDLIBS)
 
 tests/parity/cont_c_oracle: tests/parity/cont_c_oracle.c
@@ -1069,7 +1069,7 @@ test-inkling2-attn: tests/test_inkling2_attn
 CI_PARITY := test-kv-parity test-dist-parity test-server-parity \
 	test-catalog-parity test-tokenizer-parity test-session-parity
 CI_MODEL_FREE := test-model-registration test-vq-source-release \
-	test-family-cont-spec-finish test-ling33-kv
+	test-family-cont-spec-finish test-ling33-kv test-payload-file
 
 .PHONY: ci ci-lint ci-rust ci-parity ci-model-free test-iquest-model-free \
 	gate-ds41 gate-iquest gate-qwen gate-glm53 gate-mimo2 gate-gemma4 gate-inkling2
@@ -2218,6 +2218,13 @@ tests/test_ling33_draft: tests/test_ling33_draft.cu ds4_ling33.h cuda/l33_draft.
 tests/test_ling33_kv: tests/test_ling33_kv.c ds4_ling33_kv.h ds4_ling33_kv.inc
 	$(CC) -O2 -Wall -Wextra -std=c99 -I. -o $@ $<
 
+tests/test_payload_file: tests/test_payload_file.c native/bridge/ds4_payload_file.h
+	$(CC) $(CFLAGS) -UNDEBUG -I. -o $@ tests/test_payload_file.c $(LDLIBS)
+
+.PHONY: test-payload-file
+test-payload-file: tests/test_payload_file
+	./tests/test_payload_file
+
 .PHONY: test-ling33-kv
 test-ling33-kv: tests/test_ling33_kv
 	./tests/test_ling33_kv
@@ -3092,7 +3099,7 @@ BUILD_PROGRAMS := \
     tests/test_inkling_norm tests/test_inkling_payload tests/test_inkling_q8_batch \
     tests/test_inkling_session tests/test_iquest_dispatch tests/test_iquest_prefix \
     tests/test_gemma4_primitives tests/test_iquest_primitives tests/test_k2_lifecycle tests/test_k2_rewind tests/test_v4_rewind \
-    tests/test_ling31_flash tests/test_ling33_csa tests/test_ling33_draft tests/test_ling33_kv tests/test_ling32_vit tests/test_ling31_prefill_attn tests/test_ling31_residual tests/test_ling31_mlp tests/test_glm_vq_index_walk tests/test_axk2_topk tests/test_axk2_flash tests/test_axk2_q8 tests/test_axk2_decode tests/test_axk2_norm tests/test_k2h_attn tests/test_flash_hvq tests/test_flash_attn tests/test_flash_index tests/test_flash_out tests/test_flash_dense tests/test_flash_hc \
+    tests/test_ling31_flash tests/test_ling33_csa tests/test_ling33_draft tests/test_ling33_kv tests/test_payload_file tests/test_ling32_vit tests/test_ling31_prefill_attn tests/test_ling31_residual tests/test_ling31_mlp tests/test_glm_vq_index_walk tests/test_axk2_topk tests/test_axk2_flash tests/test_axk2_q8 tests/test_axk2_decode tests/test_axk2_norm tests/test_k2h_attn tests/test_flash_hvq tests/test_flash_attn tests/test_flash_index tests/test_flash_out tests/test_flash_dense tests/test_flash_hc \
     tests/test_ling31_stop tests/test_ling3vl_matmul tests/test_ling3vl_media tests/test_ling3vl_mla \
     tests/test_ling3vl_mla_expand tests/test_ling3vl_moefuse tests/test_ling3vl_primitives \
     tests/test_ling3vl_q5pair tests/test_ling3vl_vision tests/test_minimax_artifacts \

@@ -493,28 +493,36 @@ trait SerialKvIo {
 }
 
 #[cfg(any(feature = "native", test))]
-fn write_checkpoint(
+/// Writes one record, whose payload `save_payload` appends to the given file.
+pub(crate) fn write_checkpoint(
     store: &mut KvStore,
     header: KvHeader,
     text: &[u8],
     trailer: &[u8],
     save_payload: impl FnOnce(&Path) -> Result<(), GenerateError>,
 ) -> Result<(), GenerateError> {
-    if store
-        .reuse_compatible(header.clone(), text, trailer)
-        .map_err(|error| GenerateError::Engine(error.to_string()))?
-        .is_some()
-    {
-        return Ok(());
-    }
-    let payload = store
-        .payload_temp()
+    let staged = store
+        .stage_record(header, text, trailer)
         .map_err(|error| GenerateError::Engine(error.to_string()))?;
-    save_payload(payload.path())?;
+    let Some(staged) = staged else {
+        return Ok(());
+    };
+    save_payload(staged.path())?;
     store
-        .write_payload_file(header, text, payload.path(), trailer)
+        .commit_record(staged, text)
         .map_err(|error| GenerateError::Engine(error.to_string()))?;
     Ok(())
+}
+
+/// What native code does with a payload's file.
+#[cfg(test)]
+pub(crate) fn append_payload(path: &Path, payload: &[u8]) -> Result<(), GenerateError> {
+    let appended = std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(path)
+        .and_then(|mut file| file.write_all(payload));
+    appended.map_err(|error| GenerateError::Engine(error.to_string()))
 }
 
 #[cfg(any(feature = "native", test))]
@@ -5707,7 +5715,7 @@ mod disk_sync_tests {
                     "injected payload save failure".into(),
                 ));
             }
-            fs::write(path, b"current-payload").map_err(|e| GenerateError::Engine(e.to_string()))
+            super::append_payload(path, b"current-payload")
         }
 
         fn load_payload_range(
