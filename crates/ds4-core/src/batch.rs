@@ -231,7 +231,10 @@ unsafe extern "C" fn tramp_admit(ud: *mut c_void, req: *mut ds4_bridge_cont_requ
     r.sample_exclude = a.exclude_eos.then_some(tramp_sample_exclude);
     r.step_accept = Some(if t.family == crate::ModelFamily::IQuestQ1 {
         crate::iquest::accept_banked
-    } else if t.family == crate::ModelFamily::Hy4 {
+    } else if matches!(
+        t.family,
+        crate::ModelFamily::Hy4 | crate::ModelFamily::Qwen4Exp
+    ) {
         crate::step37_mtp::accept_banked::<8>
     } else if t.family == crate::ModelFamily::NaiveN05 {
         crate::naive_mtp::accept_banked

@@ -1,7 +1,8 @@
 // Agnes-3.1-Pro's kernels: HSS4 version 3 experts and repacked Q8_0 matrices
 // against their formats in FP64, hyper-connections, Gated DeltaNet and sparse
-// attention against their formulas in FP64, and Qwen's attention over FP8 K/V
-// rows against the F32 rows they decode to.
+// attention against their formulas in FP64, Qwen's attention over FP8 K/V
+// rows against the F32 rows they decode to, and the DFlash 2 drafter against
+// its formulas.
 #include "../ds4_agnes.h"
 #include "../ds4_gpu.h"
 #include <cuda_bf16.h>
@@ -61,6 +62,7 @@ struct Release {
     ds4_agnes_norms norms;
     ds4_agnes_matrix dense = {0, 640, 384};
     std::vector<double> dense_values;
+    ds4_agnes_drafter draft;
     uint32_t seed = 41;
 
     uint32_t rnd() { return (seed = seed * 1664525u + 1013904223u) >> 8; }
@@ -112,18 +114,54 @@ struct Release {
                  matrix<float>(VALUE_HEADS, 2.f), matrix<float>(VALUE_HEADS, 2.f)};
         norms = {matrix<float>(128, 0.3f), matrix<float>(128, 0.3f), matrix<float>(256, 0.3f), matrix<float>(256, 0.3f)};
 
-        // Q8_0: an FP16 scale and 32 codes a block.
-        dense.offset = span.size();
-        for (size_t i = 0; i < (size_t)dense.in * dense.out / 32; i++) {
-            const __half scale = __float2half(0.002f + 0.001f * unit());
+        dense = q8_0(dense.in, dense.out, 0.002f, &dense_values);
+
+        // One set of matrices for every layer: two of those that read 2,560 values stand for the rest.
+        const auto wide = q8_0(HIDDEN, 10240, 3e-4f), up = q8_0(HIDDEN, 7680, 3e-4f), down = q8_0(7680, HIDDEN, 4e-5f);
+        const auto first = [](ds4_agnes_matrix w, uint32_t rows) { return ds4_agnes_matrix{w.offset, w.in, rows}; };
+        draft.context = q8_0(DS4_AGNES_TAPS * HIDDEN, HIDDEN, 3e-4f);
+        draft.kv = wide;
+        draft.selector = first(wide, DS4_AGNES_DRAFT_RANK);
+        draft.context_norm = matrix<float>(HIDDEN, 2.f);
+        draft.norm = matrix<float>(HIDDEN, 2.f);
+        const auto o = q8_0(4096, HIDDEN, 3e-4f);
+        for (auto &l : draft.layer) {
+            l = {first(wide, 4096), o, first(wide, 7680), up, down, {first(wide, 640), first(up, 640)}, matrix<float>(128, 2.f), matrix<float>(128, 2.f),
+                 {matrix<float>(HIDDEN, 2.f), matrix<float>(HIDDEN, 2.f)}, {matrix<float>(4 * HIDDEN, 1.f), matrix<float>(4 * HIDDEN, 1.f)}};
+        }
+    }
+
+    // Q8_0: an FP16 scale and 32 codes a block.
+    ds4_agnes_matrix q8_0(uint32_t in, uint32_t out, float by, std::vector<double> *values = nullptr) {
+        const ds4_agnes_matrix w = {span.size(), in, out};
+        span.reserve(span.size() + (size_t)in * out / 32 * 34);
+        for (size_t i = 0; i < (size_t)in * out / 32; i++) {
+            const __half scale = __float2half(by + by / 2 * unit());
             const auto *at = (const uint8_t *)&scale;
             span.insert(span.end(), at, at + sizeof(scale));
             for (int j = 0; j < 32; j++) {
                 const int8_t code = (int8_t)(127 * unit());
                 span.push_back((uint8_t)code);
-                dense_values.push_back(double(__half2float(scale)) * code);
+                if (values) { values->push_back(double(__half2float(scale)) * code); }
             }
         }
+        return w;
+    }
+
+    // Rows `first` .. of a Q8_0 matrix times x.
+    std::vector<double> times(const ds4_agnes_matrix &w, const double *x, uint32_t first = 0, uint32_t rows = 0) const {
+        std::vector<double> y(rows ? rows : w.out);
+        const uint8_t *p = span.data() + w.offset + (size_t)first * w.in / 32 * 34;
+        for (auto &v : y) {
+            for (size_t i = 0; i < w.in; i += 32, p += 34) {
+                __half scale;
+                float sum = 0;
+                std::memcpy(&scale, p, 2);
+                for (int j = 0; j < 32; j++) { sum += float((int8_t)p[2 + j]) * float(x[i + j]); }
+                v += __half2float(scale) * sum;
+            }
+        }
+        return y;
     }
 
     // Row r of an expert's matrix `kind` (gate, up, down) times v.
@@ -420,9 +458,26 @@ static void gated_deltanet(Release &rel) {
 
     auto *state = upload(start), *tail = upload(past), *qt = upload_bf16(qkv), *zt = upload_bf16(z), *bt = upload(b), *dt = upload(log_decay);
     auto *out = tensor(ds4_agnes_codes_bytes(OUT, ROWS));
-    for (const ds4_agnes_run run : {ds4_agnes_run{0, FIRST, 0}, ds4_agnes_run{FIRST, ROWS - FIRST, FIRST}}) {
-        check(ds4_gpu_agnes_gdn(out, state, tail, qt, zt, bt, dt, rel.span.data(), rel.conv, rel.head_norm, &run, EPS), "Gated DeltaNet");
-    }
+    const auto run = [&](ds4_gpu_tensor *to, uint32_t first, uint32_t rows, ds4_agnes_state then) {
+        const ds4_agnes_run part = {first, rows, first};
+        check(ds4_gpu_agnes_gdn(to, state, tail, qt, zt, bt, dt, rel.span.data(), rel.conv, rel.head_norm, &part, EPS, then), "Gated DeltaNet");
+    };
+    run(out, 0, FIRST, DS4_AGNES_ADVANCE);
+    // Rows that only look give the output, and the state advances without it.
+    run(out, FIRST, ROWS - FIRST, DS4_AGNES_LOOK);
+    const uint64_t behind = (uint64_t)FIRST * VALUE_HEADS * sizeof(float);
+    auto *left = ds4_gpu_tensor_view(qt, (uint64_t)FIRST * QKV * sizeof(__nv_bfloat16), (uint64_t)(ROWS - FIRST) * QKV * sizeof(__nv_bfloat16));
+    auto *gate = ds4_gpu_tensor_view(bt, behind, ds4_gpu_tensor_bytes(bt) - behind), *decays = ds4_gpu_tensor_view(dt, behind, ds4_gpu_tensor_bytes(dt) - behind);
+    auto *other = upload(start), *other_tail = upload(past);
+    const ds4_agnes_recurrence blocks[2] = {{other, other_tail, left, gate, decays, rel.conv}, {state, tail, left, gate, decays, rel.conv}};
+    check(ds4_gpu_agnes_advance(blocks, 2, rel.span.data(), ROWS - FIRST), "states of two blocks");
+    // The first of them, from another past, as on its own.
+    auto *alone = upload(start), *alone_tail = upload(past), *spare = tensor(ds4_agnes_codes_bytes(OUT, ROWS));
+    const ds4_agnes_run rest = {FIRST, ROWS - FIRST, FIRST};
+    check(ds4_gpu_agnes_gdn(spare, alone, alone_tail, qt, zt, bt, dt, rel.span.data(), rel.conv, rel.head_norm, &rest, EPS, DS4_AGNES_ADVANCE) &&
+          download<float>(alone, start.size()) == download<float>(other, start.size()) &&
+          download<float>(alone_tail, past.size()) == download<float>(other_tail, past.size()), "a block among others");
+    for (auto *t : {left, gate, decays, other, other_tail, alone, alone_tail, spare}) { ds4_gpu_tensor_free(t); }
     const auto got = decode(out, OUT, ROWS);
 
     std::vector<double> s(start.begin() + HEAD_AT * KEYS * COLS, start.begin() + (HEAD_AT + 1) * KEYS * COLS);
@@ -501,11 +556,17 @@ static void sparse_attention(Release &rel, bool image) {
     auto *places = upload(axes);
     const ds4_agnes_rope rope = {image ? places : nullptr, BASE, 1.f, CAP};
     const ds4_agnes_projections p = {upload_bf16(index), upload_bf16(q), upload_bf16(k), upload_bf16(v)};
-    auto *out = tensor(ds4_agnes_codes_bytes(OUT, CAP));
+    auto *out = tensor(ds4_agnes_codes_bytes(OUT, CAP)), *out_of = tensor(ds4_agnes_codes_bytes(OUT, 16));
     unsigned at = 0;
     for (const unsigned rows : calls) {
         const ds4_agnes_run run = {at, rows, at};
-        check(ds4_gpu_agnes_attend(out, &h, &p, rel.span.data(), &rel.norms, &rope, &run, EPS), "sparse attention");
+        if (at) {                                 // rows that are not kept: of other tokens
+            const ds4_agnes_run gone = {0, std::min(rows + 2, CAP - at), at};
+            check(ds4_gpu_agnes_attend(out_of, &h, &p, rel.span.data(), &rel.norms, &rope, &gone, EPS, DS4_AGNES_LOOK), "rejected rows");
+        }
+        const bool kept = rows == 5;              // a trial whose rows all are
+        check(ds4_gpu_agnes_attend(out, &h, &p, rel.span.data(), &rel.norms, &rope, &run, EPS, kept ? DS4_AGNES_LOOK : DS4_AGNES_ADVANCE) &&
+                  (!kept || ds4_gpu_agnes_open(&h, p.index, &run)), "sparse attention");
         at += rows;
     }
     const auto got = decode(out, OUT, CAP);
@@ -574,7 +635,163 @@ static void sparse_attention(Release &rel, bool image) {
         }
     }
     for (const auto *t : {p.index, p.q, p.k, p.v}) { ds4_gpu_tensor_free(const_cast<ds4_gpu_tensor *>(t)); }
-    for (auto *t : {h.k, h.v, h.exps, h.keys, h.scales, h.open, places, out}) { ds4_gpu_tensor_free(t); }
+    for (auto *t : {h.k, h.v, h.exps, h.keys, h.scales, h.open, places, out, out_of}) { ds4_gpu_tensor_free(t); }
+}
+
+// The sixteen largest of each row, in order.
+static void candidates(Release &rel) {
+    enum { VOCAB = 248320, ROWS = 3, TOP = DS4_AGNES_DRAFT_TOP };
+    const auto logits = noise(rel, (size_t)ROWS * VOCAB, 20.f);
+    auto *lt = upload(logits), *ids = tensor(ROWS * TOP * 4), *values = tensor(ROWS * TOP * 4);
+    check(ds4_gpu_agnes_candidates(ids, values, lt, VOCAB, 1, ROWS - 1), "candidates");
+    const auto got = download<int32_t>(ids, (ROWS - 1) * TOP);
+    const auto of = download<float>(values, got.size());
+    for (size_t r = 0; r + 1 < ROWS; r++) {
+        const float *row = logits.data() + (r + 1) * VOCAB;
+        std::vector<int32_t> order(VOCAB);
+        for (int32_t i = 0; i < VOCAB; i++) { order[i] = i; }
+        std::partial_sort(order.begin(), order.begin() + TOP, order.end(), [&](int32_t a, int32_t b) { return row[a] > row[b] || (row[a] == row[b] && a < b); });
+        for (size_t k = 0; k < TOP; k++) { check(got[r * TOP + k] == order[k] && of[r * TOP + k] == row[order[k]], "candidates = sorted"); }
+    }
+    for (auto *t : {lt, ids, values}) { ds4_gpu_tensor_free(t); }
+}
+
+/* What a token leaves for the drafter, and a block of its rows over a full
+ * window and over five tokens. */
+static void drafter(Release &rel) {
+    enum { LAYERS = DS4_AGNES_DRAFT_LAYERS, ROWS = DS4_AGNES_DRAFT_ROWS, TAPPED = 9, IN = DS4_AGNES_TAPS * HIDDEN, KV = 1024, HEADS = 32, SIZE = 128,
+           POS = 2300, WINDOW = DS4_AGNES_DRAFT_WINDOW, CAP = DS4_AGNES_DRAFT_CAP, GATED = 7680, GROUPS = HIDDEN / 16, RANK = DS4_AGNES_DRAFT_RANK };
+    using rows_of = std::vector<std::vector<double>>;
+    constexpr double EPS = 1e-6;
+    const ds4_agnes_drafter &w = rel.draft;
+    ds4_agnes_drafter on = w;
+    on.map = rel.span.data();
+    for (const auto *m : {&w.context, &w.kv, &w.layer[0].o, &w.layer[0].up, &w.layer[0].down}) {
+        check(ds4_gpu_agnes_pack_dense(rel.span.data(), rel.span.size(), m), "pack the drafter");
+    }
+    const auto norm = [&](std::vector<double> v, size_t weight) {
+        double square = 0;
+        for (const double a : v) { square += a * a; }
+        for (size_t i = 0; i < v.size(); i++) { v[i] *= rel.value<float>(weight, i) / std::sqrt(square / v.size() + EPS); }
+        return v;
+    };
+    const auto turn = [&](const std::vector<double> &row, size_t head, size_t weight, int token) {
+        auto v = norm({row.begin() + head * SIZE, row.begin() + (head + 1) * SIZE}, weight);
+        for (size_t i = 0; i < SIZE / 2; i++) {
+            const double angle = token * std::pow(1e4, -double(i) / (SIZE / 2)), a = v[i], b = v[i + SIZE / 2];
+            v[i] = a * std::cos(angle) - b * std::sin(angle);
+            v[i + SIZE / 2] = b * std::cos(angle) + a * std::sin(angle);
+        }
+        return v;
+    };
+
+    // Streams with a block's output to come, five blocks apart.
+    auto *streams = tensor(ds4_agnes_streams_bytes(TAPPED)), *taps = tensor(ds4_agnes_codes_bytes(IN, TAPPED));
+    auto *projected = tensor(ds4_agnes_draft_kv_bytes(TAPPED)), *room = tensor(ds4_agnes_draft_rows_room(TAPPED));
+    rows_of seen(TAPPED, std::vector<double>(IN));
+    for (unsigned k = 0; k < DS4_AGNES_TAPS; k++) {
+        const auto s = noise(rel, (size_t)TAPPED * WIDTH, 3.f), by = noise(rel, TAPPED * HC, 1.f);
+        auto y = noise(rel, (size_t)TAPPED * HIDDEN, 2.f);
+        auto *st = upload(s), *yt = upload_bf16(y), *it = upload(by);
+        check(ds4_gpu_agnes_stow(streams, st, DS4_AGNES_FOUR, 0, TAPPED) && ds4_gpu_agnes_tap(taps, streams, yt, it, k, 1, TAPPED - 1), "tap");
+        for (size_t t = 1; t < TAPPED; t++) {
+            for (size_t i = 0; i < WIDTH; i++) { seen[t - 1][k * HIDDEN + i % HIDDEN] += (s[t * WIDTH + i] + by[t * HC + i / HIDDEN] * y[t * HIDDEN + i % HIDDEN]) / HC; }
+        }
+        for (auto *t : {st, yt, it}) { ds4_gpu_tensor_free(t); }
+    }
+    const auto codes = decode(taps, IN, TAPPED - 1);
+    check(ds4_gpu_agnes_draft_kv(projected, room, taps, &on, TAPPED - 1), "drafter's keys and values");
+    const auto kv = download_bf16(projected, (size_t)(TAPPED - 1) * LAYERS * 2 * KV);
+    for (const size_t t : {0, TAPPED - 2}) {
+        check(apart(slice(codes, IN, t), seen[t]) < 1e-2, "tap = mean of the streams");
+        check(apart(slice(kv, LAYERS * 2 * KV, t), rel.times(w.kv, norm(rel.times(w.context, seen[t].data()), w.context_norm).data())) < 3e-2, "keys and values of a token");
+    }
+
+    // Values of two tokens outweigh the rest: the last one that no row sees, and the first that only row 0 does.
+    enum { ROW = LAYERS * 2 * KV, CALL = 500 };
+    auto past = noise(rel, (size_t)POS * ROW, 1.f);
+    for (const int t : {POS - WINDOW, POS - WINDOW + 1}) {
+        for (size_t i = 0; i < ROW; i++) { past[(size_t)t * ROW + i] *= i / KV % 2 ? 4000.f : 1.f; }
+    }
+    auto *past_at = upload_bf16(past), *ring = tensor(ds4_agnes_draft_kv_bytes(CAP));
+    for (uint32_t t = 0; t < POS; t += CALL) {
+        const ds4_agnes_run run = {t, std::min<uint32_t>(CALL, POS - t), t};
+        check(ds4_gpu_agnes_remember(ring, past_at, &on, &run), "ring");
+    }
+    auto pair = noise(rel, 2 * HIDDEN, 16.f);   // above what a layer adds, or errors of S8 would grow from layer to layer
+    auto *pair_at = upload_bf16(pair), *out = tensor(ds4_agnes_codes_bytes(HIDDEN, ROWS)), *selector = tensor(ROWS * RANK * 4), *scratch = tensor(DS4_AGNES_DRAFT_ROOM);
+    for (const int from : {0, POS - 5}) {
+        check(ds4_gpu_agnes_draft(out, selector, scratch, ring, pair_at, &on, from, POS), "draft");
+        rows_of h(ROWS), x(ROWS), dyn(ROWS), o(ROWS);
+        const auto mixed = [&](const rows_of &v, size_t taps_at, size_t side) {
+            rows_of y(ROWS, std::vector<double>(HIDDEN));
+            for (size_t r = 0; r < ROWS; r++) {
+                for (size_t i = 0; i < 2 * HIDDEN && i / HIDDEN <= r; i++) {
+                    const size_t tap = i / HIDDEN, c = i % HIDDEN;
+                    y[r][c] += (rel.value<float>(taps_at, (side * 2 + tap) * HIDDEN + c) + dyn[r][(side * 2 + tap) * GROUPS + c / 16]) * v[r - tap][c];
+                }
+            }
+            return y;
+        };
+        for (size_t r = 0; r < ROWS; r++) { h[r].assign(pair.begin() + (r ? HIDDEN : 0), pair.begin() + (r ? 2 : 1) * HIDDEN); }
+        for (size_t l = 0; l < LAYERS; l++) {
+            const auto &layer = w.layer[l];
+            for (size_t r = 0; r < ROWS; r++) { dyn[r] = rel.times(layer.mix[0], (x[r] = norm(h[r], layer.norm[0])).data()); }
+            auto in = mixed(x, layer.taps[0], 0);
+            rows_of own(ROWS);
+            for (size_t r = 0; r < ROWS; r++) { own[r] = rel.times(w.kv, in[r].data(), l * 2 * KV, 2 * KV); }
+            for (size_t r = 0; r < ROWS; r++) {
+                const auto q = rel.times(layer.q, in[r].data());
+                const int first = std::max<int>(from, POS + int(r) - (WINDOW - 1));
+                std::vector<double> heads(HEADS * SIZE);
+                for (size_t kh = 0; kh < KV / SIZE; kh++) {
+                    rows_of keys, values;
+                    for (int t = first; t < POS + ROWS; t++) {
+                        const float *at = past.data() + (size_t)t * ROW + l * 2 * KV;
+                        const auto pairs = t < POS ? std::vector<double>(at, at + 2 * KV) : own[t - POS];
+                        keys.push_back(turn(pairs, kh, layer.k_norm, t));
+                        values.push_back({pairs.begin() + KV + kh * SIZE, pairs.begin() + KV + (kh + 1) * SIZE});
+                    }
+                    for (size_t head = kh * 4; head < kh * 4 + 4; head++) {
+                        const auto ask = turn(q, head, layer.q_norm, POS + int(r));
+                        double sum = 0;
+                        for (size_t t = 0; t < keys.size(); t++) {
+                            double dot = 0;
+                            for (size_t d = 0; d < SIZE; d++) { dot += ask[d] * keys[t][d]; }
+                            const double p = std::exp(dot / std::sqrt(double(SIZE)));
+                            sum += p;
+                            for (size_t d = 0; d < SIZE; d++) { heads[head * SIZE + d] += p * values[t][d]; }
+                        }
+                        for (size_t d = 0; d < SIZE; d++) { heads[head * SIZE + d] /= sum; }
+                    }
+                }
+                o[r] = rel.times(layer.o, heads.data());
+            }
+            in = mixed(o, layer.taps[0], 1);
+            for (size_t r = 0; r < ROWS; r++) {
+                for (size_t c = 0; c < HIDDEN; c++) { h[r][c] += in[r][c]; }
+                dyn[r] = rel.times(layer.mix[1], (x[r] = norm(h[r], layer.norm[1])).data());
+            }
+            in = mixed(x, layer.taps[1], 0);
+            for (size_t r = 0; r < ROWS; r++) {
+                auto gate = rel.times(layer.gate, in[r].data());
+                const auto up = rel.times(layer.up, in[r].data());
+                for (size_t i = 0; i < GATED; i++) { gate[i] *= up[i] / (1. + std::exp(-gate[i])); }
+                o[r] = rel.times(layer.down, gate.data());
+            }
+            in = mixed(o, layer.taps[1], 1);
+            for (size_t r = 0; r < ROWS; r++) {
+                for (size_t c = 0; c < HIDDEN; c++) { h[r][c] += in[r][c]; }
+            }
+        }
+        const auto got = decode(out, HIDDEN, ROWS), chosen = download<float>(selector, ROWS * RANK);
+        for (size_t r = 0; r < ROWS; r++) {
+            const auto want = norm(h[r], w.norm);
+            check(apart(slice(got, HIDDEN, r), want) < 4.5e-2, "a drafted row");
+            check(apart(slice(chosen, RANK, r), rel.times(w.selector, want.data())) < 4.5e-2, "selector's row");
+        }
+    }
+    for (auto *t : {streams, taps, projected, room, past_at, ring, pair_at, out, selector, scratch}) { ds4_gpu_tensor_free(t); }
 }
 
 static void kv_rows(uint32_t seed) {
@@ -667,6 +884,8 @@ int main() {
     sparse_attention(rel, false);
     sparse_attention(rel, true);
     kv_rows(rel.seed);
+    candidates(rel);
+    drafter(rel);
     ds4_gpu_cleanup();
     std::puts("Agnes: ok");
     return 0;

@@ -13,6 +13,8 @@
 //! Blocks 24-27 and 28-31 repeat 20-23 byte for byte. The inventory gives
 //! every block its own names; a repeated block's rows point at the bytes of
 //! the block it repeats, so native binds 56 blocks and maps 48.
+pub(crate) mod dflash2;
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 

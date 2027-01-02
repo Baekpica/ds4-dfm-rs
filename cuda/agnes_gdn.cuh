@@ -39,6 +39,7 @@ enum : uint32_t {
     TAPS = 4, TILE = 16,
     WALKERS = 8, THREADS = (WALKERS + 4) * 32,
     TILES = 3, OUTS = 2, LAG = 3,                 // steps between a tile's convolution and its rows
+    BLOCKS = 56,                                  // most states one launch advances
 };
 
 /* A tile's operands as the products' lanes take them. Lane (g, c) has row g
@@ -307,30 +308,31 @@ __device__ __forceinline__ void walk(float (&s)[KEYS / 8][4], const tile &m, flo
     }
 }
 
-// `out` takes the rows as tokens `first` on of the projection that follows.
-__global__ void __launch_bounds__(THREADS, 1) run(agn::stage *out, float *state, input in, uint32_t first, uint32_t rows, float eps) {
-    extern __shared__ __align__(16) uint8_t memory[];
-    room &m = *(room *)memory;
-    const uint32_t head = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+/* One head. `out` takes the rows as tokens `first` on of the projection that
+ * follows, if there is one; the state behind them goes to `next`, if it is
+ * wanted. */
+__device__ __forceinline__ void pass(room &m, uint32_t head, agn::stage *out, float *next, const float *state, const input &in, uint32_t first, uint32_t rows, float eps) {
+    const uint32_t warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;
     const uint32_t tiles = (rows + TILE - 1) / TILE, steps = tiles + LAG;
 
     if (warp < WALKERS) {
         const uint32_t g = lane >> 2, c = lane & 3u;
-        float *mine = state + (uint64_t)head * KEYS * COLS + warp * 16 + g;     // S by key, then column
+        const uint64_t at = (uint64_t)head * KEYS * COLS + warp * 16 + g;       // S by key, then column
         float s[KEYS / 8][4];
         #pragma unroll
         for (uint32_t j = 0; j < KEYS / 8; j++) {
             #pragma unroll
-            for (uint32_t i = 0; i < 4; i++) { s[j][i] = mine[(8 * j + 2 * c + i % 2) * COLS + i / 2 * 8]; }
+            for (uint32_t i = 0; i < 4; i++) { s[j][i] = state[at + (8 * j + 2 * c + i % 2) * COLS + i / 2 * 8]; }
         }
         for (uint32_t i = 0; i < steps; i++) {
             if (i >= 2 && i - 2 < tiles) { walk(s, m.tiles[(i - 2) % TILES], m.out[i % OUTS], warp, lane); }
             __syncthreads();
         }
+        if (!next) { return; }
         #pragma unroll
         for (uint32_t j = 0; j < KEYS / 8; j++) {
             #pragma unroll
-            for (uint32_t i = 0; i < 4; i++) { mine[(8 * j + 2 * c + i % 2) * COLS + i / 2 * 8] = s[j][i]; }
+            for (uint32_t i = 0; i < 4; i++) { next[at + (8 * j + 2 * c + i % 2) * COLS + i / 2 * 8] = s[j][i]; }
         }
         return;
     }
@@ -361,6 +363,10 @@ __global__ void __launch_bounds__(THREADS, 1) run(agn::stage *out, float *state,
         return;
     }
 
+    if (!out) {
+        for (uint32_t i = 0; i < steps; i++) { __syncthreads(); }
+        return;
+    }
     const float4 w4 = ((const float4 *)in.norm)[lane];
     const float w[4] = {w4.x, w4.y, w4.z, w4.w};
     quad z;
@@ -397,6 +403,26 @@ __global__ void __launch_bounds__(THREADS, 1) run(agn::stage *out, float *state,
     }
 }
 
+__global__ void __launch_bounds__(THREADS, 1) run(agn::stage *out, float *next, const float *state, input in, uint32_t first, uint32_t rows, float eps) {
+    extern __shared__ __align__(16) uint8_t memory[];
+    pass(*(room *)memory, blockIdx.x, out, next, state, in, first, rows, eps);
+}
+
+/* The states of many blocks behind the same few rows: one launch lets a
+ * block's loads fill another's arithmetic. */
+struct strides { float *state, *past; input in; };
+struct march { strides of[BLOCKS]; };
+__global__ void __launch_bounds__(THREADS, 1) advance(march all, uint32_t rows) {
+    extern __shared__ __align__(16) uint8_t memory[];
+    const strides &b = all.of[blockIdx.y];
+    if (blockIdx.y + 1 < gridDim.y) {             // the state of the head this SM takes next
+        constexpr uint32_t LINE = 128 / sizeof(float), LINES = KEYS * COLS / LINE;
+        const float *later = all.of[blockIdx.y + 1].state + (uint64_t)blockIdx.x * KEYS * COLS;
+        for (uint32_t i = threadIdx.x; i < LINES; i += blockDim.x) { asm volatile("prefetch.global.L2 [%0];" :: "l"(later + i * LINE)); }
+    }
+    pass(*(room *)memory, blockIdx.x, nullptr, b.state, b.state, b.in, 0, rows, 0.0f);
+}
+
 /* The gates of up to eight rows x: b = sigmoid(in_b x) and the decay
  * -exp(a_log) softplus(in_a x + bias). A warp takes a row of in_a or in_b. */
 struct gates { const bf16 *in_a, *in_b; const float *a_log, *bias; };
@@ -428,7 +454,7 @@ __global__ void __launch_bounds__(GATE_WARPS * 32) controls(float *b, float *log
 }
 
 // The last four raw rows stay behind for the next run's convolution.
-__global__ void keep(float *past, const bf16 *qkv, uint32_t rows) {
+__device__ __forceinline__ void leave(float *past, const bf16 *qkv, uint32_t rows) {
     const uint32_t channel = blockIdx.x * blockDim.x + threadIdx.x;
     float v[TAPS];
     #pragma unroll
@@ -437,6 +463,8 @@ __global__ void keep(float *past, const bf16 *qkv, uint32_t rows) {
     }
     *(float4 *)(past + channel * TAPS) = make_float4(v[0], v[1], v[2], v[3]);
 }
+__global__ void keep(float *past, const bf16 *qkv, uint32_t rows) { leave(past, qkv, rows); }
+__global__ void keep_all(march all, uint32_t rows) { leave(all.of[blockIdx.y].past, all.of[blockIdx.y].in.qkv, rows); }
 
 }  // namespace agd
 

@@ -765,21 +765,22 @@ pub fn serving_caps(family: ModelFamily, variant: Variant) -> ServingCaps {
             media_serial: false,
         };
     }
-    // Qwen3.8's lanes without a drafter.
+    // Qwen3.8's lanes; its DFlash2 drafter (`--mtp`) drafts for a lone bank too.
     if variant == Variant::Agnes31ProVq {
         return ServingCaps {
             family,
             variant,
             banks: BankLane::Persistent,
-            bank_support: Support::Present,
+            bank_support: Support::Qualified,
             reuse: ReuseKind::Partial,
-            reuse_support: Support::Present,
-            disk: Support::Present,
-            snapshot: Support::Present,
-            mtp: MtpKind::None,
-            mtp_support: Support::None,
-            spec_lane: SpecLane::None,
-            spec_draft_min: 1,
+            reuse_support: Support::Qualified,
+            disk: Support::Qualified,
+            snapshot: Support::Qualified,
+            mtp: MtpKind::Sidecar,
+            mtp_support: Support::Qualified,
+            spec_lane: SpecLane::Both,
+            // A one-token draft is the open's default with MTP off (MiMo's rule).
+            spec_draft_min: 2,
             host: HostNeed::Cuda,
             ctx_max: Some(crate::agnes_vq::CONTEXT as u32),
             qualified_ctx: None,
@@ -1625,7 +1626,8 @@ pub fn resolve_plan(
             | ModelFamily::NemochonkVq
             | ModelFamily::Glm54Vq
             | ModelFamily::Ernie55Vq
-    ) {
+    ) || caps.variant == Variant::Agnes31ProVq
+    {
         if let Err(failure) = crate::check_draft(caps.variant, caps.family, draft as i32) {
             issues.push(error("mtp_draft", failure.message));
         }
@@ -1960,11 +1962,12 @@ pub fn resolve_plan(
 
 impl ServingCaps {
     /// Drafts a boot runs without `--mtp-draft`: the family's fewest, or
-    /// Ling-3.3's whole block, of which each pass verifies the proposals
-    /// their confidence is worth ([`crate::ling31_mtp`]).
+    /// Ling-3.3's and Agnes's whole block, of which each pass verifies the
+    /// proposals their confidence is worth ([`crate::ling31_mtp`]).
     pub(crate) fn default_draft(self) -> i32 {
         match self.variant {
             Variant::Ling33FlashVq => LING33_DRAFTS,
+            Variant::Agnes31ProVq => crate::agnes_vq::dflash2::DRAFTS,
             _ => self.spec_draft_min,
         }
     }

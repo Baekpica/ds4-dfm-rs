@@ -4,6 +4,7 @@
 #include "cuda/agnes_experts.cuh"
 #include "cuda/agnes_gdn.cuh"
 #include "cuda/agnes_hc.cuh"
+#include "cuda/agnes_draft.cuh"
 
 enum { AGNES_HEADS = 24, AGNES_KV_HEADS = 2, AGNES_HEAD_DIM = 256, AGNES_KV_DIM = AGNES_KV_HEADS * AGNES_HEAD_DIM };
 
@@ -46,9 +47,23 @@ extern "C" int ds4_gpu_agnes_attention(ds4_gpu_tensor *out, ds4_gpu_tensor *scor
 
 // Sparse attention (cuda/agnes_index.cuh, cuda/agnes_attn.cuh).
 
+extern "C" int ds4_gpu_agnes_open(const ds4_agnes_history *h, const ds4_gpu_tensor *index, const ds4_agnes_run *run) {
+    const uint32_t end = run->pos0 + run->rows, complete = end / agi::POOL * agi::POOL;
+    const uint64_t row = agi::COLUMNS * sizeof(agi::bf16);
+    if (!h->open || h->open->bytes < (uint64_t)agi::POOL * agi::DIM * sizeof(float) || index->bytes < (run->first + (uint64_t)run->rows) * row) {
+        return 0;
+    }
+    if (end == complete) {
+        return 1;
+    }
+    agi::keep<<<agi::POOL - 1, agi::DIM, 0, ds4_current_stream()>>>((float *)h->open->ptr, (const agi::bf16 *)index->ptr + (uint64_t)run->first * agi::COLUMNS,
+                                                                   run->pos0, std::max(run->pos0, complete), end);
+    return cuda_ok(cudaGetLastError(), "Agnes open block");
+}
+
 extern "C" int ds4_gpu_agnes_attend(ds4_gpu_tensor *codes, const ds4_agnes_history *h, const ds4_agnes_projections *p,
                                     const void *map, const ds4_agnes_norms *w, const ds4_agnes_rope *rope,
-                                    const ds4_agnes_run *run, float eps) {
+                                    const ds4_agnes_run *run, float eps, ds4_agnes_state then) {
 #ifdef DS4_CUDA_HAVE_MXF4
     using agi::bf16;
     enum : uint32_t { ROTARY = 64, POOL_THREADS = 256 };
@@ -86,12 +101,13 @@ extern "C" int ds4_gpu_agnes_attend(ds4_gpu_tensor *codes, const ds4_agnes_histo
 
     const cudaStream_t st = ds4_current_stream();
     const bf16 *index = (const bf16 *)p->index->ptr + first * agi::COLUMNS;
-    float *open = (float *)h->open->ptr;
     if (blocks > first_block) {
         agi::pool<<<(blocks - first_block + POOL_THREADS / 32 - 1) / (POOL_THREADS / 32), POOL_THREADS, 0, st>>>(
-            (int8_t *)h->keys->ptr, (float *)h->scales->ptr, open, index, index_k, turn, pos0, blocks - first_block, eps);
+            (int8_t *)h->keys->ptr, (float *)h->scales->ptr, (const float *)h->open->ptr, index, index_k, turn, pos0, blocks - first_block, eps);
     }
-    if (end % agi::POOL) { agi::keep<<<agi::POOL - 1, agi::DIM, 0, st>>>(open, index, pos0, std::max(pos0, blocks * agi::POOL), end); }
+    if (then == DS4_AGNES_ADVANCE && !ds4_gpu_agnes_open(h, p->index, run)) {
+        return 0;
+    }
     const aga::cache rows_of = {(uint8_t *)h->k->ptr, (uint8_t *)h->v->ptr, (int8_t *)h->exps->ptr};
     aga::store<<<rows, 2 * aga::KV * 32, 0, st>>>(
         rows_of, (const bf16 *)p->k->ptr + first * AGNES_KV_DIM, (const bf16 *)p->v->ptr + first * AGNES_KV_DIM, k_norm, turn, pos0, eps);
@@ -113,7 +129,7 @@ extern "C" int ds4_gpu_agnes_attend(ds4_gpu_tensor *codes, const ds4_agnes_histo
     }
     return cuda_ok(cudaGetLastError(), "Agnes sparse attention");
 #else
-    (void)codes, (void)h, (void)p, (void)map, (void)w, (void)rope, (void)run, (void)eps;
+    (void)codes, (void)h, (void)p, (void)map, (void)w, (void)rope, (void)run, (void)eps, (void)then;
     return 0;                                     // bulk copies need sm_90
 #endif
 }
@@ -527,15 +543,23 @@ extern "C" int ds4_gpu_agnes_controls(ds4_gpu_tensor *b, ds4_gpu_tensor *log_dec
     return cuda_ok(cudaGetLastError(), "Agnes gates");
 }
 
+enum { AGNES_KEEP_THREADS = 256 };
+static_assert(+agd::BLOCKS == DS4_AGNES_LAYERS && +agd::TILE == DS4_AGNES_TILE);
+
+template <class F> static bool agnes_gdn_room(F *kernel) {
+    static const bool ready = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, sizeof(agd::room)) == cudaSuccess;
+    return ready;
+}
+
 extern "C" int ds4_gpu_agnes_gdn(ds4_gpu_tensor *codes, ds4_gpu_tensor *state, ds4_gpu_tensor *past, const ds4_gpu_tensor *qkv,
                                  const ds4_gpu_tensor *z, const ds4_gpu_tensor *b, const ds4_gpu_tensor *log_decay,
-                                 const void *map, uint64_t conv, uint64_t norm, const ds4_agnes_run *run, float eps) {
-    enum { KEEP_THREADS = 256 };
+                                 const void *map, uint64_t conv, uint64_t norm, const ds4_agnes_run *run, float eps,
+                                 ds4_agnes_state then) {
     using agd::bf16;
     const uint32_t rows = run->rows;
     const uint64_t first = run->first, end = first + rows, taps = (uint64_t)agd::QKV * agd::TAPS, gates = end * agd::HEADS * sizeof(float);
-    if (!rows || codes->bytes < ds4_agnes_codes_bytes(agd::OUT, (uint32_t)end) || qkv->bytes < end * agd::QKV * sizeof(bf16) ||
-        z->bytes < end * agd::OUT * sizeof(bf16) || b->bytes < gates || log_decay->bytes < gates ||
+    if (!rows || codes->bytes < ds4_agnes_codes_bytes(agd::OUT, (uint32_t)end) || z->bytes < end * agd::OUT * sizeof(bf16) ||
+        qkv->bytes < end * agd::QKV * sizeof(bf16) || b->bytes < gates || log_decay->bytes < gates ||
         past->bytes < taps * sizeof(float) || state->bytes < (uint64_t)agd::HEADS * agd::KEYS * agd::COLS * sizeof(float)) {
         return 0;
     }
@@ -544,12 +568,178 @@ extern "C" int ds4_gpu_agnes_gdn(ds4_gpu_tensor *codes, ds4_gpu_tensor *state, d
                            (const bf16 *)cuda_model_range_ptr(map, conv, taps * sizeof(bf16), "Agnes convolution"),
                            (const float *)past->ptr,
                            (const float *)cuda_model_range_ptr(map, norm, agd::COLS * sizeof(float), "Agnes output norm")};
-    static const bool ready = cudaFuncSetAttribute(agd::run, cudaFuncAttributeMaxDynamicSharedMemorySize, sizeof(agd::room)) == cudaSuccess;
-    if (!ready || !in.conv || !in.norm) {
+    if (!agnes_gdn_room(agd::run) || !in.conv || !in.norm) {
         return 0;
     }
     const cudaStream_t st = ds4_current_stream();
-    agd::run<<<agd::HEADS, agd::THREADS, sizeof(agd::room), st>>>((agn::stage *)codes->ptr, (float *)state->ptr, in, run->first, rows, eps);
-    agd::keep<<<agd::QKV / KEEP_THREADS, KEEP_THREADS, 0, st>>>((float *)past->ptr, in.qkv, rows);
+    agd::run<<<agd::HEADS, agd::THREADS, sizeof(agd::room), st>>>((agn::stage *)codes->ptr, then == DS4_AGNES_ADVANCE ? (float *)state->ptr : nullptr,
+                                                              (const float *)state->ptr, in, run->first, rows, eps);
+    if (then == DS4_AGNES_ADVANCE) { agd::keep<<<agd::QKV / AGNES_KEEP_THREADS, AGNES_KEEP_THREADS, 0, st>>>((float *)past->ptr, in.qkv, rows); }
     return cuda_ok(cudaGetLastError(), "Agnes Gated DeltaNet");
+}
+
+extern "C" int ds4_gpu_agnes_advance(const ds4_agnes_recurrence *blocks, uint32_t n, const void *map, uint32_t rows) {
+    using agd::bf16;
+    const uint64_t taps = (uint64_t)agd::QKV * agd::TAPS, gates = (uint64_t)rows * agd::HEADS * sizeof(float);
+    agd::march all = {};
+    if (!rows || !n || n > DS4_AGNES_LAYERS || !agnes_gdn_room(agd::advance)) {
+        return 0;
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        const ds4_agnes_recurrence &b = blocks[i];
+        const bf16 *conv = (const bf16 *)cuda_model_range_ptr(map, b.conv, taps * sizeof(bf16), "Agnes convolution");
+        if (!conv || b.qkv->bytes < (uint64_t)rows * agd::QKV * sizeof(bf16) || b.b->bytes < gates || b.log_decay->bytes < gates ||
+            b.past->bytes < taps * sizeof(float) || b.state->bytes < (uint64_t)agd::HEADS * agd::KEYS * agd::COLS * sizeof(float)) {
+            return 0;
+        }
+        all.of[i] = {(float *)b.state->ptr, (float *)b.past->ptr,
+                     {(const bf16 *)b.qkv->ptr, nullptr, (const float *)b.b->ptr, (const float *)b.log_decay->ptr, conv, (const float *)b.past->ptr, nullptr}};
+    }
+    const cudaStream_t st = ds4_current_stream();
+    agd::advance<<<dim3(agd::HEADS, n), agd::THREADS, sizeof(agd::room), st>>>(all, rows);
+    agd::keep_all<<<dim3(agd::QKV / AGNES_KEEP_THREADS, n), AGNES_KEEP_THREADS, 0, st>>>(all, rows);
+    return cuda_ok(cudaGetLastError(), "Agnes states");
+}
+
+// DFlash 2 drafting (cuda/agnes_draft.cuh).
+
+namespace agf {
+static_assert(+TAPS == DS4_AGNES_TAPS && +LAYERS == DS4_AGNES_DRAFT_LAYERS && +BLOCK == DS4_AGNES_DRAFT_ROWS &&
+              +WINDOW == DS4_AGNES_DRAFT_WINDOW && +CAP == DS4_AGNES_DRAFT_CAP && +TOP == DS4_AGNES_DRAFT_TOP);
+struct proposal {
+    float h[BLOCK][DIM], x[BLOCK][DIM], o[BLOCK][DIM], dyn[BLOCK][MIX];
+    bf16 q[BLOCK][OUT], kv[BLOCK][2 * KEYS], gate[BLOCK][FF], up[BLOCK][FF];
+    agn::stage codes[FF / agn::STAGE];            // of the widest input: gate * up
+};
+static_assert(sizeof(proposal) == DS4_AGNES_DRAFT_ROOM);
+}
+
+static const float *agnes_draft_at(const ds4_agnes_drafter *w, uint64_t offset, uint32_t values) {
+    return (const float *)cuda_model_range_ptr(w->map, offset, values * sizeof(float), "Agnes drafter");
+}
+static bool agnes_draft_norms(const ds4_agnes_drafter *w, agf::key_norms *to) {
+    bool ok = true;
+    for (uint32_t l = 0; l < agf::LAYERS; l++) { ok = (to->of[l] = agnes_draft_at(w, w->layer[l].k_norm, agf::HEAD)) && ok; }
+    return ok;
+}
+
+extern "C" int ds4_gpu_agnes_tap(ds4_gpu_tensor *codes, ds4_gpu_tensor *streams, const ds4_gpu_tensor *y, const ds4_gpu_tensor *injection,
+                                 uint32_t k, uint32_t first, uint32_t rows) {
+    enum { THREADS = 128 };
+    const uint64_t end = (uint64_t)first + rows;
+    if (!rows || k >= agf::TAPS || codes->bytes < ds4_agnes_codes_bytes(agf::TAPS * agf::DIM, rows) || streams->bytes < ds4_agnes_streams_bytes((uint32_t)end) ||
+        y->bytes < end * agf::DIM * sizeof(agf::bf16) || injection->bytes < end * agf::HC * sizeof(float)) {
+        return 0;
+    }
+    agf::tap<<<dim3(agf::DIM / 4 / THREADS, rows), THREADS, 0, ds4_current_stream()>>>(
+        (agn::stage *)codes->ptr, (agh::cell *)streams->ptr, (const agf::bf16 *)y->ptr, (const float *)injection->ptr, k, first);
+    return cuda_ok(cudaGetLastError(), "Agnes drafter's tap");
+}
+
+extern "C" int ds4_gpu_agnes_draft_kv(ds4_gpu_tensor *kv, ds4_gpu_tensor *room, const ds4_gpu_tensor *codes, const ds4_agnes_drafter *w, uint32_t rows) {
+    const float *norm = agnes_draft_at(w, w->context_norm, agf::DIM);
+    ds4_gpu_tensor x = *room;
+    if (!rows || !norm || room->bytes < ds4_agnes_draft_rows_room(rows)) {
+        return 0;
+    }
+    agn::stage *settled = (agn::stage *)((float *)room->ptr + (uint64_t)rows * agf::DIM);
+    const ds4_agnes_product context = {&x, w->context}, keys = {kv, w->kv};
+    if (!ds4_gpu_agnes_project(&context, 1, DS4_AGNES_F32, w->map, codes, rows)) {
+        return 0;
+    }
+    agf::context<<<rows, agf::ROW_WARPS * 32, 0, ds4_current_stream()>>>(settled, (const float *)x.ptr, norm);
+    return cuda_ok(cudaGetLastError(), "Agnes drafter's context") && agnes_project<agf::bf16>(&keys, 1, w->map, settled, rows);
+}
+
+extern "C" int ds4_gpu_agnes_remember(ds4_gpu_tensor *ring, const ds4_gpu_tensor *kv, const ds4_agnes_drafter *w, const ds4_agnes_run *run) {
+    agf::key_norms norms;
+    const uint64_t row = ds4_agnes_draft_kv_bytes(1);
+    if (!run->rows || ring->bytes < ds4_agnes_draft_kv_bytes(agf::CAP) || kv->bytes < (run->first + (uint64_t)run->rows) * row || !agnes_draft_norms(w, &norms)) {
+        return 0;
+    }
+    agf::remember<<<dim3(agf::LAYERS, run->rows), 2 * agf::KEY_HEADS * 32, 0, ds4_current_stream()>>>(
+        (__half *)ring->ptr, (const agf::bf16 *)((const uint8_t *)kv->ptr + run->first * row), norms, 0, agf::LAYERS, run->pos0);
+    return cuda_ok(cudaGetLastError(), "Agnes drafter's ring");
+}
+
+// Products of a block's rows.
+template <class OUT> struct agnes_draft_product { OUT *y; const ds4_agnes_matrix *w; };
+template <class OUT> static int agnes_draft_rows(const ds4_agnes_drafter *w, const agn::stage *codes, std::initializer_list<agnes_draft_product<OUT>> of) {
+    agn::products<OUT> list = {};
+    uint32_t n = 0, in = 0;
+    for (const agnes_draft_product<OUT> &p : of) {
+        const uint8_t *at = agnes_dense(w->map, p.w);
+        if (!at || (n && p.w->in != in)) {
+            return 0;
+        }
+        in = p.w->in;
+        list.of[n++] = {p.y, at, p.w->out};
+    }
+    agn::narrow<<<list.strips(), agn::NARROW_WARPS * 32, 0, ds4_current_stream()>>>(list, codes, in, agf::BLOCK);
+    return cuda_ok(cudaGetLastError(), "Agnes drafter's product");
+}
+
+extern "C" int ds4_gpu_agnes_draft(ds4_gpu_tensor *codes, ds4_gpu_tensor *selector, ds4_gpu_tensor *room, ds4_gpu_tensor *ring,
+                                   const ds4_gpu_tensor *embedding, const ds4_agnes_drafter *w, uint32_t from, uint32_t pos) {
+    using namespace agf;
+    key_norms norms;
+    if (room->bytes < sizeof(proposal) || ring->bytes < ds4_agnes_draft_kv_bytes(CAP) || codes->bytes < ds4_agnes_codes_bytes(DIM, BLOCK) ||
+        selector->bytes < (uint64_t)BLOCK * DS4_AGNES_DRAFT_RANK * sizeof(float) || embedding->bytes < 2 * DIM * sizeof(bf16) ||
+        from >= pos || !agnes_draft_norms(w, &norms)) {
+        return 0;
+    }
+    const cudaStream_t st = ds4_current_stream();
+    proposal &m = *(proposal *)room->ptr;
+    __half *kept = (__half *)ring->ptr;
+    float *h = m.h[0], *x = m.x[0], *o = m.o[0], *dyn = m.dyn[0];
+    agn::stage *in = m.codes, *head = (agn::stage *)codes->ptr;
+    const float *first = agnes_draft_at(w, w->layer[0].norm[0], DIM);
+    if (!first) {
+        return 0;
+    }
+    between<<<BLOCK, ROW_WARPS * 32, 0, st>>>(in, x, h, (const bf16 *)embedding->ptr, nullptr, mixing{}, first);
+    for (uint32_t l = 0; l < LAYERS; l++) {
+        const ds4_agnes_draft_layer &layer = w->layer[l];
+        const bool last = l + 1 == LAYERS;
+        // A layer's K and V are rows of the one matrix that projects all of them.
+        const ds4_agnes_matrix kv = {w->kv.offset + l * agn::packed_bytes(DIM, 2 * KEYS), DIM, 2 * KEYS};
+        const float *taps = (const float *)agnes_draft_at(w, layer.taps[0], 4 * DIM), *q_norm = agnes_draft_at(w, layer.q_norm, HEAD);
+        const float *middle = agnes_draft_at(w, layer.norm[1], DIM), *next = agnes_draft_at(w, last ? w->norm : w->layer[l + 1].norm[0], DIM);
+        mixing mix = {dyn, taps};
+        if (!taps || !q_norm || !middle || !next || !agnes_draft_rows<float>(w, in, {{dyn, &layer.mix[0]}})) {
+            return 0;
+        }
+        convolve<<<BLOCK, ROW_WARPS * 32, 0, st>>>(in, x, mix);
+        if (!agnes_draft_rows<bf16>(w, in, {{m.q[0], &layer.q}, {m.kv[0], &kv}})) {
+            return 0;
+        }
+        remember<<<dim3(1, BLOCK), 2 * KEY_HEADS * 32, 0, st>>>(kept, m.kv[0], norms, l, 1, pos);
+        attend<<<dim3(KEY_HEADS, BLOCK), ATTEND_WARPS * 32, 0, st>>>(in, m.q[0], kept, q_norm, l, from, pos);
+        if (!agnes_draft_rows<float>(w, in, {{o, &layer.o}})) {
+            return 0;
+        }
+        between<<<BLOCK, ROW_WARPS * 32, 0, st>>>(in, x, h, nullptr, o, mix, middle);
+        mix.base = agnes_draft_at(w, layer.taps[1], 4 * DIM);
+        if (!mix.base || !agnes_draft_rows<float>(w, in, {{dyn, &layer.mix[1]}})) {
+            return 0;
+        }
+        convolve<<<BLOCK, ROW_WARPS * 32, 0, st>>>(in, x, mix);
+        if (!agnes_draft_rows<bf16>(w, in, {{m.gate[0], &layer.gate}, {m.up[0], &layer.up}}) ||
+            !agnes_encode(in, agn::glu{m.gate[0], m.up[0]}, FF, BLOCK) || !agnes_draft_rows<float>(w, in, {{o, &layer.down}})) {
+            return 0;
+        }
+        between<<<BLOCK, ROW_WARPS * 32, 0, st>>>(last ? head : in, x, h, nullptr, o, mix, next);
+    }
+    return cuda_ok(cudaGetLastError(), "Agnes drafter") && agnes_draft_rows<float>(w, head, {{(float *)selector->ptr, &w->selector}});
+}
+
+extern "C" int ds4_gpu_agnes_candidates(ds4_gpu_tensor *ids, ds4_gpu_tensor *values, const ds4_gpu_tensor *logits, uint32_t vocab,
+                                        uint32_t first, uint32_t rows) {
+    const uint64_t listed = (uint64_t)rows * agf::TOP * sizeof(float);
+    if (!rows || vocab % 4 || vocab < agf::SCANNERS * 4 || ids->bytes < listed || values->bytes < listed ||
+        logits->bytes < (first + (uint64_t)rows) * vocab * sizeof(float)) {
+        return 0;
+    }
+    agf::candidates<<<rows, agf::SCANNERS, 0, ds4_current_stream()>>>((int32_t *)ids->ptr, (float *)values->ptr, (const float *)logits->ptr + (uint64_t)first * vocab, vocab);
+    return cuda_ok(cudaGetLastError(), "Agnes drafter's candidates");
 }

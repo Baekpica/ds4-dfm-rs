@@ -220,7 +220,7 @@ fn mtp_capture(
 enum Route {
     /// One-row argmax decode to a frontier; each step's own budget.
     Plain,
-    /// The capture's own steps and budgets. Hy4 and ERNIE verify rows round
+    /// The capture's own steps and budgets. Hy4, ERNIE and Agnes verify rows round
     /// apart from one-row rows, and a budget cut narrows a verify, so any
     /// other route can leave the captured stream at a near tie.
     Drafted { n: usize, eos: i32 },
@@ -603,6 +603,7 @@ pub(super) fn sidecar_gate(model: &Model, prompt: &[i32], ctx: i32, n: usize) ->
             | ModelFamily::NemochonkVq
             | ModelFamily::Glm54Vq
             | ModelFamily::Xing41Vq
+            | ModelFamily::Qwen4Exp
     ) {
         Some((
             replay_verify_rows(model, &buf, ctx, n, crate::Sampler::GREEDY)?,

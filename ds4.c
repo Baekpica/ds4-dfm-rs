@@ -2033,6 +2033,10 @@ static uint32_t qwen4exp_block_score_rows(uint32_t capacity, uint32_t blocks) {
     return rows < 1u ? 1u : rows < capacity ? (uint32_t)rows : capacity;
 }
 
+// Whether Agnes's sessions draft, and what that adds to one.
+static bool g_agnes_drafting;
+static uint64_t agnes_drafts_bytes(uint32_t cap);
+
 /* The same for Agnes's graph: ds4_agnes_ws, the n-gram block's slice and the
  * layers' states. */
 static uint64_t agnes_graph_bytes(uint64_t ctx, uint32_t capacity) {
@@ -2073,7 +2077,8 @@ static uint64_t qwen4exp_graph_bytes_estimate(uint32_t context_cap,
     if (DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_QWEN4EXP || context_cap < 4u ||
         capacity == 0u || capacity > context_cap) return 0u;
     if (qwen4exp_agnes_graph()) {
-        return agnes_graph_bytes(context_cap, capacity);
+        return agnes_graph_bytes(context_cap, capacity) +
+               (g_agnes_drafting ? agnes_drafts_bytes(capacity) : 0u);
     }
     const uint64_t p = capacity;
     const uint64_t ctx = context_cap;
@@ -26683,6 +26688,19 @@ static bool qwen4exp_shared_tensor(const ds4_model *m, uint64_t i) {
     return false;
 }
 
+/* Brings in a tensor's pages of the file: a kernel that reads them faults on
+ * each (130 ms for the 7 MB of a stream visit), also on a populated one until
+ * the CPU has read a byte; the host's first read of a row waits for the drive. */
+static void agnes_page_in(const ds4_model *m, const ds4_tensor *t) {
+    const uintptr_t page = (uintptr_t)sysconf(_SC_PAGESIZE);
+    const uintptr_t at = (uintptr_t)tensor_data(m, t), end = at + t->bytes;
+    const uintptr_t first = at / page * page;
+#ifdef MADV_POPULATE_READ
+    (void)madvise((void *)first, end - first, MADV_POPULATE_READ);
+#endif
+    for (uintptr_t p = first; p < end; p += page) { (void)*(volatile const uint8_t *)p; }
+}
+
 /* A Q8_0 matrix becomes S8 tiles in its device copy. Looped blocks share
  * theirs: the later ones find it reordered. */
 static bool agnes_pack(const ds4_model *m, ds4_tensor *t) {
@@ -26751,6 +26769,8 @@ static bool agnes_pack_visits(ds4_weights *w, const ds4_model *m) {
         if (!hc->packed) { return false; }
         if (place[i] != packed) { continue; }
         packed++;
+        agnes_page_in(m, hc->mix_down);
+        agnes_page_in(m, hc->mix_up);
         if (!ds4_gpu_agnes_pack_visit(
                 hc->packed, tensor_data(m, hc->norm), tensor_data(m, hc->mix_down),
                 hc->inject ? tensor_data(m, hc->inject) : NULL,
@@ -26785,6 +26805,7 @@ static bool qwen4exp_agnes_bind(ds4_weights *w, const ds4_model *m) {
             return false;
         }
     }
+    if (qwen4exp_agnes_graph()) { agnes_page_in(m, w->token_embd); }
     return agnes_pack(m, w->output) &&
            (!qwen4exp_agnes_graph() || agnes_pack_visits(w, m));
 }
@@ -28244,6 +28265,8 @@ typedef struct {
     ds4_qwen_qsa_state qsa_state[DS4_MAX_LAYER];
     ds4_qwen_moe_ws moe_ws;
     ds4_agnes_ws agnes; /* its graph's scratch, in place of the above */
+    ds4_agnes_drafts drafts;
+    ds4_agnes_mark mark;
 
     /* Image features are computed once at admission and copied over the
      * corresponding image-pad token rows as chunked prefill reaches them. */
@@ -28301,6 +28324,8 @@ static void qwen4exp_graph_clear_multimodal(ds4_qwen_gpu_graph *graph) {
 
 static bool agnes_ws_alloc(ds4_agnes_ws *ws, uint32_t cap);
 static void agnes_ws_free(ds4_agnes_ws *ws);
+static void agnes_drafts_free(ds4_agnes_drafts *d);
+static void agnes_drafts_forget(ds4_agnes_drafts *d);
 
 static void qwen4exp_graph_free(ds4_qwen_gpu_graph *graph) {
     if (!graph) return;
@@ -28324,6 +28349,7 @@ static void qwen4exp_graph_free(ds4_qwen_gpu_graph *graph) {
     qwen4exp_ple_ws_free(&graph->ple);
     qwen4exp_hc_ws_free(&graph->hc);
     agnes_ws_free(&graph->agnes);
+    agnes_drafts_free(&graph->drafts);
     ds4_gpu_tensor_free(graph->mrope_positions);
     qwen4exp_graph_clear_multimodal(graph);
     ds4_gpu_tensor_free(graph->logits);
@@ -28356,6 +28382,7 @@ static bool qwen4exp_graph_reset(ds4_qwen_gpu_graph *graph,
     if (graph->mtp_enabled &&
         !qwen4exp_qsa_state_reset(&graph->mtp_qsa_state)) return false;
     graph->mtp_pending_valid = false;
+    agnes_drafts_forget(&graph->drafts);
     qwen4exp_graph_clear_multimodal(graph);
     qwen_mtp_vocab_reset(graph);
     graph->length = 0u;
@@ -29194,6 +29221,7 @@ static bool qwen4exp_graph_ensure_mrope(
     return written;
 }
 
+#include "ds4_agnes_draft.inc"
 #include "ds4_agnes_graph.inc"
 
 /* checkpoint_rows > 0 records the state frontier after that many rows in
@@ -38952,6 +38980,7 @@ struct ds4_engine {
     ds4_dspark_weights dspark_weights;
     ds4_naive_draft naive_draft;
     ds4_beam_draft beam_draft;
+    struct ds4_agnes_draft_model agnes_draft;
     ds4_hy4_draft hy4_draft;
     // Hy4.1: each MoE layer's FP16 expert book tables.
     ds4_gpu_tensor *hy4_books[42];
@@ -48112,6 +48141,12 @@ static bool qwen4exp_graph_session_fit_check(
     ds4_backend backend, uint32_t ctx_size, uint32_t prefill_cap,
     bool loud, ds4_session_graph_fit_quote *q);
 
+// The drafter of a new graph: a sidecar's or the embedded layer.
+static bool qwen4exp_graph_draft(ds4_qwen_gpu_graph *g, ds4_engine *e) {
+    return qwen4exp_agnes() ? agnes_drafts_alloc(g, &e->agnes_draft)
+                            : !ds4_engine_has_mtp(e) || qwen4exp_graph_mtp_enable(g);
+}
+
 static uint64_t qwen4exp_recurrent_checkpoint_bytes(
         const ds4_qwen_gpu_graph *g) {
     if (!g || !g->ple.conv_state) return 0u;
@@ -48166,7 +48201,7 @@ static ds4_qwen_batch_runtime *qwen_batch_runtime_create(
         (size_t)max_seq * DS4_N_VOCAB, sizeof(*rt->row_logits));
     rt->bank_logits_valid = xcalloc(
         max_seq, sizeof(*rt->bank_logits_valid));
-    if (ds4_engine_has_mtp(e)) {
+    if (ds4_engine_has_mtp(e) && !qwen4exp_agnes()) {
         rt->mtp_logits = xcalloc(
             2u * (size_t)DS4_N_VOCAB, sizeof(*rt->mtp_logits));
     }
@@ -48182,8 +48217,7 @@ static ds4_qwen_batch_runtime *qwen_batch_runtime_create(
             !qwen4exp_graph_alloc(
                 &rt->graph[b], &e->weights, e->qwen_ple_store,
                 ctx_size, prefill_cap) ||
-            (rt->mtp_logits &&
-             !qwen4exp_graph_mtp_enable(&rt->graph[b]))) {
+            !qwen4exp_graph_draft(&rt->graph[b], e)) {
             qwen_batch_runtime_free(rt);
             return NULL;
         }
@@ -48256,7 +48290,7 @@ static bool qwen_batch_runtime_ensure_graph(
     const bool ok = qwen4exp_graph_alloc(
         &rt->graph[bank], &e->weights, e->qwen_ple_store,
         rt->ctx_size, rt->prefill_cap) &&
-        (!rt->mtp_logits || qwen4exp_graph_mtp_enable(&rt->graph[bank]));
+        qwen4exp_graph_draft(&rt->graph[bank], e);
     ds4_gpu_mem_scope_end();
     if (!ok) {
         qwen4exp_graph_free(&rt->graph[bank]);
@@ -48379,8 +48413,9 @@ static bool qwen_batch_runtime_copy_bank(
             rt->bank_logits_valid[dst] = 0u;
             return false;
         }
-        if (rt->graph[dst].mtp_enabled &&
-            !qwen4exp_qsa_state_reset(&rt->graph[dst].mtp_qsa_state)) {
+        if ((rt->graph[dst].mtp_enabled &&
+             !qwen4exp_qsa_state_reset(&rt->graph[dst].mtp_qsa_state)) ||
+            !agnes_drafts_copy(&rt->graph[dst].drafts, &rt->graph[src].drafts)) {
             rt->bank_logits_valid[dst] = 0u;
             return false;
         }
@@ -51636,7 +51671,7 @@ static bool qwen_batch_runtime_restore_checkpoint(
         const bool copied =
             qwen4exp_graph_copy_qsa_prefix(dst_graph, src_graph, pos);
         qwen_batch_runtime_note_growth(rt, dst, before);
-        if (!copied)
+        if (!copied || !agnes_drafts_copy(&dst_graph->drafts, &src_graph->drafts))
             return false;
     } else {
         for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
@@ -53723,7 +53758,7 @@ static int inkling_load_payload(ds4_session *s, FILE *fp, uint64_t *left,
 /* Qwen persists only mutable frontier state: PLE convolution, every GDN
  * recurrent pair, and live QSA prefix rows. PLE's two-token hash frontier is
  * reconstructed from the validated token history. */
-static uint64_t qwen4exp_payload_bytes_for_graph(
+static uint64_t qwen4exp_payload_state_bytes(
         const ds4_qwen_gpu_graph *g, uint32_t n_tokens) {
     if (!g || n_tokens == 0u || n_tokens > g->context_cap ||
         !g->ple.conv_state) return 0u;
@@ -53763,6 +53798,82 @@ static uint64_t qwen4exp_payload_bytes_for_graph(
         }
     }
     return bytes;
+}
+
+/* Behind its state an Agnes record written with a drafter holds the drafter's
+ * past: the first token it answers for, then the rows of the last window's
+ * tokens, head by head. Any other record restores an empty one. */
+enum {
+    AGNES_RING_HEADS = DS4_AGNES_DRAFT_LAYERS * 2 * 8,   // of K and V
+    AGNES_RING_ROW = 128 * sizeof(uint16_t),
+};
+
+static uint32_t agnes_ring_rows(uint32_t n_tokens) {
+    return n_tokens < DS4_AGNES_DRAFT_WINDOW ? n_tokens : DS4_AGNES_DRAFT_WINDOW;
+}
+
+static uint64_t agnes_ring_bytes(uint32_t n_tokens) {
+    return sizeof(uint32_t) +
+           (uint64_t)agnes_ring_rows(n_tokens) * AGNES_RING_HEADS * AGNES_RING_ROW;
+}
+
+// A head's rows of the last window before n_tokens: two spans where the ring wraps.
+static uint32_t agnes_ring_spans(ds4_gpu_tensor *ring, uint32_t head, uint32_t n_tokens,
+                                 ds4_qwen_span out[2]) {
+    const uint32_t rows = agnes_ring_rows(n_tokens);
+    const uint32_t at = (n_tokens - rows) % DS4_AGNES_DRAFT_CAP;
+    const uint32_t left = DS4_AGNES_DRAFT_CAP - at, first = rows < left ? rows : left;
+    const uint64_t base = (uint64_t)head * DS4_AGNES_DRAFT_CAP * AGNES_RING_ROW;
+    out[0] = (ds4_qwen_span){ring, base + (uint64_t)at * AGNES_RING_ROW,
+                             (uint64_t)first * AGNES_RING_ROW};
+    out[1] = (ds4_qwen_span){ring, base, (uint64_t)(rows - first) * AGNES_RING_ROW};
+    return first < rows ? 2u : 1u;
+}
+
+static int agnes_ring_save(const ds4_agnes_drafts *d, uint32_t n_tokens, FILE *fp,
+                           uint8_t *buf, char *err, size_t errlen) {
+    const bool live = d->end >= n_tokens && d->from < n_tokens;
+    int rc = payload_write_u32(fp, live ? d->from : n_tokens, err, errlen);
+    for (uint32_t head = 0; rc == 0 && head < AGNES_RING_HEADS; head++) {
+        ds4_qwen_span span[2];
+        const uint32_t n = agnes_ring_spans(d->ring, head, n_tokens, span);
+        for (uint32_t i = 0; rc == 0 && i < n; i++) {
+            rc = payload_write_tensor_span(fp, span[i].tensor, span[i].offset, span[i].bytes,
+                                           buf, DS4_SESSION_IO_CHUNK, err, errlen);
+        }
+    }
+    return rc;
+}
+
+// Without a drafter the rows are only read past.
+static int agnes_ring_load(ds4_agnes_drafts *d, uint32_t n_tokens, FILE *fp, uint64_t *remaining,
+                           uint8_t *buf, char *err, size_t errlen) {
+    uint32_t from = 0u;
+    int rc = payload_read_u32(fp, &from, remaining, err, errlen);
+    for (uint32_t head = 0; rc == 0 && d->model && head < AGNES_RING_HEADS; head++) {
+        ds4_qwen_span span[2];
+        const uint32_t n = agnes_ring_spans(d->ring, head, n_tokens, span);
+        for (uint32_t i = 0; rc == 0 && i < n; i++) {
+            rc = payload_read_tensor_span(fp, span[i].tensor, span[i].offset, span[i].bytes,
+                                          buf, DS4_SESSION_IO_CHUNK, remaining, err, errlen);
+        }
+    }
+    while (rc == 0 && *remaining) {
+        const uint64_t n = *remaining < DS4_SESSION_IO_CHUNK ? *remaining : DS4_SESSION_IO_CHUNK;
+        rc = payload_read_bytes(fp, buf, n, remaining, err, errlen);
+    }
+    if (rc == 0 && d->model) {
+        const uint32_t oldest = n_tokens - agnes_ring_rows(n_tokens);
+        d->from = from < oldest ? oldest : from < n_tokens ? from : n_tokens;
+        d->end = d->high = n_tokens;
+    }
+    return rc;
+}
+
+static uint64_t qwen4exp_payload_bytes_for_graph(
+        const ds4_qwen_gpu_graph *g, uint32_t n_tokens) {
+    const uint64_t state = qwen4exp_payload_state_bytes(g, n_tokens);
+    return state && g->drafts.model ? state + agnes_ring_bytes(n_tokens) : state;
 }
 
 /* Identical tensor layouts still represent different effective PLE weights. */
@@ -53854,6 +53965,9 @@ static int qwen4exp_payload_save_graph(
                 buf, DS4_SESSION_IO_CHUNK, err, errlen);
         }
     }
+    if (rc == 0 && g->drafts.model) {
+        rc = agnes_ring_save(&g->drafts, n_tokens, fp, buf, err, errlen);
+    }
     free(buf);
     return rc;
 }
@@ -53882,10 +53996,12 @@ static int qwen4exp_payload_restore_graph(
                         "session payload was written for a different Qwen4Exp layout or PLE format");
         return 1;
     }
-    const uint64_t total = qwen4exp_payload_bytes_for_graph(g, n_tokens);
+    const uint64_t total = qwen4exp_payload_state_bytes(g, n_tokens);
     const uint64_t header_bytes =
         (uint64_t)DS4_SESSION_PAYLOAD_U32_FIELDS * sizeof(uint32_t);
-    if (total == 0u || *remaining != total - header_bytes) {
+    const bool ring = qwen4exp_agnes() && total != 0u &&
+        *remaining == total - header_bytes + agnes_ring_bytes(n_tokens);
+    if (total == 0u || (*remaining != total - header_bytes && !ring)) {
         payload_set_err(err, errlen,
                         "Qwen4Exp session payload byte count does not match its header");
         return 1;
@@ -53942,6 +54058,9 @@ static int qwen4exp_payload_restore_graph(
                     sizeof(float),
                 buf, DS4_SESSION_IO_CHUNK, remaining, err, errlen);
         }
+    }
+    if (rc == 0 && ring) {
+        rc = agnes_ring_load(&g->drafts, n_tokens, fp, remaining, buf, err, errlen);
     }
     free(buf);
     if (rc == 0 && *remaining != 0u) {
@@ -56147,6 +56266,7 @@ bool ds4_engine_has_mtp(ds4_engine *e) {
         return e->backend == DS4_BACKEND_CUDA && enable && !strcmp(enable, "1") &&
             !getenv("DS4_MTP_SPEC_DISABLE");
     }
+    if (qwen4exp_agnes()) { return g_agnes_drafting && !getenv("DS4_MTP_SPEC_DISABLE"); }
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_QWEN4EXP)
         return e->backend == DS4_BACKEND_CUDA && DS4_N_NEXTN_PREDICT != 0u && e->mtp_draft_tokens > 1;
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_IQUEST) {
@@ -56184,7 +56304,7 @@ int ds4_engine_mtp_draft_tokens(ds4_engine *e) {
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_DOTS3_NOTE) {
         return e->mtp_draft_tokens < 3 ? e->mtp_draft_tokens : 3;
     }
-    return DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_QWEN4EXP
+    return DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_QWEN4EXP && !qwen4exp_agnes()
         ? 2 : e->mtp_draft_tokens;
 }
 
@@ -67891,6 +68011,7 @@ static int family_cont_spec(ds4_batch_ctx *ctx, ds4_family_cont_bank *banks,
                             void *ud, char *err, size_t errlen) {
     ds4_step37_batch_runtime *rt = ctx->step37;
     ds4_hy4_batch_runtime *hr=ctx->hy4;
+    ds4_qwen_batch_runtime *qr = ctx->qwen;
     ds4_naive_batch_runtime *nr = ctx->naive;
     ds4_iquest_batch_runtime *ir = ctx->iquest;
     ds4_glm53_batch_runtime *gr = ctx->glm53;
@@ -67900,24 +68021,26 @@ static int family_cont_spec(ds4_batch_ctx *ctx, ds4_family_cont_bank *banks,
     ds4_ling31_batch_runtime *lr = NULL;
 #endif
     ds4_family_cont_bank *cb = &banks[bank];
-    const int current_excluded = (ir || gr || lr || hr) && cb->sample_exclude
+    const int current_excluded = (ir || gr || lr || hr || qr) && cb->sample_exclude
         ? cb->sample_exclude(ud, cb->user) : -1;
-    if ((!hr && !gr && !ir && !lr && !nr && (!rt || !rt->spec)) || (nr && !nr->graph[bank].draft.ws) ||
-        (hr && !ctx->e->mtp_ready) ||
+    if ((!hr && !gr && !ir && !lr && !nr && !qr && (!rt || !rt->spec)) || (nr && !nr->graph[bank].draft.ws) ||
+        (hr && !ctx->e->mtp_ready) || (qr && !qr->graph[bank].drafts.model) ||
         (gr && (!gr->graph[bank].mtp_ready || gr->failed[bank])) ||
         (ir && !ir->graph[bank].mtp_enabled) || (lr && !lr->graph[bank].mtp_drafts) ||
-        !cb->step_accept || (!hr && !gr && !ir && !lr && cb->sample_exclude) || current_excluded >= 0 ||
+        !cb->step_accept || (!hr && !gr && !ir && !lr && !qr && cb->sample_exclude) || current_excluded >= 0 ||
         getenv("DS4_MTP_SPEC_DISABLE")) { return 0; }
     const uint32_t pos = ctx->bank_hist_len[bank];
     /* A sampling bank verifies with its own sampler and stream (sample-and-
      * match); an uncut prefix's last draw is the next token. */
     ds4_session s = {.engine = ctx->e, .checkpoint_valid = true,
-        .logits = (hr ? hr->bank_logits : gr ? gr->bank_logits : ir ? ir->bank_logits : lr ? lr->bank_logits
+        .logits = (hr ? hr->bank_logits : gr ? gr->bank_logits : ir ? ir->bank_logits : lr ? lr->bank_logits : qr ? qr->bank_logits
                    : nr ? nr->bank_logits : rt->bank_logits) + (size_t)bank * DS4_N_VOCAB,
         .checkpoint = {.v = ctx->bank_hist + (size_t)bank * ctx->seq_cap,
                        .len = (int)pos, .cap = (int)ctx->seq_cap},
         .spec = {.verify = cb->temperature > 0.0f ? cont_spec_verify : NULL, .ud = cb}};
-    if (hr) { s.hy4_graph=hr->graph[bank]; } else if (gr) {
+    if (hr) { s.hy4_graph=hr->graph[bank]; } else if (qr) {
+        s.qwen_graph_ready = true; s.qwen_graph = qr->graph[bank];
+    } else if (gr) {
         s.glm53_graph_ready = true; s.glm53_graph = gr->graph[bank];
     } else if (ir) {
         s.iquest_graph_ready = true; s.iquest_graph = ir->graph[bank];
@@ -67932,7 +68055,7 @@ static int family_cont_spec(ds4_batch_ctx *ctx, ds4_family_cont_bank *banks,
         ? cb->sample_override(ud, cb->user) : DS4_SAMPLE_OVERRIDE_NONE;
     uint32_t budget = cb->max_new - cb->generated_len + 1;
     const unsigned capacity = hr ? hy4_block() : gr ? GLM53_MTP_ROWS : ir ? IQ_DRAFT_SLOTS + 1 : lr ? L31_MTP_ROWS
-        : nr ? N05_DF_BLOCK : S37_VERIFY;
+        : nr ? N05_DF_BLOCK : qr ? DS4_AGNES_DRAFT_ROWS : S37_VERIFY;
     if (budget > capacity) { budget = capacity; }
     if (cont_spec_forced(first_override, cb->temperature)) { budget = 1; }
     int tokens[IQ_DRAFT_SLOTS + 1], target[IQ_DRAFT_SLOTS + 1];
@@ -67946,6 +68069,8 @@ static int family_cont_spec(ds4_batch_ctx *ctx, ds4_family_cont_bank *banks,
 #endif
         : nr
         ? ds4_session_naive_trial(&s, cb->current, (int)budget, tokens, target, (int)capacity, err, errlen)
+        : qr
+        ? ds4_session_agnes_trial(&s, cb->current, (int)budget, tokens, target, (int)capacity, err, errlen)
         : ds4_session_step37_trial(&s, cb->current, (int)budget, tokens, target, (int)capacity, err, errlen);
     if (!n) { return 0; }
     if (n < 0) { goto fail; }
@@ -67987,10 +68112,13 @@ static int family_cont_spec(ds4_batch_ctx *ctx, ds4_family_cont_bank *banks,
                       : lr ? ds4_session_ling31_commit(&s, rows, err, errlen)
 #endif
                       : nr ? ds4_session_naive_commit(&s, rows, err, errlen)
+                      : qr ? ds4_session_agnes_commit(&s, rows, err, errlen)
                       : ds4_session_step37_commit(&s, rows, err, errlen);
     if (rc) { goto fail; }
     if (rows < emitted) { ds4_metric_add(&ds4_metrics_get()->spec_hits, 1u); }
-    if (hr) { hr->graph[bank]=s.hy4_graph; hr->bank_logits_valid[bank]=1; } else if (gr) {
+    if (hr) { hr->graph[bank]=s.hy4_graph; hr->bank_logits_valid[bank]=1; } else if (qr) {
+        qr->graph[bank] = s.qwen_graph; qr->bank_logits_valid[bank] = 1u;
+    } else if (gr) {
         gr->graph[bank] = s.glm53_graph; gr->bank_logits_valid[bank] = 1u;
     } else if (ir) {
         ir->graph[bank] = s.iquest_graph; ir->bank_logits_valid[bank] = 1;
@@ -68038,7 +68166,9 @@ static int family_cont_spec(ds4_batch_ctx *ctx, ds4_family_cont_bank *banks,
     if (finished) { family_cont_publish_generated(ctx, banks, bank, finish, on_done, ud); }
     return 1;
 fail:
-    if (hr) { hr->graph[bank]=s.hy4_graph; hr->graph[bank].failed=true; hr->bank_logits_valid[bank]=0; } else if (gr) {
+    if (hr) { hr->graph[bank]=s.hy4_graph; hr->graph[bank].failed=true; hr->bank_logits_valid[bank]=0; } else if (qr) {
+        qr->graph[bank] = s.qwen_graph; qr->bank_logits_valid[bank] = 0u;
+    } else if (gr) {
         gr->graph[bank] = s.glm53_graph; gr->bank_logits_valid[bank] = 0u; gr->failed[bank] = 1u;
     } else if (ir) {
         ir->graph[bank] = s.iquest_graph; ir->bank_logits_valid[bank] = 0;
@@ -68840,7 +68970,8 @@ static int family_banked_engine_continuous_generate(
         uint32_t decode_committed[DS4_MULTISEQ_MAX_SEQ] = {0};
         bool decode_drafted[DS4_MULTISEQ_MAX_SEQ] = {0};
         bool decode_hit[DS4_MULTISEQ_MAX_SEQ] = {0};
-        uint32_t decode_count = 0u;
+        uint32_t decode_count = 0u, decoding = 0u;
+        for (uint32_t b = 0; b < MS; b++) { decoding += bank[b].phase == FAMILY_CONT_DECODE; }
         for (uint32_t b = 0; b < MS; b++) {
             ds4_family_cont_bank *cb = &bank[b];
             if (cb->phase != FAMILY_CONT_DECODE) continue;
@@ -68853,7 +68984,9 @@ static int family_banked_engine_continuous_generate(
                 ok = false;
                 break;
             }
-            if (ctx->step37 || ctx->naive || ctx->iquest || ctx->ling31 || ctx->glm53 || ctx->hy4) {
+            // Agnes's rows of several banks in one pass are faster than drafts for each.
+            if (ctx->step37 || ctx->naive || ctx->iquest || ctx->ling31 || ctx->glm53 || ctx->hy4 ||
+                (ctx->qwen && decoding == 1u)) {
                 const int spec = family_cont_spec(ctx, bank, b, on_token, on_done, ud, err, errlen);
                 if (spec < 0) { ok = false; break; }
                 if (spec > 0) { continue; }
@@ -75660,7 +75793,8 @@ int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt) {
              DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_STEP37 &&
              DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_MIMO2 &&
              DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_GEMMA4 &&
-             DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_BEAM_VQ && DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_HY4) ||
+             DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_BEAM_VQ && DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_HY4 &&
+             !qwen4exp_agnes_graph()) ||
             (dspark_path && dspark_path[0] && DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_NAIVE)) {
             fprintf(stderr,
                     "ds4: this model family does not accept the requested "
@@ -75700,6 +75834,15 @@ int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt) {
                 return 1;
             }
             if (e->mtp_draft_tokens > BEAM_DF_BLOCK - 1) { e->mtp_draft_tokens = BEAM_DF_BLOCK - 1; }
+        } else if (qwen4exp_agnes()) {
+            if (e->backend != DS4_BACKEND_CUDA || !agnes_draft_bind(&e->agnes_draft, &e->mtp_model)) {
+                fprintf(stderr, "ds4: Agnes MTP file is not the DFlash2 drafter\n");
+                ds4_engine_close(e);
+                *out = NULL;
+                return 1;
+            }
+            if (e->mtp_draft_tokens >= DS4_AGNES_DRAFT_ROWS) { e->mtp_draft_tokens = DS4_AGNES_DRAFT_ROWS - 1; }
+            g_agnes_drafting = e->mtp_draft_tokens > 1;
         } else if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_MIMO2) {
 #ifndef DS4_NO_GPU
             const bool bound = DS4_MODEL_VARIANT == DS4_VARIANT_MIMO26_FLASH_VQ
@@ -76395,7 +76538,8 @@ int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt) {
                         tin[i].active = 0;
                         continue;
                     }
-                    if (si == 0 && qwen4exp_agnes() && agnes_host_read(&e->weights, t)) {
+                    // So do what packs elsewhere and the drafter's codebooks.
+                    if (qwen4exp_agnes() && (si == 0 ? agnes_host_read(&e->weights, t) : t->type == DS4_TENSOR_BF16)) {
                         tin[i].active = 0;
                         continue;
                     }
@@ -76615,7 +76759,8 @@ int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt) {
             *out = NULL;
             return 1;
         }
-        if (qwen4exp_agnes() && !qwen4exp_agnes_bind(&e->weights, &e->model)) {
+        if (qwen4exp_agnes() && (!qwen4exp_agnes_bind(&e->weights, &e->model) ||
+                                 (e->agnes_draft.file && !agnes_draft_pack(&e->agnes_draft)))) {
             fprintf(stderr, "ds4: Agnes expert binding failed\n");
             ds4_engine_close(e);
             *out = NULL;
@@ -78197,8 +78342,7 @@ static int ds4_session_alloc_graph(ds4_session *s) {
             qwen4exp_graph_alloc(
                 &s->qwen_graph, &e->weights, e->qwen_ple_store,
                 (uint32_t)s->ctx_size, s->prefill_cap) &&
-            (!ds4_engine_has_mtp(e) ||
-             qwen4exp_graph_mtp_enable(&s->qwen_graph));
+            qwen4exp_graph_draft(&s->qwen_graph, e);
         ds4_gpu_mem_scope_end();
         if (!ok) {
             qwen4exp_graph_free(&s->qwen_graph);
@@ -80238,6 +80382,7 @@ static int ling3vl_session_eval(ds4_session *s, int token, char *err,
 #include "ds4_k2h_session.inc"
 #include "ds4_hy4_session.inc"
 #include "ds4_beam_draft.inc"
+#include "ds4_agnes_session.inc"
 #include "ds4_minimax_draft.inc"
 #include "ds4_naive_mtp.inc"
 #define MIMO2_DFLASH_TRIAL

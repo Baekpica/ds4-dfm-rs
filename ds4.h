@@ -1502,6 +1502,10 @@ int ds4_session_naive_commit(ds4_session *s, int keep, char *err, size_t errlen)
 int ds4_session_beam_trial(ds4_session *s, int first, int max_tokens,
                            int *tokens, int *target, int cap, char *err, size_t errlen);
 int ds4_session_beam_commit(ds4_session *s, int keep, char *err, size_t errlen);
+// Agnes DFlash2: the same contract, up to seven proposals.
+int ds4_session_agnes_trial(ds4_session *s, int first, int max_tokens,
+                            int *tokens, int *target, int cap, char *err, size_t errlen);
+int ds4_session_agnes_commit(ds4_session *s, int keep, char *err, size_t errlen);
 /* MiniMax DSpark: the same trial/commit contract over the release's drafter
  * part (block of 7: up to six proposals). */
 int ds4_session_minimax_trial(ds4_session *s, int first, int max_tokens,

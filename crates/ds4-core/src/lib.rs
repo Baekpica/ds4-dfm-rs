@@ -15,6 +15,7 @@ mod beam_mtp;
 mod beam_vq;
 mod bind;
 pub mod chat_template;
+mod dflash2;
 mod dots3_mtp;
 mod engram;
 mod ernie55_vq;
@@ -381,8 +382,9 @@ struct Inkling2Spans {
 }
 
 /// `check_mtp_draft` for a known artifact: Hy4-flash's DFly2 has five slots
-/// where Hy4.1-flash's DFly2.1 has seven, and Ling-3.1 and 3.2 draft with
-/// their MTP block where 3.3 has DSpark.
+/// where Hy4.1-flash's DFly2.1 has seven, Ling-3.1 and 3.2 draft with their
+/// MTP block where 3.3 has DSpark, and Agnes takes a DFlash2 file where
+/// Qwen3.8 has an MTP layer.
 pub fn check_draft(variant: Variant, family: ModelFamily, draft: i32) -> Result<()> {
     if variant == Variant::Hy4FlashMxq && draft > 5 {
         return Err(Error {
@@ -397,6 +399,12 @@ pub fn check_draft(variant: Variant, family: ModelFamily, draft: i32) -> Result<
         return Err(Error {
             code: 1,
             message: "Ling-3.1 and 3.2 accept at most three recursive draft tokens".into(),
+        });
+    }
+    if variant == Variant::Agnes31ProVq && draft > agnes_vq::dflash2::DRAFTS {
+        return Err(Error {
+            code: 1,
+            message: "Agnes DFlash2 drafts at most seven tokens per block".into(),
         });
     }
     check_mtp_draft(family, draft)
@@ -1968,12 +1976,14 @@ impl Model {
         if identified.shape.family == ModelFamily::NaiveN05 {
             naive_open_check(backend, &tuning, mtp_path, dspark_path, distributed)?;
         }
-        // MiMo's and Beam's MTP files are block drafters the native open binds
-        // itself: no sibling bind map.
-        let dflash = matches!(
-            identified.shape.family,
-            ModelFamily::Mimo2 | ModelFamily::BeamVq | ModelFamily::Hy4
-        ) && mtp_path.is_some();
+        // MiMo's, Beam's and Agnes's MTP files are block drafters the native
+        // open binds itself: no sibling bind map.
+        let dflash = (identified.shape.variant == Variant::Agnes31ProVq
+            || matches!(
+                identified.shape.family,
+                ModelFamily::Mimo2 | ModelFamily::BeamVq | ModelFamily::Hy4
+            ))
+            && mtp_path.is_some();
         if identified.shape.family == ModelFamily::Mimo2
             && (backend != Backend::Cuda || distributed.is_some() || dspark_path.is_some())
         {
@@ -1994,7 +2004,13 @@ impl Model {
             if identified.shape.family == ModelFamily::Hy4 {
                 hy4::sidecar::draft(path, hy4::Release::of(identified.shape.variant))?;
             } else if identified.shape.family == ModelFamily::BeamVq {
-                beam_vq::dflash2::inspect(path).map_err(|message| Error { code: 1, message })?;
+                beam_vq::dflash2::CONTRACT
+                    .inspect(path)
+                    .map_err(|message| Error { code: 1, message })?;
+            } else if identified.shape.variant == Variant::Agnes31ProVq {
+                agnes_vq::dflash2::CONTRACT
+                    .inspect(path)
+                    .map_err(|message| Error { code: 1, message })?;
             } else if identified.shape.variant == Variant::Mimo26FlashVq {
                 // Only the release's own DFlash part, hashed with the release.
                 let part = mimo2_vq::drafter_path(&root);
@@ -2984,6 +3000,7 @@ impl Session<'_> {
         if !matches!(
             self.host.family,
             ModelFamily::Step37
+                | ModelFamily::Qwen4Exp
                 | ModelFamily::Gemma4Vq
                 | ModelFamily::Hy4
                 | ModelFamily::Ling3Vl
@@ -4127,7 +4144,7 @@ impl Session<'_> {
         if self.host.family == ModelFamily::Ernie55Vq {
             return self.eval_block_argmax::<8>(first, max_tokens, eos, limit);
         }
-        if self.host.family == ModelFamily::Hy4 {
+        if self.host.family == ModelFamily::Hy4 || self.shape.variant == Variant::Agnes31ProVq {
             return self.eval_block_argmax::<8>(first, max_tokens, eos, limit);
         }
         if self.host.family == ModelFamily::Dots3Note {
@@ -5423,6 +5440,30 @@ mod tests {
         errlen: usize,
     ) -> i32 {
         ds4_bridge_step37_trial(s, first, max, tokens, target, cap, err, errlen)
+    }
+
+    #[no_mangle]
+    unsafe extern "C" fn ds4_bridge_agnes_trial(
+        s: *mut ds4_bridge_session,
+        first: i32,
+        max: i32,
+        tokens: *mut i32,
+        target: *mut i32,
+        cap: i32,
+        err: *mut c_char,
+        errlen: usize,
+    ) -> i32 {
+        ds4_bridge_step37_trial(s, first, max, tokens, target, cap, err, errlen)
+    }
+
+    #[no_mangle]
+    extern "C" fn ds4_bridge_agnes_commit(
+        s: *mut ds4_bridge_session,
+        keep: i32,
+        err: *mut c_char,
+        errlen: usize,
+    ) -> i32 {
+        ds4_bridge_step37_commit(s, keep, err, errlen)
     }
 
     #[no_mangle]

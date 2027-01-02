@@ -48,7 +48,7 @@ use crate::serving::{bank_opt_in_env, caps_from_shape, ReuseKind, ServingCaps, S
 use crate::{
     v41_kvreuse_last_reused, BatchCtx, ContAdmit, ContDone, ContDriver, Error, Model, ModelFamily,
     Result, Session, SessionSnapshot, TokenBuffer, V41KvClass, V41KvDisk, V41KvHit, V41RunOptions,
-    V41Sampling,
+    V41Sampling, Variant,
 };
 
 mod gemma4_mtp;
@@ -116,8 +116,10 @@ impl Item {
         }
     }
 
-    fn mtp(family: ModelFamily) -> Self {
-        if matches!(family, ModelFamily::Hy4 | ModelFamily::Ernie55Vq) {
+    fn mtp(caps: &ServingCaps) -> Self {
+        if matches!(caps.family, ModelFamily::Hy4 | ModelFamily::Ernie55Vq)
+            || caps.variant == Variant::Agnes31ProVq
+        {
             Self::MtpTargetRows
         } else {
             Self::Mtp
@@ -253,7 +255,7 @@ fn unchecked(c: &ServingCaps, mtp_bound: bool) -> Vec<(&'static str, &'static st
     if !mtp_bound {
         rows.push((
             "mtp",
-            Item::mtp(c.family).label().1,
+            Item::mtp(c).label().1,
             format!("{:?} {} {:?}", c.mtp, support(c.mtp_support), c.spec_lane),
         ));
     }
@@ -1003,7 +1005,8 @@ pub fn serving_check(model: &Model, prompt: &[i32], ctx: i32) -> Result<Checklis
     // must prove the stream, not just the declaration.
     if (model.family() == ModelFamily::Xing41Vq
         && std::env::var_os("DS4_MTP_SPEC_DISABLE").is_none())
-        || (matches!(model.family(), ModelFamily::Gemma4Vq | ModelFamily::Hy4)
+        || ((matches!(model.family(), ModelFamily::Gemma4Vq | ModelFamily::Hy4)
+            || list.caps.variant == Variant::Agnes31ProVq)
             && model.drafter_path().is_some())
         || (model.family() == ModelFamily::NemochonkVq
             && crate::nemochonk_vq::drafting(model.mtp_draft_tokens()))
@@ -1048,7 +1051,7 @@ pub fn serving_check(model: &Model, prompt: &[i32], ctx: i32) -> Result<Checklis
             }
             Err(e) => Measured::Wrong(e.message),
         };
-        list.rows.push((Item::mtp(model.family()), measured));
+        list.rows.push((Item::mtp(&list.caps), measured));
     }
     Ok(list)
 }

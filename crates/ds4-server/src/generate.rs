@@ -4579,6 +4579,8 @@ fn serial_mtp_ready(family: ds4_core::ModelFamily, sidecar: bool, dots3: bool, d
         ds4_core::ModelFamily::Dots3Note => dots3,
         ds4_core::ModelFamily::Xing41Vq => draft == 1,
         ds4_core::ModelFamily::Hy4 => sidecar && ds4_core::check_mtp_draft(family, draft).is_ok(),
+        // Agnes's DFlash2 file; Qwen's own layer drafts in the bank driver.
+        ds4_core::ModelFamily::Qwen4Exp => sidecar && draft > 1,
         ds4_core::ModelFamily::Inkling
         | ds4_core::ModelFamily::Step37
         | ds4_core::ModelFamily::NaiveN05 => sidecar,

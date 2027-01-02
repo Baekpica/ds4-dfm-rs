@@ -549,7 +549,15 @@ fn quote_native_rows(
     let (per_bank, scratch, mtp_state, checkpoint) = match (caps.family, shape) {
         (ModelFamily::Qwen4Exp, Some(s)) => {
             let graph = qwen_graph_bytes(s, ctx_tokens, native);
-            let mtp = if mtp_on {
+            // Agnes' graph prices its K/V, which 14 of 56 blocks keep.
+            let kv = if s.variant == Variant::Agnes31ProVq {
+                0
+            } else {
+                kv
+            };
+            let mtp = if mtp_on && s.variant == Variant::Agnes31ProVq {
+                agnes_draft_bytes(s, u64::from(native))
+            } else if mtp_on {
                 qwen_mtp_enable_bytes(s, ctx_tokens, native)
             } else {
                 0
@@ -2231,6 +2239,34 @@ fn agnes_graph_bytes(shape: Shape, ctx: u64, p: u64) -> u64 {
         + ngrams
         + gdn_layers * recurrent * SIZEOF_F32
         + qsa_layers * history
+}
+
+// C `agnes_drafts_bytes`: what each graph drafts with.
+fn agnes_draft_bytes(shape: Shape, p: u64) -> u64 {
+    const ROWS: u64 = 8;
+    const WINDOW: u64 = 2048;
+    const RING: u64 = 4096;
+    const SLICE: u64 = 512;
+    const TAPS: u64 = 5;
+    const KV_ROW: u64 = 5 * 2 * 1024 * SIZEOF_U16;
+    const ROOM: u64 = 2_637_824;
+    const SELECTOR: u64 = 256 + 2 * 16;
+    let hidden = u64::from(shape.n_embd);
+    let slice = p.min(SLICE);
+    let qsa_layers = u64::from(shape.n_full_attn_count);
+    let gdn_layers = u64::from(shape.n_layer).saturating_sub(qsa_layers);
+    let qkv = (2 * QWEN_GDN_KEY_HEADS + QWEN_GDN_VALUE_HEADS) * QWEN_GDN_HEAD;
+    let index = u64::from(shape.n_indexer_head + 1) * u64::from(shape.n_indexer_head_dim);
+
+    let past = RING * KV_ROW + agnes_codes_bytes(TAPS * hidden, p.min(WINDOW));
+    let rows = slice * (KV_ROW + hidden * SIZEOF_F32) + agnes_codes_bytes(hidden, slice);
+    let block =
+        ROOM + 2 * hidden * SIZEOF_U16 + ROWS * (SELECTOR + u64::from(shape.n_vocab)) * SIZEOF_F32;
+    let trial = ROWS
+        * (gdn_layers * (qkv * SIZEOF_U16 + 2 * QWEN_GDN_VALUE_HEADS * SIZEOF_F32)
+            + qsa_layers * index * SIZEOF_U16)
+        + hidden * u64::from(shape.n_hc) * QWEN_PLE_CONV_TAPS * SIZEOF_F32;
+    past + rows + block + trial
 }
 
 // C `ds4_agnes_codes_bytes`.
@@ -6438,6 +6474,17 @@ mod tests {
             let mib = super::qwen_graph_bytes(shape, ctx, cap) as f64 / (1 << 20) as f64;
             assert_eq!((mib * 10.).round() as u64, tenths);
         }
+        let drafting =
+            super::qwen_graph_bytes(shape, 8192, 8192) + super::agnes_draft_bytes(shape, 8192);
+        assert_eq!((drafting as f64 / (1 << 20) as f64).round() as u64, 1188);
+    }
+
+    #[test]
+    fn agnes_images_match_the_native_charge() {
+        // `workspace=` of native's line for a 4,096 x 4,096 image: 65,536
+        // patches one by one, less features, positions and the decoder's own.
+        let mib = super::agnes_sight_bytes(65_536) as f64 / (1 << 20) as f64;
+        assert_eq!(mib.round() as u64, 1279);
     }
 
     #[test]
