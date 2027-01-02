@@ -783,8 +783,8 @@ pub fn serving_caps(family: ModelFamily, variant: Variant) -> ServingCaps {
             spec_draft_min: 2,
             host: HostNeed::Cuda,
             ctx_max: Some(crate::agnes_vq::CONTEXT as u32),
-            qualified_ctx: None,
-            qualified_banks: None,
+            qualified_ctx: Some(crate::agnes_vq::CONTEXT as u32),
+            qualified_banks: Some(2),
             qualified_prompt: None,
             media_serial: false,
         };
@@ -1820,7 +1820,7 @@ pub fn resolve_plan(
     let sched_cap = prefill_window.or(native);
     let requested_boot = req
         .sched_chunk
-        .unwrap_or(prefill_window.unwrap_or(DEFAULT_SCHED_CHUNK));
+        .unwrap_or(prefill_window.unwrap_or(caps.cold_chunk()));
     if req.chunk_fence == ChunkFence::On && requested_boot > PREFILL_CHUNK_FENCE {
         issues.push(warn(
             "chunk_fenced",
@@ -1961,6 +1961,15 @@ pub fn resolve_plan(
 }
 
 impl ServingCaps {
+    /// Rows a prompt prefills at a time while nothing decodes. Agnes reads its
+    /// experts once a pass: 8,192 rows run a tenth faster than twice 4,096.
+    fn cold_chunk(self) -> u32 {
+        if self.variant == Variant::Agnes31ProVq {
+            return PREFILL_CHUNK_FENCE;
+        }
+        DEFAULT_SCHED_CHUNK
+    }
+
     /// Drafts a boot runs without `--mtp-draft`: the family's fewest, or
     /// Ling-3.3's and Agnes's whole block, of which each pass verifies the
     /// proposals their confidence is worth ([`crate::ling31_mtp`]).
@@ -4440,6 +4449,20 @@ mod tests {
         assert!(p.issues.iter().any(|i| i.code == "ctx_unqualified"));
         assert!(p.issues.iter().any(|i| i.code == "banks_unqualified"));
         assert!(p.issues.iter().any(|i| i.code == "prompt_bound"));
+    }
+
+    #[test]
+    fn agnes_prefills_as_wide_as_its_graph() {
+        let caps = caps(ModelFamily::Qwen4Exp, Variant::Agnes31ProVq);
+        for native in [8192, 2048] {
+            let facts = EngineFacts {
+                native_chunk: Some(native),
+                ..EngineFacts::default()
+            };
+            let p = resolve_plan(&ServingRequest::default(), Some(caps), &facts);
+            assert_eq!(p.effective.sched_chunk, native);
+            assert_eq!(p.effective.sched_chunk_live, DEFAULT_SCHED_LIVE);
+        }
     }
 
     #[test]

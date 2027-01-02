@@ -147,8 +147,8 @@ pub use minimax_vq::media as minimax_media;
 pub use minimax_vq::Feature as MinimaxFeature;
 pub use payload::{
     dump_cmd as payload_dump_cmd, dump_script as payload_dump_script, encode_fields, parse_prefix,
-    put_u32, tail as payload_tail, HostPrefix, PayloadError, PayloadLayout, HEADER_BYTES,
-    LAYOUT_DOTS3, LAYOUT_EXAONE, LAYOUT_MOTIF3, LAYOUT_QWEN4EXP, LAYOUT_SOLAR,
+    put_u32, record_tokens, tail as payload_tail, HostPrefix, PayloadError, PayloadLayout,
+    HEADER_BYTES, LAYOUT_DOTS3, LAYOUT_EXAONE, LAYOUT_MOTIF3, LAYOUT_QWEN4EXP, LAYOUT_SOLAR,
     MAGIC as PAYLOAD_MAGIC, U32_FIELDS as PAYLOAD_U32_FIELDS, VERSION as PAYLOAD_VERSION,
 };
 pub use ple::default_manifest as qwen_ple_manifest;

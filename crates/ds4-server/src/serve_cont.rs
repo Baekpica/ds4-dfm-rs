@@ -964,24 +964,40 @@ fn warm_partial_token_cut(
 
 /// Tokens a stored conversation must save over a live bank to be worth its load.
 #[cfg(any(feature = "native", test))]
-const DISK_GAIN_TOKENS: usize = 1024;
+const DISK_GAIN_TOKENS: i32 = 1024;
 
-/// How much of a request, by its key's bytes and its tokens, a live bank holds.
+/// Where a prompt may resume in a bank that was read from disk.
 #[cfg(any(feature = "native", test))]
-#[derive(Clone, Copy)]
-struct LiveDepth {
-    key_bytes: usize,
-    tokens: usize,
-    held: i32,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RecordCut {
+    /// Behind the record's last token, or ahead of it: its bank knows a place.
+    Resumes,
+    /// Ahead of the last token, which many families' restored banks cannot.
+    Uncertain,
 }
 
+/// Whether a record that opens a prompt with `claim` tokens is worth its load
+/// where a live bank keeps `held` of them.
 #[cfg(any(feature = "native", test))]
-impl LiveDepth {
-    /// Whether a record that shares `bytes` of the key is worth its load.
-    fn passed_by(self, bytes: usize) -> bool {
-        let held = usize::try_from(self.held).unwrap_or(0);
-        held == 0 || self.tokens * bytes / self.key_bytes.max(1) >= held + DISK_GAIN_TOKENS
-    }
+fn record_gains(cut: RecordCut, claim: i32, held: i32) -> bool {
+    held == 0 || (cut == RecordCut::Resumes && claim >= held.saturating_add(DISK_GAIN_TOKENS))
+}
+
+/// The bank a record of `depth` tokens is read into: the one a cold turn
+/// would take. An uncertain cut leaves a live conversation there alone, unless
+/// the record is deep and the conversation is not.
+#[cfg(any(feature = "native", test))]
+fn record_victim(
+    banks: &[WarmBank],
+    protected: &[bool],
+    pin_min: i32,
+    cut: RecordCut,
+    depth: i32,
+) -> Option<usize> {
+    let bank = warm_victim_pick(banks, protected, None, pin_min, true)?;
+    let spare = banks[bank].record.is_none() || warm_record_superseded(banks, bank);
+    let deeper = pin_min > 0 && depth >= pin_min && banks[bank].committed_tokens < pin_min;
+    (cut == RecordCut::Resumes || spare || deeper).then_some(bank)
 }
 
 #[cfg(any(feature = "native", test))]
@@ -1668,6 +1684,10 @@ mod native {
         QwenImageInput, ReuseKind, ReuseMiss, ReuseTaken, Vocab, CONT_SAMPLE_NONE,
     };
 
+    use std::path::PathBuf;
+
+    use ds4_kv::{Envelope, PayloadGuard};
+
     use crate::serve_static::{BatchStatic, CoalesceLimits, StaticExec, StaticJob, StaticRow};
     use crate::tool_memory::ToolMemory;
 
@@ -1717,6 +1737,56 @@ mod native {
         partial: bool,
     }
 
+    /// A record and what it would save a prompt, before any bank gives way.
+    struct Stored {
+        path: PathBuf,
+        payload: PayloadGuard,
+        offset: u64,
+        bytes: u64,
+        tokens: Vec<i32>,
+        /// Its texts, as the bank that will hold it.
+        bank: WarmBank,
+        /// The prompt's tokens, of which the record holds the first `cached`.
+        plan: Vec<i32>,
+        cached: i32,
+    }
+
+    impl Stored {
+        fn open(
+            store: &KvStore,
+            path: PathBuf,
+            envelope: Envelope,
+            miss: &mut ReuseMiss,
+        ) -> Option<Self> {
+            let (offset, bytes) = (envelope.payload_offset, envelope.header.payload_bytes);
+            let opened = store.open_payload(&path, &envelope).and_then(|payload| {
+                let tokens = ds4_core::record_tokens(payload.path(), offset, bytes)?;
+                Ok((payload, tokens))
+            });
+            // An image record whose key carries no usable marker cannot be
+            // rebuilt: the record is malformed, not missing.
+            let record = restored_record(envelope.text, 0, envelope.header.ext_flags);
+            let (Ok((payload, tokens)), Some(record)) = (opened, record) else {
+                ContHost::note_miss(miss, ReuseMiss::PayloadMismatch);
+                return None;
+            };
+            let bank = WarmBank {
+                record: Some(record),
+                ..WarmBank::default()
+            };
+            Some(Self {
+                path,
+                payload,
+                offset,
+                bytes,
+                tokens,
+                bank,
+                plan: Vec::new(),
+                cached: 0,
+            })
+        }
+    }
+
     struct PreparedSlot {
         admit: ContAdmit,
         head: Vec<u8>,
@@ -1762,6 +1832,13 @@ mod native {
                 eprintln!("ds4-server-rs: history bank checkpoint failed: {error}");
             }
         }
+    }
+
+    /// What a turn leaves for the disk, written once its client has the answer.
+    #[derive(Default)]
+    struct Leaving {
+        history: Option<HistoryCheckpoint>,
+        bank: Option<i32>,
     }
 
     struct PreparedImages {
@@ -2203,11 +2280,10 @@ mod native {
                 });
             }
             for (_, slot) in std::mem::take(&mut self.slots) {
-                let result = self.host.finish_driven(
+                let (result, left) = self.host.finish_driven(
                     self.batch,
                     slot.job,
                     Some(error.clone()),
-                    self.store.as_deref_mut(),
                     slot.cors,
                     None,
                 );
@@ -2215,6 +2291,8 @@ mod native {
                     key: slot.key,
                     result,
                 });
+                self.host
+                    .store_turn(self.batch, self.store.as_deref_mut(), left);
             }
         }
     }
@@ -2304,16 +2382,13 @@ mod native {
             let key = slot.key;
             let source = &mut self.source;
             let mut publish = |outcome: &GenerateOutcome| source.publish(key, outcome);
-            let result = self.host.finish_driven(
-                self.batch,
-                slot.job,
-                None,
-                self.store.as_deref_mut(),
-                slot.cors,
-                Some(&mut publish),
-            );
+            let (result, left) =
+                self.host
+                    .finish_driven(self.batch, slot.job, None, slot.cors, Some(&mut publish));
             drop(publish);
             self.record_result(ContOwnedResult { key, result });
+            self.host
+                .store_turn(self.batch, self.store.as_deref_mut(), left);
         }
 
         fn sample_override(&mut self, user: usize) -> i32 {
@@ -2741,13 +2816,103 @@ mod native {
             (protected, retry_min)
         }
 
-        /// A stored conversation takes the bank its cold prefill would take.
-        fn disk_victim(&self, protected: &[bool]) -> Option<usize> {
-            warm_victim_pick(&self.warm, protected, None, self.warm_pin_min, true)
+        /// The record whose whole conversation opens the prompt.
+        fn stored_whole(
+            &self,
+            batch: &BatchCtx<'_>,
+            store: &mut KvStore,
+            stepper: &ContStepper,
+            tokens: &[i32],
+            miss: &mut ReuseMiss,
+        ) -> Option<Stored> {
+            let identity = self.identity()?;
+            let key = stepper.cache_prompt.as_deref();
+            let (path, envelope) = store
+                .bank_text_prefix_candidate_identity(
+                    key.unwrap_or(&stepper.prompt),
+                    identity.0,
+                    identity.1,
+                    identity.2,
+                    key.map_or(0, |_| EXT_IMAGE_PIXELS_V2),
+                )
+                // An envelope that will not read is a refusal by the record,
+                // not an absence; `Ok(None)` is the absence.
+                .unwrap_or_else(|_| {
+                    Self::note_miss(miss, ReuseMiss::PayloadMismatch);
+                    None
+                })?;
+            let mut stored = Stored::open(store, path, envelope, miss)?;
+            (stored.plan, stored.cached) = warm_admit_tokens(
+                &stored.bank,
+                &stepper.prompt,
+                key,
+                &stored.tokens,
+                0,
+                batch.seq_cap(),
+                false,
+                |suffix| self.vocab.encode_rendered_bytes(suffix),
+            )?;
+            // An official template re-rendered this conversation, so the
+            // stored tokens are no longer this prompt's prefix.
+            if !crate::chat_input::same_prompt(self.model_id, self.template, &stored.plan, tokens) {
+                Self::note_miss(miss, ReuseMiss::RenderedPrefix);
+                return None;
+            }
+            Some(stored)
         }
 
-        /// A conversation from disk, for a prompt of which a live bank holds
-        /// no more than its first `held` tokens.
+        /// The record that shares most of the prompt before the two part.
+        fn stored_part(
+            &self,
+            batch: &BatchCtx<'_>,
+            store: &mut KvStore,
+            stepper: &ContStepper,
+            tokens: &[i32],
+            miss: &mut ReuseMiss,
+        ) -> Option<Stored> {
+            if !self.warm_disk_partial {
+                return None;
+            }
+            let identity = self.identity()?;
+            let key = stepper.cache_prompt.as_deref();
+            let (path, envelope, lcp) = store
+                .bank_text_lcp_candidate_identity(
+                    key.unwrap_or(&stepper.prompt),
+                    identity.0,
+                    identity.1,
+                    identity.2,
+                    usize::try_from(self.warm_partial_min).ok()?,
+                    key.map_or(0, |_| EXT_IMAGE_PIXELS_V2),
+                )
+                .unwrap_or_else(|_| {
+                    Self::note_miss(miss, ReuseMiss::PayloadMismatch);
+                    None
+                })?;
+            let mut stored = Stored::open(store, path, envelope, miss)?;
+            let Some((plan, cached)) = warm_partial_admit_tokens(
+                &stored.bank,
+                tokens,
+                &stored.tokens,
+                0,
+                self.warm_partial_min,
+                batch.seq_cap(),
+                qwen_image_cache_token_cap(&stepper.image_cache_spans, lcp),
+            ) else {
+                // The store matched on bytes; the tokens those bytes cover can
+                // still fall short of the partial minimum. That is a refusal by
+                // the threshold, not the bank budget that stays quiet.
+                if i32::try_from(tokens.len()).is_ok_and(|n| n <= batch.seq_cap()) {
+                    Self::note_miss(miss, ReuseMiss::BelowThreshold);
+                }
+                return None;
+            };
+            (stored.plan, stored.cached) = (plan, cached);
+            Some(stored)
+        }
+
+        /// A conversation from disk, for a prompt of which a live bank keeps
+        /// the first `held` tokens. Its own tokens decide before a live
+        /// conversation gives way to it.
         fn stored_plan(
             &mut self,
             batch: &BatchCtx<'_>,
@@ -2758,88 +2923,27 @@ mod native {
             protected: &[bool],
             miss: &mut ReuseMiss,
         ) -> Option<WarmAdmitPlan> {
-            let (prompt, key) = (&stepper.prompt, stepper.cache_prompt.as_deref());
-            let spans = &stepper.image_cache_spans;
-            let live = LiveDepth {
-                key_bytes: key.unwrap_or(prompt).len(),
-                tokens: tokens.len(),
-                held,
+            let stored = self
+                .stored_whole(batch, store, stepper, tokens, miss)
+                .or_else(|| self.stored_part(batch, store, stepper, tokens, miss))?;
+            let depth = i32::try_from(stored.tokens.len()).ok()?;
+            let partial = stored.cached < depth;
+            // Agnes's record holds the state at its last prompt's end as well.
+            let cut = if partial && self.model_id != ds4_core::Variant::Agnes31ProVq as i32 {
+                RecordCut::Uncertain
+            } else {
+                RecordCut::Resumes
             };
-            let Some(plan) = self.disk_plan(batch, store, prompt, key, live, protected, miss)
-            else {
-                return self.disk_partial_plan(
-                    batch, store, prompt, key, spans, tokens, live, protected, miss,
-                );
-            };
-            // An official template re-rendered this conversation, so the
-            // stored tokens are no longer this prompt's prefix.
-            if crate::chat_input::same_prompt(self.model_id, self.template, &plan.tokens, tokens) {
-                return Some(plan);
-            }
-            Self::note_miss(miss, ReuseMiss::RenderedPrefix);
-            // Their bank is live by now: they serve up to where the two part,
-            // or leave it to a cold turn.
-            let part = self.warm_partial_plan(batch, prompt, key, spans, tokens, miss);
-            if part.is_none() {
-                self.warm[plan.source].record = None;
-            }
-            part
-        }
-
-        fn disk_plan(
-            &mut self,
-            batch: &BatchCtx<'_>,
-            store: &mut KvStore,
-            prompt: &[u8],
-            cache_prompt: Option<&[u8]>,
-            live: LiveDepth,
-            protected: &[bool],
-            miss: &mut ReuseMiss,
-        ) -> Option<WarmAdmitPlan> {
-            let identity = self.identity()?;
-            let request_key = cache_prompt.unwrap_or(prompt);
-            let identity_flags = cache_prompt
-                .is_some()
-                .then_some(EXT_IMAGE_PIXELS_V2)
-                .unwrap_or(0);
-            // An envelope that will not read is a refusal by the record,
-            // not an absence; `Ok(None)` is the absence.
-            let candidate = match store.bank_text_prefix_candidate_identity(
-                request_key,
-                identity.0,
-                identity.1,
-                identity.2,
-                identity_flags,
-            ) {
-                Ok(candidate) => candidate,
-                Err(_) => {
-                    Self::note_miss(miss, ReuseMiss::PayloadMismatch);
-                    return None;
-                }
-            };
-            let (path, envelope) =
-                candidate.filter(|(_, envelope)| live.passed_by(envelope.text.len()))?;
-            let target = self.disk_victim(protected)?;
-            // An image record whose key carries no usable marker cannot be
-            // rebuilt: the record is malformed, not missing.
-            let payload = match store.open_payload(&path, &envelope) {
-                Ok(payload) => payload,
-                Err(_) => {
-                    Self::note_miss(miss, ReuseMiss::PayloadMismatch);
-                    return None;
-                }
-            };
-            let Some(mut record) = restored_record(envelope.text, 0, envelope.header.ext_flags)
-            else {
-                Self::note_miss(miss, ReuseMiss::PayloadMismatch);
+            if !record_gains(cut, stored.cached, held) {
                 return None;
-            };
+            }
+            let target = record_victim(&self.warm, protected, self.warm_pin_min, cut, depth)?;
             let _ = self.evict_bank(batch, Some(&mut *store), target, false);
             let snapshot = match batch.load_bank_payload_range(
                 i32::try_from(target).ok()?,
-                payload.path(),
-                envelope.payload_offset,
-                envelope.header.payload_bytes,
+                stored.payload.path(),
+                stored.offset,
+                stored.bytes,
             ) {
                 Ok(snapshot) => snapshot,
                 Err(error) => {
@@ -2848,144 +2952,35 @@ mod native {
                     return None;
                 }
             };
-            if usize::try_from(envelope.header.tokens).ok() != Some(snapshot.tokens.len()) {
-                // The payload disagrees with its own envelope. The record is
+            if snapshot.tokens != stored.tokens {
+                // The payload disagrees with its own head. The record is
                 // discarded, so the next request finds nothing — but this
                 // one was refused by a mismatch, not by an absence.
                 Self::note_miss(miss, ReuseMiss::PayloadMismatch);
-                let _ = store.discard_bank(&path);
+                let _ = store.discard_bank(&stored.path);
                 return None;
             }
-            let committed = i32::try_from(snapshot.tokens.len()).ok()?;
+            let mut record = stored.bank.record?;
             record.generation = snapshot.generation;
             self.warm[target].record = Some(record);
-            self.warm[target].committed_tokens = committed;
-            self.warm[target].stored_tokens = committed;
+            self.warm[target].committed_tokens = depth;
+            self.warm[target].stored_tokens = depth;
             self.note_use(target);
-            let _ = store.touch_hit(&path);
-            let (tokens, cached) = warm_admit_tokens(
-                &self.warm[target],
-                prompt,
-                cache_prompt,
-                &snapshot.tokens,
-                snapshot.generation,
-                batch.seq_cap(),
-                false,
-                |suffix| self.vocab.encode_rendered_bytes(suffix),
-            )?;
-            Some(WarmAdmitPlan {
-                source: target,
-                tokens,
-                cached,
-                partial: false,
-            })
-        }
-
-        fn disk_partial_plan(
-            &mut self,
-            batch: &BatchCtx<'_>,
-            store: &mut KvStore,
-            prompt: &[u8],
-            cache_prompt: Option<&[u8]>,
-            cache_spans: &[ImageCacheSpan],
-            prompt_tokens: &[i32],
-            live: LiveDepth,
-            protected: &[bool],
-            miss: &mut ReuseMiss,
-        ) -> Option<WarmAdmitPlan> {
-            if !self.warm_disk_partial {
-                return None;
-            }
-            let identity = self.identity()?;
-            let min_prefix = usize::try_from(self.warm_partial_min).ok()?;
-            let request_key = cache_prompt.unwrap_or(prompt);
-            let identity_flags = cache_prompt
-                .is_some()
-                .then_some(EXT_IMAGE_PIXELS_V2)
-                .unwrap_or(0);
-            let candidate = match store.bank_text_lcp_candidate_identity(
-                request_key,
-                identity.0,
-                identity.1,
-                identity.2,
-                min_prefix,
-                identity_flags,
-            ) {
-                Ok(candidate) => candidate,
-                Err(_) => {
-                    Self::note_miss(miss, ReuseMiss::PayloadMismatch);
-                    return None;
+            let _ = store.touch_hit(&stored.path);
+            let cached = if partial {
+                let kept = Self::kept(batch, target, stored.cached, &stored.plan, miss);
+                if kept.is_none() {
+                    self.warm[target].record = None;
                 }
-            };
-            let (path, envelope, cache_lcp) =
-                candidate.filter(|(_, _, lcp)| live.passed_by(*lcp))?;
-            let target = self.disk_victim(protected)?;
-            let payload = match store.open_payload(&path, &envelope) {
-                Ok(payload) => payload,
-                Err(_) => {
-                    Self::note_miss(miss, ReuseMiss::PayloadMismatch);
-                    return None;
-                }
-            };
-            let Some(mut record) = restored_record(envelope.text, 0, envelope.header.ext_flags)
-            else {
-                Self::note_miss(miss, ReuseMiss::PayloadMismatch);
-                return None;
-            };
-            let _ = self.evict_bank(batch, Some(&mut *store), target, false);
-            let snapshot = match batch.load_bank_payload_range(
-                i32::try_from(target).ok()?,
-                payload.path(),
-                envelope.payload_offset,
-                envelope.header.payload_bytes,
-            ) {
-                Ok(snapshot) => snapshot,
-                Err(error) => {
-                    eprintln!("ds4-server-rs: partial bank restore skipped: {error}");
-                    Self::note_miss(miss, ReuseMiss::PayloadMismatch);
-                    return None;
-                }
-            };
-            if usize::try_from(envelope.header.tokens).ok() != Some(snapshot.tokens.len()) {
-                Self::note_miss(miss, ReuseMiss::PayloadMismatch);
-                let _ = store.discard_bank(&path);
-                return None;
-            }
-            let committed = i32::try_from(snapshot.tokens.len()).ok()?;
-            record.generation = snapshot.generation;
-            self.warm[target].record = Some(record);
-            self.warm[target].committed_tokens = committed;
-            self.warm[target].stored_tokens = committed;
-            self.note_use(target);
-            let _ = store.touch_hit(&path);
-            // The store matched on bytes; the tokens those bytes cover can
-            // still fall short of the partial minimum. That is a refusal by
-            // the threshold, not the bank budget that stays quiet.
-            let fits = i32::try_from(prompt_tokens.len()).is_ok_and(|n| n <= batch.seq_cap());
-            let Some((tokens, cached)) = warm_partial_admit_tokens(
-                &self.warm[target],
-                prompt_tokens,
-                &snapshot.tokens,
-                snapshot.generation,
-                self.warm_partial_min,
-                batch.seq_cap(),
-                qwen_image_cache_token_cap(cache_spans, cache_lcp),
-            ) else {
-                if fits {
-                    Self::note_miss(miss, ReuseMiss::BelowThreshold);
-                }
-                self.warm[target].record = None;
-                return None;
-            };
-            let Some(cached) = Self::kept(batch, target, cached, &tokens, miss) else {
-                self.warm[target].record = None;
-                return None;
+                kept?
+            } else {
+                stored.cached
             };
             Some(WarmAdmitPlan {
                 source: target,
-                tokens,
+                tokens: stored.plan,
                 cached,
-                partial: true,
+                partial,
             })
         }
 
@@ -3436,17 +3431,30 @@ mod native {
                         &tokens,
                         &mut miss,
                     );
-                    let held = match &live {
-                        Some(plan) if !plan.partial => None,
-                        part => Some(part.as_ref().map_or(0, |plan| plan.cached)),
-                    };
-                    held.zip(store.as_deref_mut())
-                        .and_then(|(held, store)| {
-                            self.stored_plan(
-                                batch, store, &stepper, &tokens, held, &protected, &mut miss,
-                            )
-                        })
-                        .or(live)
+                    match live {
+                        Some(plan) if !plan.partial => Some(plan),
+                        live => {
+                            let held = live.as_ref().map_or(0, |plan| plan.cached);
+                            let stored = store.as_deref_mut().and_then(|store| {
+                                self.stored_plan(
+                                    batch, store, &stepper, &tokens, held, &protected, &mut miss,
+                                )
+                            });
+                            // A restore that failed may have taken the live
+                            // plan's bank: ask the banks again.
+                            stored.or_else(|| {
+                                live?;
+                                self.warm_plan(
+                                    batch,
+                                    &stepper.prompt,
+                                    stepper.cache_prompt.as_deref(),
+                                    &stepper.image_cache_spans,
+                                    &tokens,
+                                    &mut miss,
+                                )
+                            })
+                        }
+                    }
                 } else {
                     None
                 };
@@ -3614,20 +3622,53 @@ mod native {
             })
         }
 
+        /// A turn's records, after its answer: 15 GB at a million tokens. A
+        /// bank waits until it has grown by an interval, also over turns that
+        /// call tools; one that gives way or shuts down is written whole.
+        fn store_turn(&mut self, batch: &BatchCtx<'_>, store: Option<&mut KvStore>, left: Leaving) {
+            let Some(store) = store else {
+                return;
+            };
+            if let (Some(history), Some(identity)) = (left.history, self.identity()) {
+                history.persist(store, identity);
+            }
+            if let Some(bank) = left.bank.filter(|_| self.warm_checkpoint) {
+                self.persist_bank(
+                    batch,
+                    store,
+                    bank as usize,
+                    KvReason::BankCheckpoint,
+                    self.warm_persist_min,
+                    true,
+                );
+            }
+        }
+
         fn finish_driven(
             &mut self,
             batch: &BatchCtx<'_>,
             mut job: JobSlot<'_>,
             native_err: Option<String>,
-            mut store: Option<&mut KvStore>,
             cors: bool,
             publish: Option<&mut dyn FnMut(&GenerateOutcome)>,
+        ) -> (Result<GenerateOutcome, GenerateError>, Leaving) {
+            let mut left = Leaving {
+                history: job.history.take(),
+                bank: None,
+            };
+            let result = self.answer_driven(batch, job, native_err, cors, publish, &mut left.bank);
+            (result, left)
+        }
+
+        fn answer_driven(
+            &mut self,
+            batch: &BatchCtx<'_>,
+            mut job: JobSlot<'_>,
+            native_err: Option<String>,
+            cors: bool,
+            publish: Option<&mut dyn FnMut(&GenerateOutcome)>,
+            retired: &mut Option<i32>,
         ) -> Result<GenerateOutcome, GenerateError> {
-            if let (Some(history), Some(store), Some(identity)) =
-                (job.history.take(), store.as_deref_mut(), self.identity())
-            {
-                history.persist(store, identity);
-            }
             let timings = {
                 let completion = job.stepper.completion();
                 let mut timings = ReqTimings {
@@ -3665,14 +3706,14 @@ mod native {
             let capture_done = job.capture_done;
             let allow_generated_snapshot =
                 native_err.is_none() && io_ok && job.stepper.has_complete_tool_turn();
-            let retired = retired_bank(
+            *retired = retired_bank(
                 capture_done,
                 admitted,
                 done_called,
                 actual_bank,
                 batch.max_seq(),
             );
-            if let Some(bank) = retired {
+            if let Some(bank) = *retired {
                 self.retire(
                     batch,
                     bank,
@@ -3682,18 +3723,6 @@ mod native {
                     !io_ok,
                     allow_generated_snapshot,
                 );
-                if self.warm_checkpoint {
-                    if let Some(store) = store.as_deref_mut() {
-                        self.persist_bank(
-                            batch,
-                            store,
-                            bank as usize,
-                            KvReason::BankCheckpoint,
-                            self.warm_persist_min,
-                            true,
-                        );
-                    }
-                }
             }
             if let Some(error) = native_err {
                 if admitted && io_ok && job.stepper.req.stream {
@@ -3747,24 +3776,8 @@ mod native {
                         });
                 }
             }
-            let mut tool_remembered = false;
             if let Some((calls, exact)) = job.stepper.take_tool_replay() {
-                tool_remembered = self.tool_memory.remember(&calls, &exact) > 0;
-            }
-            if tool_remembered && self.warm_checkpoint {
-                if let (Some(store), Some(bank)) = (
-                    store.as_deref_mut(),
-                    retired.and_then(|bank| usize::try_from(bank).ok()),
-                ) {
-                    self.persist_bank(
-                        batch,
-                        store,
-                        bank,
-                        KvReason::BankCheckpoint,
-                        self.warm_persist_min,
-                        false,
-                    );
-                }
+                self.tool_memory.remember(&calls, &exact);
             }
             if let Some(publish) = publish {
                 publish(&outcome);
@@ -3937,8 +3950,11 @@ mod native {
             let job = driver.slots.remove(&user).ok_or_else(|| {
                 GenerateError::Engine("continuous driver lost the admitted job".into())
             })?;
-            self.host
-                .finish_driven(&self.batch, job, native_err, store, cors, None)
+            let (result, left) = self
+                .host
+                .finish_driven(&self.batch, job, native_err, cors, None);
+            self.host.store_turn(&self.batch, store, left);
+            result
         }
 
         fn generate_batch(
@@ -3985,14 +4001,18 @@ mod native {
             let native_err = native_err.flatten();
             for (index, user, cors) in order {
                 results[index] = Some(match driver.slots.remove(&user) {
-                    Some(job) => self.host.finish_driven(
-                        &self.batch,
-                        job,
-                        native_err.clone(),
-                        store.as_deref_mut(),
-                        cors,
-                        None,
-                    ),
+                    Some(job) => {
+                        let (result, left) = self.host.finish_driven(
+                            &self.batch,
+                            job,
+                            native_err.clone(),
+                            cors,
+                            None,
+                        );
+                        self.host
+                            .store_turn(&self.batch, store.as_deref_mut(), left);
+                        result
+                    }
                     None => Err(GenerateError::Engine(
                         "continuous driver lost an admitted job".into(),
                     )),
@@ -5374,17 +5394,44 @@ mod bank_tests {
 
     #[test]
     fn a_record_must_save_enough_over_a_live_bank() {
-        let live = |held| LiveDepth {
-            key_bytes: 40_000,
-            tokens: 10_000,
-            held,
-        };
+        use RecordCut::{Resumes, Uncertain};
+
         // No live bank: any record. A shared opening: the deeper record.
-        assert!(live(0).passed_by(400));
-        assert!(live(300).passed_by(36_000));
-        // The same conversation is live up to its last prompt.
-        assert!(!live(9_400).passed_by(40_000));
-        assert!(!live(300).passed_by(4_000));
+        assert!(record_gains(Resumes, 200, 0));
+        assert!(record_gains(Resumes, 9_000, 300));
+        assert!(!record_gains(Resumes, 1_300, 300));
+        // A bank that may not resume there is no match for a live one.
+        assert!(record_gains(Uncertain, 200, 0));
+        assert!(!record_gains(Uncertain, 9_000, 300));
+    }
+
+    #[test]
+    fn a_record_takes_the_cold_turns_bank() {
+        use RecordCut::{Resumes, Uncertain};
+
+        const PIN: i32 = 65_536;
+        let banks = |live, older| {
+            let mut banks = vec![warm("a", 2), warm("b", 1)];
+            banks[0].committed_tokens = live;
+            banks[1].committed_tokens = older;
+            banks
+        };
+        let shallow = banks(20_000, 30_000);
+        assert_eq!(record_victim(&shallow, &[], PIN, Resumes, 9_000), Some(1));
+        assert_eq!(record_victim(&shallow, &[], PIN, Uncertain, 9_000), None);
+        // A deep record over a shallow conversation, but no deep one.
+        assert_eq!(
+            record_victim(&shallow, &[], PIN, Uncertain, 70_000),
+            Some(1)
+        );
+        let deep = banks(70_000, 80_000);
+        assert_eq!(record_victim(&deep, &[], PIN, Uncertain, 90_000), None);
+        // An empty bank and a superseded one cost nobody.
+        let mut free = banks(20_000, 30_000);
+        free[0].record = None;
+        assert_eq!(record_victim(&free, &[], PIN, Uncertain, 200), Some(0));
+        let twice = vec![warm("trunk", 1), warm("trunk child", 2)];
+        assert_eq!(record_victim(&twice, &[], PIN, Uncertain, 200), Some(0));
     }
 
     #[test]

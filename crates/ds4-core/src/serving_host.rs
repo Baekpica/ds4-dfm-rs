@@ -53,11 +53,11 @@ const PLE_CACHE_MB_1024: u64 = 1024;
 const QWEN_PREFILL_CHUNK_ENV: &str = "DS4_QWEN_PREFILL_CHUNK";
 // Agnes-3.1-Pro on the Qwen graph: E4M3 K/V bytes with one exponent per row,
 // head and side (F32 when the switch is 0), block scores held for one slice
-// of the chunk, and S8 expert rows with an F32 scale per 128 channels.
+// of the chunk, and S8 expert rows with a byte of scale for 16 channels.
 const AGNES_FP8_KV_ENV: &str = "DS4_AGNES_FP8_KV";
 const AGNES_KV_EXPONENTS: u64 = 4;
 const AGNES_BLOCK_SCORE_BYTES: u64 = 128 << 20;
-const AGNES_ROW_SCALE_CHANNELS: u64 = 128;
+const AGNES_ROW_SCALE_CHANNELS: u64 = 16;
 const AGNES_GRAPH_ENV: &str = "DS4_AGNES_GRAPH";
 const AGNES_VISION_ENV: &str = "DS4_AGNES_VISION";
 // An S8 input stage of the dense products: 64 columns of 256 tokens and 128 scales.
@@ -2405,7 +2405,7 @@ fn qwen_graph_bytes(shape: Shape, ctx: u32, cap: u32) -> u64 {
             .saturating_mul(SIZEOF_F32),
     );
     let routed = if agnes {
-        hidden + hidden / AGNES_ROW_SCALE_CHANNELS * SIZEOF_F32
+        hidden + hidden / AGNES_ROW_SCALE_CHANNELS
     } else {
         (u64::from(shape.n_ff_exp) * 3 + hidden) * SIZEOF_F32
     };
@@ -6469,6 +6469,7 @@ mod tests {
     // The sizes that the native graph prints for the same context and chunk.
     #[test]
     fn agnes_graph_matches_the_native_plan() {
+        let _env = lock_test_env();
         let shape = crate::shape::shape_for_variant(Variant::Agnes31ProVq);
         for (ctx, cap, tenths) in [(36_929, 4096, 10_950), (8192, 256, 3547)] {
             let mib = super::qwen_graph_bytes(shape, ctx, cap) as f64 / (1 << 20) as f64;
