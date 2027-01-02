@@ -1,7 +1,7 @@
 /* DFlash 2 drafting in a session of Agnes-3.1-Pro.
  *
  *   trial   [anchor, mask x 7] -> drafter -> target's head, selector -> as many
- *           proposals as the target will likely keep -> one pass over them that
+ *           proposals as the host finds worth a row -> one pass over them that
  *           leaves the recurrent state alone
  *   commit  the kept rows advance the state; rows by position just end earlier
  *
@@ -9,18 +9,9 @@
 
 enum { AGNES_DRAFT_MASK = 248077 };
 
-/* A proposal is worth its row of the target's pass while this much of the
- * chance is left that it and all before it are kept. */
-static const float AGNES_DRAFT_LEAST = 0.25f;
+static ds4_agnes_rows_fn g_agnes_rows;
 
-/* The chance that the target keeps proposal i after those before it, by how
- * far the selector's choice was ahead: a logistic fit to 5,926 trials, half
- * greedy and half sampled at the model's own temperature. */
-static float agnes_draft_chance(float ahead, uint32_t i) {
-    const float most = 12.0f;
-    return 1.0f / (1.0f + expf(1.19f - 0.41f * log1pf(ahead) -
-                               0.45f * fminf(ahead, most) + 0.07f * (float)i));
-}
+void ds4_set_agnes_rows(ds4_agnes_rows_fn fn) { g_agnes_rows = fn; }
 
 static float agnes_bf16(uint16_t v) {
     const uint32_t bits = (uint32_t)v << 16;
@@ -56,7 +47,8 @@ static int agnes_draft_pick(const struct ds4_agnes_draft_model *m, const int32_t
 }
 
 /* Proposals for the places behind tokens[0], the session's pending token: *n,
- * the rows that fit, becomes those worth a pass. */
+ * the rows that fit, becomes those the host finds worth a pass. It is asked
+ * after each, as a pick reads tables that are mapped from the file. */
 static bool agnes_propose(ds4_qwen_gpu_graph *g, const ds4_model *model,
                           const ds4_weights *weights, int *tokens, uint32_t *n) {
     enum { ROWS = DS4_AGNES_DRAFT_ROWS, PLACES = ROWS - 1, TOP = DS4_AGNES_DRAFT_TOP };
@@ -64,7 +56,7 @@ static bool agnes_propose(ds4_qwen_gpu_graph *g, const ds4_model *model,
     const ds4_agnes_product head = agnes_product(d->logits, weights->output);
     const int pair[2] = {tokens[0], AGNES_DRAFT_MASK};
     int32_t ids[PLACES][TOP];
-    float logits[PLACES][TOP], rows[ROWS][DS4_AGNES_DRAFT_RANK], left = 1.0f;
+    float logits[PLACES][TOP], rows[ROWS][DS4_AGNES_DRAFT_RANK], ahead[PLACES];
 
     if (!agnes_gather(&g->agnes, d->embedding, model, weights, pair, 2u) ||
         !ds4_gpu_agnes_draft(g->agnes.codes, d->selector, d->room, d->ring, d->embedding,
@@ -78,11 +70,9 @@ static bool agnes_propose(ds4_qwen_gpu_graph *g, const ds4_model *model,
     }
     agnes_drafts_wrote(d, g->length + ROWS);
     for (uint32_t i = 0; i + 1u < *n; i++) {
-        float ahead;
         tokens[i + 1u] = agnes_draft_pick(d->model, ids[i], logits[i], rows[i + 1u],
-                                          tokens[i], &ahead);
-        left *= agnes_draft_chance(ahead, i);
-        if (!(left >= AGNES_DRAFT_LEAST)) { *n = i + 1u; }
+                                          tokens[i], &ahead[i]);
+        if (g_agnes_rows && g_agnes_rows(ahead, i + 1u) < i + 2u) { *n = i + 1u; }
     }
     return true;
 }

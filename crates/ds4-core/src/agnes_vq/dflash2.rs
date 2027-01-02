@@ -16,6 +16,38 @@ const MIX: u64 = 640;
 const RANK: u64 = 256;
 const VOCAB: u64 = 248_320;
 
+/// A proposal is worth its row while this much of the chance is left that it
+/// and all before it are kept: a pass takes 35.2 ms and 6.9 more a row.
+const LEAST: f32 = 0.25;
+
+/// The chance that the target keeps proposal `i` after those before it, by how
+/// far the drafter's choice was ahead: a logistic fit to 5,926 trials, half
+/// greedy and half sampled at the model's own temperature.
+fn chance(ahead: f32, i: usize) -> f32 {
+    const MOST: f32 = 12.0;
+    let against = 1.19 - 0.41 * ahead.ln_1p() - 0.45 * ahead.min(MOST) + 0.07 * i as f32;
+    1.0 / (1.0 + against.exp())
+}
+
+/// Rows of a verify pass: the anchor and the proposals worth theirs.
+fn rows(ahead: &[f32]) -> usize {
+    let mut left = 1.0;
+    let worth = ahead.iter().enumerate().take_while(|&(i, &ahead)| {
+        left *= chance(ahead, i);
+        left >= LEAST
+    });
+    1 + worth.count()
+}
+
+/// [`rows`] for native trials, serial and banked.
+pub(crate) unsafe extern "C" fn native_rows(ahead: *const f32, n: u32) -> u32 {
+    if ahead.is_null() {
+        return 1;
+    }
+    // SAFETY: The synchronous native trial lends n margins for this call.
+    rows(unsafe { std::slice::from_raw_parts(ahead, n as usize) }) as u32
+}
+
 pub(crate) const CONTRACT: Contract = Contract {
     target: "Agnes-3.1-Pro",
     arch: "agnes_dflash2",
@@ -93,6 +125,26 @@ fn tensors() -> Vec<Tensor> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_pass_takes_the_proposals_worth_a_row() {
+        use super::{native_rows, rows};
+        assert_eq!(rows(&[]), 1);
+        assert_eq!(rows(&[20.0; 7]), 8);
+        // An undecided first choice is kept with 0.23, one ahead by 1.5 with 0.47.
+        assert_eq!(rows(&[0.0, 20.0]), 1);
+        assert_eq!(rows(&[1.5, 20.0]), 3);
+        // Chances multiply: a second such choice leaves 0.21.
+        assert_eq!(rows(&[1.5, 1.5, 20.0]), 2);
+        assert_eq!(rows(&[20.0, f32::NAN, 20.0]), 2);
+
+        let ahead = [20.0, 20.0, 0.0];
+        // SAFETY: The array has the advertised three live entries.
+        unsafe {
+            assert_eq!(native_rows(ahead.as_ptr(), 3), 3);
+            assert_eq!(native_rows(std::ptr::null(), 0), 1);
+        }
+    }
+
     #[test]
     fn contract_covers_the_converter_output() {
         // tools/agnes_dflash2.py writes 72 tensors.

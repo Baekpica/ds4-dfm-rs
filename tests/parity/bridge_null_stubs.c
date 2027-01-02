@@ -549,6 +549,10 @@ void ds4_set_host_sampler(ds4_host_sample_fn fn) {
     (void)fn;
     STUB("ds4_set_host_sampler");
 }
+void ds4_set_agnes_rows(ds4_agnes_rows_fn fn) {
+    (void)fn;
+    STUB("ds4_set_agnes_rows");
+}
 void ds4_session_set_spec_sampler(ds4_session *s, ds4_spec_verify_fn verify, void *ud) {
     (void)s; (void)verify; (void)ud;
     STUB("ds4_session_set_spec_sampler");

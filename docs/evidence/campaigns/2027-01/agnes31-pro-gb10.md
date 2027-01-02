@@ -245,7 +245,9 @@ ds4-bench --cuda -m "$release/common/body-q8_0.gguf" \
 
 Server figures: commit `502d8c6c`, `ds4-server` SHA-256
 `5cb817925b56d25a4917965d96a0ca272cc12011761d569819dab5ff65e0fc93`. It changes record
-files and the server, no inference source.
+files and the server, no inference source. After it the choice of the verify width
+moved to the Rust host: same tokens on the sixteen chats, sampled and greedy, and
+2,926.2 / 33.13 in one more sweep with the drafter.
 
 ## Next
 

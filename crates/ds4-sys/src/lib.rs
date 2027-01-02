@@ -1403,6 +1403,9 @@ extern "C" {
         errlen: usize,
     ) -> c_int;
 
+    /// Agnes trials verify as many rows as `f` picks (process-wide).
+    pub fn ds4_bridge_set_agnes_rows(f: Option<unsafe extern "C" fn(*const c_float, u32) -> u32>);
+
     /// Every native draw goes through `f` (process-wide).
     pub fn ds4_bridge_set_host_sampler(
         f: Option<

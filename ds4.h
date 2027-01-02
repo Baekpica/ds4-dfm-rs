@@ -1510,6 +1510,11 @@ int ds4_session_beam_commit(ds4_session *s, int keep, char *err, size_t errlen);
 int ds4_session_agnes_trial(ds4_session *s, int first, int max_tokens,
                             int *tokens, int *target, int cap, char *err, size_t errlen);
 int ds4_session_agnes_commit(ds4_session *s, int keep, char *err, size_t errlen);
+/* The host's choice of rows for a trial's pass, 1 to n + 1: the anchor and the
+ * proposals worth theirs. ahead[i] is how far proposal i was ahead of the
+ * drafter's second choice. Without one a trial verifies all n. */
+typedef uint32_t (*ds4_agnes_rows_fn)(const float *ahead, uint32_t n);
+void ds4_set_agnes_rows(ds4_agnes_rows_fn fn);
 /* MiniMax DSpark: the same trial/commit contract over the release's drafter
  * part (block of 7: up to six proposals). */
 int ds4_session_minimax_trial(ds4_session *s, int first, int max_tokens,

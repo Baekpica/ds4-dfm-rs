@@ -1354,6 +1354,11 @@ void ds4_bridge_set_host_sampler(ds4_bridge_host_sample_fn fn)
     ds4_set_host_sampler(fn);
 }
 
+void ds4_bridge_set_agnes_rows(ds4_bridge_agnes_rows_fn fn)
+{
+    ds4_set_agnes_rows(fn);
+}
+
 int ds4_bridge_session_set_spec_sampler(ds4_bridge_session *s,
                                         ds4_bridge_spec_verify_fn verify, void *ud)
 {

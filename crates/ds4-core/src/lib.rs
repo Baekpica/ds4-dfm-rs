@@ -2491,10 +2491,12 @@ impl Model {
             expert_usage: expert_usage.as_ref().map_or(ptr::null(), |u| u.as_ptr()),
         };
         let mut ffi_distributed = distributed.map(pack_distributed).transpose()?;
-        // Every native draw (serial, banks, verify rows) is the Rust sampler.
+        // Every native draw (serial, banks, verify rows) is the Rust sampler,
+        // and so is the choice of the rows that an Agnes trial verifies.
         static HOST_SAMPLER: std::sync::Once = std::sync::Once::new();
         HOST_SAMPLER.call_once(|| unsafe {
             ds4_sys::ds4_bridge_set_host_sampler(Some(sample::host_draw));
+            ds4_sys::ds4_bridge_set_agnes_rows(Some(agnes_vq::dflash2::native_rows));
         });
         // Taken where native took it; a held lock returns an error.
         let instance_lock = instance_lock::acquire()?;

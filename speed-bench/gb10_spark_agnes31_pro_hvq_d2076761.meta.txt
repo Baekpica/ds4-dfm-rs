@@ -1,6 +1,6 @@
 Agnes-3.1-Pro hVQ on one DGX Spark, 2027-01-02
 Source 79fdea36dbbc3be447d1eaf113645c43b08cf504, make CUDA_ARCH=sm_121 ds4-bench (code target sm_121a). ds4-bench SHA256 d2076761734365f3422336940be3130f4baccfaa089753967bcca3def6012974
-Later commits of the branch change record files and the server, no inference source.
+Later commits change record files and the server, and move the choice of the verify width to the Rust host: same tokens on sixteen chats, one more dflash2 sweep 2926.2 / 33.13.
 Artifact: Baekpica/Agnes-3.1-Pro-VQ-GGUF@e462b0eb0bd8a82a6e86a77871373a74951baf5b, release.json SHA256 0d8a68670337d3de47d883fb4d92f946a26e76da487cb00fa4b272da5c1fa4bf. Every payload hash is in its SHA256SUMS.
 Drafter: drafter/Agnes-3.1-Pro-DFlash2-Q8_0.gguf SHA256 be62f30f1b20a38884f28be0e1ec0a31bc824bb6dee9bb4ab7237bb42b8baf3e, converted from Dyluhn/Agnes-3.1-Pro-DFlash2@192efa07c2bf435f97929196131a57e446f7c0c6.
 Host: GB10, 48 SMs, driver 620.70.10, CUDA 13.5, sm_121a. Boot 5192bccd-b200-402c-a598-35102390c65a. nvidia-clocks.service 300-2200 MHz.

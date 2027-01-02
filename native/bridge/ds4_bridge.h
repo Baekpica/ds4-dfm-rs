@@ -266,6 +266,10 @@ int ds4_bridge_beam_commit(ds4_bridge_session *s, int32_t keep, char *err, size_
 int ds4_bridge_agnes_trial(ds4_bridge_session *s, int32_t first, int32_t max_tokens,
                            int32_t *tokens, int32_t *target, int32_t cap, char *err, size_t errlen);
 int ds4_bridge_agnes_commit(ds4_bridge_session *s, int32_t keep, char *err, size_t errlen);
+/* Agnes trials, serial and banked, verify as many rows as `fn` picks from the
+ * proposals' margins (process-wide; NULL verifies every proposal). */
+typedef uint32_t (*ds4_bridge_agnes_rows_fn)(const float *ahead, uint32_t n);
+void ds4_bridge_set_agnes_rows(ds4_bridge_agnes_rows_fn fn);
 int ds4_bridge_minimax_trial(ds4_bridge_session *s, int32_t first, int32_t max_tokens,
                              int32_t *tokens, int32_t *target, int32_t cap, char *err, size_t errlen);
 int ds4_bridge_minimax_commit(ds4_bridge_session *s, int32_t keep, char *err, size_t errlen);
