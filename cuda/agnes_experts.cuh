@@ -86,9 +86,10 @@ template <part P> __global__ void pack(uint8_t *to, const uint8_t *from) {
  *   warps 9-10  input rows into a ring of 64-column stages
  *
  * Products are S8 by S8, added as floats wherever a gain or an input scale
- * changes. Input rows have one scale; rows leave as S8 too, with a scale per
- * tile. Down's rows stay apart, a quarter of their F32 size: adding them into
- * the block output from here took as long as the products. */
+ * changes. Gate and up read the block's input tiles (agnes_dense.cuh). Rows
+ * leave as S8 too, with a scale per tile of weights. Down's rows stay apart,
+ * a quarter of their F32 size: adding them into the block output from here
+ * took as long as the products. */
 enum : uint32_t {
     COLS = 128, FRAGS = COLS / 8,                 // routed rows of an item
     FEEDERS = 2, THREADS = (SUMS + 1 + FEEDERS) * 32,
@@ -128,34 +129,28 @@ __global__ void split(batch *near, batch *spread, uint32_t *count, const uint32_
     }
 }
 
-// A token's x as S8 codes, 127 at its peak.
-__global__ void encode(uint8_t *codes, float *scale, const float *x) {
-    __shared__ uint32_t peak;
-    const uint32_t t = blockIdx.x, at = threadIdx.x * 4;
-    const float4 v = *(const float4 *)(x + (uint64_t)t * HIDDEN + at);
-    if (!threadIdx.x) { peak = 0; }
-    __syncthreads();
-    atomicMax(&peak, __float_as_uint(fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)))));
-    __syncthreads();
-    const float top = fmaxf(__uint_as_float(peak), TINY), by = 127.0f / top;
-    *(uint32_t *)(codes + (uint64_t)t * HIDDEN + at) = (__float2int_rn(v.x * by) & 255) | (__float2int_rn(v.y * by) & 255) << 8 |
-        (__float2int_rn(v.z * by) & 255) << 16 | (uint32_t)__float2int_rn(v.w * by) << 24;
-    if (!threadIdx.x) { scale[t] = top / 127.0f; }
-}
-
 // Scales are the value of a code of 1.
 struct job {
     const uint8_t *experts;
     const uint32_t *books;                        // BOOK words a projection
     const float *units;                           // scales of the books
-    const uint8_t *x;                             // GLU: tokens x 2560; DOWN: GLU's out
-    const float *scale;                           // GLU: by token; DOWN: GLU's out_scale
+    const agn::stage *tiles;                      // GLU: of the block's input
+    const uint8_t *x;                             // DOWN: GLU's out
+    const float *scale;                           // DOWN: GLU's out_scale
     const uint32_t *pair;                         // token * USED + k of a sorted row
     const batch *batches;
     const uint32_t *count;
     const float *weight;                          // DOWN: of a pair, folded into out_scale
     uint8_t *out;                                 // GLU: sorted rows x 640; DOWN: pairs x 2560
     float *out_scale;                             // of out's rows by tile
+    // Columns 64 st .. of input row r, and the scale of a group's last stage.
+    template <part P> __device__ __forceinline__ const uint8_t *codes(uint32_t r, uint32_t st) const {
+        return P == GLU ? (const uint8_t *)tiles[r / agn::TOKENS * shape<GLU>::STAGES + st].code[r % agn::TOKENS] : x + ((uint64_t)r * shape<DOWN>::STAGES + st) * STAGE;
+    }
+    template <part P> __device__ __forceinline__ const float *by(uint32_t r, uint32_t st) const {
+        constexpr uint32_t HALF = agn::TOKENS / 2;
+        return P == GLU ? tiles[r / agn::TOKENS * shape<GLU>::STAGES + st / 2 * 2 + r % agn::TOKENS / HALF].scale + r % HALF : scale + (uint64_t)r * shape<DOWN>::STAGES + st;
+    }
 };
 
 template <part P> struct room {
@@ -163,7 +158,7 @@ template <part P> struct room {
     uint32_t book[P == GLU ? 2 : 1][BOOK];
     record ring[RECORD_SLOTS];
     uint8_t input[SLOTS][COLS][STAGE];
-    float scale[P == GLU ? 2 : SLOTS][COLS];      // GLU: of this item and the next; DOWN: of a stage
+    float scale[SLOTS][COLS];                     // GLU: of a group, beside its last stage; DOWN: of a stage
     uint8_t out[COLS][WIDTH];                     // an item on its way out
     uint32_t peak[COLS];
     uint64_t record_full[RECORD_SLOTS], record_empty[RECORD_SLOTS], input_full[SLOTS], input_empty[SLOTS];
@@ -214,7 +209,7 @@ template <part P> __device__ __forceinline__ void record_warp(const job &j, room
 template <part P> __device__ __forceinline__ void input_warp(const job &j, room<P> &m, uint32_t n, uint32_t mine, uint32_t lane) {
     using S = shape<P>;
     using R = room<P>;
-    constexpr uint32_t COPIES = COLS / 8, LINE = 128 / STAGE;
+    constexpr uint32_t COPIES = COLS / 8, LINE = P == GLU ? 1 : 128 / STAGE;    // stages in 128 bytes of an input row
     const uint32_t total = n * S::TILES, chunk = lane & 3u;
     struct plan { uint32_t row[COPIES]; batch b; };
     const auto resolve = [&](plan &p, uint32_t i) {
@@ -231,21 +226,21 @@ template <part P> __device__ __forceinline__ void input_warp(const job &j, room<
     if (blockIdx.x >= total) { return; }
     plan now, next;
     resolve(now, blockIdx.x);
-    uint32_t seen = mine, items = 0;
-    for (uint32_t i = blockIdx.x; i < total; i += gridDim.x, items++) {
+    uint32_t seen = mine;
+    for (uint32_t i = blockIdx.x; i < total; i += gridDim.x) {
         const bool more = i + gridDim.x < total;
         if (more) { resolve(next, i + gridDim.x); }
         for (uint32_t st = mine; st < S::STAGES; st += FEEDERS, seen += FEEDERS) {
             const uint32_t s = seen % R::SLOTS;
-            // A 128-byte line of an input row goes to L2 ahead of its copies.
+            // A line of an input row goes to L2 ahead of its copies.
             if (!chunk && st % LINE == 0) {
                 const uint32_t later = st + INPUT_AHEAD;
                 const bool same = later < S::STAGES;
                 #pragma unroll
                 for (uint32_t k = 0; k < COPIES; k++) {
                     if (8 * k >= (same ? now : next).b.rows) { break; }
-                    const uint64_t to = (uint64_t)(same ? now : next).row[k] * S::STAGES + (same ? later : later - S::STAGES);
-                    if (same || more) { asm volatile("prefetch.global.L2 [%0];" :: "l"(j.x + to * STAGE)); }
+                    const uint8_t *from = j.codes<P>((same ? now : next).row[k], same ? later : later - S::STAGES);
+                    if (same || more) { asm volatile("prefetch.global.L2 [%0];" :: "l"(from)); }
                 }
             }
             if (seen >= R::SLOTS) { beam_w_wait(m.input_empty + s, (seen / R::SLOTS - 1) & 1u); }
@@ -253,14 +248,13 @@ template <part P> __device__ __forceinline__ void input_warp(const job &j, room<
             for (uint32_t k = 0; k < COPIES; k++) {
                 if (8 * k >= now.b.rows) { break; }
                 asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(beam_w_smem(m.input[s][8 * k + (lane >> 2)] + chunk * 16)),
-                    "l"(j.x + ((uint64_t)now.row[k] * S::STAGES + st) * STAGE + chunk * 16) : "memory");
+                    "l"(j.codes<P>(now.row[k], st) + chunk * 16) : "memory");
             }
             #pragma unroll
             for (uint32_t k = 0; k < COLS / 32; k++) {
                 const uint32_t t = k * 32 + lane, r = now.b.first + t;
                 if (t >= now.b.rows) { break; }
-                if constexpr (P == DOWN) { copy4(&m.scale[s][t], j.scale + (uint64_t)r * S::STAGES + st); }
-                else if (!st) { copy4(&m.scale[items & 1][t], j.scale + __ldg(j.pair + r) / USED); }
+                if (P == DOWN || st % 2) { copy4(&m.scale[s][t], j.by<P>(P == GLU ? __ldg(j.pair + r) / USED : r, st)); }
             }
             asm volatile("cp.async.mbarrier.arrive.noinc.shared.b64 [%0];" :: "r"(beam_w_smem(m.input_full + s)) : "memory");
         }
@@ -269,7 +263,20 @@ template <part P> __device__ __forceinline__ void input_warp(const job &j, room<
     asm volatile("cp.async.wait_all;" ::: "memory");
 }
 
-// A lane's eight blocks of both rows of a record, looked up.
+// A lane's part of a record, and its eight blocks of both rows looked up.
+struct raw {
+    uint4 word[2];
+    uint32_t low[2], high[2], gain;
+    __device__ __forceinline__ void load(const record &rec, uint32_t warp, uint32_t lane) {
+        #pragma unroll
+        for (uint32_t s = 0; s < 2; s++) {
+            word[s] = rec.word[s][warp][lane];
+            low[s] = rec.low[s][warp][lane];
+            high[s] = rec.high[s][warp][lane];
+        }
+        gain = rec.gain[warp][lane >> 2];
+    }
+};
 struct looked {
     uint4 word[2];
     uint32_t c[2][8], r[2][8], gain;
@@ -280,16 +287,15 @@ __device__ __forceinline__ uint32_t code_word(const uint4 (&q)[2], uint32_t row,
     return row ? (b & 2 ? w.w : w.z) : (b & 2 ? w.y : w.x);
 }
 
-template <part P> __device__ __forceinline__ void look(looked &v, const room<P> &m, const record &rec, uint32_t warp, uint32_t lane) {
-    #pragma unroll
-    for (uint32_t s = 0; s < 2; s++) { v.word[s] = rec.word[s][warp][lane]; }
-    v.gain = rec.gain[warp][lane >> 2];
+template <part P> __device__ __forceinline__ void look(looked &v, const uint32_t (*books)[BOOK], const raw &from) {
+    v.word[0] = from.word[0];
+    v.word[1] = from.word[1];
+    v.gain = from.gain;
     #pragma unroll
     for (uint32_t s = 0; s < 2; s++) {
-        const uint32_t low = rec.low[s][warp][lane], high = rec.high[s][warp][lane];
         #pragma unroll
         for (uint32_t row = 0; row < 2; row++) {
-            const uint32_t res = row ? __funnelshift_r(low, high, 24) : low, *book = m.book[P == GLU ? row : 0];
+            const uint32_t res = row ? __funnelshift_r(from.low[s], from.high[s], 24) : from.low[s], *book = books[P == GLU ? row : 0];
             #pragma unroll
             for (uint32_t b = 0; b < 4; b++) {
                 const uint32_t w = code_word(v.word, row, 4 * s + b);
@@ -303,6 +309,19 @@ template <part P> __device__ __forceinline__ void look(looked &v, const room<P> 
 // Sign bit d of a code word onto bit 7 of byte d; the product leaves other bits set.
 __device__ __forceinline__ uint32_t signs(uint32_t w, uint32_t b) { return (b & 1 ? w >> 28 : w >> 12 & 15u) * 0x10204080u; }
 
+// Weight codes of both rows' blocks. Magnitude bytes are n + 128 for (n + 1/2) units: NOT negates. Residual bytes add without a carry.
+__device__ __forceinline__ void weigh(uint32_t (&a)[2][8], const looked &v) {
+    #pragma unroll
+    for (uint32_t row = 0; row < 2; row++) {
+        #pragma unroll
+        for (uint32_t b = 0; b < 8; b++) {
+            uint32_t mask;
+            asm("prmt.b32 %0, %1, 0, 0xBA98;" : "=r"(mask) : "r"(signs(code_word(v.word, row, b), b)));
+            a[row][b] = ((v.c[row][b] ^ mask) + v.r[row][b]) ^ 0x80808080u;
+        }
+    }
+}
+
 __device__ __forceinline__ void mma8(uint32_t (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {
     asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
         : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3]) : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
@@ -313,19 +332,21 @@ template <part P> __device__ __forceinline__ void sum_warp(const job &j, room<P>
     using R = room<P>;
     const uint32_t total = n * S::TILES, g = lane >> 2, c = lane & 3u;
     if (blockIdx.x >= total) { return; }
-    uint32_t seen = 0, stage = 0, items = 0;              // records, stages and items so far
+    uint32_t seen = 0, stage = 0;                         // records and stages so far
     const float unit[2] = {j.units[0], j.units[P == GLU ? 1 : 0]};
     looked ahead;
     const auto take = [&] {                               // the next record: its slot is free once its words are in registers
         const uint32_t s = seen % RECORD_SLOTS;
         beam_w_wait(m.record_full + s, seen / RECORD_SLOTS & 1u);
-        look<P>(ahead, m, m.ring[s], warp, lane);
+        raw words;
+        words.load(m.ring[s], warp, lane);
+        look<P>(ahead, m.book, words);
         __syncwarp();
         if (!lane) { beam_w_arrive(m.record_empty + s); }
         seen++;
     };
     take();
-    for (uint32_t i = blockIdx.x; i < total; i += gridDim.x, items++) {
+    for (uint32_t i = blockIdx.x; i < total; i += gridDim.x) {
         const work<P> w(j, i, n);
         const uint32_t frags = (w.b.rows + 7) / 8;
         const bool more = i + gridDim.x < total;
@@ -336,16 +357,7 @@ template <part P> __device__ __forceinline__ void sum_warp(const job &j, room<P>
         for (uint32_t k = 0; k < S::RECORDS; k++, stage += 2) {
             uint32_t a[2][8];
             const float2 gain = __half22float2(*(const __half2 *)&ahead.gain);
-            #pragma unroll
-            for (uint32_t row = 0; row < 2; row++) {
-                #pragma unroll
-                for (uint32_t b = 0; b < 8; b++) {
-                    // Magnitude bytes are n + 128 for (n + 1/2) units: NOT negates. Residual bytes add without a carry.
-                    uint32_t mask;
-                    asm("prmt.b32 %0, %1, 0, 0xBA98;" : "=r"(mask) : "r"(signs(code_word(ahead.word, row, b), b)));
-                    a[row][b] = ((ahead.c[row][b] ^ mask) + ahead.r[row][b]) ^ 0x80808080u;
-                }
-            }
+            weigh(a, ahead);
             if (k + 1 < S::RECORDS || more) { take(); }
 
             uint32_t sum[2][4];
@@ -370,14 +382,9 @@ template <part P> __device__ __forceinline__ void sum_warp(const job &j, room<P>
                     if (P == GLU && !st) { continue; }
                     #pragma unroll
                     for (uint32_t h = 0; h < 2; h++) {
-                        float2 by = make_float2(1.0f, 1.0f);
-                        if constexpr (P == DOWN) { by = *(const float2 *)&m.scale[slot][8 * (f + h) + 2 * c]; }
+                        const float2 by = *(const float2 *)&m.scale[slot][8 * (f + h) + 2 * c];
                         #pragma unroll
-                        for (uint32_t e = 0; e < 4; e++) {
-                            float v = (float)(int)sum[h][e];
-                            if constexpr (P == DOWN) { v *= e & 1 ? by.y : by.x; }
-                            acc[f + h][e] = fmaf(v, e < 2 ? gain.x : gain.y, acc[f + h][e]);
-                        }
+                        for (uint32_t e = 0; e < 4; e++) { acc[f + h][e] = fmaf((float)(int)sum[h][e] * (e & 1 ? by.y : by.x), e < 2 ? gain.x : gain.y, acc[f + h][e]); }
                     }
                 }
             }
@@ -398,8 +405,8 @@ template <part P> __device__ __forceinline__ void sum_warp(const job &j, room<P>
                 const uint32_t t = 8 * f + 2 * c + h;
                 float peak;
                 if constexpr (P == GLU) {
-                    const float by = t < w.b.rows ? m.scale[items & 1][t] : 0.0f, gate = acc[f][h] * (by * unit[0]);
-                    acc[f][h] = gate / (1.0f + expf(-gate)) * (acc[f][2 + h] * (by * unit[1]));
+                    const float gate = t < w.b.rows ? acc[f][h] * unit[0] : 0.0f;
+                    acc[f][h] = gate / (1.0f + expf(-gate)) * (acc[f][2 + h] * unit[1]);
                     peak = fabsf(acc[f][h]);
                 } else {
                     peak = fmaxf(fabsf(acc[f][h]), fabsf(acc[f][2 + h]));
@@ -471,21 +478,116 @@ template <part P> __global__ void __launch_bounds__(THREADS, 1) project(job j) {
 #endif
 }
 
-// y[t] = its USED rows of down + sigmoid(gate[t]) * shared[t].
-template <class T> __global__ void sum(T *y, const uint8_t *rows, const float *scale, const T *shared, const float *gate) {
+/* Up to agn::FEW tokens, where the weights' way from DRAM is all there is to
+ * wait for: a tile of one routed row a block, all of them at once so that
+ * they share that way evenly, over products of a single column. */
+template <part P> __global__ void __launch_bounds__(SUMS * 32) few(job j) {
+    using S = shape<P>;
+    enum : uint32_t { WIDTH = S::OUTS / S::TILES, AT_ONCE = P == GLU ? 4 : 5, OWN = P == GLU ? 1 : 2 };
+    __shared__ uint32_t book[P == GLU ? 2 : 1][BOOK];
+    __shared__ float held[WIDTH];
+    const uint32_t tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5, g = lane >> 2, c = lane & 3u;
+    const uint32_t p = blockIdx.x / S::TILES, tile = blockIdx.x % S::TILES, in = P == GLU ? p / USED : p;
+    const record *at = records<P>(j.experts, j.pair[p], tile);
+    raw words[AT_ONCE];
+    const auto load = [&](uint32_t k) {
+        #pragma unroll
+        for (uint32_t i = 0; i < AT_ONCE; i++) { words[i].load(at[k + i], warp, lane); }
+    };
+    load(0);
+    for (uint32_t i = tid; i < sizeof(book) / 4; i += SUMS * 32) { ((uint32_t *)book)[i] = j.books[i]; }
+    __syncthreads();
+
+    float acc[2] = {};                                    // of rows g and g + 8, by lanes with c = 0
+    for (uint32_t k = 0; k < S::RECORDS; k += AT_ONCE) {
+        raw now[AT_ONCE];
+        #pragma unroll
+        for (uint32_t i = 0; i < AT_ONCE; i++) { now[i] = words[i]; }
+        if (k + AT_ONCE < S::RECORDS) { load(k + AT_ONCE); }
+        #pragma unroll
+        for (uint32_t i = 0; i < AT_ONCE; i++) {
+            looked v;
+            uint32_t a[2][8], sum[4] = {};
+            look<P>(v, book, now[i]);
+            weigh(a, v);
+            const float2 gain = __half22float2(*(const __half2 *)&v.gain);
+            #pragma unroll
+            for (uint32_t st = 0; st < 2; st++) {
+                const uint32_t stage = 2 * (k + i) + st;
+                const uint4 x = g ? make_uint4(0, 0, 0, 0) : *(const uint4 *)(j.codes<P>(in, stage) + 16 * c);
+                mma8(sum, a[0][4 * st], a[1][4 * st], a[0][4 * st + 1], a[1][4 * st + 1], x.x, x.y);
+                mma8(sum, a[0][4 * st + 2], a[1][4 * st + 2], a[0][4 * st + 3], a[1][4 * st + 3], x.z, x.w);
+                if (P == GLU && !st) { continue; }
+                const float by = *j.by<P>(in, stage);
+                acc[0] += (float)(int)sum[0] * by * gain.x;
+                acc[1] += (float)(int)sum[2] * by * gain.y;
+                sum[0] = sum[1] = sum[2] = sum[3] = 0;
+            }
+        }
+    }
+    if (!c) {
+        if constexpr (P == GLU) {
+            const float gate = acc[0] * j.units[0];
+            held[warp * 8 + g] = gate / (1.0f + expf(-gate)) * (acc[1] * j.units[1]);
+        } else {
+            held[warp * 16 + g] = acc[0];
+            held[warp * 16 + g + 8] = acc[1];
+        }
+    }
+    __syncthreads();
+    if (warp) { return; }
+    constexpr uint32_t EACH = WIDTH / 32;
+    float v[4] = {}, most = TINY;
+    #pragma unroll
+    for (uint32_t i = 0; i < EACH; i++) {
+        v[i] = held[lane * EACH + i];
+        most = fmaxf(most, fabsf(v[i]));
+    }
+    #pragma unroll
+    for (uint32_t i = 16; i; i >>= 1) { most = fmaxf(most, __shfl_xor_sync(~0u, most, i)); }
+    uint8_t *out = j.out + (uint64_t)p * S::OUTS + tile * WIDTH + lane * EACH;
+    const uint32_t codes = agn::four_codes(v, 127.0f / most);
+    if constexpr (EACH == 4) { *(uint32_t *)out = codes; }
+    else { *(uint16_t *)out = (uint16_t)codes; }
+    if (!lane) { j.out_scale[(uint64_t)p * S::TILES + tile] = most * (P == GLU ? 1.0f : j.units[0] * j.weight[p]) / 127.0f; }
+}
+
+/* y[t] = its USED rows of down + sigmoid(w . x[t]) * shared[t], a token a
+ * block. `logit` stands in for w . x where a caller has it. */
+enum : uint32_t { SUM_WARPS = 20, EACH = HIDDEN / (SUM_WARPS * 32) };
+template <class T> __global__ void __launch_bounds__(SUM_WARPS * 32) sum(T *y, const uint8_t *rows, const float *scale, const T *shared,
+                                                                        const __nv_bfloat16 *x, const __nv_bfloat16 *w, const float *logit) {
     using S = shape<DOWN>;
-    const uint32_t t = blockIdx.y, d = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
+    __shared__ float parts[SUM_WARPS];
+    const uint32_t t = blockIdx.x, d = threadIdx.x * EACH, lane = threadIdx.x & 31u;
     const float4 always = agn::four(shared + (uint64_t)t * HIDDEN + d);
-    const float open = 1.0f / (1.0f + expf(-gate[t]));
-    float v[4] = {always.x * open, always.y * open, always.z * open, always.w * open};
+    float v[EACH] = {}, gate = 0.0f;
+    if (logit) { gate = logit[t]; }
+    else {
+        const float4 a = agn::four(x + (uint64_t)t * HIDDEN + d), b = agn::four(w + d);
+        float part = a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+        #pragma unroll
+        for (uint32_t i = 16; i; i >>= 1) { part += __shfl_xor_sync(~0u, part, i); }
+        if (!lane) { parts[threadIdx.x / 32] = part; }
+    }
     #pragma unroll
     for (uint32_t k = 0; k < USED; k++) {
         const uint64_t p = (uint64_t)t * USED + k;
         const uint32_t codes = *(const uint32_t *)(rows + p * HIDDEN + d);
         const float by = scale[p * S::TILES + d / (S::OUTS / S::TILES)];
         #pragma unroll
-        for (uint32_t i = 0; i < 4; i++) { v[i] = fmaf((float)(int8_t)(codes >> 8 * i), by, v[i]); }
+        for (uint32_t i = 0; i < EACH; i++) { v[i] = fmaf((float)(int8_t)(codes >> 8 * i), by, v[i]); }
     }
+    if (!logit) {
+        __syncthreads();
+        #pragma unroll
+        for (uint32_t i = 0; i < SUM_WARPS; i++) { gate += parts[i]; }
+    }
+    const float open = 1.0f / (1.0f + expf(-gate));
+    v[0] += always.x * open;
+    v[1] += always.y * open;
+    v[2] += always.z * open;
+    v[3] += always.w * open;
     agn::store(y + (uint64_t)t * HIDDEN + d, v);
 }
 

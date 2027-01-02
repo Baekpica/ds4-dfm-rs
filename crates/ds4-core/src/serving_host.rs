@@ -63,6 +63,12 @@ const AGNES_GRAPH_ENV: &str = "DS4_AGNES_GRAPH";
 const AGNES_CODE_COLUMNS: u64 = 64;
 const AGNES_CODE_TOKENS: u64 = 256;
 const AGNES_CODE_STAGE: u64 = AGNES_CODE_COLUMNS * AGNES_CODE_TOKENS + 128 * SIZEOF_F32;
+// Its own graph (ds4_agnes.h): streams laid out by 512 rows, the n-gram block's
+// slice, and the tensors that share a buffer, a row of them and their padding.
+const AGNES_STREAM_ROWS: u64 = 512;
+const AGNES_NGRAM_ROWS: u64 = 256;
+const AGNES_ROOM_ROW: u64 = 36_208;
+const AGNES_ROOM_PAD: u64 = 7 * 256;
 const STEP_PREFILL_CHUNK_ENV: &str = "DS4_STEP37_PREFILL_CHUNK";
 const INKLING_PREFILL_CHUNK_ENV: &str = "DS4_INKLING_PREFILL_CHUNK";
 const LING_PREFILL_CHUNK_ENV: &str = "DS4_LING3VL_PREFILL_CHUNK";
@@ -2176,6 +2182,48 @@ fn qwen_kv_row_bytes(shape: Shape) -> u64 {
     }
 }
 
+/// Whether Agnes runs its own graph; Qwen's loop needs the release's matrices.
+pub(crate) fn agnes_graph() -> bool {
+    [AGNES_FP8_KV_ENV, AGNES_GRAPH_ENV]
+        .iter()
+        .all(|name| std::env::var(name).as_deref() != Ok("0"))
+}
+
+// C `agnes_graph_bytes`.
+fn agnes_graph_bytes(shape: Shape, ctx: u64, p: u64) -> u64 {
+    let hidden = u64::from(shape.n_embd);
+    let hc = u64::from(shape.n_hc);
+    let width = hidden * hc;
+    let inner = u64::from(shape.n_head) * u64::from(shape.n_head_dim);
+    let index_row = u64::from(shape.n_indexer_head_dim);
+    let value_dim = QWEN_GDN_VALUE_HEADS * QWEN_GDN_HEAD;
+    let conv_dim = 2 * QWEN_GDN_KEY_HEADS * QWEN_GDN_HEAD + value_dim;
+    let qsa_layers = u64::from(shape.n_full_attn_count);
+    let gdn_layers = u64::from(shape.n_layer).saturating_sub(qsa_layers);
+
+    let embedded = p * (SIZEOF_I32 + hidden * SIZEOF_F32);
+    let logits = 2 * u64::from(shape.n_vocab) * SIZEOF_F32;
+    let streams = p.next_multiple_of(AGNES_STREAM_ROWS) * width * SIZEOF_U16;
+    let codes = agnes_codes_bytes(hidden, p) + agnes_codes_bytes(inner, p);
+    let rows = p * (hc * SIZEOF_F32 + 3 * hidden * SIZEOF_U16 + AGNES_ROOM_ROW) + AGNES_ROOM_PAD;
+    let ngrams = AGNES_NGRAM_ROWS * (hidden * SIZEOF_U16 + (2 * hidden + 7 * width) * SIZEOF_F32)
+        + p * 2 * (1 + QWEN_PLE_HOST_ID_LANES) * SIZEOF_U64
+        + width * QWEN_PLE_CONV_TAPS * SIZEOF_F32;
+    let recurrent = conv_dim * u64::from(shape.n_ssm_conv) + value_dim * QWEN_GDN_HEAD;
+    let history = QWEN_GRAPH_RATIO * index_row * SIZEOF_F32
+        + ctx / QWEN_GRAPH_RATIO * (index_row + SIZEOF_F32)
+        + ctx * qwen_kv_row_bytes(shape);
+
+    embedded
+        + logits
+        + streams
+        + codes
+        + rows
+        + ngrams
+        + gdn_layers * recurrent * SIZEOF_F32
+        + qsa_layers * history
+}
+
 // C `ds4_agnes_codes_bytes`.
 fn agnes_codes_bytes(columns: u64, rows: u64) -> u64 {
     rows.div_ceil(AGNES_CODE_TOKENS) * (columns / AGNES_CODE_COLUMNS) * AGNES_CODE_STAGE
@@ -2188,6 +2236,10 @@ fn qwen_graph_bytes(shape: Shape, ctx: u32, cap: u32) -> u64 {
     }
     let p = u64::from(cap);
     let ctx = u64::from(ctx);
+    let agnes = shape.variant == Variant::Agnes31ProVq;
+    if agnes && agnes_graph() {
+        return agnes_graph_bytes(shape, ctx, p);
+    }
     let hidden = u64::from(shape.n_embd);
     let hc = u64::from(shape.n_hc);
     let width = hidden.saturating_mul(hc);
@@ -2287,7 +2339,6 @@ fn qwen_graph_bytes(shape: Shape, ctx: u32, cap: u32) -> u64 {
             .saturating_mul(selected_tokens)
             .saturating_mul(SIZEOF_F32),
     );
-    let agnes = shape.variant == Variant::Agnes31ProVq;
     // Agnes keeps raw index keys for one chunk and the block left open.
     let raw_rows = if agnes { p + QWEN_GRAPH_RATIO } else { ctx };
     bytes = bytes.saturating_add(
@@ -2317,9 +2368,6 @@ fn qwen_graph_bytes(shape: Shape, ctx: u32, cap: u32) -> u64 {
         p.saturating_mul(u64::from(shape.n_expert_used))
             .saturating_mul(routed),
     );
-    if agnes && std::env::var(AGNES_GRAPH_ENV).as_deref() != Ok("0") {
-        bytes = bytes.saturating_add(agnes_codes_bytes(hidden, p) + agnes_codes_bytes(q, p));
-    }
     bytes.saturating_add(
         p.saturating_mul(
             u64::from(shape.n_ff_shexp)
@@ -6356,6 +6404,16 @@ mod tests {
             d2.per_bank_bytes.unwrap() > d1.per_bank_bytes.unwrap(),
             "draft 2 must charge per-bank MTP enable"
         );
+    }
+
+    // The sizes that the native graph prints for the same context and chunk.
+    #[test]
+    fn agnes_graph_matches_the_native_plan() {
+        let shape = crate::shape::shape_for_variant(Variant::Agnes31ProVq);
+        for (ctx, cap, tenths) in [(36_929, 4096, 10_919), (8192, 256, 3545)] {
+            let mib = super::qwen_graph_bytes(shape, ctx, cap) as f64 / (1 << 20) as f64;
+            assert_eq!((mib * 10.).round() as u64, tenths);
+        }
     }
 
     #[test]

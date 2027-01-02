@@ -1,172 +1,394 @@
-/* Agnes-3.1-Pro's wide passes: Qwen4Exp's blocks on their own kernels. The
- * four streams stay in FP16 in graph->hidden[0], where each visit between two
- * blocks rewrites them; graph->hidden[1] holds them in F32 for the n-gram
- * block. A block finds its input in graph->hc.mixed, F32,
- * graph->hc.normed_bf16 and graph->agnes_codes, S8 tiles, and writes
- * graph->block, BF16. */
+/* Agnes-3.1-Pro's passes: Qwen4Exp's blocks on their own kernels
+ * (cuda/agnes_*.cuh), at every width and for the rows of several sessions.
+ *
+ * Between two blocks a visit adds the output of the last, ws->block in BF16,
+ * to the four FP16 streams and leaves the input of the next, BF16 rows in
+ * ws->x and S8 tiles in ws->codes. Only the n-gram block between blocks 0 and
+ * 1 reads and writes the streams themselves, a slice in F32 at a time. */
 
-static bool agnes_visit(ds4_qwen_gpu_graph *graph, const ds4_model *model,
-                        const ds4_qwen_hc_weights *w, ds4_agnes_from from,
+static void agnes_ws_free(ds4_agnes_ws *ws) {
+    ds4_gpu_tensor *const all[] = {
+        ws->qkv, ws->z, ws->b, ws->log_decay, ws->index, ws->q, ws->k, ws->v,
+        ws->rows, ws->ids, ws->weights, ws->logits, ws->gate, ws->up, ws->shared,
+        ws->room, ws->f32, ws->block, ws->inner, ws->codes, ws->x, ws->injection,
+        ws->streams};
+    for (uint32_t i = 0; i < sizeof(all) / sizeof(all[0]); i++) {
+        ds4_gpu_tensor_free(all[i]);
+    }
+    free(ws->embedding);
+    memset(ws, 0, sizeof(*ws));
+}
+
+typedef struct {
+    ds4_gpu_tensor **at;
+    uint32_t row;                                 // bytes
+} agnes_view;
+
+// Lays the tensors of one use of ws->room out behind each other.
+static bool agnes_lay(ds4_agnes_ws *ws, const agnes_view *views, uint32_t n) {
+    uint64_t at = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        const uint64_t bytes = (uint64_t)ws->cap * views[i].row;
+        *views[i].at = ds4_gpu_tensor_view(ws->room, at, bytes);
+        if (!*views[i].at) { return false; }
+        at += align_up(bytes, DS4_AGNES_ALIGN);
+    }
+    return true;
+}
+
+static bool agnes_ws_alloc(ds4_agnes_ws *ws, uint32_t cap) {
+    enum { BF16 = 2, F32 = 4 };
+    const uint32_t hidden = DS4_N_EMBD, inner = DS4_N_HEAD * DS4_N_HEAD_DIM;
+    const uint32_t index = (DS4_N_INDEXER_HEAD + 1u) * DS4_N_INDEXER_HEAD_DIM;
+    const uint32_t kv = DS4_N_HEAD_KV * DS4_N_HEAD_DIM;
+    const uint32_t heads = QWEN4EXP_GDN_VALUE_HEADS;
+    const uint32_t qkv = (2u * QWEN4EXP_GDN_KEY_HEADS + heads) * QWEN4EXP_GDN_HEAD;
+    const uint64_t rows = cap;
+
+    memset(ws, 0, sizeof(*ws));
+    ws->cap = cap;
+    ws->embedding = xmalloc((size_t)(rows * hidden * sizeof(uint16_t)));
+    ws->streams = ds4_gpu_tensor_alloc(ds4_agnes_streams_bytes(cap));
+    ws->injection = ds4_gpu_tensor_alloc(rows * DS4_N_HC * F32);
+    ws->x = ds4_gpu_tensor_alloc(rows * hidden * BF16);
+    ws->codes = ds4_gpu_tensor_alloc(ds4_agnes_codes_bytes(hidden, cap));
+    ws->inner = ds4_gpu_tensor_alloc(ds4_agnes_codes_bytes(inner, cap));
+    ws->block = ds4_gpu_tensor_alloc(rows * hidden * BF16);
+    ws->f32 = ds4_gpu_tensor_alloc((uint64_t)DS4_AGNES_NGRAM_ROWS * DS4_N_HC * hidden * F32);
+    ws->room = ds4_gpu_tensor_alloc(rows * DS4_AGNES_ROOM_ROW + DS4_AGNES_VIEWS * DS4_AGNES_ALIGN);
+    const agnes_view gdn[] = {
+        {&ws->qkv, qkv * BF16}, {&ws->z, heads * QWEN4EXP_GDN_HEAD * BF16},
+        {&ws->b, heads * F32}, {&ws->log_decay, heads * F32}};
+    const agnes_view qsa[] = {
+        {&ws->index, index * BF16}, {&ws->q, 2u * inner * BF16},
+        {&ws->k, kv * BF16}, {&ws->v, kv * BF16}};
+    const agnes_view moe[] = {
+        {&ws->rows, DS4_AGNES_ROWS_BYTES}, {&ws->ids, DS4_N_EXPERT_USED * sizeof(int32_t)},
+        {&ws->weights, DS4_N_EXPERT_USED * F32}, {&ws->logits, DS4_N_EXPERT * F32},
+        {&ws->gate, DS4_N_FF_SHEXP * BF16}, {&ws->up, DS4_N_FF_SHEXP * BF16},
+        {&ws->shared, hidden * BF16}};
+    if (ws->streams && ws->injection && ws->x && ws->codes && ws->inner &&
+        ws->block && ws->f32 && ws->room &&
+        agnes_lay(ws, gdn, sizeof(gdn) / sizeof(gdn[0])) &&
+        agnes_lay(ws, qsa, sizeof(qsa) / sizeof(qsa[0])) &&
+        agnes_lay(ws, moe, sizeof(moe) / sizeof(moe[0]))) {
+        return true;
+    }
+    agnes_ws_free(ws);
+    return false;
+}
+
+// The table stays in the mapped file; F32 rows for what images replace.
+static bool agnes_embed(ds4_agnes_ws *ws, ds4_gpu_tensor *out,
+                        const ds4_model *model, const ds4_weights *weights,
+                        const int *tokens, uint32_t rows) {
+    const uint64_t row = (uint64_t)DS4_N_EMBD * sizeof(uint16_t);
+    const uint8_t *table = tensor_data(model, weights->token_embd);
+    const uintptr_t page = (uintptr_t)sysconf(_SC_PAGESIZE);
+    for (uint32_t r = 0; rows > 1u && r < rows; r++) {
+        const uintptr_t at = (uintptr_t)(table + (uint64_t)tokens[r] * row);
+        const uintptr_t first = at / page * page;
+        (void)madvise((void *)first, at + row - first, MADV_WILLNEED);
+    }
+    for (uint32_t r = 0; r < rows; r++) {
+        memcpy((uint8_t *)ws->embedding + r * row, table + (uint64_t)tokens[r] * row, row);
+    }
+    return ds4_gpu_tensor_write(ws->x, 0, ws->embedding, rows * row) &&
+           ds4_gpu_qwen4exp_bf16_to_f32_tensor(out, ws->x, (uint64_t)rows * DS4_N_EMBD);
+}
+
+// Rows of one session in a pass.
+typedef struct {
+    ds4_qwen_gpu_graph *graph;
+    ds4_agnes_run run;
+} agnes_lane;
+
+typedef struct {
+    ds4_agnes_ws *ws;
+    const ds4_model *model;
+    const agnes_lane *lane;
+    uint32_t lanes, rows;
+} agnes_pass;
+
+static bool agnes_visit(const agnes_pass *p, const ds4_qwen_hc_weights *w,
                         const ds4_gpu_tensor *y, uint32_t first, uint32_t rows) {
-    const ds4_agnes_visit visit = {
-        w->norm->abs_offset, w->mix_down->abs_offset,
-        w->inject ? w->inject->abs_offset : 0u, w->mix_up->abs_offset};
-    const ds4_gpu_tensor *f32 =
-        from == DS4_AGNES_F32_ROW ? graph->embedding : graph->hidden[1];
-
-    return ds4_gpu_agnes_hc(graph->hidden[0], f32, from, y, graph->hc.injection,
-                            graph->hc.mixed, graph->hc.normed_bf16, model->map,
-                            &visit, first, rows, DS4_RMS_EPS) != 0 &&
-           (!w->inject ||
-            ds4_gpu_agnes_encode(graph->agnes_codes, graph->hc.normed_bf16,
-                                 DS4_AGNES_BF16, DS4_N_EMBD, rows) != 0);
+    ds4_agnes_ws *ws = p->ws;
+    return ds4_gpu_agnes_visit(ws->streams, y, ws->injection, ws->x, ws->codes,
+                               w->packed, first, rows, DS4_RMS_EPS) != 0;
 }
 
-// out = W codes, BF16.
-static bool agnes_project(const ds4_model *model, ds4_gpu_tensor *out,
-                          const ds4_tensor *w, const ds4_gpu_tensor *codes,
-                          uint32_t rows) {
-    const ds4_agnes_matrix m = {w->abs_offset, (uint32_t)w->dim[0],
-                                (uint32_t)w->dim[1]};
-    return ds4_gpu_agnes_project(out, DS4_AGNES_BF16, model->map, &m, codes,
-                                 rows) != 0;
+static ds4_agnes_product agnes_product(ds4_gpu_tensor *out, const ds4_tensor *w) {
+    const ds4_agnes_product p = {
+        out, {w->abs_offset, (uint32_t)w->dim[0], (uint32_t)w->dim[1]}};
+    return p;
 }
 
-static bool agnes_bf16_matmul(const ds4_qwen_gpu_graph *graph,
-                              const ds4_model *model, ds4_gpu_tensor *out,
-                              const ds4_tensor *w, uint32_t rows) {
+static bool agnes_project(const agnes_pass *p, const ds4_agnes_product *products,
+                          uint32_t n, const ds4_gpu_tensor *codes) {
+    return ds4_gpu_agnes_project(products, n, DS4_AGNES_BF16, p->model->map,
+                                 codes, p->rows) != 0;
+}
+
+static bool agnes_bf16_matmul(const agnes_pass *p, ds4_gpu_tensor *out,
+                              const ds4_tensor *w) {
     return ds4_gpu_matmul_bf16_input_tensor(
-               out, model->map, model->size, w->abs_offset, w->dim[0],
-               w->dim[1], graph->hc.normed_bf16, rows) != 0;
+               out, p->model->map, p->model->size, w->abs_offset, w->dim[0],
+               w->dim[1], p->ws->x, p->rows) != 0;
 }
 
-static bool agnes_gdn(ds4_qwen_gpu_graph *graph, ds4_qwen_gdn_state *state,
-                      const ds4_model *model,
-                      const ds4_qwen_linear_attention_weights *w,
-                      uint32_t rows) {
-    ds4_qwen_gdn_ws *ws = &graph->gdn_ws;
-    ds4_gpu_tensor *inner = graph->agnes_inner_codes;
-
-    return agnes_project(model, ws->qkv_raw, w->qkv, graph->agnes_codes, rows) &&
-           agnes_project(model, ws->z, w->z, graph->agnes_codes, rows) &&
-           agnes_bf16_matmul(graph, model, ws->b, w->in_b, rows) &&
-           agnes_bf16_matmul(graph, model, ws->a, w->in_a, rows) &&
+static bool agnes_gates(const agnes_pass *p,
+                        const ds4_qwen_linear_attention_weights *w) {
+    ds4_agnes_ws *ws = p->ws;
+    const ds4_agnes_gates gates = {w->in_a->abs_offset, w->in_b->abs_offset,
+                                   w->a_log->abs_offset, w->dt_bias->abs_offset};
+    if (p->rows <= DS4_AGNES_FEW) {
+        return ds4_gpu_agnes_controls(ws->b, ws->log_decay, ws->x, p->model->map,
+                                      &gates, p->rows) != 0;
+    }
+    return agnes_bf16_matmul(p, ws->b, w->in_b) &&
+           agnes_bf16_matmul(p, ws->log_decay, w->in_a) &&
            ds4_gpu_qwen4exp_gdn_controls_tensor(
-               ws->beta, ws->g, ws->b, ws->a, model->map, model->size,
-               w->a_log->abs_offset, w->dt_bias->abs_offset, rows,
-               ws->value_heads) != 0 &&
-           ds4_gpu_agnes_gdn(
-               inner, state->recurrent, state->conv, ws->qkv_raw, ws->z,
-               ws->beta, ws->g, model->map, w->conv->abs_offset,
-               w->norm->abs_offset, rows, DS4_RMS_EPS) != 0 &&
-           agnes_project(model, graph->block, w->out, inner, rows);
+               ws->b, ws->log_decay, ws->b, ws->log_decay, p->model->map,
+               p->model->size, gates.a_log, gates.dt_bias, p->rows,
+               QWEN4EXP_GDN_VALUE_HEADS) != 0;
 }
 
-static bool agnes_qsa(ds4_qwen_gpu_graph *graph, ds4_qwen_qsa_state *state,
-                      const ds4_model *model, const ds4_qwen_qsa_weights *w,
-                      uint32_t rows, uint32_t pos0) {
-    ds4_qwen_qsa_ws *ws = &graph->qsa_ws;
-    ds4_gpu_tensor *inner = graph->agnes_inner_codes;
-
-    return qwen4exp_qsa_forward_impl(
-               ws, state, model, w, graph->hc.mixed, graph->block, rows, pos0,
-               graph->mrope_active ? graph->mrope_positions : NULL, false,
-               QWEN_QSA_ATTENTION) &&
-           ds4_gpu_agnes_encode(inner, ws->attention, DS4_AGNES_F32,
-                                ws->heads * ws->head_dim, rows) != 0 &&
-           agnes_project(model, graph->block, w->output, inner, rows);
+static bool agnes_gdn(const agnes_pass *p, uint32_t il,
+                      const ds4_qwen_linear_attention_weights *w) {
+    ds4_agnes_ws *ws = p->ws;
+    const ds4_agnes_product in[] = {agnes_product(ws->qkv, w->qkv),
+                                    agnes_product(ws->z, w->z)};
+    const ds4_agnes_product out = agnes_product(ws->block, w->out);
+    if (!agnes_project(p, in, 2u, ws->codes) || !agnes_gates(p, w)) {
+        return false;
+    }
+    for (uint32_t i = 0; i < p->lanes; i++) {
+        const ds4_qwen_gdn_state *state = &p->lane[i].graph->gdn_state[il];
+        if (!ds4_gpu_agnes_gdn(ws->inner, state->recurrent, state->conv,
+                               ws->qkv, ws->z, ws->b, ws->log_decay,
+                               p->model->map, w->conv->abs_offset,
+                               w->norm->abs_offset, &p->lane[i].run,
+                               DS4_RMS_EPS)) {
+            return false;
+        }
+    }
+    return agnes_project(p, &out, 1u, ws->inner);
 }
 
-static bool agnes_moe(ds4_qwen_gpu_graph *graph, const ds4_model *model,
-                      const ds4_layer_weights *layer, uint32_t rows) {
-    ds4_qwen_moe_ws *ws = &graph->moe_ws;
-    ds4_gpu_tensor *inner = graph->agnes_inner_codes;
+static bool agnes_attend(const agnes_pass *p, const agnes_lane *lane,
+                         uint32_t il, const ds4_qwen_qsa_weights *w) {
+    const ds4_agnes_ws *ws = p->ws;
+    const ds4_qwen_gpu_graph *graph = lane->graph;
+    ds4_qwen_qsa_state *state = &lane->graph->qsa_state[il];
+    const ds4_agnes_history history = {
+        state->k_cache, state->v_cache, state->kv_exps, state->pooled_index,
+        state->index_scales, state->raw_index, state->context_cap};
+    const ds4_agnes_projections projected = {ws->index, ws->q, ws->k, ws->v};
+    const ds4_agnes_norms norms = {
+        w->index_q_norm->abs_offset, w->index_k_norm->abs_offset,
+        w->q_norm->abs_offset, w->k_norm->abs_offset};
+    const ds4_agnes_rope rope = {
+        graph->mrope_active ? graph->mrope_positions : NULL, DS4_ROPE_FREQ_BASE,
+        qwen4exp_yarn_factor_for_context(state->context_cap),
+        (uint32_t)DS4_ROPE_ORIG_CTX};
+    const ds4_agnes_run *run = &lane->run;
+
+    if (run->pos0 != state->length ||
+        !qwen4exp_qsa_state_ensure(state, run->pos0, run->rows) ||
+        !ds4_gpu_agnes_attend(ws->inner, &history, &projected, p->model->map,
+                              &norms, &rope, run, DS4_RMS_EPS)) {
+        return false;
+    }
+    state->length = run->pos0 + run->rows;
+    return true;
+}
+
+static bool agnes_qsa(const agnes_pass *p, uint32_t il,
+                      const ds4_qwen_qsa_weights *w) {
+    ds4_agnes_ws *ws = p->ws;
+    const ds4_agnes_product in[] = {
+        agnes_product(ws->index, w->index_qk), agnes_product(ws->q, w->q),
+        agnes_product(ws->k, w->k), agnes_product(ws->v, w->v)};
+    const ds4_agnes_product out = agnes_product(ws->block, w->output);
+    if (!agnes_project(p, in, 4u, ws->codes)) {
+        return false;
+    }
+    for (uint32_t i = 0; i < p->lanes; i++) {
+        if (!agnes_attend(p, &p->lane[i], il, w)) {
+            return false;
+        }
+    }
+    return agnes_project(p, &out, 1u, ws->inner);
+}
+
+static bool agnes_moe(const agnes_pass *p, const ds4_layer_weights *layer) {
+    ds4_agnes_ws *ws = p->ws;
     const ds4_agnes_experts experts = {
         layer->agnes_experts->abs_offset, layer->agnes_experts->bytes,
         layer->agnes_books};
+    const ds4_agnes_product in[] = {
+        agnes_product(ws->gate, layer->ffn_gate_shexp),
+        agnes_product(ws->up, layer->ffn_up_shexp)};
+    const ds4_agnes_product out = agnes_product(ws->shared, layer->ffn_down_shexp);
+    const uint32_t rows = p->rows;
 
-    return agnes_bf16_matmul(graph, model, ws->router_logits,
-                             layer->ffn_gate_inp, rows) &&
+    return agnes_bf16_matmul(p, ws->logits, layer->ffn_gate_inp) &&
            ds4_gpu_qwen4exp_softmax_topk_router_tensor(
-               ws->selected, ws->router_weights, ws->router_logits,
-               ws->n_expert, ws->n_used, rows) &&
-           ds4_gpu_agnes_experts(ws->routed_down, graph->hc.mixed,
-                                 ws->selected, ws->router_weights, model->map,
-                                 &experts, rows) &&
-           agnes_project(model, ws->shared_gate, layer->ffn_gate_shexp,
-                         graph->agnes_codes, rows) &&
-           agnes_project(model, ws->shared_up, layer->ffn_up_shexp,
-                         graph->agnes_codes, rows) &&
-           ds4_gpu_agnes_encode_glu(inner, ws->shared_gate, ws->shared_up,
-                                    ws->shared_ff, rows) != 0 &&
-           agnes_project(model, ws->shared_out, layer->ffn_down_shexp, inner,
-                         rows) &&
-           agnes_bf16_matmul(graph, model, ws->router_logits,
-                             layer->ffn_shexp_gate_inp, rows) &&
-           ds4_gpu_agnes_sum(graph->block, ws->routed_down, ws->shared_out,
-                             ws->router_logits, DS4_AGNES_BF16, rows);
+               ws->ids, ws->weights, ws->logits, DS4_N_EXPERT,
+               DS4_N_EXPERT_USED, rows) != 0 &&
+           ds4_gpu_agnes_experts(ws->rows, ws->codes, ws->ids, ws->weights,
+                                 p->model->map, &experts, rows) != 0 &&
+           agnes_project(p, in, 2u, ws->codes) &&
+           ds4_gpu_agnes_encode_glu(ws->inner, ws->gate, ws->up, DS4_N_FF_SHEXP,
+                                    rows) != 0 &&
+           agnes_project(p, &out, 1u, ws->inner) &&
+           ds4_gpu_agnes_sum(ws->block, ws->rows, ws->shared, ws->x,
+                             p->model->map, layer->ffn_shexp_gate_inp->abs_offset,
+                             rows) != 0;
 }
 
-// The n-gram block between blocks 0 and 1 reads and writes F32 streams.
-static bool agnes_ngrams(ds4_qwen_gpu_graph *graph, const ds4_model *model,
-                         const ds4_layer_weights *layer, ds4_ple_store *store,
-                         ds4_qwen38_ple_cuda *cuda, uint32_t rows,
-                         const int *next_tokens, uint32_t next_rows) {
+// A session's rows through the n-gram block.
+static bool agnes_ngrams(const agnes_pass *p, const agnes_lane *lane,
+                         const ds4_qwen_ple_weights *w,
+                         ds4_qwen38_ple_cuda *cuda) {
+    ds4_agnes_ws *ws = p->ws;
+    ds4_qwen_ple_ws *ple = &lane->graph->ple;
     char error[256] = {0};
-    if (!ds4_gpu_agnes_unfold(graph->hidden[1], graph->hidden[0], graph->block,
-                              graph->hc.injection, rows)) {
-        return false;
+    bool ok = ple->prepared_rows == lane->run.rows;
+    ple->prepared_rows = 0u;
+    for (uint32_t t = 0; ok && t < lane->run.rows; t += DS4_AGNES_NGRAM_ROWS) {
+        const uint32_t first = lane->run.first + t, left = lane->run.rows - t;
+        const uint32_t n = left < DS4_AGNES_NGRAM_ROWS ? left : DS4_AGNES_NGRAM_ROWS;
+        ok = ds4_gpu_agnes_unfold(ws->f32, ws->streams, ws->block, ws->injection,
+                                  first, n) &&
+             ds4_qwen38_ple_cuda_gather(
+                 cuda, ple->row_ids + (size_t)t * DS4_PLE_N_HEADS, n,
+                 (void *)ds4_gpu_tensor_ptr(ple->embedding_bf16), NULL, error,
+                 sizeof(error)) &&
+             ds4_gpu_qwen4exp_bf16_to_f32_tensor(
+                 ple->embedding, ple->embedding_bf16, (uint64_t)n * DS4_N_EMBD) &&
+             qwen4exp_ple_compute(ple, p->model, w, ws->f32, n, 0u) &&
+             ds4_gpu_agnes_stow(ws->streams, ws->f32, DS4_AGNES_FOUR, first, n);
     }
-    if (!qwen4exp_ple_forward(&graph->ple, cuda, model, &layer->qwen_ple,
-                              graph->hidden[1], rows, 0u, error,
-                              sizeof(error))) {
+    if (!ok) {
         fprintf(stderr, "ds4: Agnes n-gram block failed: %s\n",
                 error[0] ? error : "compute failure");
-        return false;
     }
-    qwen4exp_ple_lookahead(&graph->ple, store, next_tokens, next_rows);
-    return agnes_visit(graph, model, &layer->qwen_attn_hc,
-                       DS4_AGNES_F32_STREAMS, NULL, 0u, rows);
+    return ok;
 }
 
-/* From graph->embedding to the head's input: the last `head_rows` rows of it
- * in graph->hc.mixed. */
-static bool agnes_blocks(ds4_qwen_gpu_graph *graph, const ds4_model *model,
-                         const ds4_weights *weights, ds4_ple_store *store,
-                         ds4_qwen38_ple_cuda *cuda, uint32_t rows,
-                         uint32_t pos0, uint32_t head_rows,
-                         const int *next_tokens, uint32_t next_rows) {
-    if (!agnes_visit(graph, model, &weights->layer[0].qwen_attn_hc,
-                     DS4_AGNES_F32_ROW, NULL, 0u, rows)) {
+// Tokens whose pages a chunk reads ahead for the one behind it.
+typedef struct {
+    ds4_ple_store *store;
+    ds4_qwen38_ple_cuda *cuda;
+    const int *next;
+    uint32_t next_rows;
+} agnes_table;
+
+/* From embedded rows to the head: its input for the last `head_rows` rows in
+ * ws->x and ws->codes. */
+static bool agnes_blocks(const agnes_pass *p, const ds4_gpu_tensor *embedding,
+                         const ds4_weights *weights, const agnes_table *table,
+                         uint32_t head_rows) {
+    ds4_agnes_ws *ws = p->ws;
+    if (!ds4_gpu_agnes_stow(ws->streams, embedding, DS4_AGNES_ONE, 0u, p->rows) ||
+        !agnes_visit(p, &weights->layer[0].qwen_attn_hc, NULL, 0u, p->rows)) {
         return false;
     }
 
     for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
         const ds4_layer_weights *layer = &weights->layer[il];
-        if (il == 1u && !agnes_ngrams(graph, model, layer, store, cuda, rows,
-                                      next_tokens, next_rows)) {
+        for (uint32_t i = 0; il == 1u && i < p->lanes; i++) {
+            if (!agnes_ngrams(p, &p->lane[i], &layer->qwen_ple, table->cuda)) {
+                return false;
+            }
+            qwen4exp_ple_lookahead(&p->lane[i].graph->ple, table->store,
+                                   table->next, table->next_rows);
+        }
+        if (il == 1u && !agnes_visit(p, &layer->qwen_attn_hc, NULL, 0u, p->rows)) {
             return false;
         }
 
         const bool attended = ds4_qwen4exp_layer_is_full_attention(il)
-            ? agnes_qsa(graph, &graph->qsa_state[il], model, &layer->qwen_qsa,
-                        rows, pos0)
-            : agnes_gdn(graph, &graph->gdn_state[il], model,
-                        &layer->qwen_linear_attn, rows);
+            ? agnes_qsa(p, il, &layer->qwen_qsa)
+            : agnes_gdn(p, il, &layer->qwen_linear_attn);
         if (!attended ||
-            !agnes_visit(graph, model, &layer->qwen_ffn_hc, DS4_AGNES_STATE,
-                         graph->block, 0u, rows) ||
-            !agnes_moe(graph, model, layer, rows)) {
+            !agnes_visit(p, &layer->qwen_ffn_hc, ws->block, 0u, p->rows) ||
+            !agnes_moe(p, layer)) {
             return false;
         }
         if (il != 0u && il + 1u < DS4_N_LAYER &&
-            !agnes_visit(graph, model, &weights->layer[il + 1u].qwen_attn_hc,
-                         DS4_AGNES_STATE, graph->block, 0u, rows)) {
+            !agnes_visit(p, &weights->layer[il + 1u].qwen_attn_hc, ws->block, 0u,
+                         p->rows)) {
             return false;
         }
     }
 
-    return head_rows == 0u ||
-           agnes_visit(graph, model, &weights->qwen_input_hc, DS4_AGNES_STATE,
-                       graph->block, rows - head_rows, head_rows);
+    return head_rows == 0u || agnes_visit(p, &weights->qwen_input_hc, ws->block,
+                                          p->rows - head_rows, head_rows);
+}
+
+// Logits of the last `n` of the `rows` rows in ws->x.
+static bool agnes_head(ds4_agnes_ws *ws, ds4_gpu_tensor *out,
+                       const ds4_model *model, const ds4_weights *weights,
+                       uint32_t rows, uint32_t n, float *logits) {
+    const uint64_t row = (uint64_t)DS4_N_EMBD * sizeof(uint16_t);
+    const ds4_agnes_product head = agnes_product(out, weights->output);
+    if (rows != n) {                              // codes start at a tile
+        ds4_gpu_tensor *last = ds4_gpu_tensor_view(ws->x, (rows - n) * row, n * row);
+        const bool ok = last && ds4_gpu_agnes_encode(
+            ws->codes, last, DS4_AGNES_BF16, DS4_N_EMBD, n) != 0;
+        ds4_gpu_tensor_free(last);
+        if (!ok) { return false; }
+    }
+    return ds4_gpu_agnes_project(&head, 1u, DS4_AGNES_F32, model->map, ws->codes,
+                                 n) != 0 &&
+           ds4_gpu_tensor_read(out, 0, logits,
+                               (uint64_t)n * DS4_N_VOCAB * sizeof(float)) != 0;
+}
+
+// A session's chunk, its rows embedded in graph->embedding.
+static bool agnes_chunk(ds4_qwen_gpu_graph *graph, const ds4_model *model,
+                        const ds4_weights *weights, const agnes_table *table,
+                        uint32_t rows, uint32_t pos0, uint32_t logits_rows,
+                        float *logits) {
+    const agnes_lane lane = {graph, {0u, rows, pos0}};
+    const agnes_pass pass = {&graph->agnes, model, &lane, 1u, rows};
+    const bool all = metal_graph_debug_wants("final", DS4_N_LAYER, pos0);
+    const uint32_t head_rows = all ? rows : logits_rows;
+    if (!agnes_blocks(&pass, graph->embedding, weights, table, head_rows)) {
+        return false;
+    }
+    if (all) {
+        const uint64_t values = (uint64_t)rows * DS4_N_EMBD;
+        if (!ds4_gpu_qwen4exp_bf16_to_f32_tensor(graph->embedding, graph->agnes.x, values)) {
+            return false;
+        }
+        metal_graph_debug_dump_tensor("final", graph->embedding, values, DS4_N_LAYER, pos0);
+    }
+    graph->length = pos0 + rows;
+    return logits_rows == 0u ||
+           agnes_head(&graph->agnes, graph->logits, model, weights, head_rows,
+                      logits_rows, logits);
+}
+
+// The next token of each of `rows` sessions, in the first one's scratch.
+static bool agnes_step(ds4_qwen_gpu_graph *const *graphs, const ds4_model *model,
+                       const ds4_weights *weights, const agnes_table *table,
+                       const int *tokens, const uint32_t *positions,
+                       uint32_t rows, float *logits) {
+    agnes_lane lanes[DS4_AGNES_FEW];
+    ds4_qwen_gpu_graph *own = graphs[0];
+    const agnes_pass pass = {&own->agnes, model, lanes, rows, rows};
+    if (rows > DS4_AGNES_FEW) { return false; }
+    for (uint32_t r = 0; r < rows; r++) {
+        lanes[r] = (agnes_lane){graphs[r], {r, 1u, positions[r]}};
+    }
+    if (!agnes_embed(pass.ws, own->embedding, model, weights, tokens, rows) ||
+        !agnes_blocks(&pass, own->embedding, weights, table, rows) ||
+        !agnes_head(pass.ws, own->logits, model, weights, rows, rows, logits)) {
+        return false;
+    }
+    for (uint32_t r = 0; r < rows; r++) { graphs[r]->length = positions[r] + 1u; }
+    return true;
 }

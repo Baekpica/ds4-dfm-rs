@@ -58,7 +58,7 @@ struct room {
     float out[OUTS][TILE][COLS];
     float4 each[4][TILE / 4];                     // a value a token, by the warps that are no walkers
 };
-static_assert(sizeof(room) <= 101376 && COLS == agn::GROUP);
+static_assert(sizeof(room) <= 101376 && (uint32_t)COLS == (uint32_t)agn::GROUP);
 
 typedef __nv_bfloat16 bf16;
 
@@ -307,8 +307,8 @@ __device__ __forceinline__ void walk(float (&s)[KEYS / 8][4], const tile &m, flo
     }
 }
 
-// `out` takes the rows as input tiles of the projection that follows.
-__global__ void __launch_bounds__(THREADS, 1) run(agn::stage *out, float *state, input in, uint32_t rows, float eps) {
+// `out` takes the rows as tokens `first` on of the projection that follows.
+__global__ void __launch_bounds__(THREADS, 1) run(agn::stage *out, float *state, input in, uint32_t first, uint32_t rows, float eps) {
     extern __shared__ __align__(16) uint8_t memory[];
     room &m = *(room *)memory;
     const uint32_t head = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;
@@ -336,8 +336,8 @@ __global__ void __launch_bounds__(THREADS, 1) run(agn::stage *out, float *state,
     }
 
     if (warp < WALKERS + 3) {
-        const uint32_t part = warp - WALKERS, first = part == 2 ? V_AT + head * COLS : part * K_AT + head / SHARE * KEYS;
-        strand s(in, first + lane * 4);
+        const uint32_t part = warp - WALKERS, channel = part == 2 ? V_AT + head * COLS : part * K_AT + head / SHARE * KEYS;
+        strand s(in, channel + lane * 4);
         s.load(0, rows, lane);
         for (uint32_t i = 0; i < steps; i++) {
             if (i < tiles) {
@@ -385,15 +385,45 @@ __global__ void __launch_bounds__(THREADS, 1) run(agn::stage *out, float *state,
                 one[t] = fmaxf(fmaxf(fabsf(v[t][0]), fabsf(v[t][1])), fmaxf(fabsf(v[t][2]), fabsf(v[t][3])));
             }
             const float peak = fmaxf(across(one, lane, [](float a, float b) { return fmaxf(a, b); }), agn::TINY);
-            if (!(lane & 1u) && lane / 2 < live) { agn::slot(out, OUT, t0 + lane / 2, head).scale(peak / 127.0f); }
+            if (!(lane & 1u) && lane / 2 < live) { agn::slot(out, OUT, first + t0 + lane / 2, head).scale(peak / 127.0f); }
             exchange(by, m.each[3], 127.0f / peak, lane);
             #pragma unroll
             for (uint32_t t = 0; t < TILE; t++) {
-                if (t < live) { agn::slot(out, OUT, t0 + t, head).put(lane * 4, agn::four_codes(v[t], by[t])); }
+                if (t < live) { agn::slot(out, OUT, first + t0 + t, head).put(lane * 4, agn::four_codes(v[t], by[t])); }
             }
         }
         if (i + 1 >= LAG && i + 1 < steps) { z.load(in.z + head * COLS + lane * 4, OUT, (i + 1 - LAG) * TILE, rows, lane); }
         __syncthreads();
+    }
+}
+
+/* The gates of up to eight rows x: b = sigmoid(in_b x) and the decay
+ * -exp(a_log) softplus(in_a x + bias). A warp takes a row of in_a or in_b. */
+struct gates { const bf16 *in_a, *in_b; const float *a_log, *bias; };
+enum : uint32_t { WIDTH = 2560, GATE_WARPS = 8, GATE_BLOCKS = 2 * HEADS / GATE_WARPS, LOADS = WIDTH / 32 / 8 };
+__global__ void __launch_bounds__(GATE_WARPS * 32) controls(float *b, float *log_decay, const bf16 *x, gates w, uint32_t rows) {
+    const uint32_t lane = threadIdx.x & 31u, r = blockIdx.x * GATE_WARPS + (threadIdx.x >> 5), head = r % HEADS;
+    const bool decay = r < HEADS;
+    float m[LOADS][8];
+    #pragma unroll
+    for (uint32_t i = 0; i < LOADS; i++) { agn::read((decay ? w.in_a : w.in_b) + (uint64_t)head * WIDTH, (i * 32 + lane) * 8, m[i]); }
+    for (uint32_t t = 0; t < rows; t++) {
+        float sum = 0.0f;
+        #pragma unroll
+        for (uint32_t i = 0; i < LOADS; i++) {
+            float v[8];
+            agn::read(x + (uint64_t)t * WIDTH, (i * 32 + lane) * 8, v);
+            #pragma unroll
+            for (uint32_t k = 0; k < 8; k++) { sum = fmaf(v[k], m[i][k], sum); }
+        }
+        #pragma unroll
+        for (uint32_t i = 16; i; i >>= 1) { sum += __shfl_xor_sync(~0u, sum, i); }
+        if (lane) { continue; }
+        if (!decay) { b[(uint64_t)t * HEADS + head] = 1.0f / (1.0f + expf(-sum)); }
+        else {
+            const float v = sum + w.bias[head];
+            log_decay[(uint64_t)t * HEADS + head] = -expf(w.a_log[head]) * (fmaxf(v, 0.0f) + log1pf(expf(-fabsf(v))));
+        }
     }
 }
 

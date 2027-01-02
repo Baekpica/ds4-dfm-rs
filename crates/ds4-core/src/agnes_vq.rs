@@ -339,8 +339,12 @@ pub(crate) fn inventory(body: &Path, g: &GgufFile) -> Result<TensorInventory> {
     Ok(inv)
 }
 
+/// One hyper-connection visit packed in S8 (C `ds4_agnes_visit_bytes`).
+const VISIT_BYTES: u64 = 7_157_760;
+
 /// Bytes the device holds while serving text: the body without its repeated
-/// blocks, the expert parts and the vision tower.
+/// blocks, the expert parts and the vision tower. Agnes's graph leaves the
+/// token table in the file and packs the hyper-connections.
 pub(crate) fn resident_bytes(body: &Path) -> Option<u64> {
     let g = GgufFile::open(body).ok()?;
     if !owns(&g) {
@@ -348,17 +352,24 @@ pub(crate) fn resident_bytes(body: &Path) -> Option<u64> {
     }
     let unique = (0..BLOCKS).filter(|&il| source(il) == il).count() as u64;
     let part = std::fs::metadata(part_path(body, 0)).ok()?.len();
-    let repeated: u64 = TensorInventory::from_file(body, &g)
+    let own = crate::serving_host::agnes_graph();
+    let absent = |name: &str| {
+        LOOP.clone()
+            .any(|il| name.starts_with(&format!("blk.{il}.")))
+            || own
+                && (name == "token_embd.weight"
+                    || name.contains(".hc_")
+                    || name.starts_with("hc_input."))
+    };
+    let left: u64 = TensorInventory::from_file(body, &g)
         .ok()?
         .tensors
         .iter()
-        .filter(|t| {
-            LOOP.clone()
-                .any(|il| t.name.starts_with(&format!("blk.{il}.")))
-        })
+        .filter(|t| absent(&t.name))
         .map(|t| t.bytes)
         .sum();
-    Some(BODY_BYTES - repeated + unique * part + VISION_BYTES)
+    let visits = if own { 2 * unique + 1 } else { 0 };
+    Some(BODY_BYTES - left + visits * VISIT_BYTES + unique * part + VISION_BYTES)
 }
 
 #[cfg(test)]

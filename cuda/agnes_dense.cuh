@@ -262,16 +262,33 @@ __global__ void __launch_bounds__(THREADS, 1) project(OUT *y, const uint8_t *w, 
 #endif
 }
 
-/* y = W x for up to eight rows, where the weights' way from DRAM is all there
- * is to wait for: a block takes sixteen rows of W, its warps a share of their
- * groups each, so that small matrices also reach every SM. */
-enum : uint32_t { STRIP = 16, FEW = 8, NARROW_WARPS = 8, AT_ONCE = 2 };   // groups a warp has in flight
+/* y = W x of up to eight rows, for a few matrices at once. The weights' way
+ * from DRAM is all there is to wait for: a block takes sixteen rows of a W,
+ * its warps a share of their groups each, so that small matrices also reach
+ * every SM. */
+enum : uint32_t { STRIP = 16, FEW = 8, MATRICES = 4, NARROW_WARPS = 8, AT_ONCE = 2 };   // groups a warp has in flight
+template <class OUT> struct product { OUT *y; const uint8_t *w; uint32_t out; };
+template <class OUT> struct products {
+    product<OUT> of[MATRICES];
+    uint32_t strips() const { return (of[0].out + of[1].out + of[2].out + of[3].out) / STRIP; }
+};
 template <class OUT>
-__global__ void __launch_bounds__(NARROW_WARPS * 32) narrow(OUT *y, const uint8_t *w, const stage *x, uint32_t in, uint32_t out, uint32_t rows) {
+__global__ void __launch_bounds__(NARROW_WARPS * 32) narrow(products<OUT> list, const stage *x, uint32_t in, uint32_t rows) {
     __shared__ float part[NARROW_WARPS][FEW][STRIP];
     const uint32_t lane = threadIdx.x & 31u, warp = threadIdx.x >> 5, g = lane >> 2, c = lane & 3u;
-    const uint32_t tile = blockIdx.x / (ROWS / STRIP), row = blockIdx.x % (ROWS / STRIP) * STRIP, groups = in / GROUP;
-    const uint8_t *mine = w + tile * tile_bytes(in);
+    uint32_t strip = blockIdx.x;
+    product<OUT> to = list.of[0];
+    bool found = false;
+    #pragma unroll
+    for (uint32_t n = 0; n + 1 < MATRICES; n++) {
+        const uint32_t past = list.of[n].out / STRIP;
+        found = found || strip < past;
+        if (found) { continue; }
+        strip -= past;
+        to = list.of[n + 1];
+    }
+    const uint32_t tile = strip / (ROWS / STRIP), row = strip % (ROWS / STRIP) * STRIP, groups = in / GROUP;
+    const uint8_t *mine = to.w + tile * tile_bytes(in);
     const float *scales = (const float *)(mine + (uint64_t)ROWS * in);
     float acc[4] = {};
     for (uint32_t k = warp; k < groups; k += NARROW_WARPS * AT_ONCE) {
@@ -309,7 +326,7 @@ __global__ void __launch_bounds__(NARROW_WARPS * 32) narrow(OUT *y, const uint8_
         float sum = 0.0f;
         #pragma unroll
         for (uint32_t k = 0; k < NARROW_WARPS; k++) { sum += part[k][i][r]; }
-        y[(uint64_t)i * out + tile * ROWS + row + r] = (OUT)sum;
+        to.y[(uint64_t)i * to.out + tile * ROWS + row + r] = (OUT)sum;
     }
 }
 
