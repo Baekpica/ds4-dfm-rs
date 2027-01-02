@@ -85,6 +85,9 @@ static bool agnes_embed(ds4_agnes_ws *ws, ds4_gpu_tensor *out,
     const uint64_t row = (uint64_t)DS4_N_EMBD * sizeof(uint16_t);
     const uint8_t *table = tensor_data(model, weights->token_embd);
     const uintptr_t page = (uintptr_t)sysconf(_SC_PAGESIZE);
+    for (uint32_t r = 0; r < rows; r++) {
+        if (tokens[r] < 0 || (uint32_t)tokens[r] >= DS4_N_VOCAB) { return false; }
+    }
     for (uint32_t r = 0; rows > 1u && r < rows; r++) {
         const uintptr_t at = (uintptr_t)(table + (uint64_t)tokens[r] * row);
         const uintptr_t first = at / page * page;
@@ -236,39 +239,54 @@ static bool agnes_moe(const agnes_pass *p, const ds4_layer_weights *layer) {
            ds4_gpu_qwen4exp_softmax_topk_router_tensor(
                ws->ids, ws->weights, ws->logits, DS4_N_EXPERT,
                DS4_N_EXPERT_USED, rows) != 0 &&
-           ds4_gpu_agnes_experts(ws->rows, ws->codes, ws->ids, ws->weights,
-                                 p->model->map, &experts, rows) != 0 &&
+           ds4_gpu_agnes_experts(ws->rows, ws->codes, ws->ids, p->model->map,
+                                 &experts, rows) != 0 &&
            agnes_project(p, in, 2u, ws->codes) &&
            ds4_gpu_agnes_encode_glu(ws->inner, ws->gate, ws->up, DS4_N_FF_SHEXP,
                                     rows) != 0 &&
            agnes_project(p, &out, 1u, ws->inner) &&
-           ds4_gpu_agnes_sum(ws->block, ws->rows, ws->shared, ws->x,
-                             p->model->map, layer->ffn_shexp_gate_inp->abs_offset,
-                             rows) != 0;
+           ds4_gpu_agnes_sum(ws->block, ws->rows, ws->weights, ws->shared,
+                             ws->x, p->model->map,
+                             layer->ffn_shexp_gate_inp->abs_offset, rows) != 0;
 }
 
-// A session's rows through the n-gram block.
+// The SSD-backed n-gram table, a pass's tokens and those of the chunk behind it.
+typedef struct {
+    ds4_ple_store *store;
+    ds4_qwen38_ple_cuda *cuda;
+    const int *tokens, *next;
+    uint32_t next_rows;
+} agnes_table;
+
+/* A session's rows through the n-gram block. Their table rows gather at once,
+ * in ws->x: between two visits nobody else needs it. */
 static bool agnes_ngrams(const agnes_pass *p, const agnes_lane *lane,
                          const ds4_qwen_ple_weights *w,
-                         ds4_qwen38_ple_cuda *cuda) {
+                         const agnes_table *table) {
+    const uint64_t row = (uint64_t)DS4_N_EMBD * sizeof(uint16_t);
     ds4_agnes_ws *ws = p->ws;
     ds4_qwen_ple_ws *ple = &lane->graph->ple;
     char error[256] = {0};
-    bool ok = ple->prepared_rows == lane->run.rows;
+    bool ok = qwen4exp_ple_prepare(ple, table->store,
+                                   table->tokens + lane->run.first,
+                                   lane->run.rows, error, sizeof(error)) &&
+              ds4_qwen38_ple_cuda_gather(
+                  table->cuda, ple->row_ids, lane->run.rows,
+                  (uint8_t *)ds4_gpu_tensor_ptr(ws->x) + lane->run.first * row,
+                  NULL, error, sizeof(error));
     ple->prepared_rows = 0u;
     for (uint32_t t = 0; ok && t < lane->run.rows; t += DS4_AGNES_NGRAM_ROWS) {
         const uint32_t first = lane->run.first + t, left = lane->run.rows - t;
         const uint32_t n = left < DS4_AGNES_NGRAM_ROWS ? left : DS4_AGNES_NGRAM_ROWS;
-        ok = ds4_gpu_agnes_unfold(ws->f32, ws->streams, ws->block, ws->injection,
+        ds4_gpu_tensor *found = ds4_gpu_tensor_view(ws->x, first * row, n * row);
+        ok = found &&
+             ds4_gpu_agnes_unfold(ws->f32, ws->streams, ws->block, ws->injection,
                                   first, n) &&
-             ds4_qwen38_ple_cuda_gather(
-                 cuda, ple->row_ids + (size_t)t * DS4_PLE_N_HEADS, n,
-                 (void *)ds4_gpu_tensor_ptr(ple->embedding_bf16), NULL, error,
-                 sizeof(error)) &&
              ds4_gpu_qwen4exp_bf16_to_f32_tensor(
-                 ple->embedding, ple->embedding_bf16, (uint64_t)n * DS4_N_EMBD) &&
+                 ple->embedding, found, (uint64_t)n * DS4_N_EMBD) &&
              qwen4exp_ple_compute(ple, p->model, w, ws->f32, n, 0u) &&
              ds4_gpu_agnes_stow(ws->streams, ws->f32, DS4_AGNES_FOUR, first, n);
+        ds4_gpu_tensor_free(found);
     }
     if (!ok) {
         fprintf(stderr, "ds4: Agnes n-gram block failed: %s\n",
@@ -277,19 +295,12 @@ static bool agnes_ngrams(const agnes_pass *p, const agnes_lane *lane,
     return ok;
 }
 
-// Tokens whose pages a chunk reads ahead for the one behind it.
-typedef struct {
-    ds4_ple_store *store;
-    ds4_qwen38_ple_cuda *cuda;
-    const int *next;
-    uint32_t next_rows;
-} agnes_table;
-
 /* From embedded rows to the head: its input for the last `head_rows` rows in
  * ws->x and ws->codes. */
 static bool agnes_blocks(const agnes_pass *p, const ds4_gpu_tensor *embedding,
                          const ds4_weights *weights, const agnes_table *table,
                          uint32_t head_rows) {
+    enum { NGRAMS = 1, LOOKAHEAD = 5 };           // blocks in front of which the host works for the table
     ds4_agnes_ws *ws = p->ws;
     if (!ds4_gpu_agnes_stow(ws->streams, embedding, DS4_AGNES_ONE, 0u, p->rows) ||
         !agnes_visit(p, &weights->layer[0].qwen_attn_hc, NULL, 0u, p->rows)) {
@@ -298,15 +309,18 @@ static bool agnes_blocks(const agnes_pass *p, const ds4_gpu_tensor *embedding,
 
     for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
         const ds4_layer_weights *layer = &weights->layer[il];
-        for (uint32_t i = 0; il == 1u && i < p->lanes; i++) {
-            if (!agnes_ngrams(p, &p->lane[i], &layer->qwen_ple, table->cuda)) {
+        for (uint32_t i = 0; il == NGRAMS && i < p->lanes; i++) {
+            if (!agnes_ngrams(p, &p->lane[i], &layer->qwen_ple, table)) {
                 return false;
             }
-            qwen4exp_ple_lookahead(&p->lane[i].graph->ple, table->store,
-                                   table->next, table->next_rows);
         }
-        if (il == 1u && !agnes_visit(p, &layer->qwen_attn_hc, NULL, 0u, p->rows)) {
+        if (il == NGRAMS && !agnes_visit(p, &layer->qwen_attn_hc, NULL, 0u, p->rows)) {
             return false;
+        }
+        // Hashing and queueing the next chunk takes as long as a block of this one: some are on their way.
+        if (il == LOOKAHEAD) {
+            qwen4exp_ple_lookahead(&p->lane->graph->ple, table->store, table->next,
+                                   table->next_rows);
         }
 
         const bool attended = ds4_qwen4exp_layer_is_full_attention(il)
@@ -317,7 +331,7 @@ static bool agnes_blocks(const agnes_pass *p, const ds4_gpu_tensor *embedding,
             !agnes_moe(p, layer)) {
             return false;
         }
-        if (il != 0u && il + 1u < DS4_N_LAYER &&
+        if (il + 1u != NGRAMS && il + 1u < DS4_N_LAYER &&
             !agnes_visit(p, &weights->layer[il + 1u].qwen_attn_hc, ws->block, 0u,
                          p->rows)) {
             return false;

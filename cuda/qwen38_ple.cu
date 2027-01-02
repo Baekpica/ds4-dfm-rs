@@ -43,6 +43,7 @@ struct ds4_qwen38_ple_cuda {
     uint32_t row_stride_bytes;
     uint16_t *decode_table;
     bool registered;
+    bool reads_host; /* kernels take descriptors from pageable memory */
     ds4_qwen38_ple_cuda_stats stats;
 };
 
@@ -308,6 +309,7 @@ ds4_qwen38_ple_cuda *ds4_qwen38_ple_cuda_create(
         free(context);
         return NULL;
     }
+    context->reads_host = properties.pageableMemoryAccess != 0;
     context->store = store;
     context->host_base = (uint8_t *)host_base;
     context->device_base = (uint8_t *)device_base;
@@ -371,8 +373,9 @@ bool ds4_qwen38_ple_cuda_gather(
     const size_t tile_rows_max = ple_tile_rows();
     const size_t descriptor_capacity =
         row_count < tile_rows_max ? row_count : tile_rows_max;
+    /* A copy of pageable memory this large waits for the stream to drain. */
     ds4_ple_cuda_row *device_descriptors = NULL;
-    cudaError_t status = cudaMallocAsync(
+    cudaError_t status = context->reads_host ? cudaSuccess : cudaMallocAsync(
         (void **)&device_descriptors,
         descriptor_capacity * sizeof(*device_descriptors),
         stream);
@@ -473,7 +476,9 @@ bool ds4_qwen38_ple_cuda_gather(
          * returned. Publish those writes before a mapped-host read. */
         __sync_synchronize();
         const uint64_t enqueue_started = ple_cuda_now_ns();
-        status = cudaMemcpyAsync(
+        const ds4_ple_cuda_row *rows =
+            context->reads_host ? descriptors : device_descriptors;
+        status = context->reads_host ? cudaSuccess : cudaMemcpyAsync(
             device_descriptors, descriptors,
             tile_rows * sizeof(*descriptors),
             cudaMemcpyHostToDevice, stream);
@@ -481,13 +486,13 @@ bool ds4_qwen38_ple_cuda_gather(
             if (context->decode_table) {
                 qwen38_ple_fp8_gather_kernel<<<
                     (uint32_t)tile_rows, 128u, 0, stream>>>(
-                    device_descriptors, context->decode_table,
+                    rows, context->decode_table,
                     (uint16_t *)device_output + emitted * DS4_PLE_ROW_DIM,
                     tile_rows);
             } else {
                 qwen38_ple_gather_kernel<<<
                     (uint32_t)tile_rows, 128u, 0, stream>>>(
-                    device_descriptors,
+                    rows,
                     (uint16_t *)device_output + emitted * DS4_PLE_ROW_DIM,
                     tile_rows);
             }
@@ -512,7 +517,8 @@ bool ds4_qwen38_ple_cuda_gather(
             ? acquire_finished - acquire_started
             : 0;
 
-    status = cudaFreeAsync(device_descriptors, stream);
+    status = device_descriptors
+        ? cudaFreeAsync(device_descriptors, stream) : cudaSuccess;
     if (status != cudaSuccess) {
         abort_gather(stream, device_descriptors, NULL);
         return cuda_error(

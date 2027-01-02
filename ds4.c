@@ -27217,8 +27217,9 @@ static bool qwen4exp_moe_finish(
         return false;
     }
     return layer->agnes_experts
-        ? ds4_gpu_agnes_moe_sum(output, ws->routed_down, ws->shared_out,
-                                ws->router_logits, n_tokens) != 0
+        ? ds4_gpu_agnes_moe_sum(output, ws->routed_down, ws->router_weights,
+                                ws->shared_out, ws->router_logits,
+                                n_tokens) != 0
         : ds4_gpu_qwen4exp_moe_sum_shared_tensor(
               output, ws->routed_down, ws->shared_out, ws->router_logits,
               hidden, n_used, n_tokens) != 0;
@@ -27242,8 +27243,8 @@ static bool qwen4exp_agnes_routed(
                ws->selected, ws->router_weights, ws->router_logits,
                ws->n_expert, ws->n_used, n_tokens) &&
            ds4_gpu_agnes_moe(
-               ws->routed_down, input, ws->selected, ws->router_weights,
-               model->map, &experts, n_tokens);
+               ws->routed_down, input, ws->selected, model->map, &experts,
+               n_tokens);
 }
 
 static bool qwen4exp_moe_forward(
@@ -29206,16 +29207,17 @@ static bool qwen4exp_graph_forward_chunk_impl(
     graph->verify_frontier_valid = false;
     if (!qwen4exp_graph_ensure_mrope(graph, pos0, rows)) return false;
     char ple_error[256] = {0};
+    const bool agnes = qwen4exp_agnes_graph();
     /* Submit SSD reads before token embedding and decoder layer 0; the PLE
-     * rows are first consumed at layer 1, so those GPU stages hide I/O. */
-    if (!qwen4exp_ple_prepare(
+     * rows are first consumed at layer 1, so those GPU stages hide I/O.
+     * Agnes's graph launches layer 0 first, which hides the hashing too. */
+    if (!agnes && !qwen4exp_ple_prepare(
             &graph->ple, ple_store, tokens, rows,
             ple_error, sizeof(ple_error))) {
         fprintf(stderr, "ds4: Qwen PLE prefetch failed: %s\n",
                 ple_error[0] ? ple_error : "unknown error");
         return false;
     }
-    const bool agnes = qwen4exp_agnes_graph();
     if (agnes ? !agnes_embed(&graph->agnes, graph->embedding, model, weights,
                              tokens, rows)
               : !ds4_gpu_tensor_write(
@@ -29244,7 +29246,8 @@ static bool qwen4exp_graph_forward_chunk_impl(
         }
     }
     if (agnes) {
-        const agnes_table table = {ple_store, ple_cuda, next_tokens, next_rows};
+        const agnes_table table = {ple_store, ple_cuda, tokens, next_tokens,
+                                   next_rows};
         return agnes_chunk(graph, model, weights, &table, rows, pos0,
                            logits_rows, logits);
     }
@@ -29472,14 +29475,14 @@ static bool qwen4exp_graph_forward_decode_rows(
         if (!g || g->capacity == 0u || positions[r] != g->length ||
             positions[r] >= g->context_cap || g->image_features ||
             !qwen4exp_graph_ensure_mrope(g, positions[r], 1u) ||
-            !qwen4exp_ple_prepare(
+            (!qwen4exp_agnes_graph() && !qwen4exp_ple_prepare(
                 &g->ple, ple_store, &tokens[r], 1u,
-                ple_error, sizeof(ple_error))) return false;
+                ple_error, sizeof(ple_error)))) return false;
         for (uint32_t prior = 0u; prior < r; prior++)
             if (graphs[prior] == g) return false;
     }
     if (qwen4exp_agnes_graph()) {
-        const agnes_table table = {ple_store, ple_cuda, NULL, 0u};
+        const agnes_table table = {ple_store, ple_cuda, tokens, NULL, 0u};
         return agnes_step(graphs, model, weights, &table, tokens, positions,
                           rows, logits);
     }
@@ -39015,7 +39018,9 @@ static uint32_t qwen4exp_env_u32(const char *name, uint32_t fallback,
  * only pays when the chunk behind the opening one is at least as long:
  * a short trailing chunk runs its layers at low occupancy and hides few
  * reads (2,304 rows as 2,048 + 256 measured 7 % slower than one chunk,
- * halves 4 % slower), so shorter prompts stay one chunk.
+ * halves 4 % slower), so shorter prompts stay one chunk.  Agnes reads
+ * 131K pages in 180 ms through io_uring and loses more to short chunks:
+ * a whole one is 3 % faster for 8,192 tokens.
  * DS4_QWEN_PREFILL_OPENING overrides the opening rows (0 = cap). */
 enum { QWEN4EXP_PREFILL_OPENING_ROWS = 2048u };
 
@@ -39024,7 +39029,8 @@ static uint32_t qwen4exp_prefill_rows(uint32_t remain, uint32_t cap,
     static uint32_t opening_rows = UINT32_MAX;
     if (opening_rows == UINT32_MAX) {
         opening_rows = qwen4exp_env_u32(
-            "DS4_QWEN_PREFILL_OPENING", QWEN4EXP_PREFILL_OPENING_ROWS,
+            "DS4_QWEN_PREFILL_OPENING",
+            qwen4exp_agnes_graph() ? 0u : QWEN4EXP_PREFILL_OPENING_ROWS,
             0u, 16384u);
     }
     const uint32_t rows = remain < cap ? remain : cap;
@@ -77144,9 +77150,15 @@ static bool exaone_graph_session_fit_check(ds4_backend backend,
     return false;
 }
 
+/* Agnes's experts come from DRAM once a chunk, however long it is; 16,384
+ * rows outgrow L2 elsewhere and are 7 % slower again. */
+enum { QWEN4EXP_PREFILL_ROWS = 256u, AGNES_PREFILL_ROWS = 8192u };
+
 static uint32_t qwen4exp_graph_prefill_cap_for_context(uint32_t ctx_size) {
     uint32_t capacity = qwen4exp_env_u32(
-        "DS4_QWEN_PREFILL_CHUNK", 256u, 1u, 16384u);
+        "DS4_QWEN_PREFILL_CHUNK",
+        qwen4exp_agnes_graph() ? AGNES_PREFILL_ROWS : QWEN4EXP_PREFILL_ROWS,
+        1u, 16384u);
     if (capacity > ctx_size) capacity = ctx_size;
     return capacity;
 }

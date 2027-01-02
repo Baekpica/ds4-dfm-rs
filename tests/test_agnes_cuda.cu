@@ -246,9 +246,9 @@ static void experts(Release &rel) {
         auto *x32 = upload(x), *s32 = upload(shared), *lt = upload(logit), *ids = upload(route), *wt = upload(weights);
         auto *codes = tensor(ds4_agnes_codes_bytes(HIDDEN, n)), *work = tensor((size_t)n * DS4_AGNES_ROWS_BYTES);
         auto *out32 = tensor(x.size() * 4), *out16 = tensor(x.size() * 2);
-        check(ds4_gpu_agnes_moe(work, x32, ids, wt, map, &w, n) && ds4_gpu_agnes_moe_sum(out32, work, s32, lt, n), "experts of F32 rows");
-        check(ds4_gpu_agnes_encode(codes, x16, DS4_AGNES_BF16, HIDDEN, n) && ds4_gpu_agnes_experts(work, codes, ids, wt, map, &w, n) &&
-                  ds4_gpu_agnes_sum(out16, work, s16, x16, map, rel.shared_gate, n), "experts");
+        check(ds4_gpu_agnes_moe(work, x32, ids, map, &w, n) && ds4_gpu_agnes_moe_sum(out32, work, wt, s32, lt, n), "experts of F32 rows");
+        check(ds4_gpu_agnes_encode(codes, x16, DS4_AGNES_BF16, HIDDEN, n) && ds4_gpu_agnes_experts(work, codes, ids, map, &w, n) &&
+                  ds4_gpu_agnes_sum(out16, work, wt, s16, x16, map, rel.shared_gate, n), "experts");
         const std::vector<float> got[2] = {download<float>(out32, x.size()), download_bf16(out16, x.size())};
 
         // The narrow and the wide kernels agree on the first token, whatever shares a batch with it.

@@ -120,58 +120,10 @@ __global__ void pack_up(weights *to, const bf16 *up, const float *norm) {
     if (!s) { to->gain[channel] = __float2half((1.0f + norm[channel]) / HC); }
 }
 
-// Bulk copies, in sixteens of bytes: into shared memory, counted by a barrier, or into L2 alone.
-__device__ __forceinline__ void expect(uint64_t *bar, uint32_t bytes) {
-    asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" :: "r"(beam_w_smem(bar)), "r"(bytes) : "memory");
-}
-__device__ __forceinline__ void bulk(void *to, const void *from, uint32_t bytes, uint64_t *bar) {
-    asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];" ::
-        "r"(beam_w_smem(to)), "l"(from), "r"(bytes), "r"(beam_w_smem(bar)) : "memory");
-}
-__device__ __forceinline__ void bulk_ahead(const void *from, uint32_t bytes) {
-    asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" :: "l"(from), "r"(bytes));
-}
-__device__ __forceinline__ void init(uint64_t *bar, uint32_t arrivals) {
-    asm volatile("mbarrier.init.shared.b64 [%0], %1;" :: "r"(beam_w_smem(bar)), "r"(arrivals) : "memory");
-}
-
-/* A ring READERS warps read, filled by one lane's bulk copies or by warps;
- * stages count from the start of the kernel. */
-template <class T, uint32_t STAGES, uint32_t READERS = WARPS> struct ring {
-    T at[STAGES];
-    uint64_t full[STAGES], empty[STAGES];
-    __device__ __forceinline__ void open(uint32_t writers) {
-        for (uint32_t s = 0; s < STAGES; s++) {
-            init(full + s, writers);
-            init(empty + s, READERS);
-        }
-    }
-    // The place of stage i once its readers have left.
-    __device__ __forceinline__ T &vacant(uint32_t i) {
-        if (i >= STAGES) { beam_w_wait(empty + i % STAGES, (i / STAGES - 1) & 1u); }
-        return at[i % STAGES];
-    }
-    __device__ __forceinline__ void post(uint32_t i, uint32_t lane) {
-        __syncwarp();
-        if (!lane) { beam_w_arrive(full + i % STAGES); }
-    }
-    __device__ __forceinline__ void fill(uint32_t i, const void *from, uint32_t bytes = sizeof(T)) {
-        T &to = vacant(i);
-        expect(full + i % STAGES, bytes);
-        bulk(&to, from, bytes, full + i % STAGES);
-    }
-    __device__ __forceinline__ const T &await(uint32_t i) const {
-        beam_w_wait(full + i % STAGES, i / STAGES & 1u);
-        return at[i % STAGES];
-    }
-    __device__ __forceinline__ void release(uint32_t i, uint32_t lane) {
-        __syncwarp();
-        if (!lane) { beam_w_arrive(empty + i % STAGES); }
-    }
-};
 // A span of a tile of the streams.
 struct cells { cell at[TOKENS][SPAN]; };
 
+template <class T, uint32_t STAGES, uint32_t READERS = WARPS> using ring = agn::ring<T, STAGES, READERS>;
 enum : uint32_t {
     SIDE = SUMS / 2, SIDE_FRAGS = SIDE / 8, FOLD_TURN = 3,
     FOLD_THREADS = THREADS + TOKEN_GROUPS * 32,   // sixteen tokens' codes a warp beside the products
@@ -405,9 +357,9 @@ __global__ void __launch_bounds__(THREADS, 1) mix(input_of to, cell *state, cons
     };
     if (!threadIdx.x) {
         m.in.open(1);
-        init(&m.low_full, 1);
-        expect(&m.low_full, sizeof(m.low));
-        bulk(m.low, low + t0, sizeof(m.low), &m.low_full);
+        agn::init(&m.low_full, 1);
+        agn::expect(&m.low_full, sizeof(m.low));
+        agn::bulk(m.low, low + t0, sizeof(m.low), &m.low_full);
     }
     __syncthreads();
     for (uint32_t i = 0; i < MIX_RING; i++) { fetch(i); }

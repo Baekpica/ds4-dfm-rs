@@ -149,25 +149,27 @@ int ds4_gpu_agnes_attend(ds4_gpu_tensor *codes, const ds4_agnes_history *h, cons
                          const void *map, const ds4_agnes_norms *w, const ds4_agnes_rope *rope,
                          const ds4_agnes_run *run, float eps);
 
-// Ten routed rows of a token: 2,560 S8 codes each, then 20 F32 scales each.
-enum { DS4_AGNES_ROWS_BYTES = 10 * (2560 + 20 * 4) };
+// Ten routed rows of a token: 2,560 S8 codes each, then a byte of scale for sixteen of them.
+enum { DS4_AGNES_ROWS_BYTES = 10 * (2560 + 160) };
 
-// Routed experts of `tokens` encoded rows, ten ids and weights each: weighted rows of DS4_AGNES_ROWS_BYTES a token.
+// Routed experts of `tokens` encoded rows, ten ids each: rows of DS4_AGNES_ROWS_BYTES a token.
 int ds4_gpu_agnes_experts(ds4_gpu_tensor *rows, const ds4_gpu_tensor *codes, const ds4_gpu_tensor *ids,
-                          const ds4_gpu_tensor *weights, const void *map, const ds4_agnes_experts *w,
-                          uint32_t tokens);
+                          const void *map, const ds4_agnes_experts *w, uint32_t tokens);
 
-/* out[t] = the ten rows of token t + sigmoid(gate) * shared[t]; the gate is
- * the product of BF16 rows x with the 2,560 BF16 values at `gate` in the map. */
-int ds4_gpu_agnes_sum(ds4_gpu_tensor *out, const ds4_gpu_tensor *rows, const ds4_gpu_tensor *shared,
-                      const ds4_gpu_tensor *x, const void *map, uint64_t gate, uint32_t tokens);
+/* out[t] = the ten weighted rows of token t + sigmoid(gate) * shared[t]; the
+ * gate is the product of BF16 rows x with the 2,560 BF16 values at `gate` in
+ * the map. */
+int ds4_gpu_agnes_sum(ds4_gpu_tensor *out, const ds4_gpu_tensor *rows, const ds4_gpu_tensor *weights,
+                      const ds4_gpu_tensor *shared, const ds4_gpu_tensor *x, const void *map, uint64_t gate,
+                      uint32_t tokens);
 
 /* What Qwen's loop needs of the same weights and K/V rows over F32 rows
  * (DS4_AGNES_GRAPH=0). The expert rows' gate is already a logit there. */
 int ds4_gpu_agnes_matmul(ds4_gpu_tensor *out, const void *map, const ds4_agnes_matrix *w, const ds4_gpu_tensor *x, uint32_t rows);
-int ds4_gpu_agnes_moe(ds4_gpu_tensor *rows, const ds4_gpu_tensor *x, const ds4_gpu_tensor *ids, const ds4_gpu_tensor *weights,
-                      const void *map, const ds4_agnes_experts *w, uint32_t tokens);
-int ds4_gpu_agnes_moe_sum(ds4_gpu_tensor *out, const ds4_gpu_tensor *rows, const ds4_gpu_tensor *shared, const ds4_gpu_tensor *logit, uint32_t tokens);
+int ds4_gpu_agnes_moe(ds4_gpu_tensor *rows, const ds4_gpu_tensor *x, const ds4_gpu_tensor *ids, const void *map,
+                      const ds4_agnes_experts *w, uint32_t tokens);
+int ds4_gpu_agnes_moe_sum(ds4_gpu_tensor *out, const ds4_gpu_tensor *rows, const ds4_gpu_tensor *weights, const ds4_gpu_tensor *shared,
+                          const ds4_gpu_tensor *logit, uint32_t tokens);
 int ds4_gpu_agnes_store_kv(const ds4_agnes_history *h, const ds4_gpu_tensor *key, const ds4_gpu_tensor *value,
                            uint32_t rows, uint32_t pos0);
 int ds4_gpu_agnes_attention(ds4_gpu_tensor *out, ds4_gpu_tensor *scores, const ds4_gpu_tensor *query,

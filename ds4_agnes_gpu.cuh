@@ -189,40 +189,39 @@ extern "C" int ds4_gpu_agnes_pack(const void *map, uint64_t size, uint64_t offse
 
 // Features and their order, between gate and up and down.
 struct agnes_expert_work {
-    uint64_t pairs, batches, features, scales, words;
+    uint64_t pairs, batches, features, words;
     explicit agnes_expert_work(uint32_t tokens)
-        : pairs((uint64_t)tokens * agx::USED), batches(pairs / agx::COLS + agx::EXPERTS), features(pairs * agx::FF),
-          scales(pairs * agx::shape<agx::GLU>::TILES), words(pairs + 3 * agx::EXPERTS + 2) {}
-    uint64_t bytes() const { return features + 2 * batches * sizeof(agx::batch) + (scales + words) * sizeof(uint32_t); }
+        : pairs((uint64_t)tokens * agx::USED), batches(pairs / agx::COLS + agx::EXPERTS),
+          features((tokens <= agn::FEW ? pairs : batches) * agx::shape<agx::GLU>::TILES), words(pairs + 3 * agx::EXPERTS + 2) {}
+    uint64_t bytes() const { return features * sizeof(agx::feature) + batches * sizeof(agx::batch) + words * sizeof(uint32_t); }
 };
 
-static int agnes_experts(ds4_gpu_tensor *rows, const agn::stage *tiles, const ds4_gpu_tensor *ids, const ds4_gpu_tensor *weights,
-                         const void *map, const ds4_agnes_experts *w, uint32_t tokens, uint8_t *features) {
+static int agnes_experts(ds4_gpu_tensor *rows, const agn::stage *tiles, const ds4_gpu_tensor *ids, const void *map,
+                         const ds4_agnes_experts *w, uint32_t tokens, void *scratch) {
     using glu = agx::shape<agx::GLU>;
     using down = agx::shape<agx::DOWN>;
     const agnes_expert_work work(tokens);
     const uint64_t pairs = work.pairs;
     const uint8_t *span = (const uint8_t *)cuda_model_range_ptr(map, w->offset, w->bytes, "Agnes experts");
-    if (!tokens || !features || !span || !w->books || w->books->bytes < (3 * agx::BOOK + 3) * sizeof(uint32_t) ||
-        rows->bytes < (uint64_t)tokens * DS4_AGNES_ROWS_BYTES || ids->bytes < pairs * sizeof(int32_t) || weights->bytes < pairs * sizeof(float)) {
+    if (!tokens || !scratch || !span || !w->books || w->books->bytes < (3 * agx::BOOK + 3) * sizeof(uint32_t) ||
+        rows->bytes < (uint64_t)tokens * DS4_AGNES_ROWS_BYTES || ids->bytes < pairs * sizeof(int32_t)) {
         fprintf(stderr, "ds4: Agnes expert span, books or rows are not bound\n");
         return 0;
     }
     const uint32_t *books = (const uint32_t *)w->books->ptr, *route = (const uint32_t *)ids->ptr;
-    const float *units = (const float *)(books + 3 * agx::BOOK), *weight = (const float *)weights->ptr;
-    uint8_t *to = (uint8_t *)rows->ptr;
-    float *to_scale = (float *)(to + pairs * agx::HIDDEN);
-    agx::batch *near = (agx::batch *)(features + work.features), *spread = near + work.batches;
-    float *scale = (float *)(spread + work.batches);
-    uint32_t *sorted = (uint32_t *)(scale + work.scales), *count = sorted + pairs;
+    const float *units = (const float *)(books + 3 * agx::BOOK);
+    uint8_t *to = (uint8_t *)rows->ptr, *to_scale = to + pairs * agx::HIDDEN;
+    agx::feature *features = (agx::feature *)scratch;
+    agx::batch *batches = (agx::batch *)(features + work.features);
+    uint32_t *sorted = (uint32_t *)(batches + work.batches), *count = sorted + pairs;
     uint32_t *bounds = count + agx::EXPERTS, *cursor = bounds + agx::EXPERTS + 1, *n = cursor + agx::EXPERTS;
     const cudaStream_t st = ds4_current_stream();
 
     if (tokens <= agn::FEW) {
         agx::few<agx::GLU><<<pairs * glu::TILES, agx::SUMS * 32, 0, st>>>(
-            {span, books, units, tiles, nullptr, nullptr, route, nullptr, nullptr, nullptr, features, scale});
+            {span, books, units, tiles, route, nullptr, nullptr, features, nullptr, nullptr});
         agx::few<agx::DOWN><<<pairs * down::TILES, agx::SUMS * 32, 0, st>>>(
-            {span, books + 2 * agx::BOOK, units + 2, nullptr, features, scale, route, nullptr, nullptr, weight, to, to_scale});
+            {span, books + 2 * agx::BOOK, units + 2, nullptr, route, nullptr, nullptr, features, to, to_scale});
         return cuda_ok(cudaGetLastError(), "Agnes experts of a few rows");
     }
 
@@ -239,46 +238,46 @@ static int agnes_experts(ds4_gpu_tensor *rows, const agn::stage *tiles, const ds
     hy4m_count<<<(pairs + 255) / 256, 256, 0, st>>>(count, expert, (uint32_t)pairs);
     hy4m_scan<<<1, agx::EXPERTS, 0, st>>>(bounds, cursor, count, agx::EXPERTS);
     hy4m_scatter<<<(pairs + 255) / 256, 256, 0, st>>>(sorted, cursor, expert, (uint32_t)pairs);
-    agx::split<<<1, agx::EXPERTS, 0, st>>>(near, spread, n, bounds);
+    agx::split<<<1, agx::EXPERTS, 0, st>>>(batches, n, bounds);
     agx::project<agx::GLU><<<g_cuda_sm_count, agx::THREADS, sizeof(agx::room<agx::GLU>), st>>>(
-        {span, books, units, tiles, nullptr, nullptr, sorted, near, n, nullptr, features, scale});
+        {span, books, units, tiles, sorted, batches, n, features, nullptr, nullptr});
     agx::project<agx::DOWN><<<g_cuda_sm_count, agx::THREADS, sizeof(agx::room<agx::DOWN>), st>>>(
-        {span, books + 2 * agx::BOOK, units + 2, nullptr, features, scale, sorted, spread, n, weight, to, to_scale});
+        {span, books + 2 * agx::BOOK, units + 2, nullptr, sorted, batches, n, features, to, to_scale});
     return cuda_ok(cudaGetLastError(), "Agnes experts");
 }
 
 extern "C" int ds4_gpu_agnes_experts(ds4_gpu_tensor *rows, const ds4_gpu_tensor *codes, const ds4_gpu_tensor *ids,
-                                     const ds4_gpu_tensor *weights, const void *map, const ds4_agnes_experts *w,
-                                     uint32_t tokens) {
+                                     const void *map, const ds4_agnes_experts *w, uint32_t tokens) {
     return codes->bytes >= ds4_agnes_codes_bytes(agx::HIDDEN, tokens) &&
-           agnes_experts(rows, (const agn::stage *)codes->ptr, ids, weights, map, w, tokens,
-                         (uint8_t *)cuda_tmp_alloc(agnes_expert_work(tokens).bytes(), "Agnes experts"));
+           agnes_experts(rows, (const agn::stage *)codes->ptr, ids, map, w, tokens,
+                         cuda_tmp_alloc(agnes_expert_work(tokens).bytes(), "Agnes experts"));
 }
 
 static uint64_t agnes_value(ds4_agnes_form form) { return form == DS4_AGNES_F32 ? sizeof(float) : sizeof(__nv_bfloat16); }
 
-// The gate's logits, or the rows and weights they are products of.
-struct agnes_gate { const __nv_bfloat16 *x, *w; const float *logit; };
-template <class T> static int agnes_sum(ds4_gpu_tensor *out, const ds4_gpu_tensor *rows, const ds4_gpu_tensor *shared, agnes_gate gate, uint32_t tokens) {
-    const uint64_t bytes = (uint64_t)tokens * agx::HIDDEN * sizeof(T);
-    if (!tokens || out->bytes < bytes || shared->bytes < bytes || rows->bytes < (uint64_t)tokens * DS4_AGNES_ROWS_BYTES) {
+template <class T> static int agnes_sum(ds4_gpu_tensor *out, const ds4_gpu_tensor *rows, const ds4_gpu_tensor *weights,
+                                        const ds4_gpu_tensor *shared, agx::gate gate, uint32_t tokens) {
+    const uint64_t bytes = (uint64_t)tokens * agx::HIDDEN * sizeof(T), pairs = (uint64_t)tokens * agx::USED;
+    if (!tokens || out->bytes < bytes || shared->bytes < bytes || rows->bytes < (uint64_t)tokens * DS4_AGNES_ROWS_BYTES ||
+        weights->bytes < pairs * sizeof(float)) {
         return 0;
     }
     const uint8_t *down = (const uint8_t *)rows->ptr;
-    const float *scale = (const float *)(down + (uint64_t)tokens * agx::USED * agx::HIDDEN);
-    agx::sum<<<tokens, agx::SUM_WARPS * 32, 0, ds4_current_stream()>>>((T *)out->ptr, down, scale, (const T *)shared->ptr, gate.x, gate.w, gate.logit);
+    agx::sum<<<tokens, agx::SUM_WARPS * 32, 0, ds4_current_stream()>>>(
+        (T *)out->ptr, down, down + pairs * agx::HIDDEN, (const float *)weights->ptr, (const T *)shared->ptr, gate);
     return cuda_ok(cudaGetLastError(), "Agnes expert sum");
 }
-extern "C" int ds4_gpu_agnes_sum(ds4_gpu_tensor *out, const ds4_gpu_tensor *rows, const ds4_gpu_tensor *shared,
+extern "C" int ds4_gpu_agnes_sum(ds4_gpu_tensor *out, const ds4_gpu_tensor *rows, const ds4_gpu_tensor *weights, const ds4_gpu_tensor *shared,
                                  const ds4_gpu_tensor *x, const void *map, uint64_t gate, uint32_t tokens) {
     using bf16 = __nv_bfloat16;
     const bf16 *w = (const bf16 *)cuda_model_range_ptr(map, gate, agx::HIDDEN * sizeof(bf16), "Agnes shared-expert gate");
-    return w && x->bytes >= (uint64_t)tokens * agx::HIDDEN * sizeof(bf16) && agnes_sum<bf16>(out, rows, shared, {(const bf16 *)x->ptr, w, nullptr}, tokens);
+    return w && x->bytes >= (uint64_t)tokens * agx::HIDDEN * sizeof(bf16) && agnes_sum<bf16>(out, rows, weights, shared, {(const bf16 *)x->ptr, w, nullptr}, tokens);
 }
-extern "C" int ds4_gpu_agnes_moe_sum(ds4_gpu_tensor *out, const ds4_gpu_tensor *rows, const ds4_gpu_tensor *shared, const ds4_gpu_tensor *logit, uint32_t tokens) {
-    return logit->bytes >= tokens * sizeof(float) && agnes_sum<float>(out, rows, shared, {nullptr, nullptr, (const float *)logit->ptr}, tokens);
+extern "C" int ds4_gpu_agnes_moe_sum(ds4_gpu_tensor *out, const ds4_gpu_tensor *rows, const ds4_gpu_tensor *weights, const ds4_gpu_tensor *shared,
+                                     const ds4_gpu_tensor *logit, uint32_t tokens) {
+    return logit->bytes >= tokens * sizeof(float) && agnes_sum<float>(out, rows, weights, shared, {nullptr, nullptr, (const float *)logit->ptr}, tokens);
 }
-static_assert(DS4_AGNES_ROWS_BYTES == agx::USED * (agx::HIDDEN + agx::shape<agx::DOWN>::TILES * sizeof(float)));
+static_assert(DS4_AGNES_ROWS_BYTES == agx::USED * (agx::HIDDEN + agx::SCALES));
 
 // Dense matrices (cuda/agnes_dense.cuh).
 
@@ -350,6 +349,7 @@ extern "C" int ds4_gpu_agnes_encode_glu(ds4_gpu_tensor *codes, const ds4_gpu_ten
 }
 
 template <class OUT> static int agnes_project(const ds4_agnes_product *p, uint32_t n, const void *map, const agn::stage *codes, uint32_t rows) {
+    constexpr uint32_t IN_L2 = 10u << 20;         // codes that every tile of weights finds there: 24 MiB in all
     static const bool ready = cudaFuncSetAttribute(agn::project<OUT>, cudaFuncAttributeMaxDynamicSharedMemorySize, sizeof(agn::room)) == cudaSuccess;
     const uint32_t in = p->w.in;
     agn::products<OUT> list = {};
@@ -364,12 +364,15 @@ template <class OUT> static int agnes_project(const ds4_agnes_product *p, uint32
         agn::narrow<<<list.strips(), agn::NARROW_WARPS * 32, 0, ds4_current_stream()>>>(list, codes, in, rows);
         return cuda_ok(cudaGetLastError(), "Agnes dense rows");
     }
-    const uint32_t tokens = (rows + agn::TOKENS - 1) / agn::TOKENS;
     for (uint32_t i = 0; i < n; i++) {
         const uint32_t out = p[i].w.out, tiles = out / agn::ROWS;
         const agn::nesting nest = out >= rows ? agn::TOKENS_INSIDE : agn::ROWS_INSIDE;
-        agn::project<OUT><<<(nest == agn::TOKENS_INSIDE ? dim3(tokens, tiles) : dim3(tiles, tokens)), agn::THREADS, sizeof(agn::room), ds4_current_stream()>>>(
-            list.of[i].y, list.of[i].w, codes, in, out, rows, nest);
+        const uint32_t most = nest == agn::TOKENS_INSIDE ? IN_L2 / in / agn::TOKENS * agn::TOKENS : rows;
+        for (uint32_t t = 0; t < rows; t += most) {
+            const uint32_t part = std::min(most, rows - t), tokens = (part + agn::TOKENS - 1) / agn::TOKENS;
+            agn::project<OUT><<<(nest == agn::TOKENS_INSIDE ? dim3(tokens, tiles) : dim3(tiles, tokens)), agn::THREADS, sizeof(agn::room), ds4_current_stream()>>>(
+                list.of[i].y + (uint64_t)t * out, list.of[i].w, codes + agn::input_stages(in, t), in, out, part, nest);
+        }
     }
     return cuda_ok(cudaGetLastError(), "Agnes dense product");
 }
@@ -393,13 +396,13 @@ extern "C" int ds4_gpu_agnes_matmul(ds4_gpu_tensor *out, const void *map, const 
     return codes && agnes_encode(codes, x, DS4_AGNES_F32, w->in, rows) && agnes_project<float>(&p, 1, map, codes, rows);
 }
 
-extern "C" int ds4_gpu_agnes_moe(ds4_gpu_tensor *rows, const ds4_gpu_tensor *x, const ds4_gpu_tensor *ids, const ds4_gpu_tensor *weights,
-                                 const void *map, const ds4_agnes_experts *w, uint32_t tokens) {
+extern "C" int ds4_gpu_agnes_moe(ds4_gpu_tensor *rows, const ds4_gpu_tensor *x, const ds4_gpu_tensor *ids, const void *map,
+                                 const ds4_agnes_experts *w, uint32_t tokens) {
     const uint64_t code_bytes = ds4_agnes_codes_bytes(agx::HIDDEN, tokens);
     uint8_t *codes = (uint8_t *)cuda_tmp_alloc(code_bytes + agnes_expert_work(tokens).bytes(), "Agnes experts");
     return codes && x->bytes >= (uint64_t)tokens * agx::HIDDEN * sizeof(float) &&
            agnes_encode((agn::stage *)codes, x, DS4_AGNES_F32, agx::HIDDEN, tokens) &&
-           agnes_experts(rows, (const agn::stage *)codes, ids, weights, map, w, tokens, codes + code_bytes);
+           agnes_experts(rows, (const agn::stage *)codes, ids, map, w, tokens, codes + code_bytes);
 }
 
 // Hyper-connections (cuda/agnes_hc.cuh).

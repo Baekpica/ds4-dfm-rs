@@ -67,12 +67,14 @@ const AGNES_CODE_STAGE: u64 = AGNES_CODE_COLUMNS * AGNES_CODE_TOKENS + 128 * SIZ
 // slice, and the tensors that share a buffer, a row of them and their padding.
 const AGNES_STREAM_ROWS: u64 = 512;
 const AGNES_NGRAM_ROWS: u64 = 256;
-const AGNES_ROOM_ROW: u64 = 36_208;
+const AGNES_ROOM_ROW: u64 = 37_008;
 const AGNES_ROOM_PAD: u64 = 7 * 256;
 const STEP_PREFILL_CHUNK_ENV: &str = "DS4_STEP37_PREFILL_CHUNK";
 const INKLING_PREFILL_CHUNK_ENV: &str = "DS4_INKLING_PREFILL_CHUNK";
 const LING_PREFILL_CHUNK_ENV: &str = "DS4_LING3VL_PREFILL_CHUNK";
 const QWEN_NATIVE_DEFAULT: u32 = 256;
+// Agnes's own graph (AGNES_PREFILL_ROWS, ds4.c).
+const AGNES_NATIVE_DEFAULT: u32 = 8192;
 const QWEN_NATIVE_MAX: u32 = 16384;
 // Bonsai's native chunk knob: DS4_QWEN35_PREFILL_CHUNK, 512 by default and
 // capped at 1024 by the native prefill arena.
@@ -2000,7 +2002,11 @@ fn family_native_chunk(caps: ServingCaps, ctx: u32) -> u32 {
         ),
         ModelFamily::Qwen4Exp => env_u32(
             QWEN_PREFILL_CHUNK_ENV,
-            QWEN_NATIVE_DEFAULT,
+            if caps.variant == Variant::Agnes31ProVq && agnes_graph() {
+                AGNES_NATIVE_DEFAULT
+            } else {
+                QWEN_NATIVE_DEFAULT
+            },
             1,
             QWEN_NATIVE_MAX,
         ),
@@ -6410,10 +6416,20 @@ mod tests {
     #[test]
     fn agnes_graph_matches_the_native_plan() {
         let shape = crate::shape::shape_for_variant(Variant::Agnes31ProVq);
-        for (ctx, cap, tenths) in [(36_929, 4096, 10_919), (8192, 256, 3545)] {
+        for (ctx, cap, tenths) in [(36_929, 4096, 10_950), (8192, 256, 3547)] {
             let mib = super::qwen_graph_bytes(shape, ctx, cap) as f64 / (1 << 20) as f64;
             assert_eq!((mib * 10.).round() as u64, tenths);
         }
+    }
+
+    #[test]
+    fn agnes_graph_prefills_long_chunks() {
+        let _env = lock_test_env();
+        let _chunk = EnvGuard::unset(QWEN_PREFILL_CHUNK_ENV);
+        let caps = serving_caps(ModelFamily::Qwen4Exp, Variant::Agnes31ProVq);
+        assert_eq!(family_native_chunk(caps, 65_536), super::AGNES_NATIVE_DEFAULT);
+        let _graph = EnvGuard::set(super::AGNES_GRAPH_ENV, "0");
+        assert_eq!(family_native_chunk(caps, 65_536), QWEN_NATIVE_DEFAULT);
     }
 
     #[test]
